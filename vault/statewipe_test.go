@@ -3,255 +3,351 @@ package vault
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"sort"
 	"testing"
 	"time"
 
-	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
-// fillSecrets puts two of each secret State.wipe wipes into st (#18022): a
-// feature's saved part, a held request's note, proxy and folders, a
-// connection's profile, held asks' answers and session keys, the account
-// snapshot, the relay's pending and old seeds, the push wake seeds, retired
-// KEMs, the pending unlink's send key, attachment keys, and the handshake
-// snapshots. Two of each, so that a wipe of only the first is caught.
-func fillSecrets(st *State) {
-	b := func(s string) []byte { return []byte("secret " + s) }
-	exp := time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
-	if st.Features == nil {
-		st.Features = map[string]json.RawMessage{}
-	}
-	if st.Held == nil {
-		st.Held = map[string]*HeldRequest{}
-	}
-	if st.Connections == nil {
-		st.Connections = map[string]*Peer{}
-	}
-	if st.Outgoing == nil {
-		st.Outgoing = map[string]*OutgoingHS{}
-	}
-	if st.Awaiting == nil {
-		st.Awaiting = map[string]*AwaitingHS{}
-	}
-	if st.Requests == nil {
-		st.Requests = map[string]*Request{}
-	}
-	for _, n := range []string{"1", "2"} {
-		st.Features["zz-wipe-"+n] = json.RawMessage(`{"secret":"feature ` + n + `"}`)
-		st.Held["hw"+n] = &HeldRequest{
-			ID: "hw" + n, DeviceID: "d1", Key: "p|hw" + n, Inner: b("inner " + n), Created: time.Now(), Expires: exp,
-			Note:    json.RawMessage(`{"note":"` + n + `"}`),
-			Proxy:   &ApprovalProxy{Host: "h" + n, Header: "Authorization", Prefix: "Bearer "},
-			Folders: &ApprovalFolders{Cwd: &ApprovalFolder{Path: "/p" + n}},
-		}
-		st.Connections["cw"+n] = &Peer{
-			ID: "cw" + n, Kind: "connection", State: "active",
-			Profile: json.RawMessage(`{"name":"` + n + `"}`),
-			Asks:    &AskState{Held: []HeldAnswer{{Due: exp, Type: "t", Ref: "a", Body: json.RawMessage(`{"ask":"a` + n + `"}`)}, {Due: exp, Type: "t", Ref: "b", Body: json.RawMessage(`{"ask":"b` + n + `"}`)}}},
-			Sessions: handshake.KeyringState{
-				Current: &handshake.EpochState{SendKey: b("send " + n), RecvKey: b("recv " + n), RK: b("rk " + n)},
-				Pending: &handshake.EpochState{SendKey: b("psend " + n), RecvKey: b("precv " + n), RK: b("prk " + n)},
-			},
-		}
-		st.Relay.Old = append(st.Relay.Old, OldRelayKey{Seed: b("old relay " + n)})
-		st.RetiredKEMs = append(st.RetiredKEMs, RetiredKEM{Seed: b("retired kem " + n)})
-		st.attach().Entries["aw"+n] = &AttEntry{ID: "aw" + n, Key: b("k_att " + n), Thumb: b("thumb " + n), Blob: &AttBlob{Key: b("blob " + n)}}
-		st.Outgoing["ow"+n] = &OutgoingHS{Init: handshake.InitiatorState{EphSeed: b("eph " + n), Ks: b("ks " + n), NI: b("ni " + n), Body: b("body " + n)}}
-		st.Awaiting["xw"+n] = &AwaitingHS{Resp: handshake.ResponderState{Ks: b("rks " + n), RK: b("rrk " + n), NR: b("nr " + n)}}
-		st.Requests["rw"+n] = &Request{Epoch: handshake.EpochState{SendKey: b("rsend " + n), RecvKey: b("rrecv " + n), RK: b("rrk2 " + n)}}
-	}
-	st.Account = &AccountState{Snapshot: json.RawMessage(`{"first":"secret"}`)}
-	st.Relay.Pending = &PendingRelay{Seed: b("pending relay")}
-	st.Push = &PushRegistration{WakeSeed: b("push wake")}
-	st.PushPending = &PushPending{WakeSeed: b("push pending wake")}
-	st.PendingUnlink = &PendingUnlink{Epoch: &handshake.EpochState{SendKey: b("unlink send")}, Payload: b("unlink payload")}
-}
-
-// secretsOf lists, by a label that names where it is, every secret slice of
-// st that State.wipe wipes (those fillSecrets puts and the state's own seeds).
-// A slice a wipe sets to nil is listed as nil.
-func secretsOf(st *State) map[string][]byte {
-	out := map[string][]byte{
-		"relay seed": st.Relay.Seed, "identity seed": st.IdentitySeed, "kem seed": st.KEMSeed, "wake seed": st.WakeSeed,
-	}
-	for k, raw := range st.Features {
-		out["feature "+k] = raw
-	}
-	for k, h := range st.Held {
-		out["held inner "+k], out["held note "+k] = h.Inner, h.Note
-	}
-	for _, p := range st.peers() {
-		out["profile "+p.ID] = p.Profile
-		if p.Asks != nil {
-			for i, a := range p.Asks.Held {
-				out[fmt.Sprintf("ask answer %s %d", p.ID, i)] = a.Body
-			}
-		}
-		for name, e := range map[string]*handshake.EpochState{"current": p.Sessions.Current, "pending": p.Sessions.Pending} {
-			if e != nil {
-				out["session "+name+" send "+p.ID], out["session "+name+" recv "+p.ID], out["session "+name+" rk "+p.ID] = e.SendKey, e.RecvKey, e.RK
-			}
-		}
-	}
-	if st.Account != nil {
-		out["account snapshot"] = st.Account.Snapshot
-	}
-	if st.Relay.Pending != nil {
-		out["relay pending seed"] = st.Relay.Pending.Seed
-	}
-	for i, o := range st.Relay.Old {
-		out[fmt.Sprintf("relay old seed %d", i)] = o.Seed
-	}
-	for i, r := range st.RetiredKEMs {
-		out[fmt.Sprintf("retired kem %d", i)] = r.Seed
-	}
-	if st.Push != nil {
-		out["push wake seed"] = st.Push.WakeSeed
-	}
-	if st.PushPending != nil {
-		out["push pending wake seed"] = st.PushPending.WakeSeed
-	}
-	if u := st.PendingUnlink; u != nil {
-		out["unlink payload"] = u.Payload
-		if u.Epoch != nil {
-			out["unlink send key"] = u.Epoch.SendKey
-		}
-	}
-	if st.Attach != nil {
-		for k, e := range st.Attach.Entries {
-			out["att key "+k], out["att thumb "+k] = e.Key, e.Thumb
-			if e.Blob != nil {
-				out["att blob key "+k] = e.Blob.Key
-			}
-		}
-	}
-	for k, og := range st.Outgoing {
-		out["outgoing eph "+k], out["outgoing ks "+k], out["outgoing ni "+k], out["outgoing body "+k] = og.Init.EphSeed, og.Init.Ks, og.Init.NI, og.Init.Body
-	}
-	for k, aw := range st.Awaiting {
-		out["awaiting ks "+k], out["awaiting rk "+k], out["awaiting nr "+k] = aw.Resp.Ks, aw.Resp.RK, aw.Resp.NR
-	}
-	for k, r := range st.Requests {
-		out["request send "+k], out["request recv "+k], out["request rk "+k] = r.Epoch.SendKey, r.Epoch.RecvKey, r.Epoch.RK
-	}
-	for k, r := range st.Responses {
-		out["cached answer "+k] = r.Inner
-	}
-	for i, e := range st.Outbox {
-		out[fmt.Sprintf("outbox %d", i)] = e.Held
-	}
-	return out
-}
-
-// checkAllWiped checks that every label of want is in got and that its
-// bytes are all zero (or were dropped), and that a held request's proxy and
-// folders are dropped.
-func checkAllWiped(t *testing.T, want map[string][]byte, got *State) {
+// agentHeldForWipe refers an agent's request for the member's approval and
+// returns its approval id, the request's inner id and the stored inner.
+func agentHeldForWipe(t *testing.T) (d *devFixture, pol *policyType, ag, app *tdev, aid, reqID string, stored []byte) {
 	t.Helper()
-	g := secretsOf(got)
-	labels := make([]string, 0, len(want))
-	for k, v := range want {
-		if len(v) > 0 {
-			labels = append(labels, k)
-		}
+	d = newDevFixture(t)
+	app = d.self()
+	pol = &policyType{decision: AgentAsk}
+	d.m.addFeature(pol)
+	ag = d.addDevice(t, "agent1", KindAgent, 0x70)
+	ag.peer.Access = &AccessSession{ID: "s", Expires: time.Now().Add(time.Hour)}
+	reqID = d.sendAs(ag, "test.agent", `{"secret":"held for approval"}`)
+	ap := find(d.inbox(app, ag)["dev1"], ofType("approval.pending"))
+	if ap == nil {
+		t.Fatal("setup: not referred")
 	}
-	sort.Strings(labels)
-	if len(labels) < 60 {
-		t.Fatalf("only %d secrets to check: the state was not filled", len(labels))
+	aid = bodyStr(t, ap, "approval_id")
+	h := d.m.st.Held[aid]
+	if h == nil || !bytes.Contains(h.Inner, []byte("held for approval")) {
+		t.Fatal("setup: no held request")
 	}
-	for _, k := range labels {
-		v, ok := g[k]
-		if !ok {
-			t.Errorf("%s: not in the dropped state", k)
-			continue
-		}
-		if !bytes.Equal(v, make([]byte, len(v))) {
-			t.Errorf("%s: not wiped", k)
-		}
+	return d, pol, ag, app, aid, reqID, h.Inner
+}
+
+// An approved held request runs as its sender's and is answered; its
+// stored plaintext and the copy parsed to run it are wiped after.
+func TestApprovedHeldRequestWiped(t *testing.T) {
+	d, pol, ag, app, aid, reqID, stored := agentHeldForWipe(t)
+	pol.decision = AgentAllow
+	w := recordWipedInners(t)
+	d.sendAs(app, "approval.decide", `{"approval_id":"`+aid+`","approve":true}`)
+	if r := find(d.inbox(ag)["agent1"], reply(reqID)); r == nil || r.Status != envelope.StatusOK || pol.ran != 1 {
+		t.Fatalf("the approved request did not run: %+v (ran %d)", r, pol.ran)
 	}
-	for k, h := range got.Held {
-		if h.Proxy != nil || h.Folders != nil {
-			t.Errorf("held %s: proxy or folders kept", k)
-		}
+	if len(pol.bodies) != 1 || string(pol.bodies[0]) != `{"secret":"held for approval"}` {
+		t.Fatalf("the handler did not read the held body intact: %q", pol.bodies)
+	}
+	w.wiped(reqID)
+	if _, ok := d.m.st.Held[aid]; ok || !wipedBytes(stored) {
+		t.Fatal("the held request's stored plaintext was not wiped")
 	}
 }
 
-// A decoded state each refused branch drops is wiped whole (#18022): every
-// key, seed and stored plaintext zeroize wipes on a running vault.
-func TestARefusedDecodedStateIsWipedWhole(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		prep func(st *State)
-		err  error
-		pin  uint64
-	}{
-		{"a rollback", nil, ErrRollback, 1 << 40},
-		{"an unsupported state", func(st *State) { st.MessagingRelease = 28 }, ErrStateUnsupported, 0},
+// A denied held request is answered denied; its stored plaintext and the
+// copy parsed to answer it are wiped.
+func TestDeniedHeldRequestWiped(t *testing.T) {
+	d, _, ag, app, aid, reqID, stored := agentHeldForWipe(t)
+	w := recordWipedInners(t)
+	d.sendAs(app, "approval.decide", `{"approval_id":"`+aid+`","approve":false}`)
+	if r := find(d.inbox(ag)["agent1"], reply(reqID)); errCode(r) != "denied" {
+		t.Fatalf("the denied request's answer: %+v", r)
+	}
+	w.wiped(reqID)
+	if !wipedBytes(stored) {
+		t.Fatal("the held request's stored plaintext was not wiped")
+	}
+}
+
+// One that expires is answered approval_timeout and wiped the same way.
+func TestExpiredHeldRequestWiped(t *testing.T) {
+	d, _, ag, _, aid, reqID, stored := agentHeldForWipe(t)
+	w := recordWipedInners(t)
+	d.m.mu.Lock()
+	d.m.st.Held[aid].Expires = time.Now().Add(-time.Second)
+	d.m.expireAccess(time.Now())
+	d.m.mu.Unlock()
+	_ = ag
+	w.wiped(reqID)
+	if _, ok := d.m.st.Held[aid]; ok || !wipedBytes(stored) {
+		t.Fatal("the expired held request's stored plaintext was not wiped")
+	}
+}
+
+// pending.list reads each held request to list it: the parsed copy is
+// wiped, and the stored one stays intact (the request still waits).
+func TestPendingListWipesItsParse(t *testing.T) {
+	d, _, _, _, aid, reqID, stored := agentHeldForWipe(t)
+	w := recordWipedInners(t)
+	d.m.mu.Lock()
+	asks := d.m.pendingAsks(KindApp, time.Now())
+	d.m.mu.Unlock()
+	if len(asks) != 1 || asks[0].ID != aid || !bytes.Contains(asks[0].Body, []byte("held for approval")) {
+		t.Fatalf("the listed ask: %+v", asks)
+	}
+	w.wiped(reqID)
+	if wipedBytes(stored) || !bytes.Contains(stored, []byte("held for approval")) {
+		t.Fatal("listing wiped the stored request, which still waits")
+	}
+}
+
+// wipedBytes: b was not empty and is all zeros now.
+func wipedBytes(b []byte) bool { return len(b) > 0 && bytes.Count(b, []byte{0}) == len(b) }
+
+// A retransmission is answered from the cache: the parsed copy is wiped,
+// the answer goes out intact, and the cached one stays (it may be asked
+// for again). An expired cached answer, and one replaced under its key,
+// are wiped.
+func TestCachedAnswerWipes(t *testing.T) {
+	d := newDevFixture(t)
+	f := &cacheAsFeature{}
+	d.m.addFeature(f)
+	app := d.self()
+	id := d.sendAs(app, "test.secret", `{}`)
+	r := find(d.inbox(app)["dev1"], reply(id))
+	key := "dev1|" + id
+	cached := d.m.st.Responses[key].Inner
+	if r == nil || len(cached) == 0 {
+		t.Fatal("setup: no cached answer")
+	}
+	w := recordWipedInners(t)
+	d.sendID(app, id, "test.secret", `{}`)
+	again := find(d.inbox(app)["dev1"], reply(id))
+	if again == nil || string(again.Body) != `{"v":"public"}` || again.ID != r.ID {
+		t.Fatalf("the resent answer: %+v", again)
+	}
+	w.wiped(r.ID)
+	if wipedBytes(cached) || !bytes.Contains(cached, []byte("public")) {
+		t.Fatal("the resend wiped the cached answer")
+	}
+
+	// Replaced under its key: the older answer is wiped.
+	d.m.mu.Lock()
+	req := &envelope.Inner{ID: id, Type: "test.secret"}
+	d.m.sendResponseCached(d.devPeer, req, key, &envelope.Inner{Type: req.Type, Re: id, Status: envelope.StatusOK, Body: []byte(`{"v":"newer"}`)}, nil, false, "", time.Now())
+	newer := d.m.st.Responses[key].Inner
+	d.m.mu.Unlock()
+	if !wipedBytes(cached) || !bytes.Contains(newer, []byte("newer")) {
+		t.Fatal("the replaced cached answer was not wiped")
+	}
+
+	// Expired: pruned and wiped.
+	d.m.mu.Lock()
+	c := d.m.st.Responses[key]
+	c.Expires = time.Now().Add(-time.Second)
+	d.m.st.Responses[key] = c
+	d.m.prune()
+	_, kept := d.m.st.Responses[key]
+	d.m.mu.Unlock()
+	if kept || !wipedBytes(newer) {
+		t.Fatal("the expired cached answer was not wiped")
+	}
+}
+
+// A held outbox entry (its plaintext kept across a key change) is wiped
+// when it is sealed again, when its exp passes, and when it is not
+// delivered; each parse of it is wiped too. A resealed one arrives intact.
+func TestHeldOutboxEntryWipes(t *testing.T) {
+	hold := func(t *testing.T, note string) (*r29Fx, *OutboxEntry, *envelope.Inner, []byte) {
+		f := newR29Fx(t)
+		f.longTokens()
+		e, in := f.waitingNote(0, note)
+		f.do(0, func(m *Manager, p *Peer) { m.reholdAt(p, m.sessions[p.ID].Current(), true, f.clk) })
+		if e.Held == nil {
+			t.Fatal("setup: not held")
+		}
+		return f, e, in, e.Held
+	}
+	t.Run("sealed again", func(t *testing.T) {
+		f, e, in, held := hold(t, "resealed")
+		w := recordWipedInners(t)
+		f.do(0, func(m *Manager, p *Peer) { m.sealHeld(p) })
+		w.wiped(in.ID)
+		if e.Held != nil || len(e.Payload) == 0 || !wipedBytes(held) {
+			t.Fatal("the held plaintext was not wiped when sealed again")
+		}
+		testWipeInnerHook = nil
+		f.release(0)
+		f.settle()
+		if n := f.arrived(1, `{"n":"resealed"}`); n != 1 {
+			t.Fatalf("arrived %d times, want 1", n)
+		}
+	})
+	t.Run("expired", func(t *testing.T) {
+		f, e, in, held := hold(t, "expired")
+		w := recordWipedInners(t)
+		f.do(0, func(m *Manager, p *Peer) {
+			e.HeldExp, e.InnerID = f.clk.Add(-time.Second), "" // its id read from the held copy (heldID)
+			m.sealHeld(p)
+		})
+		w.wiped(in.ID)
+		if !e.Done || e.InnerID != in.ID || !wipedBytes(held) {
+			t.Fatal("the expired held entry's plaintext was not wiped")
+		}
+	})
+	t.Run("not delivered", func(t *testing.T) {
+		f, e, in, held := hold(t, "late")
+		w := recordWipedInners(t)
+		f.advance(17 * 24 * time.Hour)
+		f.do(0, func(m *Manager, p *Peer) {
+			e.Tried = true             // its ts is kept, and now past the 16 days
+			e.InnerID, e.Type = "", "" // read from the held copy, before it is wiped
+			m.sealHeld(p)
+		})
+		w.wiped(in.ID)
+		// Each parse of it is wiped: the seal's, heldID's and entryType's.
+		if n := w.count(in.ID); n != 3 {
+			t.Fatalf("%d parses of the held entry wiped, want 3", n)
+		}
+		if !e.Done || !wipedBytes(held) {
+			t.Fatal("the undelivered held entry's plaintext was not wiped")
+		}
+		if a := f.m(0).st.Audit[len(f.m(0).st.Audit)-1]; a.Ref != in.ID {
+			t.Fatalf("audited with ref %q, want the inner id read before the wipe", a.Ref)
+		}
+	})
+}
+
+// Every way a held request is dropped wipes its stored plaintext: the end
+// of its device's access, and the owner check's hold (expiry and the
+// member's decision are tested above).
+func TestDroppedHeldRequestWiped(t *testing.T) {
+	for name, drop := range map[string]func(d *devFixture, ag *tdev){
+		"end of access": func(d *devFixture, ag *tdev) {
+			d.m.endAccess(context.Background(), ag.peer, false, "ended", "", time.Now())
+		},
+		"the hold": func(d *devFixture, _ *tdev) { d.m.enterHold(time.Now()) },
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			f := newFixture(t)
-			f.m.mu.Lock()
-			fillSecrets(f.m.st)
-			if c.prep != nil {
-				c.prep(f.m.st)
+		t.Run(name, func(t *testing.T) {
+			d, _, ag, _, aid, _, stored := agentHeldForWipe(t)
+			d.m.mu.Lock()
+			drop(d, ag)
+			_, kept := d.m.st.Held[aid]
+			d.m.mu.Unlock()
+			if kept || !wipedBytes(stored) {
+				t.Fatal("the dropped held request's plaintext was not wiped")
 			}
-			if err := f.m.persist(context.Background(), false); err != nil {
-				f.m.mu.Unlock()
-				t.Fatal(err)
-			}
-			want := secretsOf(f.m.st)
-			f.m.mu.Unlock()
-			f.m.Crash()
-			var dropped *State
-			var keys *opened
-			testDroppedStateHook = func(st *State) { dropped = st }
-			testRefusedKeysHook = func(op *opened) { keys = op }
-			defer func() { testDroppedStateHook, testRefusedKeysHook = nil, nil }()
-			if _, _, err := f.unlock(testPIN, c.pin, 0); !errors.Is(err, c.err) {
-				t.Fatalf("unlock: %v", err)
-			}
-			if dropped == nil || keys == nil {
-				t.Fatal("no decoded state was dropped")
-			}
-			checkAllWiped(t, want, dropped)
-			checkKeysWiped(t, keys)
 		})
 	}
 }
 
-// A lock (zeroize) wipes the same list on the running vault's state.
-func TestALockWipesTheStateWhole(t *testing.T) {
-	d := newDevFixture(t)
-	var want map[string][]byte
-	locked(d, func(m *Manager) {
-		fillSecrets(m.st)
-		want = secretsOf(m.st)
-	})
-	st := d.m.st
-	if err := d.m.Lock(context.Background()); err != nil {
-		t.Fatal(err)
+// A held outbox entry whose exp passed before its epoch could seal it is
+// discarded by the drain and wiped there too; a done entry still holding
+// plaintext is wiped when the outbox is compacted.
+func TestHeldOutboxEntryDrainAndCompaction(t *testing.T) {
+	held := func(t *testing.T, note string) (*r29Fx, *OutboxEntry, []byte) {
+		f := newR29Fx(t)
+		f.longTokens()
+		e, _ := f.waitingNote(0, note)
+		f.do(0, func(m *Manager, p *Peer) { m.reholdAt(p, m.sessions[p.ID].Current(), true, f.clk) })
+		if e.Held == nil {
+			t.Fatal("setup: not held")
+		}
+		return f, e, e.Held
 	}
-	checkAllWiped(t, want, st)
+	t.Run("expired at the drain", func(t *testing.T) {
+		f, e, b := held(t, "drained")
+		var want string
+		f.do(0, func(m *Manager, p *Peer) {
+			want = e.InnerID
+			e.HeldExp, e.InnerID = f.clk.Add(-time.Second), "" // its id read from the held copy, before it is wiped
+			m.drainOutbox(context.Background())
+		})
+		if !e.Done || !wipedBytes(b) {
+			t.Fatal("the expired held entry's plaintext was not wiped at the drain")
+		}
+		if e.InnerID != want {
+			t.Fatalf("inner id %q after the drain, want %q read before the wipe", e.InnerID, want)
+		}
+	})
+	t.Run("done, then compacted", func(t *testing.T) {
+		f, e, b := held(t, "compacted")
+		f.do(0, func(m *Manager, p *Peer) {
+			e.Done = true // a path that marks it done and keeps Held
+			m.prune()
+		})
+		if !wipedBytes(b) {
+			t.Fatal("the compacted entry's held plaintext was not wiped")
+		}
+	})
 }
 
-// checkKeysWiped checks the opened keys of a refused unlock: the DEK and the
-// unlock key are wiped (op.wipe, not the DEK alone), and DEK_1 too when the
-// vault had one (only while a credential replacement is pending).
-func checkKeysWiped(t *testing.T, op *opened) {
-	t.Helper()
-	if op == nil {
-		t.Fatal("no refused keys seen")
+// A held entry whose epoch is still demoted stays held, intact: only the
+// parse made to seal it is wiped.
+func TestHeldEntryKeptWhileDemoted(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	e, in := f.waitingNote(0, "still-demoted")
+	f.do(0, func(m *Manager, p *Peer) { m.reholdAt(p, m.sessions[p.ID].Current(), true, f.clk) })
+	held := e.Held
+	w := recordWipedInners(t)
+	f.do(0, func(m *Manager, p *Peer) {
+		id := m.sessions[p.ID].Current().ID()
+		p.epochMeta(id[:]).Demoted = true
+		m.sealHeld(p)
+	})
+	w.wiped(in.ID)
+	if e.Held == nil || wipedBytes(held) || !bytes.Contains(e.Held, []byte(`"n":"still-demoted"`)) {
+		t.Fatal("a held entry was wiped while its epoch is still demoted")
 	}
-	for name, k := range map[string][]byte{"dek": op.dek, "uk": op.uk} {
-		if len(k) == 0 || !bytes.Equal(k, make([]byte, len(k))) {
-			t.Errorf("%s: not wiped (%d bytes)", name, len(k))
+}
+
+// A held upkeep message (vault.held) not delivered tells the member
+// nothing: its type is read from the held copy before it is wiped.
+func TestUndeliveredUpkeepTellsNobody(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	e, _ := f.waitingNote(0, "upkeep")
+	f.do(0, func(m *Manager, p *Peer) {
+		// The same entry as an upkeep message, held unsealed and not typed.
+		c := envelope.Inner{ID: e.InnerID, Type: "vault.held", TS: f.clk, Body: []byte(`{"n":"upkeep"}`)}
+		raw, err := c.Marshal(envelope.ModeSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Payload, e.Held, e.Type, e.InnerID = nil, raw, "", ""
+	})
+	f.advance(17 * 24 * time.Hour)
+	ref := ""
+	f.do(0, func(m *Manager, p *Peer) { ref = heldID(e.Held) })
+	f.do(0, func(m *Manager, p *Peer) {
+		e.Tried = true
+		m.sealHeld(p)
+	})
+	if !e.Done {
+		t.Fatal("not ended")
+	}
+	if n := f.activityCount(0, NoticeNotDelivered, ref) + f.activityCount(0, NoticeUnconfirmed, ref); n != 0 {
+		t.Fatalf("an upkeep message told the member (%d notices)", n)
+	}
+}
+
+// A held request whose device is gone is not answered, and its parse is
+// wiped all the same.
+func TestHeldRequestOfAGoneDeviceWiped(t *testing.T) {
+	d, _, ag, _, aid, reqID, _ := agentHeldForWipe(t)
+	w := recordWipedInners(t)
+	d.m.mu.Lock()
+	delete(d.m.st.Devices, ag.peer.ID)
+	d.m.answerHeld(d.m.st.Held[aid], "denied", time.Now())
+	d.m.mu.Unlock()
+	w.wiped(reqID)
+}
+
+// count is how many times the inner with this id was wiped.
+func (w *wipedInners) count(id string) int {
+	n := 0
+	for _, in := range w.seen {
+		if in.ID == id {
+			n++
 		}
 	}
-	if !bytes.Equal(op.dek1, make([]byte, len(op.dek1))) {
-		t.Error("dek1: not wiped")
-	}
+	return n
 }

@@ -682,6 +682,10 @@ func (m *Manager) retryPendingSucceed(ctx context.Context) {
 // resumeRecovery repeats a recovery whose step 1 is stored, through the
 // `next` wrap and without a new attempt (§11.14.2): the PIN and the phone's
 // secret open dek_wrap_next, and the password must open the credential.
+// testResumeKeysHook, when set (tests), sees the unlock key and the two DEKs
+// of a resumed recovery open that was refused, after they are wiped.
+var testResumeKeysHook func(uk, d0, d1 []byte)
+
 func resumeRecovery(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver store.Version, sblob []byte, sver store.Version,
 	stateVer uint64, pw []byte, mv *ManifestView, out *RecoveryOpenOutcome, now time.Time) (*Manager, *RecoveryOpenOutcome) {
 	nx := hdr.Next
@@ -698,29 +702,33 @@ func resumeRecovery(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver
 		suite.Wipe(uk)
 		return nil, out.fail(OpenWrong)
 	}
+	// (#18022) The unlock key and both DEKs go on every way out but the one that hands them to the replacement (m.repl):
+	// a refusal before or after the state is opened (a wrong password among them) leaves none in memory.
+	handed := false
+	defer func() {
+		if handed {
+			return
+		}
+		suite.Wipe(uk)
+		suite.Wipe(d0)
+		suite.Wipe(d1)
+		if testResumeKeysHook != nil {
+			testResumeKeysHook(uk, d0, d1)
+		}
+	}()
 	dek := d0
 	if stateVer == nx.DEKVersion {
 		dek = d1
 	} else if stateVer != hdr.DEKVersion {
-		suite.Wipe(uk)
-		suite.Wipe(d0)
-		suite.Wipe(d1)
 		return nil, out.fail(OpenStoredMismatch)
 	}
 	m, code := openState(ctx, p, hdr, hver, hdr.HeaderSeq, sblob, sver, append([]byte(nil), dek...))
 	if code == codeDeleted {
-		suite.Wipe(uk)
-		suite.Wipe(d0)
-		suite.Wipe(d1)
 		out.Drop = true
 		return nil, out.fail(OpenNoRecovery)
 	}
 	if code != "" {
-		// A refusal (stored_mismatch, state_unsupported, state_unreadable): the keys go as
-		// in the branch above.
-		suite.Wipe(uk)
-		suite.Wipe(d0)
-		suite.Wipe(d1)
+		// A refusal (stored_mismatch, state_unsupported, state_unreadable): the keys go (the deferred wipe).
 		return nil, out.fail(code)
 	}
 	if stateVer == hdr.DEKVersion {
@@ -783,6 +791,7 @@ func resumeRecovery(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver
 	}
 	m.unlockSecret = append([]byte(nil), p.UnlockSecret...)
 	m.repl = &replacement{next: nx, dek1: d1, uk1: uk, secret1: append([]byte(nil), p.UnlockSecret...)}
+	handed = true // DEK_1 and the unlock key are the replacement's now; DEK_0 is wiped below
 	recID := ""
 	if hdr.Recovery != nil {
 		recID = hdr.Recovery.ID

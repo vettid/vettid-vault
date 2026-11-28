@@ -266,11 +266,14 @@ func TestAStateThatDoesNotDecodeIsWiped(t *testing.T) {
 	}
 	f.m.Crash()
 	var dropped *State
+	var keys *opened
 	testDroppedStateHook = func(st *State) { dropped = st }
-	defer func() { testDroppedStateHook = nil }()
+	testRefusedKeysHook = func(op *opened) { keys = op }
+	defer func() { testDroppedStateHook, testRefusedKeysHook = nil, nil }()
 	if _, _, err := f.unlock(testPIN, 0, 0); !errors.Is(err, ErrState) {
 		t.Fatalf("unlock: %v", err)
 	}
 	checkDropped(t, dropped)
 	checkAllWiped(t, want, dropped)
+	checkKeysWiped(t, keys)
 }

@@ -4,6 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -336,7 +341,9 @@ func TestThePushAndRelayGoroutinesAreTheVaults(t *testing.T) {
 		c := NewClientRelay("https://relay.example.org", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32)), nil, time.Now)
 		m.track(c)
 		// The collector a tracked relay makes (Collector), on a stream
-		// whose read panics (no connection).
+		// whose read panics: a zero relayclient.Stream has no connection.
+		// Should a zero stream ever stop panicking, the test fails (no
+		// report), never passes vacuously.
 		w := c.newWSCollector(&relayclient.Stream{})
 		w.start(context.Background())
 		wait(t, got, "runtime.errorString", "(*wsCollector).start")
@@ -365,5 +372,145 @@ func TestThePushAndRelayGoroutinesAreTheVaults(t *testing.T) {
 				t.Fatal("not panicked")
 			}
 		})
+	}
+}
+
+// A deletion that meets a panic ends without a lifecycle "locked" (its
+// mark refused, the vault zeroized as a crash would): the host's deletion
+// (LockReason, the header's mark refused after the panic), and one a batch
+// marked (ProcessBatch's deletePending; the panic lands after the batch's
+// flush stored the header's mark, and the host's mark then fails). Without
+// a panic they report "deleted", or "locked" when the host's mark fails.
+func TestAfterAPanicADeletionReportsNoLock(t *testing.T) {
+	for _, c := range []struct {
+		path             string
+		panicked, noMark bool
+		want             string
+	}{
+		{"host", false, false, "[deleted]"},
+		{"host", true, false, "[]"},
+		{"batch", false, false, "[deleted]"},
+		{"batch", false, true, "[locked]"},
+		{"batch", true, true, "[]"},
+	} {
+		d := newDevFixture(t)
+		var events []string
+		pe := &PanicError{Type: "runtime.plainError"}
+		d.withLock(func(m *Manager) {
+			m.opt.Lifecycle = func(ev LifecycleEvent) { events = append(events, ev.Event) }
+			m.opt.DeleteRetry = fastRetry
+			if c.noMark {
+				m.opt.MarkDeleting = func(context.Context, string) error { return errors.New("host down") }
+			}
+			if c.path == "batch" {
+				m.beginDelete("app", m.now()) // as vault.delete's handler: finished at the batch's end
+				m.opt.Hooks.AfterFlush = func() error {
+					if c.panicked {
+						m.RecordPanic(pe) // another goroutine's, after the flush
+					}
+					return nil
+				}
+			}
+		})
+		if c.path == "host" {
+			if c.panicked {
+				d.m.RecordPanic(pe)
+			}
+			_ = d.m.LockReason(context.Background(), LockDelete)
+		} else {
+			_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+		}
+		if got := fmt.Sprint(events); got != c.want || !d.m.Locked() {
+			t.Fatalf("%+v: events %s, locked %v", c, got, d.m.Locked())
+		}
+	}
+}
+
+// After a panic the host reports a flush would send (alarms, app key,
+// backup bit) are not sent: no write stores what they describe.
+func TestAfterAPanicNoHostReportIsSent(t *testing.T) {
+	for _, panicked := range []bool{false, true} {
+		d := newDevFixture(t)
+		var events []string
+		if panicked {
+			d.m.RecordPanic(&PanicError{Type: "runtime.plainError"})
+		}
+		d.withLock(func(m *Manager) {
+			m.opt.Lifecycle = func(ev LifecycleEvent) { events = append(events, ev.Event) }
+			m.alarms = []string{"x"}
+			m.appKeyChanged, m.backupChanged = true, true
+			m.reportAlarms()
+			m.reportAppKey()
+		})
+		want := "[alarm.x " + EventAppKey + " " + EventCredentialBackup + "]"
+		if panicked {
+			want = "[]"
+		}
+		if got := fmt.Sprint(events); got != want {
+			t.Fatalf("panicked %v: events %s, want %s", panicked, got, want)
+		}
+	}
+}
+
+// panicDestroySealer's Destroy (the zeroize's) panics.
+type panicDestroySealer struct{ testSealer }
+
+func (panicDestroySealer) Destroy() { panic(plantedPanic{}) }
+
+// A zeroize that panics in turn changes nothing: OnPanic is told, the
+// panic's end returns, and the process lives on to end as OnPanic decides.
+func TestAPanicWhoseZeroizePanicsEndsAllTheSame(t *testing.T) {
+	told := make(chan *PanicError, 1)
+	m := &Manager{opt: Options{Sealer: panicDestroySealer{}, OnPanic: func(pe *PanicError) { told <- pe }}}
+	pe := &PanicError{Type: "runtime.plainError"}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		m.Fail(pe)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(crashLockWait + 3*time.Second):
+		t.Fatal("Fail did not return")
+	}
+	select {
+	case got := <-told:
+		if got != pe {
+			t.Fatalf("told %+v", got)
+		}
+	default:
+		t.Fatal("OnPanic not told")
+	}
+}
+
+// Collector makes its stream collector with newWSCollector (whose reader
+// runs through the relay's goFn), never a wsCollector of its own.
+func TestTheStreamCollectorIsMadeByNewWSCollector(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "relay.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, decl := range f.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name == "newWSCollector" {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CompositeLit:
+				if id, ok := x.Type.(*ast.Ident); ok && id.Name == "wsCollector" {
+					t.Errorf("%s makes a wsCollector itself: use newWSCollector", fn.Name.Name)
+				}
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "newWSCollector" && fn.Name.Name == "Collector" {
+					found = true
+				}
+			}
+			return true
+		})
+	}
+	if !found {
+		t.Error("Collector does not call newWSCollector")
 	}
 }

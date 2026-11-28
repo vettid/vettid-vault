@@ -173,7 +173,8 @@ func openState(key []byte, n int) ([]byte, error) {
 	return g.Open(nil, nonce, ct, nil)
 }
 
-// idleRecovered runs idleLoop in a goroutine of its own. A panic ends the
+// idleRecovered is the body of the idle loop's goroutine (handle starts
+// it; it starts none): it runs idleLoop, and a panic in it ends the
 // capacity process as an error, not a crash with no code
 // (GOTRACEBACK=none): it holds no vault and has no log of its own, so the
 // supervisor's "ended, error" is all that is said of it.

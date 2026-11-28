@@ -61,14 +61,15 @@ func (s hangSealer) Destroy() {
 	<-s.release
 }
 
-// A panic in the run loop ends the vault the bounded way (Fail): recorded,
-// OnPanic told with where it happened, and RunRecovered returns within
-// the zeroize's bound though the zeroize never returns.
-func TestRunRecoveredEndsAPanicWithinItsBound(t *testing.T) {
-	s := hangSealer{key: bytes.Repeat([]byte{7}, 32), entered: make(chan struct{}), release: make(chan struct{})}
-	defer close(s.release)
+// panickingManager is an open vault whose run loop panics at its first
+// write and whose zeroize then never returns (holding the manager's lock
+// until the test ends); OnPanic sends to told.
+func panickingManager(t *testing.T) (m *vault.Manager, s hangSealer, told chan *PanicError) {
+	t.Helper()
+	s = hangSealer{key: bytes.Repeat([]byte{7}, 32), entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { close(s.release) })
 	ps := &panicStore{Store: store.NewMemory()}
-	told := make(chan *PanicError, 1)
+	told = make(chan *PanicError, 1)
 	r := relaytest.Start(t, relaytest.Options{})
 	k, err := vault.MinKDF()
 	if err != nil {
@@ -79,12 +80,21 @@ func TestRunRecoveredEndsAPanicWithinItsBound(t *testing.T) {
 		Relay: func(base string, key ed25519.PrivateKey) vault.Relay {
 			return vault.NewClientRelay(base, key, nil, time.Now)
 		}}
-	m, err := vault.Create(context.Background(), vault.CreateParams{Options: opts, UserGUID: "u1", PIN: "123456",
+	m, err = vault.Create(context.Background(), vault.CreateParams{Options: opts, UserGUID: "u1", PIN: "123456",
 		UnlockSecret: bytes.Repeat([]byte{9}, 32), KDF: k, RelayURL: r.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ps.armed.Store(true) // the loop's first write panics
+	return m, s, told
+}
+
+// A panic in the run loop ends the vault the bounded way (Fail): recorded,
+// OnPanic told with where it happened, and RunRecovered returns within
+// the zeroize's bound though the zeroize never returns.
+func TestRunRecoveredEndsAPanicWithinItsBound(t *testing.T) {
+	m, s, told := panickingManager(t)
+	var err error
 	ended := make(chan error, 1)
 	began := time.Now()
 	go func() { ended <- RunRecovered(context.Background(), m) }()
@@ -113,5 +123,30 @@ func TestRunRecoveredEndsAPanicWithinItsBound(t *testing.T) {
 	case <-s.entered:
 	default:
 		t.Fatal("not zeroized")
+	}
+}
+
+// The in-process host drops a vault whose loop panicked without asking
+// Locked(), which would wait for the lock the panic's zeroize holds.
+func TestLocalHostDropsAPanickedVaultWithoutTheLock(t *testing.T) {
+	m, _, _ := panickingManager(t)
+	stopped := make(chan error, 1)
+	h := &LocalHost{vaults: map[string]*running{}, stopped: func(_ string, err error) { stopped <- err }}
+	h.start("v1", m, time.Time{})
+	h.mu.Lock()
+	r := h.vaults["v1"]
+	h.mu.Unlock()
+	select {
+	case <-r.done:
+	case <-time.After(panicBound + 3*time.Second):
+		t.Fatal("the host waited for the manager's lock")
+	}
+	if err := <-stopped; !errors.Is(err, ErrPanic) {
+		t.Fatalf("stopped with %v", err)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.vaults["v1"] != nil {
+		t.Fatal("the panicked vault was kept")
 	}
 }

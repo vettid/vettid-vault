@@ -5,6 +5,9 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"log/slog"
 	"sync/atomic"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/vettid/vettid-vault/internal/hostproto"
 	"github.com/vettid/vettid-vault/internal/relaytest"
+	"github.com/vettid/vettid-vault/internal/vaultipc"
 	"github.com/vettid/vettid-vault/vault"
 	"github.com/vettid/vettid-vault/vault/store"
 )
@@ -72,13 +76,58 @@ func openManager(t *testing.T, st store.Store, sealer vault.Sealer) *vault.Manag
 }
 
 // A supervisor's lock during which a goroutine panicked (Panicked after
-// the lock ran) is answered as an error, never as a lock done, though
-// the lock itself returned no error a plain lock would answer.
+// the lock ran) is answered as an error (not-deleted for a deletion),
+// never as a lock done, though the lock itself returned no error a plain
+// lock would answer.
 func TestALockAfterAPanicIsAnError(t *testing.T) {
-	pr, m := runningProc(t)
-	m.RecordPanic(&vault.PanicError{Type: "runtime.plainError"})
-	if r := pr.lock(context.Background(), ""); string(r[0]) != hostproto.StatusError {
-		t.Fatalf("answered %q", r[0])
+	for _, c := range []struct{ reason, want string }{{"", hostproto.StatusError}, {vault.LockDelete, vaultipc.StatusNotDeleted}} {
+		pr, m := runningProc(t)
+		m.RecordPanic(&vault.PanicError{Type: "runtime.plainError"})
+		if r := pr.lock(context.Background(), c.reason); string(r[0]) != c.want {
+			t.Fatalf("%q: answered %q", c.reason, r[0])
+		}
+	}
+}
+
+// A run loop that ended with a panic as the lock began is answered from
+// its end (an error, not-deleted for a deletion), even where the manager
+// itself shows no panic yet: the lock does not run.
+func TestALockAfterTheLoopsPanicDoesNotRun(t *testing.T) {
+	for _, c := range []struct{ reason, want string }{{"", hostproto.StatusError}, {vault.LockDelete, vaultipc.StatusNotDeleted}} {
+		pr, m := runningProc(t)
+		done := make(chan error, 1)
+		done <- &vault.PanicError{Type: "runtime.plainError"}
+		pr.runDone = done
+		if r := pr.lock(context.Background(), c.reason); string(r[0]) != c.want {
+			t.Fatalf("%q: answered %q", c.reason, r[0])
+		}
+		if m.Locked() {
+			t.Fatalf("%q: the lock ran", c.reason)
+		}
+	}
+}
+
+// The capacity process's idle loop runs under its recover
+// (idleRecovered), never as a plain goroutine (TestNoPlainGoroutines does
+// not look at this package).
+func TestTheCapacityIdleLoopRunsRecovered(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "capacity.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var started []string
+	ast.Inspect(f, func(n ast.Node) bool {
+		if g, ok := n.(*ast.GoStmt); ok {
+			name := "a function literal"
+			if id, ok := g.Call.Fun.(*ast.Ident); ok {
+				name = id.Name
+			}
+			started = append(started, name)
+		}
+		return true
+	})
+	if len(started) != 1 || started[0] != "idleRecovered" {
+		t.Fatalf("capacity.go starts %q: only idleRecovered", started)
 	}
 }
 

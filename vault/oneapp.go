@@ -459,8 +459,8 @@ func (m *Manager) afterRespond(now time.Time) {
 
 // reportAlarms sends the batch's alarms to the host after its flush.
 func (m *Manager) reportAlarms() {
-	if len(m.alarms) == 0 || m.st == nil {
-		return
+	if len(m.alarms) == 0 || m.st == nil || m.Panicked() {
+		return // after a panic: no write stores what they describe
 	}
 	for _, k := range m.alarms {
 		m.report("alarm."+k, m.st.VaultID, m.opt.Release.PCR0)

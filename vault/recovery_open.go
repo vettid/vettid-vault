@@ -702,6 +702,9 @@ func resumeRecovery(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver
 	if stateVer == nx.DEKVersion {
 		dek = d1
 	} else if stateVer != hdr.DEKVersion {
+		suite.Wipe(uk)
+		suite.Wipe(d0)
+		suite.Wipe(d1)
 		return nil, out.fail(OpenStoredMismatch)
 	}
 	m, code := openState(ctx, p, hdr, hver, hdr.HeaderSeq, sblob, sver, append([]byte(nil), dek...))

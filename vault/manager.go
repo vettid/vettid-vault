@@ -1479,39 +1479,70 @@ func (m *Manager) zeroize() {
 		i.Abort()
 	}
 	m.reqEpochs, m.awaiting, m.outgoing = nil, nil, nil
-	if m.st != nil && m.st.Attach != nil {
+	if m.st != nil {
+		m.st.wipe()
+	}
+	m.st = nil
+}
+
+// wipe wipes every key, seed and stored plaintext of a state that is
+// dropped whole: a running vault's state at zeroize, and a decoded state an
+// unlock or a recovery open refuses (dropDecoded). One list for both, so
+// they cannot drift (#18022). Strings (a held request's proxy host and
+// folder paths) cannot be wiped in Go: their references are dropped.
+func (st *State) wipe() {
+	st.wipeSnapshots()
+	st.wipePlaintexts()
+	if st.Attach != nil {
 		// k_att, blob keys and held thumbnails (§10.5.1).
-		for _, e := range m.st.Attach.Entries {
+		for _, e := range st.Attach.Entries {
 			e.wipe()
 		}
 	}
-	if m.st != nil {
-		m.wipeSnapshots()
-		m.st.wipePlaintexts()
-		if m.st.PendingUnlink != nil {
-			m.st.PendingUnlink.wipe() // the kept send key (§11.14.10); stored under the DEK
-		}
-		suite.Wipe(m.st.Relay.Seed)
-		if pr := m.st.Relay.Pending; pr != nil {
-			suite.Wipe(pr.Seed)
-		}
-		for _, o := range m.st.Relay.Old {
-			suite.Wipe(o.Seed)
-		}
-		suite.Wipe(m.st.IdentitySeed)
-		suite.Wipe(m.st.KEMSeed)
-		suite.Wipe(m.st.WakeSeed)
-		if m.st.Push != nil {
-			suite.Wipe(m.st.Push.WakeSeed)
-		}
-		if m.st.PushPending != nil {
-			suite.Wipe(m.st.PushPending.WakeSeed)
-		}
-		for _, r := range m.st.RetiredKEMs {
-			suite.Wipe(r.Seed)
+	if st.PendingUnlink != nil {
+		st.PendingUnlink.wipe() // the kept send key (§11.14.10); stored under the DEK
+	}
+	suite.Wipe(st.Relay.Seed)
+	if pr := st.Relay.Pending; pr != nil {
+		suite.Wipe(pr.Seed)
+	}
+	for _, o := range st.Relay.Old {
+		suite.Wipe(o.Seed)
+	}
+	suite.Wipe(st.IdentitySeed)
+	suite.Wipe(st.KEMSeed)
+	suite.Wipe(st.WakeSeed)
+	if st.Push != nil {
+		suite.Wipe(st.Push.WakeSeed)
+	}
+	if st.PushPending != nil {
+		suite.Wipe(st.PushPending.WakeSeed)
+	}
+	for _, r := range st.RetiredKEMs {
+		suite.Wipe(r.Seed)
+	}
+	// The features' saved parts (items, credentials, wallet...): each
+	// feature's Load copies what it reads, so these are the only copies left.
+	for _, raw := range st.Features {
+		suite.Wipe(raw)
+	}
+	for _, h := range st.Held {
+		if h != nil {
+			suite.Wipe(h.Note)
+			h.Proxy, h.Folders = nil, nil
 		}
 	}
-	m.st = nil
+	for _, p := range st.peers() {
+		suite.Wipe(p.Profile)
+		if p.Asks != nil {
+			for i := range p.Asks.Held {
+				suite.Wipe(p.Asks.Held[i].Body)
+			}
+		}
+	}
+	if st.Account != nil {
+		suite.Wipe(st.Account.Snapshot)
+	}
 }
 
 // wipePlaintexts wipes the message plaintexts a state keeps: the held
@@ -1536,21 +1567,37 @@ func (st *State) wipePlaintexts() {
 }
 
 // wipeSnapshots wipes the state's session and handshake snapshots (every
-// peer's epochs, the outgoing, awaiting and request handshakes), for
-// zeroize. m.st is not nil.
-func (m *Manager) wipeSnapshots() {
-	for _, p := range m.allPeers() {
+// peer's epochs, the outgoing, awaiting and request handshakes), for wipe.
+func (st *State) wipeSnapshots() {
+	for _, p := range st.peers() {
 		p.Sessions.Wipe()
 	}
-	for _, og := range m.st.Outgoing {
+	for _, og := range st.Outgoing {
 		og.Init.Wipe()
 	}
-	for _, aw := range m.st.Awaiting {
+	for _, aw := range st.Awaiting {
 		aw.Resp.Wipe()
 	}
-	for _, r := range m.st.Requests {
+	for _, r := range st.Requests {
 		r.Epoch.Wipe()
 	}
+}
+
+// peers is every peer of the state, devices then connections (each in key
+// order), whatever their state.
+func (st *State) peers() []*Peer {
+	out := make([]*Peer, 0, len(st.Devices)+len(st.Connections))
+	for _, k := range sortedKeys(st.Devices) {
+		if p := st.Devices[k]; p != nil {
+			out = append(out, p)
+		}
+	}
+	for _, k := range sortedKeys(st.Connections) {
+		if p := st.Connections[k]; p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // track records a Relay the Manager made, for zeroize to close. m.mu is

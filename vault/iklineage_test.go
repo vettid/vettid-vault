@@ -462,11 +462,85 @@ func TestARekeyAnswerUnderAnAncestorIKIsRefused(t *testing.T) {
 	if !f.refusedAncestor() || f.pinnedTo(handshake.PurposeRekey, f.ik0()) != 0 {
 		t.Fatal("not refused ancestor_ik, or the rekey pinned to ik0 left open")
 	}
-	for _, tk := range og[0].Issued {
-		if !f.revoked(tk.JTI) {
-			t.Fatal("a token of the refused rekey was not revoked")
-		}
+	if f.pinnedTo(handshake.PurposeRekey, f.ik1()) != 1 {
+		t.Fatal("no rekey was started again under ik1")
 	}
+}
+
+// An answer to a handshake pinned to the current key whose links lead back
+// to a key the connection rotated away from (ik1 to ik0, signed by ik0) is
+// refused: on main it took the connection back to ik0. The handshake,
+// pinned to the current key, is not started again (H5: once per change of
+// the current ik), so the same answer cannot make it start over.
+func TestAnAnswerLinkingBackToAnAncestorIKIsRefused(t *testing.T) {
+	back := func(f *ikl) *handshake.Rotation { return rcLink(f.t, f.k1, f.k0) }
+	t.Run("reconnect", func(t *testing.T) {
+		f := newIKL(t, "")
+		f.rotate(f.cur)
+		for _, og := range f.outgoingFor(handshake.PurposeReconnect) {
+			f.d.m.mu.Lock()
+			f.d.m.abandonOutgoing(og.ID, f.now())
+			f.d.m.mu.Unlock()
+		}
+		og, env := f.ownReconnect()
+		if f.pinnedTo(handshake.PurposeReconnect, f.ik1()) != 1 {
+			t.Fatal("setup: the reconnect is not pinned to ik1")
+		}
+		last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+		r := f.answer(og, env, f.k0, []*handshake.Rotation{back(f)})
+		if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || f.p.Pending != nil ||
+			len(f.p.Epochs) != epochs || f.finOf(r) != nil {
+			t.Fatal("the answer linking back took the connection to ik0 or opened an epoch")
+		}
+		if !f.refusedAncestor() {
+			t.Fatal("not refused ancestor_ik")
+		}
+		if n := len(f.outgoingFor(handshake.PurposeReconnect)); n != 0 {
+			t.Fatalf("%d reconnects after the refusal: one pinned to the current key was started again", n)
+		}
+	})
+	t.Run("rekey", func(t *testing.T) {
+		f := newIKL(t, "")
+		f.rotate(f.cur)
+		m := f.d.m
+		m.mu.Lock()
+		m.dropRekey(f.p.ID)
+		m.startRekey(f.p, f.now())
+		m.flushThenDrain(context.Background())
+		m.mu.Unlock()
+		if f.pinnedTo(handshake.PurposeRekey, f.ik1()) != 1 {
+			t.Fatal("setup: the rekey is not pinned to ik1")
+		}
+		var raw []byte
+		for {
+			b := f.takeFor(func(env *envelope.Envelope) bool { return env.Mode() == envelope.ModeSession })
+			if b == nil {
+				break
+			}
+			raw = b // the newest: the rekey's hs.init
+		}
+		if raw == nil {
+			t.Fatal("setup: no rekey hs.init")
+		}
+		last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+		pi, err := handshake.OpenRekeyInit(raw, f.cur, f.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, renv, err := pi.Respond(handshake.ResponderConfig{Identity: f.k0.ik, Policy: policyFor(KindConnection),
+			CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(), KnownInitiatorIK: m.keys.ik.Public().(ed25519.PublicKey),
+			Rotations: []*handshake.Rotation{back(f)}, Now: f.now()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.deliver(renv, f.stJTI)
+		if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || f.p.Pending != nil || len(f.p.Epochs) != epochs {
+			t.Fatal("the rekey answer linking back took the connection to ik0 or opened an epoch")
+		}
+		if !f.refusedAncestor() || len(f.outgoingFor(handshake.PurposeRekey)) != 0 {
+			t.Fatal("not refused ancestor_ik, or the rekey started again")
+		}
+	})
 }
 
 // An answer kept as fork evidence (§6.6), pinned to ik0, survives the

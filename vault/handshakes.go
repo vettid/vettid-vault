@@ -1038,8 +1038,8 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		fr.Epoch.Destroy()
 		return ackAfterFlush
 	}
-	if !p.suspended() {
-		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8
+	if !p.suspended() && !p.ancestor(aw.Resp.VerifyIK) {
+		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8; not an old copy's (refused below, ancestor_ik)
 	}
 	fid := fr.Epoch.ID()
 	if aw.New == nil && !aw.Replaced && !(aw.Reconnect != nil && aw.Reconnect.Fork) && p.ancestor(aw.Resp.VerifyIK) {
@@ -1597,7 +1597,11 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		res.Epoch.Destroy()
 		return ackAfterFlush
 	}
-	m.noteFeatures(p, res.Inner.Features) // 0.86.0, §10.8: even from a handshake then dropped
+	if !p.ancestor(res.ResponderIK) {
+		// 0.86.0, §10.8: even from a handshake then dropped, but not from an
+		// old copy's answer (refused below, ancestor_ik).
+		m.noteFeatures(p, res.Inner.Features)
+	}
 	if og.Replaced {
 		// A rekey made on the replaced line (§6.6): the answer verified, so
 		// it is authenticated. From a second copy (a later ts) it is fork
@@ -1675,14 +1679,18 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	if p.ancestor(res.ResponderIK) {
 		// §3.4.1 Table B: sig_R verified under a key the connection has
 		// since rotated away from (our hs.init was pinned to it before the
-		// rotation): an old copy of the peer. Its links have had rule C
-		// (above); nothing else of it is taken, no hs.fin is made, and the
-		// tokens our hs.init carried are revoked (ancestor_ik). The
-		// handshake is started again under the current key, as H5 does.
+		// rotation, or its links lead back to one): an old copy of the
+		// peer. Its links have had rule C (above); nothing else of it is
+		// taken (not its features either), no hs.fin is made, and the
+		// tokens our hs.init carried are revoked (ancestor_ik). A handshake
+		// pinned to a superseded key is started again under the current
+		// one, as H5 does; one pinned to the current key is not (H5: at
+		// most once per change of the current ik), so the same answer
+		// cannot make it start over and over.
 		res.Epoch.Destroy()
 		revokeOwn()
 		m.refusePeerKey(p, "ancestor_ik", now)
-		if !m.noLinkRestart {
+		if !m.noLinkRestart && !suite.EqualPublic(og.Init.ResponderIK, p.IK) {
 			switch og.Purpose {
 			case handshake.PurposeReconnect:
 				m.startReconnect(p, now)

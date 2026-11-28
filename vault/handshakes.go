@@ -973,17 +973,6 @@ func (m *Manager) peer(id string) *Peer {
 // become a request that awaits approval (0.10.3).
 func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
 	aw, r := m.st.Awaiting[id], m.awaiting[id]
-	if aw.New == nil && !aw.Replaced && !(aw.Reconnect != nil && aw.Reconnect.Fork) {
-		// §3.4 "a receiver never returns to an earlier key": an answer made to an hs.init signed with a key the connection
-		// has since rotated away from is not finished, whatever path the rotation came by; an old copy that still holds
-		// that key would otherwise get the epoch. Answers of the replaced line and those kept as fork evidence go on to
-		// their own checks below.
-		if p := m.peer(aw.PeerID); p != nil && p.ancestor(aw.Resp.VerifyIK) {
-			m.audit(now, "rotation_rollback_refused", aw.PeerID)
-			m.abandonAwaiting(id, now)
-			return ackAfterFlush
-		}
-	}
 	// §3.4.2 RK7: an hs.fin to this open answer from an earlier key after
 	// its cut-off passes to Table B when the answer's pinned ik is the
 	// current one and its pass is not closed; sig_I must then verify.
@@ -1053,6 +1042,20 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8
 	}
 	fid := fr.Epoch.ID()
+	if aw.New == nil && !aw.Replaced && !(aw.Reconnect != nil && aw.Reconnect.Fork) && p.ancestor(aw.Resp.VerifyIK) {
+		// §3.4.1 Table B: an hs.fin to an answer made from a key the
+		// connection has since rotated away from is refused (ancestor_ik),
+		// whatever path the rotation came by: an old copy that still holds
+		// that key would otherwise get the epoch. Judged after sig_I
+		// verifies. An answer of the replaced line, or one kept as fork
+		// evidence, goes on to its own handling below.
+		fr.Epoch.Destroy()
+		for _, t := range aw.Issued {
+			m.revokeIssued(t, p.ID, now)
+		}
+		m.refusePeerKey(p, "ancestor_ik", now)
+		return ackAfterFlush
+	}
 	if aw.Reconnect != nil {
 		m.finishReconnect(p, aw, fr, now)
 		m.rk7Established(p, fid[:], sender)
@@ -1628,15 +1631,6 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	// the ik, rule T on its token for the announced key's mailbox and RK5's
 	// ik requirement, before any link is applied (RK10). A failure refuses
 	// it with nothing followed, and the reconnect does not complete.
-	if p.ancestor(res.ResponderIK) {
-		// §3.4 "a receiver never returns to an earlier key": sig_R verified under a key the connection has since rotated
-		// away from (our hs.init was pinned to it before the rotation): an old copy of the peer. Nothing of it is taken,
-		// no hs.fin is made, and the tokens our hs.init carried are revoked.
-		m.audit(now, "rotation_rollback_refused", p.ID)
-		res.Epoch.Destroy()
-		revokeOwn()
-		return ackAfterFlush
-	}
 	var rk8Rest []*handshake.RelayLink
 	rk8 := og.Purpose == handshake.PurposeReconnect && m.rk8Applies(p, res.Resp.RelayLinks) && res.Resp.Relay != nil
 	if rk8 {
@@ -1677,6 +1671,26 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 			revokeOwn()
 			return ackAfterFlush
 		}
+	}
+	if p.ancestor(res.ResponderIK) {
+		// §3.4.1 Table B: sig_R verified under a key the connection has
+		// since rotated away from (our hs.init was pinned to it before the
+		// rotation): an old copy of the peer. Its links have had rule C
+		// (above); nothing else of it is taken, no hs.fin is made, and the
+		// tokens our hs.init carried are revoked (ancestor_ik). The
+		// handshake is started again under the current key, as H5 does.
+		res.Epoch.Destroy()
+		revokeOwn()
+		m.refusePeerKey(p, "ancestor_ik", now)
+		if !m.noLinkRestart {
+			switch og.Purpose {
+			case handshake.PurposeReconnect:
+				m.startReconnect(p, now)
+			case handshake.PurposeRekey:
+				m.startRekey(p, now)
+			}
+		}
+		return ackAfterFlush
 	}
 	if !suite.EqualPublic(res.ResponderIK, p.IK) {
 		known := parseRotations(p.Chain)

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/vettid/vettid-vault/vms/strictjson"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -143,6 +143,30 @@ func (f *ikl) finOf(r *handshake.Responder) *handshake.FinResult {
 	return fr
 }
 
+// refusedAncestor reports whether a message was refused as signed by a key
+// the connection rotated away from (§3.4.1 Table B, drop.peer_key ancestor_ik).
+func (f *ikl) refusedAncestor() bool {
+	for _, a := range f.d.audits("drop.peer_key") {
+		if a.Ref == "ancestor_ik" {
+			return true
+		}
+	}
+	return false
+}
+
+// pinnedTo counts the vault's open handshakes of purpose pinned to ik.
+func (f *ikl) pinnedTo(purpose handshake.Purpose, ik ed25519.PublicKey) int {
+	f.d.m.mu.Lock()
+	defer f.d.m.mu.Unlock()
+	n := 0
+	for _, og := range f.d.m.st.Outgoing {
+		if og.Purpose == purpose && suite.EqualPublic(og.Init.ResponderIK, ik) {
+			n++
+		}
+	}
+	return n
+}
+
 func (f *ikl) outgoingFor(purpose handshake.Purpose) []*OutgoingHS {
 	f.d.m.mu.Lock()
 	defer f.d.m.mu.Unlock()
@@ -191,8 +215,8 @@ func TestReconnectNeverRollsBackTheIK(t *testing.T) {
 		if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || f.finOf(r) != nil {
 			t.Fatal("the old copy's hs.resp rolled the identity back or opened an epoch")
 		}
-		if !f.d.audited("unknown_kid") && !f.d.audited("rotation_rollback_refused") {
-			t.Fatal("the old copy's hs.resp was not audited")
+		if !f.d.audited("unknown_kid") {
+			t.Fatal("the old copy's hs.resp was not audited as for no open handshake")
 		}
 
 		// The real peer at ik1 answers the new one: it completes.
@@ -218,14 +242,18 @@ func TestReconnectNeverRollsBackTheIK(t *testing.T) {
 		f := newIKL(t, "")
 		og, env := f.ownReconnect()
 		last := append([]byte(nil), f.p.LastEpochID...)
+		epochs := len(f.p.Epochs)
 		f.learnWithoutHandler()
 		r := f.answer(og, env, f.k0, nil)
 		if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.KEM, f.k1.kem.Public().Bytes()) || len(f.p.Chain) != 1 ||
-			!bytes.Equal(f.p.LastEpochID, last) || f.finOf(r) != nil || len(f.outgoingFor(handshake.PurposeReconnect)) != 0 {
-			t.Fatal("the old copy's hs.resp rolled the identity back, opened an epoch or left the reconnect open")
+			!bytes.Equal(f.p.LastEpochID, last) || f.p.Pending != nil || len(f.p.Epochs) != epochs || f.finOf(r) != nil {
+			t.Fatal("the old copy's hs.resp rolled the identity back or opened an epoch")
 		}
-		if !f.d.audited("rotation_rollback_refused") {
-			t.Fatal("not audited rotation_rollback_refused")
+		if f.pinnedTo(handshake.PurposeReconnect, f.ik0()) != 0 {
+			t.Fatal("the reconnect pinned to ik0 was left open")
+		}
+		if !f.refusedAncestor() {
+			t.Fatal("not refused ancestor_ik")
 		}
 		for _, tk := range og.Issued {
 			if !f.revoked(tk.JTI) {
@@ -263,7 +291,7 @@ func TestReconnectCarryingRotationsAccepted(t *testing.T) {
 	og, env := f.ownReconnect()
 	r := f.answer(og, env, f.k1, []*handshake.Rotation{f.r1})
 	fr := f.finOf(r)
-	if fr == nil || f.d.audited("rotation_rollback_refused") {
+	if fr == nil || f.refusedAncestor() {
 		t.Fatal("the reconnect carrying rotations was refused")
 	}
 	f.sendUnder(fr.Epoch, handshake.TypeConfirm, f.now()) // the peer confirms: the epoch activates (§6.3.1)
@@ -358,8 +386,8 @@ func TestAnswerNeverFinishedUnderAnAncestorIK(t *testing.T) {
 			if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) {
 				t.Fatal("the old copy's hs.fin opened an epoch")
 			}
-			if !f.d.audited("rotation_rollback_refused") || f.awaiting() != 0 {
-				t.Fatal("not refused and audited rotation_rollback_refused")
+			if !f.refusedAncestor() || f.awaiting() != 0 {
+				t.Fatal("not refused ancestor_ik")
 			}
 			for _, tk := range issued {
 				if !f.revoked(tk.JTI) {
@@ -393,4 +421,86 @@ func TestAnswerNeverFinishedUnderAnAncestorIK(t *testing.T) {
 			t.Fatal("the reconnect from ik1 did not complete")
 		}
 	})
+}
+
+// The rekey's hs.resp from an old copy, after a rotation learned without
+// identity.rotate (backstop): refused ancestor_ik, nothing taken, no epoch,
+// its tokens revoked.
+func TestARekeyAnswerUnderAnAncestorIKIsRefused(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	m.startRekey(f.p, f.now())
+	m.flushThenDrain(context.Background())
+	m.mu.Unlock()
+	og := f.outgoingFor(handshake.PurposeRekey)
+	if len(og) != 1 {
+		t.Fatal("setup: no rekey")
+	}
+	raw := f.takeFor(func(env *envelope.Envelope) bool { return env.Mode() == envelope.ModeSession })
+	if raw == nil {
+		t.Fatal("setup: no rekey hs.init")
+	}
+	last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+	f.learnWithoutHandler()
+	pi, err := handshake.OpenRekeyInit(raw, f.cur, f.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, renv, err := pi.Respond(handshake.ResponderConfig{Identity: f.k0.ik, Policy: policyFor(KindConnection),
+		CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(), KnownInitiatorIK: m.keys.ik.Public().(ed25519.PublicKey), Now: f.now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deliver(renv, f.stJTI)
+	if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || f.p.Pending != nil || len(f.p.Epochs) != epochs {
+		t.Fatal("the old copy's rekey answer rolled the identity back or opened an epoch")
+	}
+	if !f.refusedAncestor() || f.pinnedTo(handshake.PurposeRekey, f.ik0()) != 0 {
+		t.Fatal("not refused ancestor_ik, or the rekey pinned to ik0 left open")
+	}
+	for _, tk := range og[0].Issued {
+		if !f.revoked(tk.JTI) {
+			t.Fatal("a token of the refused rekey was not revoked")
+		}
+	}
+}
+
+// An answer kept as fork evidence (§6.6), pinned to ik0, survives the
+// rotation (H5 keeps it); its hs.fin under ik0 then suspends the
+// connection as fork evidence, not refused as an ancestor key (§3.4.1
+// Table B: a fork-evidence answer suspends).
+func TestAForkAnswerUnderAnAncestorIKStillSuspends(t *testing.T) {
+	f := newIKL(t, "")
+	ini := f.initiate(f.p.LastEpochID, f.now(), nil)
+	f.deliver(ini.Envelope(), "")
+	cur, stJTI := f.cur, f.stJTI
+	res := f.respOf(ini)
+	if res == nil {
+		t.Fatal("not answered")
+	}
+	f.cur, f.stJTI = cur, stJTI
+	f.d.m.mu.Lock()
+	n := 0
+	for _, aw := range f.d.m.st.Awaiting {
+		if aw.Reconnect != nil {
+			aw.Reconnect.Fork = true
+			n++
+		}
+	}
+	f.d.m.mu.Unlock()
+	if n != 1 {
+		t.Fatal("setup: no reconnect answer")
+	}
+	f.rotate(f.cur)
+	if f.awaiting() != 1 {
+		t.Fatal("the fork answer was not kept at the rotation")
+	}
+	f.deliver(res.Fin, f.stJTI)
+	if f.p.Fork == nil || !f.p.suspended() {
+		t.Fatal("the fork answer's hs.fin did not suspend the connection")
+	}
+	if f.refusedAncestor() {
+		t.Fatal("the fork answer's hs.fin was refused as an ancestor key")
+	}
 }

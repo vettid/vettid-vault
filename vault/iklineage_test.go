@@ -252,6 +252,9 @@ func TestReconnectNeverRollsBackTheIK(t *testing.T) {
 		if f.pinnedTo(handshake.PurposeReconnect, f.ik0()) != 0 {
 			t.Fatal("the reconnect pinned to ik0 was left open")
 		}
+		if f.pinnedTo(handshake.PurposeReconnect, f.ik1()) != 1 {
+			t.Fatal("no reconnect was started again under ik1")
+		}
 		if !f.refusedAncestor() {
 			t.Fatal("not refused ancestor_ik")
 		}

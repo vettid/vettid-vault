@@ -656,7 +656,13 @@ func (r *ClientRelay) Collector(ctx context.Context, websocket bool) (Collector,
 	if err != nil {
 		return nil, err
 	}
-	return &wsCollector{s: s, goFn: r.goFn}, nil
+	return r.newWSCollector(s), nil
+}
+
+// newWSCollector is the collector on stream s: its reader runs through
+// r's goFn (the manager's Go, set by track).
+func (r *ClientRelay) newWSCollector(s *relayclient.Stream) *wsCollector {
+	return &wsCollector{s: s, goFn: r.goFn}
 }
 
 // NewPollCollector returns a long-poll collector with a custom wait (tests

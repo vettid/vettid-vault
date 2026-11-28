@@ -69,18 +69,7 @@ func (cv *capacityVault) handle(ch channel, done <-chan struct{}, f [][]byte) []
 				return hostproto.Strings(hostproto.StatusError)
 			}
 			cv.state = s
-			go func() {
-				// A panic ends the capacity process as an error, not a crash
-				// with no code (GOTRACEBACK=none): it holds no vault and has
-				// no log of its own, so the supervisor's "ended, error" is
-				// all that is said of it.
-				defer func() {
-					if r := recover(); r != nil {
-						os.Exit(ExitError)
-					}
-				}()
-				idleLoop(ch, done, s, vault.LongPollWait)
-			}()
+			go idleRecovered(ch, done, s, vault.LongPollWait)
 		}
 		suite.Wipe(k)
 	case "code":
@@ -183,6 +172,23 @@ func openState(key []byte, n int) ([]byte, error) {
 	suite.Wipe(pt)
 	return g.Open(nil, nonce, ct, nil)
 }
+
+// idleRecovered is the body of the idle loop's goroutine (handle starts
+// it; it starts none): it runs idleLoop, and a panic in it ends the
+// capacity process as an error, not a crash with no code
+// (GOTRACEBACK=none): it holds no vault and has no log of its own, so the
+// supervisor's "ended, error" is all that is said of it.
+func idleRecovered(ch channel, done <-chan struct{}, state []byte, every time.Duration) {
+	defer func() {
+		if r := recover(); r != nil {
+			capacityExit(ExitError)
+		}
+	}()
+	idleLoop(ch, done, state, every)
+}
+
+// capacityExit ends the capacity process (os.Exit; tests replace it).
+var capacityExit = os.Exit
 
 // idleLoop is an unlocked vault at rest: one channel round trip per
 // long-poll period (a real vault's long poll goes through the supervisor

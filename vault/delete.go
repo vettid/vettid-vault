@@ -343,7 +343,9 @@ func (m *Manager) finishDelete(ctx context.Context) error {
 		}
 		vid := m.st.VaultID
 		m.zeroize()
-		m.report("locked", vid, m.opt.Release.PCR0)
+		if !m.Panicked() { // a panic's end is an error, never a lock (the process says so)
+			m.report("locked", vid, m.opt.Release.PCR0)
+		}
 		return err
 	}
 	// Step 1 (the header's mark and the host's) committed the deletion,

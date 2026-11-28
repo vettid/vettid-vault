@@ -1895,8 +1895,15 @@ func (m *Manager) setAppKey(key []byte) {
 }
 
 // reportAppKey reports a changed app key after the flush that stored it.
+// After a panic only the orphan clears go (they remove a key no stored
+// header names): the app key, the backup bit and the name would describe
+// a state the panic may have left half changed, which no write stores.
 func (m *Manager) reportAppKey() {
 	if m.st == nil {
+		return
+	}
+	if m.Panicked() {
+		m.resendOrphans()
 		return
 	}
 	if m.appKeyChanged {

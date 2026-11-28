@@ -226,6 +226,9 @@ type RelayState struct {
 	// Old are the earlier relay keys, kept for deposits (§3.4 "Resending
 	// the new address" (a)), oldest first.
 	Old []OldRelayKey `json:"old,omitempty"`
+	// OwnLinks are the vault's own signed relay links (§3.4.1 rule U), one
+	// per completed rotation, oldest first: old key to the next.
+	OwnLinks []json.RawMessage `json:"own_links,omitempty"`
 	// Recipients are, per recipient (a device or connection id), what the
 	// second write recorded for §3.4.1 S1 and the new address's update.
 	Recipients map[string]*RelayRecipient `json:"recipients,omitempty"`
@@ -333,14 +336,19 @@ type OldRelayKey struct {
 // rotation. KeyFor is the vault's key for it (§3.4.1 S1: the relay key
 // its newest relay.token.issued names, the old key at the second write),
 // S1Since the start of S1's clock (§3.4.2 RK13). Standing and Reconnect
-// are the new tokens the update carries; UpdateDue: the update is owed
-// (sent by §3.4.1 S1 and §3.4.2 RK5, a later change).
+// are the new tokens the update carries; UpdateDue: the update is owed,
+// sent once the second write is stored (relayupdate.go). Sent is when it
+// was last deposited (queued), for §3.4 (b)'s hour; Ended: a deposit of it
+// was refused for good (a token expired or revoked, a mailbox gone), which
+// ends the resends to that recipient.
 type RelayRecipient struct {
 	KeyFor    string    `json:"key_for"`
 	S1Since   time.Time `json:"s1_since"`
 	Standing  string    `json:"standing,omitempty"`
 	Reconnect string    `json:"reconnect,omitempty"`
 	UpdateDue bool      `json:"update_due,omitempty"`
+	Sent      time.Time `json:"sent,omitzero"`
+	Ended     bool      `json:"ended,omitempty"`
 }
 
 // RotationOwed holds the owed rotation marks (see State.RotationOwed).

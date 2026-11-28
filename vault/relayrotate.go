@@ -77,6 +77,9 @@ type relayKeyRun struct {
 	// unlockTried: this unlock's attempt was made before the recovered
 	// phone's bundle (relayKeyBeforeBundle).
 	unlockTried bool
+	// resent are the recipients whose relay.address.update was resent in
+	// this unlock (§3.4 (b): at most one resend per recipient per unlock).
+	resent map[string]bool
 	// pending and old are the Relays of the pending key and the old keys
 	// (keys.oldRelay, by index), built when first used.
 	pending Relay
@@ -987,7 +990,14 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 			return false
 		}
 		m.rk.fails = 0
-		return m.persist(ctx, false) == nil // memory is ahead on failure: the next write that succeeds stores it
+		if m.persist(ctx, false) != nil {
+			return false // memory is ahead on failure: the next write that succeeds stores it
+		}
+		// §3.4 "Nothing is announced before the relay has the new mailbox":
+		// the second write is stored, so the updates go out now (queued,
+		// stored by the next write, deposited after it).
+		m.sendAddressUpdates(now)
+		return true
 	case relayRefused:
 		m.rk.noOK = true
 		// It fails secure: the refused state, in a write of its own.
@@ -1049,6 +1059,10 @@ func (m *Manager) relayKeyAtUnlock(ctx context.Context) {
 	}
 	if !m.rk.unlockTried { // made before the recovered phone's bundle
 		m.relayKeyStep(ctx, true)
+	}
+	if m.st != nil && !m.locked {
+		m.sendAddressUpdates(m.now()) // any still owed (a recovery's open made its key current)
+		m.resendAddressUpdates(m.now())
 	}
 	if m.st == nil || m.rk.left == "" || m.st.Relay.Pending == nil || m.pendingMailbox() != m.rk.left || m.recoveryWaits(m.st.Relay.Pending) ||
 		m.freshWaitRuns(m.st.Relay.Pending) {
@@ -1183,6 +1197,12 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 	m.rk.old = append(m.rk.old, m.relay)
 	newRelay := m.pendingRelayClient()
 	m.st.Relay.Seed, m.st.Relay.Mailbox, m.st.Relay.Anchor = pr.Seed, mailboxOf(m.keys.pendingRelay), time.Time{}
+	// The vault's own relay link from the old key to this one (§3.4.1 rule
+	// U): every relay.address.update carries the chain from the key a
+	// recipient holds for the vault to the current one.
+	if link, err := handshake.NewRelayLink(oldKey, m.keys.pendingRelay); err == nil {
+		m.st.Relay.OwnLinks = append(m.st.Relay.OwnLinks, link.Marshal())
+	}
 	m.keys.relay, m.keys.pendingRelay = m.keys.pendingRelay, nil
 	m.relay, m.rk.pending = newRelay, nil
 	if noLimits(m.limits) && pr.Limits != nil {

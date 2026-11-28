@@ -157,7 +157,8 @@ func TestRelayRotStep3SecondWrite(t *testing.T) {
 		}
 		for _, id := range []string{"dev1", "c1"} {
 			r := m.st.Relay.Recipients[id]
-			if r == nil || r.KeyFor != oldSub || !r.S1Since.Equal(fx.clk) || r.Standing == "" || !r.UpdateDue {
+			// The update went out once the second write was stored (relayupdate.go): no longer owed.
+			if r == nil || r.KeyFor != oldSub || !r.S1Since.Equal(fx.clk) || r.Standing == "" || r.UpdateDue || r.Sent.IsZero() {
 				t.Fatalf("recipient %s: %+v", id, r)
 			}
 			c, err := relayauth.ParseToken(r.Standing, pubOf(m.keys.relay))

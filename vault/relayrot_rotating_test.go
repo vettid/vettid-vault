@@ -44,6 +44,7 @@ type rotWorld struct {
 	deletedOnce []string         // the mailboxes asked to be deleted with one attempt (withOneAttempt)
 	deleteStall map[string]bool  // mailboxes whose deletion never answers (until its context ends)
 	wsAsked     map[string]bool
+	depositErr  map[string]error     // a recipient mailbox's answer to every deposit (nil: deposited)
 	blobInfo    map[string]BlobEntry // "mailbox/id": sender, created_at
 	// queue are the messages waiting in each mailbox, given once each
 	// (inflight) until acked; collectErr answers a mailbox's collects;
@@ -227,7 +228,11 @@ func (r *rotRelay) WithKey(k ed25519.PrivateKey) Relay {
 func (r *rotRelay) Deposit(ctx context.Context, url, mailbox, token string, payload []byte) (string, error) {
 	r.w.mu.Lock()
 	r.w.signers = append(r.w.signers, mailboxOf(r.key))
+	err := r.w.depositErr[mailbox]
 	r.w.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
 	return r.stubRelay.Deposit(ctx, url, mailbox, token, payload)
 }
 

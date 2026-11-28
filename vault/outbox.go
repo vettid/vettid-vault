@@ -895,6 +895,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	}
 	switch RelayCode(err) {
 	case CodeTokenExpired:
+		m.addressUpdateRefused(e) // §3.4 (b): ends the resends to it
 		if p != nil && e.Token == "" {
 			// 0.86.6 S5: with an epoch pending, token_expired abandons it
 			// only if the token's exp has passed on the vault's own clock
@@ -914,6 +915,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		}
 		e.Done = true
 	case CodeTokenRevoked, CodeMailboxUnknown:
+		m.addressUpdateRefused(e) // §3.4 (b): ends the resends to it
 		if RelayCode(err) == CodeTokenRevoked && m.tokenRevoked(p, e, tok, now) {
 			return err // 0.88.2 §8.6: between two vaults, that token only
 		}

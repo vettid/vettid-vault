@@ -12,6 +12,7 @@ import (
 	"github.com/vettid/vettid-relay/relayclient"
 
 	"github.com/vettid/vettid-vault/vault/store"
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/pushwire"
 )
 
@@ -65,6 +66,7 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 	for _, c := range []struct{ site, frame string }{
 		{"attLoop", "(*Manager).attMaintain"},
 		{"transfer", "(*Manager).transfer"},
+		{"owner fetch", "(*Manager).ownerFetchJob"},
 	} {
 		t.Run(c.site, func(t *testing.T) {
 			d := newDevFixture(t)
@@ -90,6 +92,14 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 					}
 					a.Entries[id] = &AttEntry{ID: id, Conn: "c1", Dir: DirOut, State: AttSending, CW: true, Stopped: true,
 						Key: make([]byte, 32), Thumb: []byte("thumbnail")}
+				case "owner fetch":
+					// An owner fetch's transfer (its own cleanup over
+					// transfer's): the admission panics.
+					m.opt.Transfers = gateFunc(plant)
+					m.attStart(context.Background())
+					m.att.fetchQ = append(m.att.fetchQ, &attFetch{device: d.devPeer.ID, req: envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T72", Type: "message.attachment.get"},
+						att: id, at: m.now()})
+					return
 				case "transfer":
 					m.opt.Transfers = gateFunc(plant)
 					a.Entries[id] = &AttEntry{ID: id, Conn: "c1", Dir: DirOut, State: AttPreparing, Key: make([]byte, 32),
@@ -325,9 +335,9 @@ func TestThePushAndRelayGoroutinesAreTheVaults(t *testing.T) {
 		m := &Manager{opt: Options{OnPanic: func(pe *PanicError) { got <- pe }}}
 		c := NewClientRelay("https://relay.example.org", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32)), nil, time.Now)
 		m.track(c)
-		// The collector a tracked relay makes (Collector: goFn r.goFn),
-		// on a stream whose read panics (no connection).
-		w := &wsCollector{s: &relayclient.Stream{}, goFn: c.goFn}
+		// The collector a tracked relay makes (Collector), on a stream
+		// whose read panics (no connection).
+		w := c.newWSCollector(&relayclient.Stream{})
 		w.start(context.Background())
 		wait(t, got, "runtime.errorString", "(*wsCollector).start")
 		if !m.Panicked() {

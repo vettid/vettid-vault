@@ -1488,15 +1488,19 @@ func (m *Manager) zeroize() {
 // wipe wipes every key, seed and stored plaintext of a state that is
 // dropped whole: a running vault's state at zeroize, and a decoded state an
 // unlock or a recovery open refuses (dropDecoded). One list for both, so
-// they cannot drift (#18022). Strings (a held request's proxy host and
-// folder paths) cannot be wiped in Go: their references are dropped.
+// they cannot drift (#18022). Strings cannot be wiped in Go: a held
+// request's proxy host and folder paths have their references dropped,
+// and bearer tokens (held tokens, the pending unlink's) are left as they
+// are. A decoded state may hold a null map entry: every loop skips one.
 func (st *State) wipe() {
 	st.wipeSnapshots()
 	st.wipePlaintexts()
 	if st.Attach != nil {
 		// k_att, blob keys and held thumbnails (§10.5.1).
 		for _, e := range st.Attach.Entries {
-			e.wipe()
+			if e != nil {
+				e.wipe()
+			}
 		}
 	}
 	if st.PendingUnlink != nil {
@@ -1533,12 +1537,10 @@ func (st *State) wipe() {
 		}
 	}
 	for _, p := range st.peers() {
-		suite.Wipe(p.Profile)
-		if p.Asks != nil {
-			for i := range p.Asks.Held {
-				suite.Wipe(p.Asks.Held[i].Body)
-			}
-		}
+		p.wipe()
+	}
+	for _, p := range st.pendingPeers() {
+		p.wipe() // a requester's name, an agent's pairing grants
 	}
 	if st.Account != nil {
 		suite.Wipe(st.Account.Snapshot)
@@ -1572,15 +1574,59 @@ func (st *State) wipeSnapshots() {
 	for _, p := range st.peers() {
 		p.Sessions.Wipe()
 	}
+	for _, p := range st.pendingPeers() {
+		p.Sessions.Wipe()
+	}
 	for _, og := range st.Outgoing {
-		og.Init.Wipe()
+		if og != nil {
+			og.Init.Wipe()
+		}
 	}
 	for _, aw := range st.Awaiting {
-		aw.Resp.Wipe()
+		if aw != nil {
+			aw.Resp.Wipe()
+		}
 	}
 	for _, r := range st.Requests {
-		r.Epoch.Wipe()
+		if r != nil {
+			r.Epoch.Wipe()
+		}
 	}
+}
+
+// wipe wipes what a peer record holds that is not a key: its profile, its
+// held asks' answers and an agent's pairing grants (State.wipe).
+func (p *Peer) wipe() {
+	suite.Wipe(p.Profile)
+	suite.Wipe(p.PairGrants)
+	if p.Asks != nil {
+		for i := range p.Asks.Held {
+			suite.Wipe(p.Asks.Held[i].Body)
+		}
+	}
+}
+
+// pendingPeers is the peers of the state's open handshakes and requests,
+// not yet among its devices and connections (an outgoing or awaiting
+// handshake's New, a request's Peer).
+func (st *State) pendingPeers() []*Peer {
+	var out []*Peer
+	for _, k := range sortedKeys(st.Outgoing) {
+		if og := st.Outgoing[k]; og != nil && og.New != nil {
+			out = append(out, og.New)
+		}
+	}
+	for _, k := range sortedKeys(st.Awaiting) {
+		if aw := st.Awaiting[k]; aw != nil && aw.New != nil {
+			out = append(out, aw.New)
+		}
+	}
+	for _, k := range sortedKeys(st.Requests) {
+		if r := st.Requests[k]; r != nil && r.Peer != nil {
+			out = append(out, r.Peer)
+		}
+	}
+	return out
 }
 
 // peers is every peer of the state, devices then connections (each in key

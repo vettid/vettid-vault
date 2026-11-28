@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-vault/vault/store"
 	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
@@ -40,6 +41,9 @@ func fillSecrets(st *State) {
 	if st.Requests == nil {
 		st.Requests = map[string]*Request{}
 	}
+	if st.Devices == nil {
+		st.Devices = map[string]*Peer{}
+	}
 	for _, n := range []string{"1", "2"} {
 		st.Features["zz-wipe-"+n] = json.RawMessage(`{"secret":"feature ` + n + `"}`)
 		st.Held["hw"+n] = &HeldRequest{
@@ -48,10 +52,18 @@ func fillSecrets(st *State) {
 			Proxy:   &ApprovalProxy{Host: "h" + n, Header: "Authorization", Prefix: "Bearer "},
 			Folders: &ApprovalFolders{Cwd: &ApprovalFolder{Path: "/p" + n}},
 		}
+		st.Devices["dw"+n] = &Peer{
+			ID: "dw" + n, Kind: KindDesktop, State: "active",
+			Profile: json.RawMessage(`{"device":"` + n + `"}`),
+			Sessions: handshake.KeyringState{
+				Current: &handshake.EpochState{SendKey: b("dsend " + n), RecvKey: b("drecv " + n), RK: b("drk " + n)},
+			},
+		}
 		st.Connections["cw"+n] = &Peer{
 			ID: "cw" + n, Kind: "connection", State: "active",
-			Profile: json.RawMessage(`{"name":"` + n + `"}`),
-			Asks:    &AskState{Held: []HeldAnswer{{Due: exp, Type: "t", Ref: "a", Body: json.RawMessage(`{"ask":"a` + n + `"}`)}, {Due: exp, Type: "t", Ref: "b", Body: json.RawMessage(`{"ask":"b` + n + `"}`)}}},
+			Profile:    json.RawMessage(`{"name":"` + n + `"}`),
+			PairGrants: json.RawMessage(`[{"grant":"` + n + `"}]`),
+			Asks:       &AskState{Held: []HeldAnswer{{Due: exp, Type: "t", Ref: "a", Body: json.RawMessage(`{"ask":"a` + n + `"}`)}, {Due: exp, Type: "t", Ref: "b", Body: json.RawMessage(`{"ask":"b` + n + `"}`)}}},
 			Sessions: handshake.KeyringState{
 				Current: &handshake.EpochState{SendKey: b("send " + n), RecvKey: b("recv " + n), RK: b("rk " + n)},
 				Pending: &handshake.EpochState{SendKey: b("psend " + n), RecvKey: b("precv " + n), RK: b("prk " + n)},
@@ -60,9 +72,15 @@ func fillSecrets(st *State) {
 		st.Relay.Old = append(st.Relay.Old, OldRelayKey{Seed: b("old relay " + n)})
 		st.RetiredKEMs = append(st.RetiredKEMs, RetiredKEM{Seed: b("retired kem " + n)})
 		st.attach().Entries["aw"+n] = &AttEntry{ID: "aw" + n, Key: b("k_att " + n), Thumb: b("thumb " + n), Blob: &AttBlob{Key: b("blob " + n)}}
-		st.Outgoing["ow"+n] = &OutgoingHS{Init: handshake.InitiatorState{EphSeed: b("eph " + n), Ks: b("ks " + n), NI: b("ni " + n), Body: b("body " + n)}}
-		st.Awaiting["xw"+n] = &AwaitingHS{Resp: handshake.ResponderState{Ks: b("rks " + n), RK: b("rrk " + n), NR: b("nr " + n)}}
-		st.Requests["rw"+n] = &Request{Epoch: handshake.EpochState{SendKey: b("rsend " + n), RecvKey: b("rrecv " + n), RK: b("rrk2 " + n)}}
+		pending := func(id string) *Peer {
+			return &Peer{ID: id, Kind: KindConnection, Profile: json.RawMessage(`{"name":"` + id + `"}`),
+				PairGrants: json.RawMessage(`[{"grant":"` + id + `"}]`)}
+		}
+		st.Outgoing["ow"+n] = &OutgoingHS{Init: handshake.InitiatorState{EphSeed: b("eph " + n), Ks: b("ks " + n), NI: b("ni " + n), Body: b("body " + n)},
+			New: pending("pow" + n)}
+		st.Awaiting["xw"+n] = &AwaitingHS{Resp: handshake.ResponderState{Ks: b("rks " + n), RK: b("rrk " + n), NR: b("nr " + n)}, New: pending("pxw" + n)}
+		st.Requests["rw"+n] = &Request{Epoch: handshake.EpochState{SendKey: b("rsend " + n), RecvKey: b("rrecv " + n), RK: b("rrk2 " + n)},
+			Peer: pending("prw" + n)}
 	}
 	st.Account = &AccountState{Snapshot: json.RawMessage(`{"first":"secret"}`)}
 	st.Relay.Pending = &PendingRelay{Seed: b("pending relay")}
@@ -84,8 +102,31 @@ func secretsOf(st *State) map[string][]byte {
 	for k, h := range st.Held {
 		out["held inner "+k], out["held note "+k] = h.Inner, h.Note
 	}
-	for _, p := range st.peers() {
-		out["profile "+p.ID] = p.Profile
+	var all []*Peer
+	for _, m := range []map[string]*Peer{st.Devices, st.Connections} {
+		for _, p := range m {
+			if p != nil {
+				all = append(all, p)
+			}
+		}
+	}
+	for _, og := range st.Outgoing {
+		if og != nil && og.New != nil {
+			all = append(all, og.New)
+		}
+	}
+	for _, aw := range st.Awaiting {
+		if aw != nil && aw.New != nil {
+			all = append(all, aw.New)
+		}
+	}
+	for _, r := range st.Requests {
+		if r != nil && r.Peer != nil {
+			all = append(all, r.Peer)
+		}
+	}
+	for _, p := range all {
+		out["profile "+p.ID], out["pair grants "+p.ID] = p.Profile, p.PairGrants
 		if p.Asks != nil {
 			for i, a := range p.Asks.Held {
 				out[fmt.Sprintf("ask answer %s %d", p.ID, i)] = a.Body
@@ -307,4 +348,81 @@ func TestARefusedUnlockDuringAReplacementWipesDEK1(t *testing.T) {
 		t.Fatal("the refused unlock held no DEK_1")
 	}
 	checkKeysWiped(t, keys)
+}
+
+// A decoded state with a null map entry (an outgoing or awaiting handshake,
+// a request, an attachment) is wiped without a panic, its seeds included
+// (#18022: the refusal paths now walk the whole state).
+func TestARefusedStateWithNullEntriesIsWiped(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	f.m.mu.Lock()
+	fillSecrets(f.m.st)
+	if err := f.m.persist(ctx, false); err != nil {
+		f.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	pt, err := json.Marshal(f.m.st)
+	var doc map[string]json.RawMessage
+	if err == nil {
+		err = json.Unmarshal(pt, &doc)
+	}
+	if err == nil {
+		doc["outgoing"] = json.RawMessage(`{"x":null}`)
+		doc["awaiting"] = json.RawMessage(`{"x":null}`)
+		doc["requests"] = json.RawMessage(`{"x":null}`)
+		doc["attach"] = json.RawMessage(`{"entries":{"x":null}}`)
+		pt, err = json.Marshal(doc)
+	}
+	var blob []byte
+	if err == nil {
+		blob, err = encryptState(f.m.dek, f.m.hdr.DEKVersion, f.m.st.VaultID, f.m.st.StateSeq, pt)
+	}
+	if err == nil {
+		_, err = f.store.Put(ctx, store.StateKey(f.m.st.VaultID), blob, f.m.stateVer)
+	}
+	f.m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Crash()
+	var dropped *State
+	testDroppedStateHook = func(st *State) { dropped = st }
+	defer func() { testDroppedStateHook = nil }()
+	if _, _, err := f.unlock(testPIN, 1<<40, 0); !errors.Is(err, ErrRollback) {
+		t.Fatalf("unlock: %v", err)
+	}
+	if dropped == nil {
+		t.Fatal("no decoded state was dropped")
+	}
+	for k, v := range map[string][]byte{"relay seed": dropped.Relay.Seed, "identity seed": dropped.IdentitySeed, "kem seed": dropped.KEMSeed} {
+		if len(v) == 0 || !bytes.Equal(v, make([]byte, len(v))) {
+			t.Errorf("%s: not wiped", k)
+		}
+	}
+}
+
+// A recovery open of a state of an earlier release is refused after the
+// manager is made (R29-U1): zeroize wipes the state whole (#18022).
+func TestARecoveryOpenOfAnUnsupportedStateWipesIt(t *testing.T) {
+	var want map[string][]byte
+	f := newOpenFixtureWith(t, func(f *openFixture) {
+		f.m.mu.Lock()
+		fillSecrets(f.m.st)
+		f.m.st.MessagingRelease = 28
+		want = secretsOf(f.m.st)
+		f.m.dirty = true
+		f.m.mu.Unlock()
+		f.flush()
+	})
+	var dropped *State
+	testDroppedStateHook = func(st *State) { dropped = st }
+	defer func() { testDroppedStateHook = nil }()
+	if m, out := f.open(testPIN, rPW); m != nil || out.Code != CodeStateUnsupported {
+		t.Fatalf("%+v", out)
+	}
+	if dropped == nil {
+		t.Fatal("no decoded state was dropped")
+	}
+	checkAllWiped(t, want, dropped)
 }

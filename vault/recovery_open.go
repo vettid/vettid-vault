@@ -452,7 +452,10 @@ func openState(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver stor
 	}
 	if !stateSupported(&st) {
 		// R29-U1: refused after the deleting check, before any write.
-		m.zeroize()
+		m.zeroize() // the state with the rest (State.wipe)
+		if testDroppedStateHook != nil {
+			testDroppedStateHook(&st)
+		}
 		return nil, CodeStateUnsupported
 	}
 	if m.requiredUnreadable {
@@ -679,13 +682,13 @@ func (m *Manager) retryPendingSucceed(ctx context.Context) {
 	}
 }
 
-// resumeRecovery repeats a recovery whose step 1 is stored, through the
-// `next` wrap and without a new attempt (§11.14.2): the PIN and the phone's
-// secret open dek_wrap_next, and the password must open the credential.
 // testResumeKeysHook, when set (tests), sees the unlock key and the two DEKs
 // of a resumed recovery open that was refused, after they are wiped.
 var testResumeKeysHook func(uk, d0, d1 []byte)
 
+// resumeRecovery repeats a recovery whose step 1 is stored, through the
+// `next` wrap and without a new attempt (§11.14.2): the PIN and the phone's
+// secret open dek_wrap_next, and the password must open the credential.
 func resumeRecovery(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver store.Version, sblob []byte, sver store.Version,
 	stateVer uint64, pw []byte, mv *ManifestView, out *RecoveryOpenOutcome, now time.Time) (*Manager, *RecoveryOpenOutcome) {
 	nx := hdr.Next

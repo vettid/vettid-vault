@@ -74,7 +74,8 @@ func fillSecrets(st *State) {
 		st.attach().Entries["aw"+n] = &AttEntry{ID: "aw" + n, Key: b("k_att " + n), Thumb: b("thumb " + n), Blob: &AttBlob{Key: b("blob " + n)}}
 		pending := func(id string) *Peer {
 			return &Peer{ID: id, Kind: KindConnection, Profile: json.RawMessage(`{"name":"` + id + `"}`),
-				PairGrants: json.RawMessage(`[{"grant":"` + id + `"}]`)}
+				PairGrants: json.RawMessage(`[{"grant":"` + id + `"}]`),
+				Sessions: handshake.KeyringState{Current: &handshake.EpochState{SendKey: b("psend " + id), RecvKey: b("precv " + id), RK: b("prk " + id)}}}
 		}
 		st.Outgoing["ow"+n] = &OutgoingHS{Init: handshake.InitiatorState{EphSeed: b("eph " + n), Ks: b("ks " + n), NI: b("ni " + n), Body: b("body " + n)},
 			New: pending("pow" + n)}

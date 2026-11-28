@@ -335,7 +335,14 @@ func step2Context(ctx context.Context) (context.Context, context.CancelFunc) {
 // marking flush. It returns nil once the vault is gone (or another writer
 // took it, ErrSplitBrain). Without the host's mark it locks the vault,
 // reports `locked` and returns ErrNotMarked; after a step 4 that failed
-// for 60 s it returns that error without reporting.
+// for 60 s it returns that error without reporting. After a panic, a
+// deletion whose header mark was stored still finishes, without its
+// notices (drainOutbox sends nothing after a panic): the host's mark is
+// made if it is missing, the mailbox deleted, the store erased and
+// `deleted` reported; the erase stores nothing. That is best effort: the
+// process may end first (OnPanic), and the next unlock's finishMarked then
+// completes it. A deletion whose mark was not made reports nothing (no
+// `locked`).
 func (m *Manager) finishDelete(ctx context.Context) error {
 	if err := m.completeMark(ctx); err != nil {
 		if errors.Is(err, ErrSplitBrain) {

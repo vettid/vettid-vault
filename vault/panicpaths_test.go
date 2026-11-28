@@ -386,12 +386,18 @@ func TestAfterAPanicADeletionReportsNoLock(t *testing.T) {
 		path             string
 		panicked, noMark bool
 		want             string
+		notices          bool // anything deposited (the deletion's notices)
+		gone             int  // mailbox deletions
 	}{
-		{"host", false, false, "[deleted]"},
-		{"host", true, false, "[]"},
-		{"batch", false, false, "[deleted]"},
-		{"batch", false, true, "[locked]"},
-		{"batch", true, true, "[]"},
+		{"host", false, false, "[deleted]", true, 1},
+		{"host", true, false, "[]", false, 0},
+		{"batch", false, false, "[deleted]", true, 1},
+		{"batch", false, true, "[locked]", false, 0},
+		{"batch", true, true, "[]", false, 0},
+		// A deletion whose header mark was stored before the panic finishes
+		// all the same (the host's mark, the mailbox, the erase, `deleted`),
+		// but without its notices: nothing is sent after a panic.
+		{"batch", true, false, "[deleted]", false, 1},
 	} {
 		d := newDevFixture(t)
 		var events []string
@@ -412,6 +418,7 @@ func TestAfterAPanicADeletionReportsNoLock(t *testing.T) {
 				}
 			}
 		})
+		before := len(d.relay.deposits)
 		if c.path == "host" {
 			if c.panicked {
 				d.m.RecordPanic(pe)
@@ -423,11 +430,16 @@ func TestAfterAPanicADeletionReportsNoLock(t *testing.T) {
 		if got := fmt.Sprint(events); got != c.want || !d.m.Locked() {
 			t.Fatalf("%+v: events %s, locked %v", c, got, d.m.Locked())
 		}
+		if sent := len(d.relay.deposits) > before; sent != c.notices || d.relay.mailboxDeleted != c.gone {
+			t.Fatalf("%+v: notices sent %v, mailbox deleted %d times", c, sent, d.relay.mailboxDeleted)
+		}
 	}
 }
 
 // After a panic the host reports a flush would send (alarms, app key,
-// backup bit) are not sent: no write stores what they describe.
+// backup bit) are not sent: no write stores what they describe. The
+// clears of orphaned next keys still go: they only take a key off the
+// host's row, which no stored header names.
 func TestAfterAPanicNoHostReportIsSent(t *testing.T) {
 	for _, panicked := range []bool{false, true} {
 		d := newDevFixture(t)
@@ -439,12 +451,13 @@ func TestAfterAPanicNoHostReportIsSent(t *testing.T) {
 			m.opt.Lifecycle = func(ev LifecycleEvent) { events = append(events, ev.Event) }
 			m.alarms = []string{"x"}
 			m.appKeyChanged, m.backupChanged = true, true
+			m.orphans = []orphanClear{{key: bytes.Repeat([]byte{7}, 32), seq: 2, hseq: 3}}
 			m.reportAlarms()
 			m.reportAppKey()
 		})
-		want := "[alarm.x " + EventAppKey + " " + EventCredentialBackup + "]"
+		want := "[alarm.x " + EventAppKey + " " + EventAppKeyNextClear + " " + EventCredentialBackup + "]"
 		if panicked {
-			want = "[]"
+			want = "[" + EventAppKeyNextClear + "]"
 		}
 		if got := fmt.Sprint(events); got != want {
 			t.Fatalf("panicked %v: events %s, want %s", panicked, got, want)

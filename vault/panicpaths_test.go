@@ -1,0 +1,359 @@
+package vault
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayclient"
+
+	"github.com/vettid/vettid-vault/vault/store"
+	"github.com/vettid/vettid-vault/vms/pushwire"
+)
+
+// countStore counts the writes (puts and deletes) that reach the store.
+type countStore struct {
+	store.Store
+	n atomic.Int32
+}
+
+func (c *countStore) Put(ctx context.Context, key string, data []byte, ifMatch store.Version) (store.Version, error) {
+	c.n.Add(1)
+	return c.Store.Put(ctx, key, data, ifMatch)
+}
+
+func (c *countStore) Delete(ctx context.Context, key string, ifMatch store.Version) error {
+	c.n.Add(1)
+	return c.Store.Delete(ctx, key, ifMatch)
+}
+
+// plantedPanic is the value of the panics the tests plant.
+type plantedPanic struct{}
+
+// gateFunc is a TransferGate that runs f on every admission.
+type gateFunc func()
+
+func (g gateFunc) Admit(context.Context, int) (func(), error) {
+	g()
+	return func() {}, nil
+}
+
+// hasFrame reports a frame of pe in function fn (inlined into another
+// or not).
+func hasFrame(pe *PanicError, fn string) bool {
+	for _, f := range pe.Frames {
+		if strings.Contains(f, fn) {
+			return true
+		}
+	}
+	return false
+}
+
+// The attachments runner's real cleanups (attLoop's, transfer's) take
+// m.mu; a panic in a region locked inline leaves it held by the panicking
+// goroutine. The cleanups record the panic and pass it on instead of
+// taking the lock again, so the panic is reported at once, described
+// where it happened, Crash gives up on the held lock within its bound, and
+// nothing is stored after it. The panic is planted under an inline lock at
+// a real step: the AttachStep hook at "thumb" (attLoop's pass) and the
+// instance's admission (inside transfer).
+func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T) {
+	for _, c := range []struct{ site, frame string }{
+		{"attLoop", "(*Manager).attMaintain"},
+		{"transfer", "(*Manager).transfer"},
+	} {
+		t.Run(c.site, func(t *testing.T) {
+			d := newDevFixture(t)
+			cs := &countStore{Store: d.store}
+			got := make(chan *PanicError, 1)
+			plant := func() {
+				d.m.mu.Lock() // a region locked inline, never unlocked
+				panic(plantedPanic{})
+			}
+			id := "01JB2Z6V9K3M4N5P6Q7R8S9T70"
+			began := time.Now()
+			d.withLock(func(m *Manager) {
+				m.opt.Store = cs
+				m.opt.OnPanic = func(pe *PanicError) { got <- pe }
+				a := m.st.attach()
+				switch c.site {
+				case "attLoop":
+					m.opt.Hooks.AttachStep = func(step string) error {
+						if step == "thumb" {
+							plant()
+						}
+						return nil
+					}
+					a.Entries[id] = &AttEntry{ID: id, Conn: "c1", Dir: DirOut, State: AttSending, CW: true, Stopped: true,
+						Key: make([]byte, 32), Thumb: []byte("thumbnail")}
+				case "transfer":
+					m.opt.Transfers = gateFunc(plant)
+					a.Entries[id] = &AttEntry{ID: id, Conn: "c1", Dir: DirOut, State: AttPreparing, Key: make([]byte, 32),
+						Blob: &AttBlob{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T71", Key: make([]byte, 32)}}
+				}
+				m.attStart(context.Background())
+			})
+			var pe *PanicError
+			select {
+			case pe = <-got:
+			case <-time.After(crashLockWait + 3*time.Second):
+				t.Fatal("the panic was not reported: the cleanup took the lock the panic held")
+			}
+			if d := time.Since(began); d >= crashLockWait {
+				t.Fatalf("reported after %v, not at once", d)
+			}
+			if pe.Type != "vault.plantedPanic" || len(pe.Frames) == 0 || !strings.Contains(pe.Frames[0], "panicpaths_test.go:") || !hasFrame(pe, c.frame) {
+				t.Fatalf("described as %s %q", pe.Type, pe.Frames)
+			}
+			if !d.m.Panicked() || d.m.RecordedPanic() != pe {
+				t.Fatalf("panicked %v, recorded %+v", d.m.Panicked(), d.m.RecordedPanic())
+			}
+			writes := cs.n.Load()
+			t0 := time.Now()
+			d.m.Crash() // the planted region holds the lock for ever
+			if el := time.Since(t0); el < crashLockWait || el > crashLockWait+2*time.Second {
+				t.Fatalf("Crash returned after %v", el)
+			}
+			if err := d.m.persist(context.Background(), false); err != ErrLocked {
+				t.Fatalf("persist after the panic: %v", err)
+			}
+			if n := cs.n.Load(); n != writes {
+				t.Fatalf("%d writes after the panic", n-writes)
+			}
+		})
+	}
+}
+
+// The orphan purge's part under the lock refuses after a panic: no blob
+// is listed for deletion, and nothing of the purge is recorded or written.
+func TestAfterAPanicTheOrphanPurgeDoesNothing(t *testing.T) {
+	for _, panicked := range []bool{false, true} {
+		d := newDevFixture(t)
+		cs := &countStore{Store: d.store}
+		r := &attRunner{ctx: context.Background(), lastRun: map[string]time.Time{}, running: map[string]bool{}, fetching: map[string]int{}}
+		var list BlobList
+		d.withLock(func(m *Manager) {
+			m.opt.Store = cs
+			m.att = r
+			list.Blobs = []BlobEntry{{BlobID: "01JB2Z6V9K3M4N5P6Q7R8S9T71", CreatedAt: m.attNow().Add(-48 * time.Hour).Format(time.RFC3339)}}
+		})
+		if panicked {
+			d.m.RecordPanic(&PanicError{Type: "runtime.plainError"})
+		}
+		del, ok := d.m.attPurgeList(r, list)
+		if !panicked {
+			// The check proves something: without a panic the orphan goes.
+			if !ok || len(del) != 1 || !r.purged || cs.n.Load() == 0 {
+				t.Fatalf("no panic: %v %v purged %v writes %d", del, ok, r.purged, cs.n.Load())
+			}
+			continue
+		}
+		if ok || len(del) != 0 || r.purged || cs.n.Load() != 0 {
+			t.Fatalf("after a panic: %v %v purged %v writes %d", del, ok, r.purged, cs.n.Load())
+		}
+		d.withLock(func(m *Manager) {
+			if !m.st.attach().PurgedAt.IsZero() {
+				t.Fatal("the purge was recorded after a panic")
+			}
+		})
+	}
+}
+
+// A lock that meets a panic ends without a lifecycle "locked" (the
+// process's end says error), for a plain lock and for a deletion's.
+func TestAfterAPanicNoLockIsReported(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		for _, panicked := range []bool{false, true} {
+			d := newDevFixture(t)
+			var events []string
+			d.withLock(func(m *Manager) {
+				m.opt.Lifecycle = func(ev LifecycleEvent) { events = append(events, ev.Event) }
+				if deleting {
+					m.st.Deleting = &Deletion{At: m.now(), Via: "host"}
+				}
+			})
+			if panicked {
+				d.m.RecordPanic(&PanicError{Type: "runtime.plainError"})
+			}
+			_ = d.m.Lock(context.Background())
+			reported := false
+			for _, e := range events {
+				reported = reported || e == "locked"
+			}
+			if reported == panicked || !d.m.Locked() {
+				t.Fatalf("deleting %v, panicked %v: events %q, locked %v", deleting, panicked, events, d.m.Locked())
+			}
+		}
+	}
+}
+
+// The outbox drain sends nothing after a panic, neither the stored
+// entries nor the memory-only ones, and drops none of them.
+func TestAfterAPanicTheOutboxDrainSendsNothing(t *testing.T) {
+	for _, panicked := range []bool{false, true} {
+		d := newDevFixture(t)
+		mb := d.devPeer.Relay.Mailbox
+		d.withLock(func(m *Manager) {
+			p := d.devPeer
+			e := func(id string) *OutboxEntry {
+				return &OutboxEntry{ID: id, Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("p"), BestEffort: true, Created: m.now()}
+			}
+			m.st.Outbox = append(m.st.Outbox, e("stored"))
+			m.volatile = append(m.volatile, e("memory"))
+		})
+		before := d.depositsTo(mb)
+		if panicked {
+			d.m.RecordPanic(&PanicError{Type: "runtime.plainError"})
+		}
+		d.m.drainOutbox(context.Background())
+		sent := d.depositsTo(mb) - before
+		d.withLock(func(m *Manager) {
+			var stored *OutboxEntry
+			for _, e := range m.st.Outbox {
+				if e.ID == "stored" {
+					stored = e
+				}
+			}
+			switch {
+			case !panicked && (sent != 2 || len(m.volatile) != 0):
+				t.Fatalf("no panic: %d sent, %d memory-only left: the check proves nothing", sent, len(m.volatile))
+			case panicked && (sent != 0 || stored == nil || stored.Done || len(m.volatile) != 1):
+				t.Fatalf("after a panic: %d sent, stored %+v, %d memory-only left", sent, stored, len(m.volatile))
+			}
+		})
+	}
+}
+
+// hangSealer's Destroy (zeroize's) blocks until released.
+type hangSealer struct {
+	testSealer
+	entered, release chan struct{}
+}
+
+func (s hangSealer) Destroy() {
+	close(s.entered)
+	<-s.release
+}
+
+// A zeroize that never returns (a lock it takes held for ever) neither
+// stops OnPanic nor holds the panic's end beyond crashLockWait.
+func TestAPanicWhoseZeroizeHangsEndsWithinItsBound(t *testing.T) {
+	s := hangSealer{entered: make(chan struct{}), release: make(chan struct{})}
+	defer close(s.release)
+	told := make(chan *PanicError, 1)
+	m := &Manager{opt: Options{Sealer: s, OnPanic: func(pe *PanicError) { told <- pe }}}
+	pe := &PanicError{Type: "runtime.plainError"}
+	ended := make(chan struct{})
+	began := time.Now()
+	go func() {
+		defer close(ended)
+		m.Fail(pe)
+	}()
+	select {
+	case got := <-told:
+		if got != pe {
+			t.Fatalf("told %+v", got)
+		}
+	case <-time.After(crashLockWait + 3*time.Second):
+		t.Fatal("OnPanic not called while the zeroize hangs")
+	}
+	select {
+	case <-s.entered:
+	case <-time.After(crashLockWait + 3*time.Second):
+		t.Fatal("the zeroize did not start")
+	}
+	select {
+	case <-ended:
+		if d := time.Since(began); d < crashLockWait-100*time.Millisecond || d > crashLockWait+2*time.Second {
+			t.Fatalf("ended after %v", d)
+		}
+	case <-time.After(crashLockWait + 3*time.Second):
+		t.Fatal("the end waited for a zeroize that never returns")
+	}
+	if !m.Panicked() {
+		t.Fatal("not panicked")
+	}
+}
+
+// panicSink is an activity sink that panics on one kind.
+type panicSink struct {
+	recSink
+	kind string
+}
+
+func (s *panicSink) RecordActivity(_ *Session, a Activity) {
+	if a.Kind == s.kind {
+		panic(plantedPanic{})
+	}
+}
+
+// panicGW is a push gateway whose wakes panic, or answer gone.
+type panicGW struct {
+	*fakeGW
+	gone bool
+}
+
+func (g *panicGW) Wake(context.Context, ed25519.PrivateKey, string) (string, error) {
+	if g.gone {
+		return "", &pushwire.Error{Status: 410, Code: pushwire.CodeTokenGone}
+	}
+	panic(plantedPanic{})
+}
+
+// The relay stream reader (its goFn set by track) and the push sender and
+// its applier (newPusher given m.Go by pushSync) are goroutines of the
+// vault's own: a panic in one ends the vault (OnPanic, Panicked), never a
+// plain goroutine's end of the process.
+func TestThePushAndRelayGoroutinesAreTheVaults(t *testing.T) {
+	wait := func(t *testing.T, got chan *PanicError, typ, frame string) {
+		t.Helper()
+		select {
+		case pe := <-got:
+			if pe.Type != typ || !hasFrame(pe, frame) {
+				t.Fatalf("described as %s %q", pe.Type, pe.Frames)
+			}
+		case <-time.After(crashLockWait + 3*time.Second):
+			t.Fatal("not reported")
+		}
+	}
+	t.Run("relay reader", func(t *testing.T) {
+		got := make(chan *PanicError, 1)
+		m := &Manager{opt: Options{OnPanic: func(pe *PanicError) { got <- pe }}}
+		c := NewClientRelay("https://relay.example.org", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, 32)), nil, time.Now)
+		m.track(c)
+		// The collector a tracked relay makes (Collector: goFn r.goFn),
+		// on a stream whose read panics (no connection).
+		w := &wsCollector{s: &relayclient.Stream{}, goFn: c.goFn}
+		w.start(context.Background())
+		wait(t, got, "runtime.errorString", "(*wsCollector).start")
+		if !m.Panicked() {
+			t.Fatal("not panicked")
+		}
+	})
+	for _, c := range []struct {
+		name  string
+		gone  bool
+		frame string
+	}{{"push sender", false, "(*pusher).run"}, {"push applier", true, "(*pusher).applier"}} {
+		t.Run(c.name, func(t *testing.T) {
+			d := newDevFixture(t)
+			got := make(chan *PanicError, 1)
+			d.m.addFeature(&panicSink{kind: "push.token_gone"})
+			d.withLock(func(m *Manager) {
+				m.opt.OnPanic = func(pe *PanicError) { got <- pe }
+				m.opt.Push, m.opt.PushTiming = &panicGW{fakeGW: newFakeGW(), gone: c.gone}, fastPush
+				m.st.Push = &PushRegistration{DeviceID: d.devPeer.ID, WakeSeed: bytes.Repeat([]byte{6}, 32), WakeBlob: "blob"}
+				m.pushSync()
+				m.push.trigger(true)
+			})
+			wait(t, got, "vault.plantedPanic", c.frame)
+			if !d.m.Panicked() {
+				t.Fatal("not panicked")
+			}
+		})
+	}
+}

@@ -448,3 +448,37 @@ func TestRelayRotOwedUpdateWaitsForAPendingKey(t *testing.T) {
 		t.Fatal("sent while a key is pending")
 	}
 }
+
+// A recipient no longer active (removed, or stale) is sent no update, at
+// the second write or at a resend.
+func TestRelayRotNoUpdateToARemovedRecipient(t *testing.T) {
+	fx := newRotFx(t)
+	got := fx.captureUpdates()
+	fx.do(func(m *Manager) { m.st.Connections["c1"].State = PeerStale })
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.setClk(fx.clk.Add(2 * time.Hour))
+	fx.do(func(m *Manager) {
+		if rec := m.st.Relay.Recipients["c1"]; rec != nil {
+			rec.UpdateDue = true
+		}
+		m.sendAddressUpdates(m.now())
+		m.resendAddressUpdates(m.now())
+		m.flushThenDrain(context.Background())
+	})
+	for _, e := range got() {
+		if e.PeerID == "c1" {
+			t.Fatal("an update was sent to a stale connection")
+		}
+	}
+	n := 0
+	for _, e := range got() {
+		if e.PeerID == "dev1" {
+			n++
+		}
+	}
+	if n != 2 { // the first, and the resend due after the hour
+		t.Fatalf("%d updates to the app, want 2", n)
+	}
+}

@@ -288,6 +288,7 @@ func TestRelayRotTransferPath(t *testing.T) {
 	mb := ""
 	w.m.mu.Lock()
 	mb = w.m.st.Relay.Mailbox
+	followAll(w.m) // the gate is open
 	w.m.mu.Unlock()
 	w.start()
 	rot, _ := rw.log()

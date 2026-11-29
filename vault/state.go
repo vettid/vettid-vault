@@ -236,6 +236,17 @@ type RelayState struct {
 	// (§3.4.2 RK14 step 1): kept while a key is pending, and passed to
 	// the old key at the second write.
 	Collect MailboxCollect `json:"collect,omitzero"`
+	// Waiting is what the apps were last told relay_waiting carries, and
+	// the app the desktops' feed item last named (§3.4.1 "What the member
+	// sees", syncRelayWaiting).
+	Waiting RelayWaiting `json:"waiting,omitzero"`
+}
+
+// RelayWaiting is RelayState.Waiting.
+type RelayWaiting struct {
+	Connections []string `json:"connections,omitempty"`
+	Devices     []string `json:"devices,omitempty"`
+	AppTold     string   `json:"app_told,omitempty"`
 }
 
 // MailboxCollect is RK14 step 1's record of one of the vault's own

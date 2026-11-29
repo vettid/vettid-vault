@@ -286,6 +286,9 @@ type rotFx struct {
 	conn *tdev
 	cmu  sync.Mutex
 	vclk time.Time // the vault's (its attachment run reads it unlocked)
+	// gateShut: do leaves the peers' features as they are (the gate's own
+	// tests); otherwise every peer advertises relay_follow (followAll).
+	gateShut bool
 }
 
 func (fx *rotFx) setClk(t time.Time) {
@@ -317,6 +320,7 @@ func newRotFx(t *testing.T) *rotFx {
 	o.Store = fx.fs
 	fx.w.live[fx.mailbox()] = true
 	fx.restart()
+	fx.do(func(m *Manager) {}) // the peers advertise relay_follow (followAll)
 	return fx
 }
 
@@ -325,6 +329,9 @@ func (fx *rotFx) do(f func(m *Manager)) {
 	fx.t.Helper()
 	fx.m.mu.Lock()
 	defer fx.m.mu.Unlock()
+	if !fx.gateShut {
+		followAll(fx.m)
+	}
 	f(fx.m)
 }
 

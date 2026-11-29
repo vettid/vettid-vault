@@ -129,11 +129,6 @@ func relayRetryWait(n int) time.Duration {
 // relayRotation reports whether the vault rotates its own relay key.
 func (m *Manager) relayRotation() bool { return m.opt.RelayKeyRotation }
 
-// relayGateOpen is §3.4.1 "The gate", checked only when a new relay key
-// would be generated. Not built here: the gate and its owed mark are a
-// later change, and until then the switch alone opens it.
-func (m *Manager) relayGateOpen() bool { return true }
-
 // issuingMailbox is the mailbox an open token or a claim made now is
 // recorded under (IssuedToken.Iss, Invite.Mailbox): the current one
 // (§3.4.1 S7). Recorded with relay key rotation off too, so one made
@@ -517,7 +512,7 @@ func (m *Manager) clearMarks(marks *RotationOwed) {
 // the refused state (§3.4 "The way out of the refused state").
 func (m *Manager) relaySeedNeeded(byCredential bool) bool {
 	pr := m.st.Relay.Pending
-	return m.relayGateOpen() && (pr == nil || byCredential && pr.Refused != "")
+	return m.relayKeyMayStart() && (pr == nil || byCredential && pr.Refused != "")
 }
 
 // startRelayRotation is the relay part of a rotation, in memory; the
@@ -528,13 +523,21 @@ func (m *Manager) startRelayRotation(seed []byte, byCredential bool, now time.Ti
 	pr := m.st.Relay.Pending
 	switch {
 	case seed == nil && pr == nil:
-		// The gate is closed (a later change records the relay-key mark).
+		// The gate is closed (§3.4.1 "The gate"): no key; the relay-key
+		// rotation is owed, and the other marks clear in this flush
+		// (rotateKeys).
+		m.owedRelayKey(now)
+	case seed == nil && byCredential && pr.Refused != "":
+		// The way out of the refused state with the gate closed: the
+		// refused key, its tokens, held updates and refused mark are
+		// discarded, and the same mark is recorded. The marks its audit
+		// already named are not named again (rotateKeys).
+		m.rk.carryNamed = unionMarks(m.rk.carryNamed, pr.Named)
+		m.dropPendingRelay()
+		m.owedRelayKey(now)
 	case pr == nil:
 		// A new key meets any relay-key rotation owed.
-		if o := m.st.RotationOwed; o != nil && !o.RelayKey.IsZero() {
-			o.RelayKey = time.Time{}
-			m.clearMarks(&RotationOwed{})
-		}
+		m.meetRelayMark()
 		named := m.rk.carryNamed
 		m.rk.carryNamed = nil
 		m.newPendingRelay(seed, marksOf(m.st.RotationOwed), named, now)
@@ -546,10 +549,7 @@ func (m *Manager) startRelayRotation(seed []byte, byCredential bool, now time.Ti
 		all := unionMarks(unionMarks(pr.Marks, pr.Next), m.st.RotationOwed)
 		named := pr.Named
 		m.dropPendingRelay()
-		if o := m.st.RotationOwed; o != nil {
-			o.RelayKey = time.Time{}
-			m.clearMarks(&RotationOwed{})
-		}
+		m.meetRelayMark()
 		m.newPendingRelay(seed, all, named, now)
 	default:
 		// A rotation made while a relay key is pending keeps that key, its
@@ -1277,8 +1277,17 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 		// A relay-key rotation is owed: the next key is stored in this
 		// write, which meets (and clears) that mark; the other marks clear
 		// at the next key's own second write.
-		o.RelayKey = time.Time{}
+		m.meetRelayMark()
 		m.newPendingRelay(nextSeed, unionMarks(pr.Marks, pr.Next), unionMarks(pr.Named, pr.Marks), now)
+	} else if pr.Next != nil && o != nil && !o.RelayKey.IsZero() {
+		// The gate is closed for the next key (§3.4.1 "The gate"): the
+		// rotation made while this key was pending rotated ik, kem and the
+		// wake key, and its marks clear here, as release 28 clears them;
+		// the relay-key rotation stays owed.
+		m.owedRelayKey(now)
+		m.clearMarks(pr.Marks)
+		m.record(Activity{Kind: "identity.rotated", Ref: markRef(pr.Next, unionMarks(pr.Named, pr.Marks)), Audit: true}, now)
+		m.clearMarks(pr.Next)
 	} else {
 		m.clearMarks(pr.Marks)
 	}

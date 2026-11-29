@@ -6,8 +6,10 @@ import (
 
 	"github.com/vettid/vettid-relay/relayauth"
 
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // The vault's own relay.address.update (VAULT-MESSAGING §3.4 step 3 and
@@ -24,12 +26,14 @@ const addressUpdateResendEvery = time.Hour
 // addressUpdateBody is the relay.address.update to p (nil when none is to
 // be sent: no record, no links from its key, or a body that does not build).
 // It is made afresh at each deposit (RK5 "Sealed afresh"): the identity
-// links are those since the signer of p's current epoch.
-func (m *Manager) addressUpdateBody(p *Peer) []byte {
+// links are those since the signer of p's current epoch, and the tokens are
+// minted again first when p's relay key has changed since (§3.4 (b), S3).
+func (m *Manager) addressUpdateBody(p *Peer, now time.Time) []byte {
 	rec := m.st.Relay.Recipients[p.ID]
 	if rec == nil || rec.Standing == "" {
 		return nil
 	}
+	m.recipientTokens(p, rec, now)
 	links := m.ownLinksFrom(rec.KeyFor)
 	if len(links) == 0 {
 		return nil
@@ -45,9 +49,35 @@ func (m *Manager) addressUpdateBody(p *Peer) []byte {
 	return b
 }
 
+// recipientTokens mints rec's tokens again on the current key when they
+// were minted for an earlier relay key of p (§3.4 (b): "the links and
+// tokens made again for the recipient's current relay key", S3); the new
+// ones enter the registry. A token that cannot be minted is left as it is.
+func (m *Manager) recipientTokens(p *Peer, rec *RelayRecipient, now time.Time) {
+	sub := relayauth.EncodeKey(p.Relay.PK)
+	remint := func(tok *string, kind string) {
+		if s, ok := tokenSub(*tok); ok && s == sub {
+			return
+		}
+		t, it, err := m.mintOnKey(m.keys.relay, p, kind, now)
+		if err != nil {
+			return
+		}
+		*tok = t
+		m.st.Issued = append(m.st.Issued, it)
+		m.dirty = true
+	}
+	remint(&rec.Standing, TokStanding)
+	if p.Kind == KindConnection && rec.Reconnect != "" {
+		remint(&rec.Reconnect, TokReconnect)
+	}
+}
+
 // ownLinksFrom is the vault's relay links from the key whose sub is sub to
-// the current key (1 to MaxRelayLinks); nil when sub is the current key or
-// no stored link starts at it.
+// the current key (1 to MaxRelayLinks); nil when sub is the current key, no
+// stored link starts at it, or the links stored after it do not chain (one
+// not stored at a rotation leaves a gap: nothing is sent that the
+// recipient would refuse relay_unlinked).
 func (m *Manager) ownLinksFrom(sub string) []*handshake.RelayLink {
 	var out []*handshake.RelayLink
 	for _, raw := range m.st.Relay.OwnLinks {
@@ -58,20 +88,26 @@ func (m *Manager) ownLinksFrom(sub string) []*handshake.RelayLink {
 		if out == nil && relayauth.EncodeKey(l.Old) != sub {
 			continue
 		}
+		if len(out) > 0 && !l.Old.Equal(out[len(out)-1].New) {
+			return nil
+		}
 		out = append(out, l)
 	}
-	if len(out) > handshake.MaxRelayLinks {
+	if len(out) > handshake.MaxRelayLinks || len(out) > 0 && !out[len(out)-1].New.Equal(pubOf(m.keys.relay)) {
 		return nil
 	}
 	return out
 }
 
 // sendAddressUpdates sends each recipient whose update is owed (UpdateDue)
-// its relay.address.update; nothing while a key is pending (its updates
-// wait for its own second write). Called only after a second write is
-// stored.
+// its relay.address.update: §3.4 step 3, "the held updates are sent" at the
+// second write, even when that write draws the next key (a later key's
+// updates wait for its own second write; these announce the current key).
+// Called after a second write; when that write was not stored, what it
+// queues is not stored either, and the next write that stores one stores
+// both (markUnstored).
 func (m *Manager) sendAddressUpdates(now time.Time) {
-	if !m.relayRotation() || m.st.Relay.Pending != nil {
+	if !m.relayRotation() {
 		return
 	}
 	for _, p := range m.relayRecipients() {
@@ -97,7 +133,7 @@ func (m *Manager) resendAddressUpdates(now time.Time) {
 	cur := relayauth.EncodeKey(pubOf(m.keys.relay))
 	for _, p := range m.relayRecipients() {
 		rec := m.st.Relay.Recipients[p.ID]
-		if rec == nil || rec.UpdateDue || rec.Ended || rec.KeyFor == cur || m.rk.resent[p.ID] {
+		if rec == nil || rec.UpdateDue || rec.Ended || rec.KeyFor == cur || m.rk.resent[p.ID] || m.updateWaits(p.ID) {
 			continue
 		}
 		if !now.Before(p.Standing.Exp) || now.Sub(rec.Sent) < addressUpdateResendEvery {
@@ -116,7 +152,7 @@ func (m *Manager) resendAddressUpdates(now time.Time) {
 // deposited on its standing token, so signed with the key that token names:
 // relayFor). It reports whether one was queued.
 func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Time) bool {
-	body := m.addressUpdateBody(p)
+	body := m.addressUpdateBody(p, now)
 	if body == nil {
 		return false
 	}
@@ -128,13 +164,46 @@ func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Ti
 	return true
 }
 
+// updateWaits reports whether an update to the recipient id is still in
+// the outbox (queued or held): a resend would only queue a second one
+// behind it (§3.4.1 S1: one is deposited only after every earlier one has
+// had a definite answer).
+func (m *Manager) updateWaits(id string) bool {
+	for _, e := range m.st.Outbox {
+		if !e.Done && e.PeerID == id && e.Type == peerwire.TypeRelayAddressUpdate {
+			return true
+		}
+	}
+	return false
+}
+
 // addressUpdateRefused ends the resends to e's recipient when e, a
-// relay.address.update, was refused for good (§3.4 (b)).
-func (m *Manager) addressUpdateRefused(e *OutboxEntry) {
+// relay.address.update, was refused for good (§3.4 (b)) on the token the
+// recipient's resends would use (its current standing token): a refusal of
+// a token since replaced ends nothing.
+func (m *Manager) addressUpdateRefused(e *OutboxEntry, tok string) {
 	if e.Type != peerwire.TypeRelayAddressUpdate || m.st.Relay.Recipients == nil {
+		return
+	}
+	p := m.peer(e.PeerID)
+	if p == nil || tok == "" || tok != p.Standing.Token {
 		return
 	}
 	if rec := m.st.Relay.Recipients[e.PeerID]; rec != nil {
 		rec.Ended, m.dirty = true, true
 	}
+}
+
+// remakeUpdate makes a relay.address.update's body again when it is sealed
+// again (RK5 "Sealed afresh": at a key change, and at a restamp), wiping the
+// old one. It reports false when no update is owed to p any more: the
+// entry is then not sent.
+func (m *Manager) remakeUpdate(p *Peer, in *envelope.Inner, now time.Time) bool {
+	body := m.addressUpdateBody(p, now)
+	if body == nil {
+		return false
+	}
+	suite.Wipe(in.Body)
+	in.Body = body
+	return true
 }

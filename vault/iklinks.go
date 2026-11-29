@@ -605,17 +605,15 @@ func (m *Manager) sealHeld(p *Peer) {
 			m.notDelivered(e, "held_unsealable", now)
 			continue
 		}
-		if in.Type == peerwire.TypeRelayAddressUpdate {
-			// §3.4.2 RK5 "Sealed afresh": its links made again for the epoch
-			// it now travels under; one no longer owed is not sent.
-			body := m.addressUpdateBody(p)
-			if body == nil {
-				wipeInner(in)
-				suite.Wipe(e.Held)
-				e.Done, e.Held, m.dirty = true, nil, true
-				continue
+		if in.Type == peerwire.TypeRelayAddressUpdate && !m.remakeUpdate(p, in, now) {
+			// §3.4.2 RK5 "Sealed afresh": one no longer owed is not sent.
+			if e.InnerID == "" {
+				e.InnerID = in.ID
 			}
-			in.Body = body
+			wipeInner(in)
+			suite.Wipe(e.Held)
+			e.Done, e.Held, m.dirty = true, nil, true
+			continue
 		}
 		if !e.Tried {
 			in.TS = now

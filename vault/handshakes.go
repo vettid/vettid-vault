@@ -1375,10 +1375,12 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 	o.ownChain = ownChain
 	m.recordActivated(p, id[:], o, now)
 	p.LastEpochID = id[:]
-	m.sealHeld(p) // messages held while the previous epoch was demoted (§3.4.1)
 	// The count whose key signed the epoch's handshake (§6.6, 0.72.0), not
-	// the count now: a rotation between hs.resp and hs.fin is not lost.
+	// the count now: a rotation between hs.resp and hs.fin is not lost. Set
+	// before sealHeld: a held relay.address.update made again there carries
+	// the identity links since the signer of this epoch (RK5).
 	p.OwnChainAtEpoch = ownChain
+	m.sealHeld(p) // messages held while the previous epoch was demoted (§3.4.1)
 	if p.Kind == KindConnection {
 		m.recordEpoch(p, id[:], ownChain, now) // a service connection's history (§6.6)
 	}

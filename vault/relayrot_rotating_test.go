@@ -28,6 +28,9 @@ type rotWorld struct {
 	// registration (Register and RegisterCreated); signers the mailbox of
 	// the key that signed each deposit; deleted the mailboxes deleted.
 	rotates, registers, signers, deleted []string
+	// deposits are "signer>mailbox" per deposit: the mailbox the vault's
+	// key signed for, and the recipient mailbox.
+	deposits []string
 	// now is the vault's clock, which the relay client mints tokens by.
 	now func() time.Time
 	// blobSigners: the mailbox of the key that signed each blob upload;
@@ -228,6 +231,7 @@ func (r *rotRelay) WithKey(k ed25519.PrivateKey) Relay {
 func (r *rotRelay) Deposit(ctx context.Context, url, mailbox, token string, payload []byte) (string, error) {
 	r.w.mu.Lock()
 	r.w.signers = append(r.w.signers, mailboxOf(r.key))
+	r.w.deposits = append(r.w.deposits, mailboxOf(r.key)+">"+mailbox)
 	err := r.w.depositErr[mailbox]
 	r.w.mu.Unlock()
 	if err != nil {

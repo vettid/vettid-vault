@@ -1252,7 +1252,9 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC()}
 			m.st.Relay.Recipients[p.ID] = rec
 		}
-		rec.Standing, rec.Reconnect, rec.UpdateDue = h.Standing, h.Reconnect, true
+		// A new update is owed: an earlier one's refusal (Ended) does not
+		// end this one's resends.
+		rec.Standing, rec.Reconnect, rec.UpdateDue, rec.Ended = h.Standing, h.Reconnect, true, false
 	}
 	for id := range m.st.Relay.Recipients {
 		if !keep[id] {

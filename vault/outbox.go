@@ -324,6 +324,14 @@ func (m *Manager) ageCheck(e *OutboxEntry, now time.Time) bool {
 		m.unconfirmedLate(e, now) // goes as it is
 		return false
 	case !e.Tried && age > RestampAfter:
+		if in.Type == peerwire.TypeRelayAddressUpdate && !m.remakeUpdate(p, in, now) {
+			// RK5 "Sealed afresh": an update no longer owed is not sent.
+			if e.InnerID == "" {
+				e.InnerID = in.ID
+			}
+			e.Done, m.dirty = true, true
+			return true
+		}
 		in.TS, in.Seq, in.Features = now, 0, nil
 		var raw []byte
 		if h := m.opt.Hooks.RestampFail; h != nil {
@@ -895,7 +903,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	}
 	switch RelayCode(err) {
 	case CodeTokenExpired:
-		m.addressUpdateRefused(e) // §3.4 (b): ends the resends to it
+		m.addressUpdateRefused(e, tok) // §3.4 (b): ends the resends to it
 		if p != nil && e.Token == "" {
 			// 0.86.6 S5: with an epoch pending, token_expired abandons it
 			// only if the token's exp has passed on the vault's own clock
@@ -915,7 +923,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		}
 		e.Done = true
 	case CodeTokenRevoked, CodeMailboxUnknown:
-		m.addressUpdateRefused(e) // §3.4 (b): ends the resends to it
+		m.addressUpdateRefused(e, tok) // §3.4 (b): ends the resends to it
 		if RelayCode(err) == CodeTokenRevoked && m.tokenRevoked(p, e, tok, now) {
 			return err // 0.88.2 §8.6: between two vaults, that token only
 		}

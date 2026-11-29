@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
 
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
@@ -64,7 +67,7 @@ func TestRelayRotSendsTheAddressUpdate(t *testing.T) {
 	})
 	got := fx.captureUpdates()
 	fx.w.mu.Lock()
-	signers := len(fx.w.signers)
+	deps := len(fx.w.deposits)
 	fx.w.mu.Unlock()
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
@@ -113,16 +116,31 @@ func TestRelayRotSendsTheAddressUpdate(t *testing.T) {
 			t.Fatalf("the %s token is not the new mailbox's, for the connection's key: %v", name, err)
 		}
 	}
-	// Deposited signed by the old key's mailbox (the standing token names it).
+	// The vault's identity links since the signer of the epoch it travels
+	// under: the rotation rotated ik after that epoch was made (RK5).
+	if len(u.Rotations) != 1 {
+		t.Fatalf("the update carries %d identity links, want 1", len(u.Rotations))
+	}
+	// Every deposit to the connection's mailbox since the rotation is signed
+	// by the old key's mailbox (its standing token names the old key).
 	oldMailbox := relayauth.MailboxID(oldPK)
-	signed := false
+	var connMB string
+	fx.do(func(m *Manager) { connMB = m.st.Connections["c1"].Relay.Mailbox })
 	fx.w.mu.Lock()
-	for _, s := range fx.w.signers[signers:] {
-		signed = signed || s == oldMailbox
+	n := 0
+	for _, d := range fx.w.deposits[deps:] {
+		signer, to, _ := strings.Cut(d, ">")
+		if to != connMB {
+			continue
+		}
+		n++
+		if signer != oldMailbox {
+			t.Errorf("a deposit to the connection was signed by %s, not the old key", signer)
+		}
 	}
 	fx.w.mu.Unlock()
-	if !signed {
-		t.Fatal("the update was not deposited signed by the old key")
+	if n == 0 {
+		t.Fatal("nothing was deposited to the connection")
 	}
 }
 
@@ -180,7 +198,7 @@ func TestRelayRotResendsTheAddressUpdate(t *testing.T) {
 	}
 	// A definite refusal ends the resends, at the next unlock too.
 	fx.do(func(m *Manager) {
-		m.addressUpdateRefused(&OutboxEntry{PeerID: "c1", Type: peerwire.TypeRelayAddressUpdate})
+		m.addressUpdateRefused(&OutboxEntry{PeerID: "c1", Type: peerwire.TypeRelayAddressUpdate}, m.st.Connections["c1"].Standing.Token)
 		m.rk.resent = nil // a new unlock
 	})
 	fx.setClk(fx.clk.Add(2 * time.Hour))
@@ -261,7 +279,7 @@ func TestRelayRotUpdateCarriesTheChainFromTheRecipientsKey(t *testing.T) {
 	fx.do(func(m *Manager) {
 		mid := relayauth.EncodeKey(u.Links[1].Old)
 		m.st.Relay.Recipients["c1"].KeyFor = mid
-		b := m.addressUpdateBody(m.st.Connections["c1"])
+		b := m.addressUpdateBody(m.st.Connections["c1"], m.now())
 		v, err := peerwire.ParseAddressUpdate(b)
 		if err != nil || len(v.Links) != 1 || v.Verify(u.Links[1].Old) != nil {
 			t.Fatal("a recipient at the middle key is not given the chain from it")
@@ -303,7 +321,14 @@ func TestRelayRotUnlockResendsTheAddressUpdate(t *testing.T) {
 // is made again when it is sealed: it carries the record as it is then.
 func TestRelayRotHeldUpdateIsMadeAgain(t *testing.T) {
 	fx := newRotFx(t)
-	fx.do(func(m *Manager) { m.opt.Hooks.DropDeposit = func(*OutboxEntry) bool { return true } }) // nothing leaves: the entry stays
+	// Every deposit to the connection gets no answer: the entry stays
+	// queued (a drop would mark it done, and the vault's own loop may
+	// drain it first).
+	var mb string
+	fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+	fx.w.mu.Lock()
+	fx.w.depositErr = map[string]error{mb: relayErr(503, "")}
+	fx.w.mu.Unlock()
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
@@ -345,27 +370,71 @@ func TestRelayRotHeldUpdateIsMadeAgain(t *testing.T) {
 	})
 }
 
-// A deposit of the update refused for good (the token revoked) ends the
-// resends to that recipient (§3.4 (b)).
+// A deposit of the update refused for good (token revoked or expired, the
+// mailbox gone) on the recipient's standing token ends the resends to it
+// (§3.4 (b)).
 func TestRelayRotRefusedUpdateEndsTheResends(t *testing.T) {
+	for _, code := range []string{CodeTokenRevoked, CodeTokenExpired, CodeMailboxUnknown} {
+		t.Run(code, func(t *testing.T) {
+			fx := newRotFx(t)
+			var mb string
+			fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+			fx.w.mu.Lock()
+			fx.w.depositErr = map[string]error{mb: relayErr(403, code)}
+			fx.w.mu.Unlock()
+			// Only the update reaches the relay (the others ahead of it in the
+			// mailbox's order are dropped), so the refusal is the update's.
+			fx.do(func(m *Manager) {
+				m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool { return e.Type != peerwire.TypeRelayAddressUpdate }
+			})
+			if err := fx.credRotate(); err != nil {
+				t.Fatal(err)
+			}
+			fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+			fx.do(func(m *Manager) {
+				if rec := m.st.Relay.Recipients["c1"]; rec == nil || !rec.Ended {
+					t.Fatal("the refused update did not end the resends")
+				}
+			})
+		})
+	}
+}
+
+// What ends the resends is a refusal of the update on the recipient's
+// current standing token: not another message's refusal, and not a
+// refusal on a token since replaced.
+func TestRelayRotOnlyTheUpdatesRefusalEndsTheResends(t *testing.T) {
 	fx := newRotFx(t)
-	var mb string
-	fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
-	fx.w.mu.Lock()
-	fx.w.depositErr = map[string]error{mb: relayErr(403, CodeTokenRevoked)}
-	fx.w.mu.Unlock()
-	// Only the update reaches the relay (the others ahead of it in the
-	// mailbox's order are dropped), so the refusal is the update's.
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
 	fx.do(func(m *Manager) {
-		m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool { return e.Type != peerwire.TypeRelayAddressUpdate }
+		cur := m.st.Connections["c1"].Standing.Token
+		m.addressUpdateRefused(&OutboxEntry{PeerID: "c1", Type: "message.send"}, cur)
+		m.addressUpdateRefused(&OutboxEntry{PeerID: "c1", Type: peerwire.TypeRelayAddressUpdate}, "v4.public.another")
+		if m.st.Relay.Recipients["c1"].Ended {
+			t.Fatal("the resends ended on a refusal that was not the update's on the current token")
+		}
+	})
+}
+
+// A rotation after the resends ended owes a new update, whose resends run
+// again (§3.4 (b) ends the resends of the update refused).
+func TestRelayRotNextRotationResendsAgain(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		m.st.Relay.Recipients["c1"].Ended = true
 	})
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
-	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
 	fx.do(func(m *Manager) {
-		if rec := m.st.Relay.Recipients["c1"]; rec == nil || !rec.Ended {
-			t.Fatal("the refused update did not end the resends")
+		if rec := m.st.Relay.Recipients["c1"]; rec == nil || rec.Ended {
+			t.Fatal("the next rotation's update inherited the ended resends")
 		}
 	})
 }
@@ -403,16 +472,18 @@ func TestRelayRotDeviceUpdateHasNoReconnectToken(t *testing.T) {
 	// device no reconnect token.
 	fx.do(func(m *Manager) {
 		m.st.Relay.Recipients["dev1"].Reconnect = m.st.Relay.Recipients["dev1"].Standing
-		v, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(m.st.Devices["dev1"]))
+		v, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(m.st.Devices["dev1"], m.now()))
 		if err != nil || v.ReconnectToken != "" {
 			t.Fatal("a device's update carries a reconnect token")
 		}
 	})
 }
 
-// With a second key pending, an update still owed from the first rotation,
-// or a resend due, waits for the pending key's own second write.
-func TestRelayRotOwedUpdateWaitsForAPendingKey(t *testing.T) {
+// With a second key pending, a resend of the first rotation's update waits
+// ("nothing is resent while the new key is still pending"); an update owed
+// from the first rotation's second write goes out (§3.4 step 3: "the held
+// updates are sent" at the second write; they announce the current key).
+func TestRelayRotPendingKeyHoldsResendsOnly(t *testing.T) {
 	fx := newRotFx(t)
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
@@ -437,15 +508,21 @@ func TestRelayRotOwedUpdateWaitsForAPendingKey(t *testing.T) {
 		t.Fatal("resent while a key is pending")
 	}
 	fx.do(func(m *Manager) {
-		m.st.Relay.Recipients["c1"].UpdateDue = true // an update owed
+		m.st.Relay.Recipients["c1"].UpdateDue = true // owed from the first rotation's second write
 		m.sendAddressUpdates(m.now())
 		m.flushThenDrain(context.Background())
-		if !m.st.Relay.Recipients["c1"].UpdateDue {
-			t.Fatal("an owed update was sent while a key is pending")
+		if m.st.Relay.Recipients["c1"].UpdateDue {
+			t.Fatal("an owed update was held by a later key pending")
 		}
 	})
-	if len(got()) != 0 {
-		t.Fatal("sent while a key is pending")
+	n := 0
+	for _, e := range got() {
+		if e.PeerID == "c1" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d updates to the connection, want 1", n)
 	}
 }
 
@@ -458,6 +535,7 @@ func TestRelayRotNoUpdateToARemovedRecipient(t *testing.T) {
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) }) // the first updates deposited
 	fx.setClk(fx.clk.Add(2 * time.Hour))
 	fx.do(func(m *Manager) {
 		if rec := m.st.Relay.Recipients["c1"]; rec != nil {
@@ -481,4 +559,267 @@ func TestRelayRotNoUpdateToARemovedRecipient(t *testing.T) {
 	if n != 2 { // the first, and the resend due after the hour
 		t.Fatalf("%d updates to the app, want 2", n)
 	}
+}
+
+// c1Updates counts the captured updates to the connection.
+func c1Updates(got func() []OutboxEntry) int {
+	n := 0
+	for _, e := range got() {
+		if e.PeerID == "c1" {
+			n++
+		}
+	}
+	return n
+}
+
+// A resend after the recipient's relay key changed carries tokens minted
+// again for its current key (§3.4 (b), S3), entered in the registry.
+func TestRelayRotResendRemintsForTheRecipientsNewKey(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	qNew := rkPub(rkKey(0x66))
+	fx.do(func(m *Manager) { m.st.Connections["c1"].Relay.PK = qNew }) // the peer's own relay-key rotation, followed
+	got := fx.captureUpdates()
+	fx.setClk(fx.clk.Add(2 * time.Hour))
+	fx.do(func(m *Manager) {
+		m.resendAddressUpdates(m.now())
+		m.flushThenDrain(context.Background())
+	})
+	var raw []byte
+	for _, e := range got() {
+		if e.PeerID == "c1" {
+			raw = e.Payload
+		}
+	}
+	if raw == nil {
+		t.Fatal("not resent")
+	}
+	in, err := fx.conn.ep.Open(mustParse(t, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := peerwire.ParseAddressUpdate(in.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		for name, tok := range map[string]string{"standing": u.Token, "reconnect": u.ReconnectToken} {
+			c, err := relayauth.ParseToken(tok, pubOf(m.keys.relay))
+			if err != nil || c.Sub != relayauth.EncodeKey(qNew) {
+				t.Fatalf("the resent %s token is not for the peer's new key: %v", name, err)
+			}
+			found := false
+			for _, it := range m.st.Issued {
+				found = found || it.JTI == c.Jti
+			}
+			if !found {
+				t.Fatalf("the re-minted %s token is not in the registry", name)
+			}
+		}
+	})
+}
+
+// No resend while an earlier update to the recipient is still in the
+// outbox (§3.4.1 S1); none once the standing token has expired.
+func TestRelayRotResendBounds(t *testing.T) {
+	t.Run("an earlier update waits", func(t *testing.T) {
+		fx := newRotFx(t)
+		var mb string
+		fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+		fx.w.mu.Lock()
+		fx.w.depositErr = map[string]error{mb: relayErr(503, "")}
+		fx.w.mu.Unlock()
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+		fx.setClk(fx.clk.Add(2 * time.Hour))
+		fx.do(func(m *Manager) {
+			m.resendAddressUpdates(m.now())
+			n := 0
+			for _, e := range m.st.Outbox {
+				if !e.Done && e.PeerID == "c1" && e.Type == peerwire.TypeRelayAddressUpdate {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%d updates to the connection in the outbox, want 1", n)
+			}
+		})
+	})
+	t.Run("the standing token expired", func(t *testing.T) {
+		fx := newRotFx(t)
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+		fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+		got := fx.captureUpdates()
+		fx.setClk(fx.clk.Add(2 * time.Hour))
+		fx.do(func(m *Manager) {
+			m.st.Connections["c1"].Standing.Exp = m.now().Add(-time.Second)
+			m.resendAddressUpdates(m.now())
+			m.flushThenDrain(context.Background())
+		})
+		if c1Updates(got) != 0 {
+			t.Fatal("resent on an expired standing token")
+		}
+	})
+}
+
+// A held update no longer owed when it is sealed again is not sent: done,
+// its plaintext gone, its inner id kept.
+func TestRelayRotHeldUpdateNoLongerOwedIsDropped(t *testing.T) {
+	fx := newRotFx(t)
+	var mb string
+	fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+	fx.w.mu.Lock()
+	fx.w.depositErr = map[string]error{mb: relayErr(503, "")}
+	fx.w.mu.Unlock()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		p := m.st.Connections["c1"]
+		var e *OutboxEntry
+		for _, o := range m.st.Outbox {
+			if o.PeerID == "c1" && o.Type == peerwire.TypeRelayAddressUpdate && !o.Done {
+				e = o
+			}
+		}
+		if e == nil {
+			t.Fatal("setup: no queued update")
+		}
+		m.reholdAt(p, m.sessions[p.ID].Current(), true, m.now())
+		if e.Held == nil {
+			t.Fatal("setup: the update was not held")
+		}
+		delete(m.st.Relay.Recipients, "c1")
+		m.sealHeld(p)
+		if !e.Done || e.Held != nil || len(e.Payload) != 0 && !e.Done || e.InnerID == "" {
+			t.Fatal("an update no longer owed was sealed again, or dropped without its inner id")
+		}
+	})
+}
+
+// An update restamped (older than RestampAfter, never tried) is made again
+// from the record, as at a key change (RK5 "Sealed afresh").
+func TestRelayRotRestampedUpdateIsMadeAgain(t *testing.T) {
+	fx := newRotFx(t)
+	var mb string
+	fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+	fx.w.mu.Lock()
+	fx.w.depositErr = map[string]error{mb: relayErr(429, "rate_limited")} // not stored: never tried
+	fx.w.mu.Unlock()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	var newTok string
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		p := m.st.Connections["c1"]
+		tok, it, err := m.mintOnKey(m.keys.relay, p, TokStanding, m.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.st.Issued = append(m.st.Issued, it)
+		m.st.Relay.Recipients["c1"].Standing, newTok = tok, tok
+		p.Standing.Exp = m.now().Add(30 * 24 * time.Hour)
+	})
+	got := fx.captureUpdates()
+	fx.setClk(fx.clk.Add(RestampAfter + time.Hour))
+	fx.w.mu.Lock()
+	fx.w.depositErr = nil
+	fx.w.mu.Unlock()
+	for range 3 {
+		fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) }) // the restamp's write, then the deposit
+	}
+	var raw []byte
+	for _, e := range got() {
+		if e.PeerID == "c1" {
+			raw = e.Payload
+		}
+	}
+	if raw == nil {
+		t.Fatal("the update was not deposited")
+	}
+	in, err := fx.conn.ep.Open(mustParse(t, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u, err := peerwire.ParseAddressUpdate(in.Body); err != nil || u.Token != newTok {
+		t.Fatal("the restamped update was not made again from the record")
+	}
+}
+
+// An update owed when the vault unlocks (a recovery's open made its key
+// current, stored by the open's write) is sent at the unlock.
+func TestRelayRotOwedUpdateSentAtUnlock(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		m.st.Relay.Recipients["c1"].UpdateDue = true
+		m.dirty = true
+	})
+	_ = fx.m.Lock(context.Background())
+	m, _, err := fx.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.m = m
+	got := fx.captureUpdates()
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	if c1Updates(got) != 1 {
+		t.Fatalf("%d updates to the connection at the unlock, want 1", c1Updates(got))
+	}
+}
+
+// The links a recipient is sent: 1 to 32 (rule U), chained without a gap,
+// ending at the current key; and no update without a standing token.
+func TestRelayRotUpdateLinksBounds(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) {
+		keys := make([]ed25519.PrivateKey, 34)
+		for i := range 33 {
+			keys[i] = rkKey(byte(0x10 + i))
+		}
+		keys[33] = m.keys.relay
+		var links []json.RawMessage
+		for i := range 33 {
+			l, err := handshake.NewRelayLink(keys[i], keys[i+1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			links = append(links, l.Marshal())
+		}
+		sub := func(i int) string { return relayauth.EncodeKey(pubOf(keys[i])) }
+		m.st.Relay.OwnLinks = links
+		if m.ownLinksFrom(sub(0)) != nil {
+			t.Fatal("33 links were given")
+		}
+		if l := m.ownLinksFrom(sub(1)); len(l) != handshake.MaxRelayLinks {
+			t.Fatalf("%d links from the second key, want %d", len(l), handshake.MaxRelayLinks)
+		}
+		gap := append(append([]json.RawMessage(nil), links[:20]...), links[21:]...)
+		m.st.Relay.OwnLinks = gap
+		if m.ownLinksFrom(sub(10)) != nil {
+			t.Fatal("links with a gap were given")
+		}
+		m.st.Relay.OwnLinks = links[:32]
+		if m.ownLinksFrom(sub(10)) != nil {
+			t.Fatal("links not ending at the current key were given")
+		}
+		m.st.Relay.OwnLinks = links
+		m.st.Relay.Recipients = map[string]*RelayRecipient{"c1": {KeyFor: sub(30)}}
+		if m.addressUpdateBody(m.st.Connections["c1"], m.now()) != nil {
+			t.Fatal("an update was made without a standing token")
+		}
+	})
 }

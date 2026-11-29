@@ -228,3 +228,29 @@ func unverifiedIss(tok string) string {
 	}
 	return c.Iss
 }
+
+// keyForTokenFrom is heldTokenFrom for a token the vault is to hold, which
+// with relay-key rotation may also name the vault's key for p while p is in
+// its S1 (rec.KeyFor, a key the vault still holds), never an older one:
+// rule T keeps a sub naming "Q's current relay key or an earlier one Q
+// still keeps for deposits" (§3.4.1). A peer that has not yet followed the
+// vault names that key in its update's tokens and in a reconnect's carried
+// ones (lead's ruling, GC #20678); refusing them would leave both sides of
+// a pair that rotated at once each refusing the other's update.
+func (m *Manager) keyForTokenFrom(tok string, p *Peer, r PeerRelay, kind string) (HeldToken, error) {
+	ht, err := m.heldTokenFrom(tok, p, r, kind)
+	if err == nil || !m.opt.RelayKeyRotation || m.st.Relay.Recipients == nil {
+		return ht, err
+	}
+	rec := m.st.Relay.Recipients[p.ID]
+	sub, ok := tokenSub(tok)
+	if rec == nil || !ok || sub != rec.KeyFor || sub == m.ownRelaySub() {
+		return ht, err
+	}
+	for _, k := range m.keys.oldRelay {
+		if relayauth.EncodeKey(pubOf(k)) == sub {
+			return m.tokenFromFor(tok, p, r, kind, pubOf(k))
+		}
+	}
+	return ht, err
+}

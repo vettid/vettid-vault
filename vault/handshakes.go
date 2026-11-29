@@ -2006,16 +2006,22 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderEK: kem, ResponderRelayKey: p.Relay.PK, PinnedSuite: p.Suite,
 		Policy: policyFor(p.Kind), Now: now, Features: m.featuresFor(p),
 	}
+	// §3.4.2 RK8: deposited with an earlier key of the vault's (the
+	// reconnect token's sub), the hs.init carries the links to the current
+	// key it announces. Without links that chain, it would announce the
+	// current key unlinked and be refused (foreign_sender): none is
+	// started, before anything is minted.
+	if dep := m.depositSub(p.Reconnect.Token); m.relayRotation() && dep != m.ownRelaySub() {
+		if _, cfg.RelayLinks = m.rk8Announce(dep); cfg.RelayLinks == nil {
+			return nil
+		}
+	}
 	if cfg.Token, issued, err = m.mintStanding(p, now, issued); err != nil {
 		return nil
 	}
 	if cfg.ReconnectToken, issued, err = m.mintReconnect(p, now, issued); err != nil {
 		return nil
 	}
-	// §3.4.2 RK8: deposited with an earlier key of the vault's (the
-	// reconnect token's sub), the hs.init carries the links to the current
-	// key it announces.
-	_, cfg.RelayLinks = m.rk8Announce(m.depositSub(p.Reconnect.Token))
 	ini, err := handshake.NewInitiator(cfg)
 	if err != nil {
 		return nil

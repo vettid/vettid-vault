@@ -359,6 +359,7 @@ func deliverAny(t *testing.T, f *r29Fx, rs [2]*rotatingSide, from, to int) int {
 		r := rs[from]
 		r.mu.Lock()
 		var msgs []Message
+		byID := map[string]sigDep{}
 		kept := r.log[:0]
 		for _, d := range r.log {
 			if d.mailbox != mb {
@@ -366,20 +367,38 @@ func deliverAny(t *testing.T, f *r29Fx, rs [2]*rotatingSide, from, to int) int {
 				continue
 			}
 			pumped++
-			msgs = append(msgs, Message{MsgID: fmt.Sprintf("any%d", pumped), Sender: relayauth.EncodeKey(d.signer), JTI: jtiOf(d.token), Payload: d.payload})
+			id := fmt.Sprintf("any%d", pumped)
+			byID[id] = d
+			msgs = append(msgs, Message{MsgID: id, Sender: relayauth.EncodeKey(d.signer), JTI: jtiOf(d.token), Payload: d.payload})
 		}
 		r.log = kept
 		r.mu.Unlock()
 		if len(msgs) == 0 {
 			continue
 		}
-		var c Collector = &fakeCollector{}
+		fc := &fakeCollector{}
+		var c Collector = fc
 		if mb != mbs[0] {
-			c = &oneMailboxCollector{mb: mb}
+			oc := &oneMailboxCollector{mb: mb}
+			fc, c = &oc.fakeCollector, oc
 		}
 		if err := m.ProcessBatch(context.Background(), c, msgs); err != nil {
 			t.Fatal(err)
 		}
+		// As a relay does: a message not acked (rule T's deferral) is given again later.
+		fc.mu.Lock()
+		acked := map[string]bool{}
+		for _, id := range fc.acked {
+			acked[id] = true
+		}
+		fc.mu.Unlock()
+		r.mu.Lock()
+		for _, msg := range msgs {
+			if !acked[msg.MsgID] {
+				r.log = append(r.log, byID[msg.MsgID])
+			}
+		}
+		r.mu.Unlock()
 		n += len(msgs)
 	}
 	return n
@@ -414,12 +433,11 @@ func TestRK8BothSidesRotated(t *testing.T) {
 		deliverAny(t, f, rs, 1, 0)
 		deliverAny(t, f, rs, 0, 1)
 	}
-	if !suite.EqualPublic(f.p(0).Relay.PK, pubOf(f.m(1).keys.relay)) {
-		t.Fatal("Q did not follow P")
+	for range 4 { // and what the follows bring: the answers, the prompts, relay.token.issued
+		deliverAny(t, f, rs, 1, 0)
+		deliverAny(t, f, rs, 0, 1)
 	}
-	if !suite.EqualPublic(f.p(1).Relay.PK, pubOf(f.m(0).keys.relay)) {
-		t.Fatal("P did not follow Q")
-	}
+	bothOutOfS1(t, f)
 	for s := range 2 {
 		for _, a := range f.m(s).st.Audit {
 			if a.Event == "token_unusable" || a.Event == "reconnect_bad_token" || a.Event == "relay_unlinked" {
@@ -427,4 +445,88 @@ func TestRK8BothSidesRotated(t *testing.T) {
 			}
 		}
 	}
+}
+
+// bothOutOfS1 asserts that each side has left S1 toward the other and holds
+// a standing token for its own current key from the other.
+func bothOutOfS1(t *testing.T, f *r29Fx) {
+	t.Helper()
+	for s := range 2 {
+		f.do(s, func(m *Manager, p *Peer) {
+			if m.inS1(p.ID) {
+				t.Fatalf("side %d is still in S1 toward the other", s)
+			}
+			if sub, _ := tokenSub(p.Standing.Token); sub != m.ownRelaySub() {
+				t.Fatalf("side %d holds no standing token for its current key", s)
+			}
+			if !suite.EqualPublic(p.Relay.PK, pubOf(f.m(1-s).keys.relay)) {
+				t.Fatalf("side %d did not follow the other", s)
+			}
+		})
+	}
+}
+
+// Both sides rotate at once and their updates cross, nothing lost: each
+// update carries tokens for the other side's earlier key (it has not
+// followed yet), which rule T keeps as that peer's key for it (lead's
+// ruling, GC #20678); each follows the other and both leave S1.
+func TestRelayS1S2CrossingUpdates(t *testing.T) {
+	f, rs := bothRotating(t)
+	f.deliver(0, 1, kAny)
+	f.deliver(1, 0, kAny)
+	rotateSide(t, f, 0)
+	rotateSide(t, f, 1)
+	for range 6 {
+		deliverAny(t, f, rs, 1, 0)
+		deliverAny(t, f, rs, 0, 1)
+	}
+	bothOutOfS1(t, f)
+	for s := range 2 {
+		for _, a := range f.sink[s].got {
+			if a.Kind == "drop.peer_key" {
+				t.Fatalf("side %d refused: %s", s, a.Ref)
+			}
+		}
+	}
+}
+
+// Rule U's S2 runs after the update's reconnect token replaced the held
+// one: an open reconnect that announced an earlier key is started again at
+// the follow, on the new token, not left owed.
+func TestRelayS2AtTheFollowedUpdateRestartsTheReconnect(t *testing.T) {
+	f, rs := rotatingPair(t)
+	var before string
+	f.do(0, func(m *Manager, p *Peer) {
+		if m.st.Relay.Recipients == nil {
+			m.st.Relay.Recipients = map[string]*RelayRecipient{}
+		}
+		m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key"}
+		m.startReconnect(p, f.clk)
+		for _, k := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[k]; og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
+				og.RelaySub, before = "an-earlier-key", og.ID // announced a key the vault no longer holds
+			}
+		}
+		// The reconnect token held names another key (not the current one): a restart on it would wait.
+		other := rkKey(0x6e)
+		tok, err := relayauth.MintToken(other, relayauth.Claims{Iss: relayauth.MailboxID(rkPub(other)), Sub: relayauth.EncodeKey(rkPub(rkKey(0x6f))),
+			Aud: "https://relay.example.org", Iat: f.clk.Add(-time.Minute), Exp: f.clk.Add(100 * 24 * time.Hour), Jti: "rc-other"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Reconnect = HeldToken{Token: tok, Exp: f.clk.Add(100 * 24 * time.Hour)}
+	})
+	if before == "" {
+		t.Fatal("setup: no open reconnect")
+	}
+	rotateP(t, f)
+	rs.toQ(t, f) // P's update, with a reconnect token for Q's current key
+	f.do(0, func(m *Manager, p *Peer) {
+		if m.st.Outgoing[before] != nil {
+			t.Fatal("the reconnect announcing the earlier key was not started again at the follow")
+		}
+		if m.st.Relay.Recipients[p.ID].RestartOwed {
+			t.Fatal("the restart was left owed although the update brought a reconnect token for the current key")
+		}
+	})
 }

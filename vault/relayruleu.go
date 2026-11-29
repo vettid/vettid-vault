@@ -150,7 +150,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 		return nil
 	}
 	addr := relayOf(u.Relay)
-	st, err := m.heldTokenFrom(u.Token, p, addr, TokStanding)
+	st, err := m.keyForTokenFrom(u.Token, p, addr, TokStanding)
 	if err != nil {
 		m.refusePeerKey(p, "token_unusable", now)
 		return nil
@@ -161,7 +161,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 	// only a connection holds one.
 	var rt HeldToken
 	if u.ReconnectToken != "" && p.Kind == KindConnection {
-		if t, err := m.heldTokenFrom(u.ReconnectToken, p, addr, TokReconnect); err == nil {
+		if t, err := m.keyForTokenFrom(u.ReconnectToken, p, addr, TokReconnect); err == nil {
 			rt = t
 		}
 	}
@@ -184,7 +184,6 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 	if h := m.opt.Hooks.Adopt; h != nil {
 		h(p.ID, TokStanding, st.Token, "update")
 	}
-	m.s2Advance(p, st.Token, now) // §3.4.1 S2: a token for the vault's current key arrived
 	if p.Kind == KindConnection {
 		// The reconnect token held for the passed mailbox cannot deposit at
 		// the new one: it counts as not held. The update's replaces it, as
@@ -202,6 +201,13 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 		} else {
 			p.RelayAwaitRC = now.UTC()
 		}
+	}
+	// §3.4.1 S2: a token for the vault's current key arrived. After the
+	// reconnect token is replaced, so that S2 (a)'s restart judges the new
+	// one, and an owed restart waiting for it is made.
+	m.s2Advance(p, st.Token, now)
+	if p.Kind == KindConnection {
+		m.restartOwedTick(p, now)
 	}
 	m.readdressQueued(p, old, now)
 	m.revokePassedReconnect(p, passed, now)

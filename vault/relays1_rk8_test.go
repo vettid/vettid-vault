@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"context"
 	"testing"
 	"time"
 
@@ -208,4 +209,122 @@ func TestRK8SecondWriteRestartGuards(t *testing.T) {
 			t.Fatal("the owed mark stays with nothing old to start again")
 		}
 	})
+}
+
+// The second write abandons nothing for a reconnect that cannot start (no
+// valid reconnect token): the open one stays.
+func TestRK8SecondWriteKeepsWhatCannotRestart(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.markOldReconnect(c)
+	before := fx.ownReconnect(c)
+	fx.do(func(m *Manager) {
+		m.peer(c).Reconnect = HeldToken{}
+		m.restartReconnects(m.peer(c), m.ownKeyRank(m.ownRelaySub()), false, m.now())
+		if m.st.Outgoing[before.ID] == nil {
+			t.Fatal("a reconnect that could not start again was abandoned")
+		}
+	})
+}
+
+// initLinks is the relay links of the vault's open reconnect hs.init to c.
+func (fx *rotFx) initLinks(t *testing.T, c string) (links []*handshake.RelayLink, announced []byte) {
+	t.Helper()
+	og := fx.ownReconnect(c)
+	if og == nil {
+		t.Fatal("no open reconnect")
+	}
+	var raw []byte
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.ID == og.InitOutbox {
+				raw = append([]byte(nil), e.Payload...)
+			}
+		}
+	})
+	if raw == nil {
+		t.Skip("the hs.init was already deposited and flushed")
+	}
+	kem, _ := suite.NewPrivateKey(bytes.Repeat([]byte{0x72}, 32))
+	pi, err := handshake.OpenInit(raw, func(kid suite.Kid) *suite.PrivateKey {
+		if kid.Equal(kem.Public().Kid()) {
+			return kem
+		}
+		return nil
+	}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pi.Init().RelayLinks, pi.Init().From.Relay.PK
+}
+
+// Two rotations, the connection following neither: the reconnect started
+// again at the second one's second write is deposited with the oldest key
+// and carries both links, to the current key.
+func TestRK8TwoOldKeys(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c) // its token names the first key
+	for range 2 {
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var keys [3][]byte
+	fx.do(func(m *Manager) {
+		if len(m.keys.oldRelay) != 2 {
+			t.Fatalf("setup: %d old keys", len(m.keys.oldRelay))
+		}
+		keys = [3][]byte{pubOf(m.keys.oldRelay[0]), pubOf(m.keys.oldRelay[1]), pubOf(m.keys.relay)}
+		if a, l := m.rk8Announce(encodeRelayKey(keys[1])); a == nil || len(l) != 1 {
+			t.Fatal("from the second key: one link")
+		}
+	})
+	links, announced := fx.initLinks(t, c)
+	if !suite.EqualPublic(announced, keys[2]) {
+		t.Fatal("the hs.init does not announce the current key")
+	}
+	if len(links) != 2 || !suite.EqualPublic(links[0].Old, keys[0]) || !suite.EqualPublic(links[1].New, keys[2]) {
+		t.Fatalf("the hs.init's links do not lead from the oldest key to the current one: %d", len(links))
+	}
+}
+
+// The second write's restart is not deposited while the write that holds it
+// failed: its hs.init goes once a write stores it.
+func TestRK8RestartWaitsForAStoredWrite(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	fx.fs.mu.Lock()
+	fx.fs.failState = 1 << 20 // every state write fails from now on
+	fx.fs.mu.Unlock()
+	_ = fx.credRotate()
+	og := fx.ownReconnect(c)
+	var deposited bool
+	fx.do(func(m *Manager) {
+		m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool {
+			if og != nil && e.ID == og.InitOutbox {
+				deposited = true
+			}
+			return false
+		}
+		m.drainOutbox(context.Background())
+	})
+	if og == nil {
+		t.Skip("setup: no restart (the rotation did not reach its second write)")
+	}
+	if deposited {
+		t.Fatal("the restart's hs.init went while no write stored it")
+	}
+	fx.fs.mu.Lock()
+	fx.fs.failState = 0
+	fx.fs.mu.Unlock()
+	fx.drain()
+	if !deposited {
+		t.Fatal("the restart's hs.init did not go once a write stored it")
+	}
 }

@@ -997,6 +997,9 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 		}
 		m.rk.fails = 0
 		stored := m.persist(ctx, false) == nil
+		if m.st == nil || m.locked || m.Panicked() {
+			return false // a split brain zeroized it, or a panic: nothing is queued to a state that is not stored
+		}
 		// §3.4 "Nothing is announced before the relay has the new mailbox":
 		// the updates are queued now, unstored, and deposited only after a
 		// write stores them; that write stores the second write too (if

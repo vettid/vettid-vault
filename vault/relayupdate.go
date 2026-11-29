@@ -118,7 +118,7 @@ func (m *Manager) ownLinksFrom(sub string) []*handshake.RelayLink {
 // queues is not stored either, and the next write that stores one stores
 // both (markUnstored).
 func (m *Manager) sendAddressUpdates(now time.Time) {
-	if !m.relayRotation() {
+	if !m.relayRotation() || m.st == nil || m.locked || m.Panicked() {
 		return
 	}
 	for _, p := range m.relayRecipients() {
@@ -139,7 +139,7 @@ func (m *Manager) sendAddressUpdates(now time.Time) {
 // the update again, at most once per unlock and once per hour. Nothing is
 // resent while a key is pending.
 func (m *Manager) resendAddressUpdates(now time.Time) {
-	if !m.relayRotation() || m.st.Relay.Pending != nil {
+	if !m.relayRotation() || m.st == nil || m.locked || m.Panicked() || m.st.Relay.Pending != nil {
 		return
 	}
 	cur := relayauth.EncodeKey(pubOf(m.keys.relay))
@@ -171,7 +171,7 @@ func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Ti
 	}
 	id := m.sendTo(p, peerwire.TypeRelayAddressUpdate, json.RawMessage(body), now)
 	suite.Wipe(body) // sealed or held as a copy: the plaintext goes
-	if id == "" || !m.updateWaits(p.ID) {
+	if id == "" || !m.inOutbox(p.ID, id) {
 		return false
 	}
 	rec.Sent = now.UTC()
@@ -188,9 +188,23 @@ func (m *Manager) endUntriedUpdates(id string, now time.Time) {
 		if e.Done || e.PeerID != id || e.Type != peerwire.TypeRelayAddressUpdate || e.Tried {
 			continue
 		}
+		if e.InnerID == "" {
+			e.InnerID = heldID(e.Held) // as the restamp drop keeps it
+		}
 		suite.Wipe(e.Held)
 		e.Done, e.Held, e.Payload, m.dirty = true, nil, nil, true
 	}
+}
+
+// inOutbox reports whether the message whose inner id is id, to the
+// recipient pid, is in the outbox (queued or held), not done.
+func (m *Manager) inOutbox(pid, id string) bool {
+	for _, e := range m.st.Outbox {
+		if !e.Done && e.PeerID == pid && e.InnerID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // updateWaits reports whether an update to the recipient id is still in

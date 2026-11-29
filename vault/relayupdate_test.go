@@ -1085,13 +1085,130 @@ func TestRelayRotUpdateToADemotedDeviceStaysOwed(t *testing.T) {
 		// A device keeps no epoch records today, so none is ever demoted;
 		// one is made here to reach holdDemoted's device branch.
 		p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), id[:]...), Demoted: true})
+		// An earlier update that may have reached the relay still waits: the
+		// new one is not counted sent because of it.
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "tried", PeerID: "dev1", Op: OpDeposit, Type: peerwire.TypeRelayAddressUpdate,
+			Payload: []byte("sealed"), Tried: true, NotBefore: m.now().Add(time.Hour)})
 	})
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) {
-		if rec := m.st.Relay.Recipients["dev1"]; rec == nil || !rec.UpdateDue || m.updateWaits("dev1") {
+		if rec := m.st.Relay.Recipients["dev1"]; rec == nil || !rec.UpdateDue {
 			t.Fatal("the update to a device under a demoted epoch is counted as sent")
+		}
+	})
+}
+
+// A split brain at the second write zeroizes the vault: nothing is queued
+// to the wiped state and nothing panics (it ended cleanly before the
+// updates were sent at the second write).
+func TestRelayRotSplitBrainAtTheSecondWrite(t *testing.T) {
+	fx := newRotFx(t)
+	fx.w.mu.Lock()
+	fx.w.onRotate = func() {
+		fx.fs.mu.Lock()
+		fx.fs.conflictState = 1 // the second write: another writer
+		fx.fs.mu.Unlock()
+	}
+	fx.w.mu.Unlock()
+	got := fx.captureUpdates()
+	fx.do(func(m *Manager) {
+		if err := (managerHost{m}).RotateIdentity(m.now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if m.relayKeyAttempt(context.Background(), false) {
+			t.Fatal("the attempt reported success after a split brain")
+		}
+		if m.st != nil && !m.locked {
+			t.Fatal("the split brain did not end the vault")
+		}
+	})
+	if c1Updates(got) != 0 {
+		t.Fatal("an update was sent after a split brain")
+	}
+}
+
+// A second write that fails reports the attempt not done (memory is ahead).
+func TestRelayRotFailedSecondWriteReportsNotDone(t *testing.T) {
+	fx := newRotFx(t)
+	fx.w.mu.Lock()
+	fx.w.onRotate = func() { fx.fs.setFail(1 << 20) }
+	fx.w.mu.Unlock()
+	fx.do(func(m *Manager) {
+		if err := (managerHost{m}).RotateIdentity(m.now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if m.relayKeyAttempt(context.Background(), false) {
+			t.Fatal("the attempt reported done although its second write failed")
+		}
+	})
+	fx.fs.setFail(0)
+}
+
+// Superseding ends only earlier relay.address.update entries: another
+// message to the recipient stays. A held one's plaintext is wiped, and one
+// queued without an inner id (an older state) keeps the held message's.
+func TestRelayRotSupersedeEndsOnlyEarlierUpdates(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		iid, _ := envelope.NewULID(m.now())
+		in := &envelope.Inner{ID: iid, Type: peerwire.TypeRelayAddressUpdate, TS: m.now(), Body: []byte(`{"x":1}`)}
+		held, err := marshalHeld(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		update := &OutboxEntry{ID: "upd", PeerID: "c1", Op: OpDeposit, Type: peerwire.TypeRelayAddressUpdate, Held: held}
+		other := &OutboxEntry{ID: "other", PeerID: "c1", Op: OpDeposit, Type: "profile.update", Payload: []byte("sealed")}
+		m.st.Outbox = append(m.st.Outbox, update, other)
+		m.endUntriedUpdates("c1", m.now())
+		if !update.Done || update.Held != nil || !bytes.Equal(held, make([]byte, len(held))) {
+			t.Fatal("the earlier update was not ended with its plaintext wiped")
+		}
+		if update.InnerID != in.ID {
+			t.Fatalf("the ended update's inner id is %q, want the held message's", update.InnerID)
+		}
+		if other.Done {
+			t.Fatal("another message to the recipient was ended")
+		}
+	})
+}
+
+// The reconnect token is minted again when nearly spent (§7.2), and a
+// standing token is not when the standing lifetime is itself short (it
+// would be minted again at every resend).
+func TestRelayRotResendRemintRules(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		p := m.st.Connections["c1"]
+		rec := m.st.Relay.Recipients["c1"]
+		shortRC := rkTok(t, m.keys.relay, p.Relay.PK, m.now().Add(24*time.Hour), "short-rc")
+		rec.Reconnect = shortRC
+		u, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(p, m.now()))
+		if err != nil || u.ReconnectToken == shortRC {
+			t.Fatal("a reconnect token with a day left was sent as it is")
+		}
+		// A standing lifetime under the re-mint threshold: the token is kept.
+		m.limits.MaxTokenLifetimeSeconds = int64((5 * 24 * time.Hour).Seconds())
+		short := rkTok(t, m.keys.relay, p.Relay.PK, m.now().Add(24*time.Hour), "short-st")
+		rec.Standing = short
+		u, err = peerwire.ParseAddressUpdate(m.addressUpdateBody(p, m.now()))
+		if err != nil || u.Token != short {
+			t.Fatal("a standing token was minted again although the lifetime is shorter than the threshold")
 		}
 	})
 }

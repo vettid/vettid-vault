@@ -57,8 +57,9 @@ type faultStore struct {
 	// failHeader fails the next n header writes before storing; loseHeader
 	// answers the next n header writes "written" without keeping them.
 	failHeader, loseHeader int
-	// failState fails the next n state writes before storing.
-	failState int
+	// failState fails the next n state writes before storing;
+	// conflictState answers the next n store.ErrConflict (another writer).
+	failState, conflictState int
 	// passHeader lets the next n header writes through before failHeader
 	// and loseHeader apply.
 	passHeader int
@@ -73,6 +74,11 @@ func (f *faultStore) Put(ctx context.Context, key string, data []byte, ifMatch s
 		return f.Store.Put(ctx, key, data, ifMatch)
 	}
 	fail, lose := hdr && f.failHeader > 0, hdr && f.loseHeader > 0
+	if !hdr && strings.HasSuffix(key, "/state") && f.conflictState > 0 {
+		f.conflictState--
+		f.mu.Unlock()
+		return "", store.ErrConflict
+	}
 	if !hdr && strings.HasSuffix(key, "/state") && f.failState > 0 {
 		f.failState--
 		fail = true

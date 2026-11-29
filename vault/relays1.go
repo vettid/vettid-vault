@@ -138,7 +138,7 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 // vault (S2: "arrived", whatever its exp); S2 then runs. It reports whether
 // ht was adopted.
 func (m *Manager) offerStanding(p *Peer, ht HeldToken, from string, now time.Time) bool {
-	adopt := m.replacesHeld(p.Standing, ht)
+	adopt := m.replacesHeldTok(p.Standing, ht)
 	if adopt {
 		p.Standing = ht
 		if h := m.opt.Hooks.Adopt; h != nil && from != "unlock" {
@@ -164,6 +164,21 @@ func (m *Manager) replacesHeld(held, ht HeldToken) bool {
 	sub, ok := tokenSub(held.Token)
 	nsub, nok := tokenSub(ht.Token)
 	return ok && nok && sub != cur && nsub == cur
+}
+
+// replacesHeldTok is replacesHeld that, with rotation on, never lets a token
+// naming an earlier key of the vault's replace one naming the current key,
+// whatever their exp.
+func (m *Manager) replacesHeldTok(held, ht HeldToken) bool {
+	if m.relayRotation() {
+		cur := m.ownRelaySub()
+		if sub, ok := tokenSub(held.Token); ok && sub == cur {
+			if nsub, ok := tokenSub(ht.Token); ok && nsub != cur {
+				return false
+			}
+		}
+	}
+	return m.replacesHeld(held, ht)
 }
 
 // restartOldReconnects is S2 (a): the vault's own open reconnect to p whose

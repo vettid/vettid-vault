@@ -3,8 +3,11 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
 
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/suite"
@@ -121,20 +124,26 @@ func TestRK8CarriedTokenFrom(t *testing.T) {
 	})
 }
 
-// A carried token naming an old key is not waited for (it is never
-// adopted); one naming the current key, or one that does not read, is.
+// A carried token naming an old key that is not the vault's key for the
+// peer is not waited for (it is never adopted); one naming the current key,
+// the key for the peer while it is in S1 (keyForTokenFrom), or one that
+// does not read, is.
 func TestRK8CarriedAdoptable(t *testing.T) {
 	fx, c := s1Fx(t)
 	fx.do(func(m *Manager) {
 		old := fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "ad-old")
 		cur := fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "ad-cur")
-		if m.carriedAdoptable(&CarriedTokens{Standing: old}) {
+		if !m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: old}) {
+			t.Error("a carried token for the key for the peer in S1 does not count")
+		}
+		m.st.Relay.Recipients[c].KeyFor = m.ownRelaySub() // it acknowledged: the old key is no longer its key
+		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: old}) {
 			t.Error("an old key's carried token counts as adoptable")
 		}
-		if !m.carriedAdoptable(&CarriedTokens{Standing: old, Reconnect: cur}) {
+		if !m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: old, Reconnect: cur}) {
 			t.Error("a carried reconnect token for the current key does not count")
 		}
-		if !m.carriedAdoptable(&CarriedTokens{Standing: HeldToken{Token: "v4.public.VEVTVA"}}) {
+		if !m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: HeldToken{Token: "v4.public.VEVTVA"}}) {
 			t.Error("a token that does not read is judged unadoptable here")
 		}
 	})
@@ -159,6 +168,7 @@ func TestRK8CarriedWaitSkipsAnOldKeysToken(t *testing.T) {
 			t.Skip("setup: carried tokens do not wait in this fixture")
 		}
 		p.Carried[0].Standing = old
+		m.st.Relay.Recipients[c].KeyFor = m.ownRelaySub() // the old key is not its key for the vault any more
 		if m.carriedWait(p, now) {
 			t.Fatal("a carried token naming an old key is waited for")
 		}
@@ -383,6 +393,90 @@ func TestRK8NoReconnectWithoutLinks(t *testing.T) {
 		}
 		if len(m.st.Issued) != issued {
 			t.Fatal("tokens were minted for it")
+		}
+	})
+}
+
+// keyForTokenFrom refuses a token naming the key for the peer that is
+// forged (another key signed it), expired, or issued by another mailbox.
+func TestRK8KeyForTokenChecksItFully(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		keyFor := pubOf(m.keys.oldRelay[0])
+		now := m.now()
+		mint := func(signer ed25519.PrivateKey, iss string, exp time.Time, jti string) string {
+			tok, err := relayauth.MintToken(signer, relayauth.Claims{Iss: iss, Sub: relayauth.EncodeKey(keyFor), Aud: p.Relay.URL,
+				Iat: now.Add(-time.Minute), Exp: exp, Jti: jti})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tok
+		}
+		good := mint(rkKey(0x71), p.Relay.Mailbox, now.Add(time.Hour), "kf-good")
+		if _, err := m.keyForTokenFrom(good, p, p.Relay, TokStanding); err != nil {
+			t.Fatalf("setup: the good token was refused: %v", err)
+		}
+		for name, tok := range map[string]string{
+			"forged":       mint(rkKey(0x7a), p.Relay.Mailbox, now.Add(time.Hour), "kf-forged"),
+			"expired":      mint(rkKey(0x71), p.Relay.Mailbox, now.Add(-time.Second), "kf-expired"),
+			"wrong issuer": mint(rkKey(0x71), relayauth.MailboxID(rkPub(rkKey(0x7b))), now.Add(time.Hour), "kf-iss"),
+		} {
+			if _, err := m.keyForTokenFrom(tok, p, p.Relay, TokStanding); err == nil {
+				t.Errorf("a %s token naming the key for the peer was taken", name)
+			}
+		}
+	})
+}
+
+// A token for an earlier key never replaces one held for the current key,
+// even with a later exp; the key for the peer in S1 (the middle of three)
+// is replaced by one for the current key, even with an earlier exp.
+func TestRK8ReplacesHeldByKey(t *testing.T) {
+	fx := newRotFx(t)
+	for range 2 {
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		cur := fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "rh-cur")
+		mid := fx.peerTok(m, c, pubOf(m.keys.oldRelay[1]), 25*24*time.Hour, "rh-mid")
+		if m.replacesHeldTok(cur, mid) {
+			t.Error("a token for the middle key replaced one for the current key")
+		}
+		if !m.replacesHeldTok(mid, cur) {
+			t.Error("a token for the current key did not replace one for the middle key")
+		}
+		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(pubOf(m.keys.oldRelay[1]))
+		if _, err := m.keyForTokenFrom(mid.Token, m.peer(c), m.peer(c).Relay, TokStanding); err != nil {
+			t.Errorf("a token for the middle key, the key for the peer, was refused: %v", err)
+		}
+	})
+}
+
+// The second write abandons nothing while the current epoch is demoted
+// (RK1's rules start that reconnect).
+func TestRK8SecondWriteKeepsWhileDemoted(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.markOldReconnect(c)
+	before := fx.ownReconnect(c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Reconnect = fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 100*24*time.Hour, "rc-demoted")
+		p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), p.LastEpochID...), Demoted: true})
+		if !m.currentDemoted(p) {
+			t.Fatal("setup: not demoted")
+		}
+		m.restartReconnects(p, m.ownKeyRank(m.ownRelaySub()), false, m.now())
+		if m.st.Outgoing[before.ID] == nil {
+			t.Fatal("a reconnect was abandoned at the second write while the current epoch is demoted")
 		}
 	})
 }

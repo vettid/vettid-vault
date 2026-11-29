@@ -623,3 +623,55 @@ func TestS1ClockHeardAtTheFin(t *testing.T) {
 		t.Fatal("a verified hs.fin did not count as hearing Q")
 	}
 }
+
+// Rule U's S2 after its reconnect token: the restart at the follow is
+// deposited on the update's reconnect token, issued by the peer's new
+// mailbox, not on one held for the mailbox it passed (even one naming the
+// vault's current key).
+func TestRelayS2RestartAtTheFollowUsesTheNewMailbox(t *testing.T) {
+	f, rs := rotatingPair(t)
+	var before string
+	f.do(0, func(m *Manager, p *Peer) {
+		if m.st.Relay.Recipients == nil {
+			m.st.Relay.Recipients = map[string]*RelayRecipient{}
+		}
+		m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key"}
+		m.startReconnect(p, f.clk)
+		for _, k := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[k]; og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
+				og.RelaySub, before = "an-earlier-key", og.ID
+			}
+		}
+		if sub, _ := tokenSub(p.Reconnect.Token); sub != m.ownRelaySub() {
+			t.Fatal("setup: the held reconnect token does not name the current key")
+		}
+	})
+	if before == "" {
+		t.Fatal("setup: no open reconnect")
+	}
+	rotateP(t, f)
+	var tokens []string
+	f.do(0, func(m *Manager, _ *Peer) {
+		m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool {
+			if e.Handshake && e.PeerID == "" && e.Token != "" {
+				tokens = append(tokens, e.Token) // a reconnect hs.init, on its reconnect token
+			}
+			return false
+		}
+	})
+	rs.toQ(t, f)
+	f.do(0, func(m *Manager, p *Peer) {
+		m.opt.Hooks.DropDeposit = nil
+		if m.st.Outgoing[before] != nil {
+			t.Fatal("setup: not restarted")
+		}
+		if len(tokens) == 0 {
+			t.Fatal("no restart's hs.init was deposited")
+		}
+		for _, tok := range tokens {
+			if c, ok := unverifiedClaims(tok); !ok || c.Iss != p.Relay.Mailbox {
+				t.Fatalf("the restart is deposited on a token of %q, not the followed mailbox %q", c.Iss, p.Relay.Mailbox)
+			}
+		}
+	})
+}

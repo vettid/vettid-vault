@@ -254,7 +254,7 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 			if sameJTI(ht.Token, p.Reconnect.Token, p) {
 				return // the held one offered again: nothing to adopt or refuse
 			}
-			if !m.replacesHeld(p.Reconnect, ht) {
+			if !m.replacesHeldTok(p.Reconnect, ht) {
 				// As §6.3.1 adopts a carried token: it replaces the held
 				// token of its kind only if its exp is later, or (relay-key
 				// rotation, §3.4.1 S2) if it names the vault's current key

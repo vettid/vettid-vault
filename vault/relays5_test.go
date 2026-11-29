@@ -592,3 +592,61 @@ func TestS1DrainedNeedsTheOldMailboxes(t *testing.T) {
 		t.Fatal("a collector of one mailbox holds the tick back")
 	}
 }
+
+// A batch that comes back short while an old mailbox has not been
+// collected to its end yet (it failed, or its turn has not come) does not
+// let S1's tick run; once each has, it does.
+func TestS1DrainedAtTheBatch(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.s1Drained = false })
+	old := &collectPart{mailbox: "old"}
+	mc := &multiCollector{parts: []*collectPart{{mailbox: "cur", main: true}, old}, from: map[string]*collectPart{}}
+	if err := fx.m.ProcessBatch(context.Background(), mc, nil); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if m.s1Drained {
+			t.Fatal("drained for S1 with an old mailbox not collected to its end")
+		}
+	})
+	old.to = time.Now()
+	if err := fx.m.ProcessBatch(context.Background(), mc, nil); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if !m.s1Drained {
+			t.Fatal("not drained once every mailbox was collected to its end")
+		}
+	})
+}
+
+// A suspended connection whose record ended keeps no key through its held
+// deposits either.
+func TestS1SuspendedKeepsNoKey(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	c := fx.connID()
+	fx.ackKey("dev1")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Conflict = &RotationConflict{At: m.now()}
+		delete(m.st.Relay.Recipients, c) // its S1 ended with the suspension standing
+		p.Standing = fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "st-susp")
+		for _, e := range m.st.Outbox {
+			e.Done = true
+		}
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "held-to-conn", Op: OpDeposit, PeerID: c})
+		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
+		m.drainedOnce, m.s1Drained = true, true
+		m.s1Tick(m.now())
+		if len(m.st.Relay.Old) != 0 {
+			t.Fatal("a suspended connection's held deposit kept the old key")
+		}
+	})
+}

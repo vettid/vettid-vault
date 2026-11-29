@@ -46,22 +46,21 @@ func (m *Manager) relayWaitsFor(exempt []string) (conns, devs []string) {
 	return conns, devs
 }
 
-// gateExempt are the devices the gate does not wait for: those that
-// receive the vault's new keys in the event that rotates them (the
-// recovered phone, §11.14.6; a transfer's new phone, §11.14.10), while a
-// recovery's or a transfer's mark is owed, and those recorded with the
-// relay-key mark when such an event left one. The devices the event
-// removes are no longer active. A reading of this release (the spec should
-// confirm): the event's new phone is the vault's active app.
+// gateExempt are the devices the gate does not wait for: only at the
+// generation the event itself makes, a device that receives the vault's
+// new keys in the event that rotates them (§3.4.1 "Who is waited for"): a
+// transfer's new phone (§11.14.10), while the transfer's or a recovery's
+// mark is owed. The recovered phone (§11.14.6) is still an invitation at
+// the recovery's rotation, so it is not waited for there anyway; the
+// devices the event removes are no longer active. A key generated later
+// (the owed mark at an unlock) waits for every device: it reaches the
+// phone only by relay.address.update. A reading of this release (the spec
+// should confirm): the event's new phone is the vault's active app.
 func (m *Manager) gateExempt() []string {
-	o := m.st.RotationOwed
-	if o == nil {
-		return nil
-	}
-	if o.Recovery != "" || o.Transfer != "" {
+	if o := m.st.RotationOwed; o != nil && (o.Recovery != "" || o.Transfer != "") {
 		return m.activeApps()
 	}
-	return o.RelayExempt
+	return nil
 }
 
 // activeApps are the ids of the vault's active apps, in id order.
@@ -92,46 +91,24 @@ func (m *Manager) relayKeyMayStart() bool {
 	return m.relayGateOpen() || !m.st.Relay.Collect.Stopped.IsZero()
 }
 
-// exemptPaired adds the recovered phone, once it has paired, to the
-// devices the relay-key mark exempts: the recovery's rotation is made at
-// its event, before the phone is a device (§11.14.6), so gateExempt could
-// not name it then.
-func (m *Manager) exemptPaired(p *Peer) {
-	o := m.st.RotationOwed
-	if !m.relayRotation() || o == nil || o.RelayKey.IsZero() || slices.Contains(o.RelayExempt, p.ID) {
-		return
-	}
-	o.RelayExempt = append(o.RelayExempt, p.ID)
-	slices.Sort(o.RelayExempt)
-	m.dirty = true
-}
-
 // owedRelayKey records the relay-key rotation owed by a path the closed
-// gate held back, with the time it was first set and the devices that
-// path exempts.
+// gate held back, with the time it was first set.
 func (m *Manager) owedRelayKey(now time.Time) {
-	exempt := m.gateExempt()
 	if m.st.RotationOwed == nil {
 		m.st.RotationOwed = &RotationOwed{}
 	}
-	o := m.st.RotationOwed
-	if o.RelayKey.IsZero() {
+	if o := m.st.RotationOwed; o.RelayKey.IsZero() {
 		o.RelayKey = now.UTC()
 	}
-	for _, id := range exempt {
-		if !slices.Contains(o.RelayExempt, id) {
-			o.RelayExempt = append(o.RelayExempt, id)
-		}
-	}
-	slices.Sort(o.RelayExempt)
 	m.dirty = true
 }
 
 // meetRelayMark clears the relay-key rotation owed: a new relay key meets
-// it.
+// it. The desktops' feed item is sent again for a later mark.
 func (m *Manager) meetRelayMark() {
 	if o := m.st.RotationOwed; o != nil && !o.RelayKey.IsZero() {
-		o.RelayKey, o.RelayExempt = time.Time{}, nil
+		o.RelayKey = time.Time{}
+		m.st.Relay.Waiting.AppTold = ""
 		m.clearMarks(&RotationOwed{})
 	}
 }
@@ -140,10 +117,16 @@ func (m *Manager) meetRelayMark() {
 // relay-key mark set, no key pending and the gate now open, a relay key
 // alone is generated and stored as pending by the unlock's write, and its
 // rotate follows that write (relayKeyAtUnlock). Its ik, kem and wake key
-// were rotated when the mark was set.
+// were rotated when the mark was set. It holds while a recovery's or a
+// transfer's rotation is still owed (retryOwedRotation makes it, with its
+// own waits for the recovered phone's pairing and the transfer's notice,
+// and its key meets the mark), and while a recovered phone has not yet
+// paired: its first handshake goes to the address the open gave it. A
+// reading of this release (the spec should confirm).
 func (m *Manager) relayOwedAtUnlock(now time.Time) {
 	o := m.st.RotationOwed
-	if !m.relayRotation() || o == nil || o.RelayKey.IsZero() || m.st.Relay.Pending != nil || m.st.Deleting != nil || !m.relayKeyMayStart() {
+	if !m.relayRotation() || o == nil || o.RelayKey.IsZero() || o.Recovery != "" || o.Transfer != "" ||
+		m.st.Relay.Pending != nil || m.st.Deleting != nil || m.recoveredPhoneUnpaired() || !m.relayKeyMayStart() {
 		return
 	}
 	draw := suite.RandomBytes
@@ -212,6 +195,17 @@ func (m *Manager) syncRelayWaiting(now time.Time) {
 		w.AppTold, m.dirty = app, true
 		m.record(Activity{Kind: "relay.waiting", DeviceID: app, Feed: true, Priority: "high"}, now)
 	}
+}
+
+// recoveredPhoneUnpaired reports whether a recovered phone's invitation
+// is still open (retryOwedRotation's wait).
+func (m *Manager) recoveredPhoneUnpaired() bool {
+	for _, inv := range m.st.Invites {
+		if inv.CreatedBy == inviteByRecovery {
+			return true
+		}
+	}
+	return false
 }
 
 // hasDesktop reports whether the vault has an active desktop.

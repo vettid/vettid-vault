@@ -1283,8 +1283,7 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 		// The gate is closed for the next key (§3.4.1 "The gate"): the
 		// rotation made while this key was pending rotated ik, kem and the
 		// wake key, and its marks clear here, as release 28 clears them;
-		// the relay-key rotation stays owed, with the devices the gate
-		// exempted for them (recorded before they clear).
+		// the relay-key rotation stays owed.
 		m.owedRelayKey(now)
 		m.clearMarks(pr.Marks)
 		m.record(Activity{Kind: "identity.rotated", Ref: markRef(pr.Next, unionMarks(pr.Named, pr.Marks)), Audit: true}, now)

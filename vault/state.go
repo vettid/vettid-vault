@@ -377,10 +377,6 @@ type RotationOwed struct {
 	// a relay key is pending"), with the time it was set: the pending
 	// key's second write stores the next key, which meets it.
 	RelayKey time.Time `json:"relay_key,omitzero"`
-	// RelayExempt are the devices the gate does not wait for while
-	// RelayKey is owed: those the event that set it handed the vault's new
-	// keys to (§3.4.1 "The gate", gateExempt).
-	RelayExempt []string `json:"relay_exempt,omitempty"`
 }
 
 // RetiredKEM is a retired static KEM key, kept 400 days for reconnects.

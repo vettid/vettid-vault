@@ -220,7 +220,8 @@ func (m *Manager) freshKeyAtOpen(ctx context.Context, pr *PendingRelay, now time
 	marks := unionMarks(unionMarks(pr.Marks, pr.Next), m.st.RotationOwed)
 	named := pr.Named
 	if o := m.st.RotationOwed; o != nil {
-		o.RelayKey, o.RelayExempt = time.Time{}, nil
+		o.RelayKey = time.Time{}
+		m.st.Relay.Waiting.AppTold = "" // as meetRelayMark
 	}
 	m.dropPendingRelay()
 	m.st.Relay.Pending = &PendingRelay{Seed: seed, Held: map[string]*HeldTokens{}, Marks: marks, Named: named}

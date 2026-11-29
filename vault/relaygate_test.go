@@ -233,8 +233,9 @@ func TestRelayGateClosedAtTheNextKey(t *testing.T) {
 	if a := fx.acts("identity.rotated"); len(a) != 2 || a[1].Ref != "recovery" {
 		t.Fatalf("identity.rotated %+v, want one per rotation, the second naming its mark", a)
 	}
-	if !slices.Equal(o.RelayExempt, []string{fx.devPeer.ID}) {
-		t.Fatalf("the exempt app not kept with the mark: %+v", o)
+	// Exempt only at the event's own generation: the app is waited for now.
+	if w := fx.statusWaiting(); w == nil || !slices.Equal(w.Devices, []string{fx.devPeer.ID}) {
+		t.Fatalf("relay_waiting after the event %+v", w)
 	}
 }
 
@@ -254,6 +255,11 @@ func TestRelayGateWaitingSyncEvent(t *testing.T) {
 	fx.batch()
 	if n := fx.syncWaiting(); n != 0 {
 		t.Fatalf("%d sync.events with no change", n)
+	}
+	fx.restart() // what the apps were told is stored
+	fx.batch()
+	if n := fx.syncWaiting(); n != 0 {
+		t.Fatalf("%d sync.events after a restart with no change", n)
 	}
 	fx.advertise(fx.connID(), capRelayFollow)
 	fx.batch()
@@ -300,31 +306,6 @@ func TestRelayGateOwnAppFeedItem(t *testing.T) {
 				t.Fatalf("the desktop's vault.status: %v", got)
 			}
 		}
-	}
-}
-
-// The devices the rotating event hands the new keys to (here the app, at a
-// recovery's rotation) are not waited for, then or at a later unlock: the
-// mark keeps them.
-func TestRelayGateExemptsTheEventsNewPhone(t *testing.T) {
-	fx := newRotFx(t)
-	app := fx.devPeer.ID
-	fx.shutGate(app, fx.connID())
-	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Recovery: "r1"} })
-	if err := fx.m.RotateIdentity(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if o := fx.owed(); o.RelayKey.IsZero() || o.Recovery != "" || !slices.Equal(o.RelayExempt, []string{app}) {
-		t.Fatalf("owed %+v", o)
-	}
-	if w := fx.statusWaiting(); w == nil || len(w.Devices) != 0 {
-		t.Fatalf("relay_waiting waits for the exempt app: %+v", w)
-	}
-	mb := fx.mailbox()
-	fx.advertise(fx.connID(), capRelayFollow)
-	fx.restart()
-	if fx.mailbox() == mb || !fx.owed().RelayKey.IsZero() {
-		t.Fatalf("the unlock waited for the exempt app: owed %+v", fx.owed())
 	}
 }
 
@@ -390,59 +371,160 @@ func TestRelayGateWayOutWithTheMailboxGone(t *testing.T) {
 	}
 }
 
-// The recovered phone, which a recovery's rotation cannot name (it is an
-// invitation then), is exempted when it pairs.
-func TestRelayGateExemptsTheRecoveredPhoneAtItsPairing(t *testing.T) {
+// A transfer's new phone (the active app) is not waited for at the event's
+// own generation, but desktops are; a key generated later, at an unlock,
+// waits for the phone like any device (§3.4.1 "Who is waited for": only
+// "in the event that rotates them").
+func TestRelayGateExemptsTheEventsNewPhoneOnlyAtTheEvent(t *testing.T) {
 	fx := newRotFx(t)
 	app := fx.devPeer.ID
-	fx.shutGate(app, fx.connID())
+	fx.shutGate(app)
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Transfer: "t1", At: m.now()} })
+	mb := fx.mailbox()
 	if err := fx.m.RotateIdentity(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	fx.do(func(m *Manager) {
-		if len(m.st.RotationOwed.RelayExempt) != 0 {
-			t.Fatalf("exempt before the pairing: %v", m.st.RotationOwed.RelayExempt)
-		}
-		m.recoveredPhonePaired(m.st.Devices[app], m.now())
-		if !slices.Equal(m.st.RotationOwed.RelayExempt, []string{app}) {
-			t.Fatalf("the pairing did not exempt the phone: %v", m.st.RotationOwed.RelayExempt)
-		}
-	})
-	mb := fx.mailbox()
-	fx.advertise(fx.connID(), capRelayFollow)
-	fx.restart()
-	if fx.mailbox() == mb {
-		t.Fatal("the unlock waited for the recovered phone")
+	if fx.mailbox() == mb || !fx.owed().RelayKey.IsZero() {
+		t.Fatalf("the transfer's rotation waited for its new phone: owed %+v", fx.owed())
 	}
-	fx.do(func(m *Manager) { // no relay-key mark: nothing to exempt for
-		m.st.RotationOwed = &RotationOwed{Recovery: "r2"}
-		m.exemptPaired(m.st.Devices[app])
-		if len(m.st.RotationOwed.RelayExempt) != 0 {
-			t.Errorf("exempted with no relay-key mark: %v", m.st.RotationOwed.RelayExempt)
-		}
-		m.st.RotationOwed = nil
-	})
+
+	fx = newRotFx(t)
+	app = fx.devPeer.ID
+	fx.addDevice(t, "desk1", KindDesktop, 0x60)
+	fx.shutGate(app, "desk1")
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Transfer: "t1", At: m.now()} })
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fx.pending() != nil || fx.owed().RelayKey.IsZero() {
+		t.Fatal("a desktop without relay_follow was not waited for at the event")
+	}
+	if w := fx.statusWaiting(); w == nil || !slices.Equal(w.Devices, []string{"desk1", app}) {
+		t.Fatalf("relay_waiting after the event %+v", w)
+	}
+	fx.advertise("desk1", capRelayFollow)
+	fx.restart()
+	if fx.pending() != nil || fx.owed().RelayKey.IsZero() {
+		t.Fatal("the unlock's key did not wait for the phone")
+	}
+	fx.advertise(app, handshake.CapConfirm, capRelayFollow)
+	mb = fx.mailbox()
+	fx.restart()
+	if fx.mailbox() == mb || !fx.owed().RelayKey.IsZero() {
+		t.Fatalf("no key once the phone advertises: owed %+v", fx.owed())
+	}
 }
 
-// The closed next key keeps the devices its gate exempted for the pending
-// key's own marks (a recovery's here), recorded before those clear.
-func TestRelayGateClosedAtTheNextKeyKeepsItsExemption(t *testing.T) {
+// At a recovery the old app is gone and the recovered phone is still an
+// invitation, so nobody is waited for on its account at the event; once
+// it has paired it is waited for like any device.
+func TestRelayGateRecoveredPhoneWaitedForAfterTheEvent(t *testing.T) {
 	fx := newRotFx(t)
-	app := fx.devPeer.ID
-	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Recovery: "r1"} })
-	fx.w.rotate = []error{relayErr(503, "")}
-	if err := fx.credRotate(); err != nil {
-		t.Fatal(err)
-	}
-	fx.shutGate(fx.connID(), app)
+	fx.shutGate()
+	fx.do(func(m *Manager) {
+		m.st.RotationOwed = &RotationOwed{Recovery: "r1"}
+		m.replaceApps("", m.now()) // as the recovery's event does
+		if err := m.rotateIdentity(m.now()); err != nil {
+			t.Fatal(err)
+		}
+		conns, devs, ok := m.relayWaiting()
+		if !ok || len(devs) != 0 || !slices.Equal(conns, []string{fx.connID()}) {
+			t.Fatalf("waiting after the recovery's rotation: %v %v %v", conns, devs, ok)
+		}
+	})
+	phone := fx.addDevice(t, "app2", KindApp, 0x62)
+	fx.advertise(fx.connID(), capRelayFollow)
+	fx.do(func(m *Manager) {
+		m.relayOwedAtUnlock(m.now())
+		if m.st.Relay.Pending != nil {
+			t.Error("a key generated without the recovered phone's relay_follow")
+		}
+		m.noteFeatures(m.peer(phone.peer.ID), []string{handshake.CapConfirm, capRelayFollow})
+		m.relayOwedAtUnlock(m.now())
+		if m.st.Relay.Pending == nil {
+			t.Error("no key once the recovered phone advertises")
+		}
+		m.dirty = false
+	})
+	fx.crash()
+}
+
+// The unlock's check holds while a recovery's or a transfer's rotation is
+// still owed (that rotation meets the mark), while a recovered phone has
+// not paired, and with relay-key rotation off.
+func TestRelayGateUnlockCheckHolds(t *testing.T) {
+	fx := newRotFx(t)
+	fx.shutGate()
 	if err := fx.m.RotateIdentity(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	fx.setClk(fx.clk.Add(2 * time.Minute))
-	fx.batch()
-	if o := fx.owed(); fx.pending() != nil || o.RelayKey.IsZero() || o.Recovery != "" || !slices.Equal(o.RelayExempt, []string{app}) {
-		t.Fatalf("pending %+v, owed %+v", fx.pending(), o)
+	fx.advertise(fx.connID(), capRelayFollow)
+	fx.do(func(m *Manager) {
+		at := m.st.RotationOwed.RelayKey
+		check := func(name string, set, unset func()) {
+			set()
+			m.relayOwedAtUnlock(m.now())
+			if m.st.Relay.Pending != nil {
+				t.Errorf("%s: a key generated", name)
+				m.dropPendingRelay()
+				m.st.RotationOwed = &RotationOwed{RelayKey: at}
+			}
+			unset()
+		}
+		check("recovery owed", func() { m.st.RotationOwed.Recovery = "r1" }, func() { m.st.RotationOwed.Recovery = "" })
+		check("transfer owed", func() { m.st.RotationOwed.Transfer = "t1" }, func() { m.st.RotationOwed.Transfer = "" })
+		check("phone unpaired", func() {
+			m.st.Invites["rinv"] = &Invite{ID: "rinv", CreatedBy: inviteByRecovery, Exp: m.now().Add(time.Hour)}
+		},
+			func() { delete(m.st.Invites, "rinv") })
+		check("rotation off", func() { m.opt.RelayKeyRotation = false }, func() { m.opt.RelayKeyRotation = true })
+		m.relayOwedAtUnlock(m.now())
+		if m.st.Relay.Pending == nil {
+			t.Error("no key with nothing holding it: the checks are not what held it back")
+		}
+		m.dirty = false
+	})
+	fx.crash()
+}
+
+// relay_waiting needs the relay-key mark: a peer without relay_follow and
+// no rotation owed shows nothing.
+func TestRelayGateNoWaitingWithoutTheMark(t *testing.T) {
+	fx := newRotFx(t)
+	fx.shutGate()
+	if w := fx.statusWaiting(); w != nil {
+		t.Fatalf("relay_waiting with no mark: %+v", w)
 	}
+}
+
+// The feed item names only the holder's own app: a desktop waited for is
+// not announced to the desktops.
+func TestRelayGateFeedItemOnlyForTheApp(t *testing.T) {
+	fx := newRotFx(t)
+	fx.addDevice(t, "desk1", KindDesktop, 0x60)
+	fx.addDevice(t, "desk2", KindDesktop, 0x64)
+	fx.shutGate("desk2")
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.batch()
+	if a := fx.acts("relay.waiting"); len(a) != 0 {
+		t.Fatalf("a feed item for a desktop: %+v", a)
+	}
+}
+
+// A met mark resets the feed item's record, so a later mark tells the
+// desktops again.
+func TestRelayGateMetMarkResetsTheFeedRecord(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) {
+		m.st.RotationOwed = &RotationOwed{RelayKey: m.now()}
+		m.st.Relay.Waiting.AppTold = "app"
+		m.meetRelayMark()
+		if m.st.Relay.Waiting.AppTold != "" || m.st.RotationOwed != nil {
+			t.Errorf("after the mark is met: %+v, %+v", m.st.Relay.Waiting, m.st.RotationOwed)
+		}
+	})
 }
 
 // The closed gate's flush names no mark an earlier audit named: a next key

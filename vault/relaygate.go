@@ -182,10 +182,9 @@ func (m *Manager) syncRelayWaiting(now time.Time) {
 			break
 		}
 	}
-	switch {
-	case app == "" && w.AppTold != "":
-		w.AppTold, m.dirty = "", true
-	case app != "" && w.AppTold != app && m.hasDesktop():
+	// relay_follow is sticky, so an app once off the list is not waited
+	// for again: AppTold need not be cleared.
+	if app != "" && w.AppTold != app && m.hasDesktop() {
 		w.AppTold, m.dirty = app, true
 		m.record(Activity{Kind: "relay.waiting", DeviceID: app, Feed: true, Priority: "high"}, now)
 	}

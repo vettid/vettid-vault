@@ -160,6 +160,9 @@ func TestRelayGateOpensAtAnUnlock(t *testing.T) {
 	if fx.pending() != nil {
 		t.Fatal("a key generated before the unlock")
 	}
+	if w := fx.statusWaiting(); w != nil { // the mark is set, but nobody is waited for
+		t.Fatalf("relay_waiting with none waited for: %+v", w)
+	}
 	fx.restart()
 	if fx.mailbox() == mb || fx.pending() != nil || fx.ik() != ik || !fx.owed().RelayKey.IsZero() {
 		t.Fatalf("the unlock: mailbox moved %v, pending %+v, ik moved %v, owed %+v", fx.mailbox() != mb, fx.pending(), fx.ik() != ik, fx.owed())
@@ -269,6 +272,8 @@ func TestRelayGateOwnAppFeedItem(t *testing.T) {
 		if desktop {
 			desk = fx.addDevice(t, "desk1", KindDesktop, 0x60)
 			fx.advertise("desk1", capRelayFollow)
+		} else { // a desktop no longer active counts for nothing
+			fx.do(func(m *Manager) { m.st.Devices["desk0"] = &Peer{ID: "desk0", Kind: KindDesktop, State: PeerStale} })
 		}
 		if err := fx.m.RotateIdentity(context.Background()); err != nil {
 			t.Fatal(err)
@@ -320,4 +325,42 @@ func TestRelayGateExemptsTheEventsNewPhone(t *testing.T) {
 	if fx.mailbox() == mb || !fx.owed().RelayKey.IsZero() {
 		t.Fatalf("the unlock waited for the exempt app: owed %+v", fx.owed())
 	}
+}
+
+// The unlock's check generates no key while one is pending (that key's
+// second write meets the mark), nor in a vault being deleted (§12.5).
+func TestRelayGateUnlockCheckLeavesAPendingKey(t *testing.T) {
+	fx := newRotFx(t)
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	k1 := fx.pendingMailbox()
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.m.RotateIdentity(context.Background()); err != nil { // the mark, set while k1 is pending
+		t.Fatal(err)
+	}
+	if k1 == "" || fx.owed().RelayKey.IsZero() {
+		t.Fatal("no mark while pending")
+	}
+	fx.w.rotate = []error{relayErr(503, "")}
+	fx.restart()
+	if fx.pendingMailbox() != k1 {
+		t.Fatal("the unlock's check replaced the pending key")
+	}
+	fx.do(func(m *Manager) {
+		m.dropPendingRelay()
+		m.st.Deleting = &Deletion{}
+		m.relayOwedAtUnlock(m.now())
+		if m.st.Relay.Pending != nil {
+			t.Error("a key generated in a vault being deleted")
+		}
+		m.st.Deleting = nil
+		m.relayOwedAtUnlock(m.now())
+		if m.st.Relay.Pending == nil {
+			t.Error("no key without the deletion: the check is not what held it back")
+		}
+		m.dirty = false
+	})
+	fx.crash()
 }

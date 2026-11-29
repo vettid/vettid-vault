@@ -77,6 +77,9 @@ type relayKeyRun struct {
 	// unlockTried: this unlock's attempt was made before the recovered
 	// phone's bundle (relayKeyBeforeBundle).
 	unlockTried bool
+	// resent are the recipients whose relay.address.update was resent in
+	// this unlock (§3.4 (b): at most one resend per recipient per unlock).
+	resent map[string]bool
 	// pending and old are the Relays of the pending key and the old keys
 	// (keys.oldRelay, by index), built when first used.
 	pending Relay
@@ -221,9 +224,15 @@ func (m *Manager) oldRelayClient(i int) Relay {
 // vault holds, read only to choose the key that signs a deposit on it
 // (the relay checks the token).
 func tokenSub(tok string) (string, bool) {
+	c, ok := unverifiedClaims(tok)
+	return c.Sub, ok
+}
+
+// unverifiedClaims reads a token's claims without verifying it (as tokenSub).
+func unverifiedClaims(tok string) (relayauth.Claims, bool) {
 	const prefix = "v4.public."
 	if !strings.HasPrefix(tok, prefix) {
-		return "", false
+		return relayauth.Claims{}, false
 	}
 	body := strings.TrimPrefix(tok, prefix)
 	if i := strings.IndexByte(body, '.'); i >= 0 {
@@ -231,13 +240,13 @@ func tokenSub(tok string) (string, bool) {
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(body)
 	if err != nil || len(raw) <= ed25519.SignatureSize {
-		return "", false
+		return relayauth.Claims{}, false
 	}
 	c, err := relayauth.ParseClaims(raw[:len(raw)-ed25519.SignatureSize])
 	if err != nil {
-		return "", false
+		return relayauth.Claims{}, false
 	}
-	return c.Sub, true
+	return c, true
 }
 
 // relayFor is the Relay whose key a deposit on tok is signed with: a token
@@ -987,7 +996,17 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 			return false
 		}
 		m.rk.fails = 0
-		return m.persist(ctx, false) == nil // memory is ahead on failure: the next write that succeeds stores it
+		stored := m.persist(ctx, false) == nil
+		if m.st == nil || m.locked || m.Panicked() {
+			return false // a split brain zeroized it, or a panic: nothing is queued to a state that is not stored
+		}
+		// §3.4 "Nothing is announced before the relay has the new mailbox":
+		// the updates are queued now, unstored, and deposited only after a
+		// write stores them; that write stores the second write too (if
+		// this one failed, memory is ahead and the next write that
+		// succeeds stores both).
+		m.sendAddressUpdates(now)
+		return stored
 	case relayRefused:
 		m.rk.noOK = true
 		// It fails secure: the refused state, in a write of its own.
@@ -1049,6 +1068,10 @@ func (m *Manager) relayKeyAtUnlock(ctx context.Context) {
 	}
 	if !m.rk.unlockTried { // made before the recovered phone's bundle
 		m.relayKeyStep(ctx, true)
+	}
+	if m.st != nil && !m.locked {
+		m.sendAddressUpdates(m.now()) // any still owed (a recovery's open made its key current)
+		m.resendAddressUpdates(m.now())
 	}
 	if m.st == nil || m.rk.left == "" || m.st.Relay.Pending == nil || m.pendingMailbox() != m.rk.left || m.recoveryWaits(m.st.Relay.Pending) ||
 		m.freshWaitRuns(m.st.Relay.Pending) {
@@ -1183,6 +1206,12 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 	m.rk.old = append(m.rk.old, m.relay)
 	newRelay := m.pendingRelayClient()
 	m.st.Relay.Seed, m.st.Relay.Mailbox, m.st.Relay.Anchor = pr.Seed, mailboxOf(m.keys.pendingRelay), time.Time{}
+	// The vault's own relay link from the old key to this one (§3.4.1 rule
+	// U): every relay.address.update carries the chain from the key a
+	// recipient holds for the vault to the current one.
+	if link, err := handshake.NewRelayLink(oldKey, m.keys.pendingRelay); err == nil {
+		m.st.Relay.OwnLinks = append(m.st.Relay.OwnLinks, link.Marshal())
+	}
 	m.keys.relay, m.keys.pendingRelay = m.keys.pendingRelay, nil
 	m.relay, m.rk.pending = newRelay, nil
 	if noLimits(m.limits) && pr.Limits != nil {
@@ -1232,7 +1261,9 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC()}
 			m.st.Relay.Recipients[p.ID] = rec
 		}
-		rec.Standing, rec.Reconnect, rec.UpdateDue = h.Standing, h.Reconnect, true
+		// A new update is owed: an earlier one's refusal (Ended) does not
+		// end this one's resends.
+		rec.Standing, rec.Reconnect, rec.UpdateDue, rec.Ended = h.Standing, h.Reconnect, true, false
 	}
 	for id := range m.st.Relay.Recipients {
 		if !keep[id] {

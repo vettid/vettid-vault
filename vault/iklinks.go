@@ -605,6 +605,14 @@ func (m *Manager) sealHeld(p *Peer) {
 			m.notDelivered(e, "held_unsealable", now)
 			continue
 		}
+		if in.Type == peerwire.TypeRelayAddressUpdate && !m.remakeUpdate(p, in, now) {
+			// §3.4.2 RK5 "Sealed afresh": one no longer owed is not sent (its
+			// inner id was kept when it was held, reholdOpened).
+			wipeInner(in)
+			suite.Wipe(e.Held)
+			e.Done, e.Held, m.dirty = true, nil, true
+			continue
+		}
 		if !e.Tried {
 			in.TS = now
 		} else if now.Sub(in.TS) > envelope.MaxDurableAge {

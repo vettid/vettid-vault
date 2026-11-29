@@ -1189,6 +1189,7 @@ func statusOf(err error) (int, bool) {
 func (m *Manager) batchEndFeatures(now time.Time) {
 	m.syncAppFeatures(now)
 	m.syncRelayWaiting(now)
+	m.s1Tick(now) // §3.4.2 RK13, §3.4 "When the old key is deleted"
 	for _, f := range m.features {
 		if o, ok := f.(BatchEndObserver); ok {
 			o.BatchEnd(m.session(now))

@@ -1569,6 +1569,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		if testRespResultHook != nil {
 			testRespResultHook(res)
 		}
+		m.s1Heard(m.peer(og.PeerID), now) // §3.4.2 RK13: sig_R verified
 	}
 	if err != nil {
 		if ini.Done() { // Export would marshal the hs.init again

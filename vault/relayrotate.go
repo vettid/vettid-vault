@@ -1072,6 +1072,7 @@ func (m *Manager) relayKeyAtUnlock(ctx context.Context) {
 	if m.st != nil && !m.locked {
 		m.sendAddressUpdates(m.now()) // any still owed (a recovery's open made its key current)
 		m.resendAddressUpdates(m.now())
+		m.s1Tick(m.now())
 	}
 	if m.st == nil || m.rk.left == "" || m.st.Relay.Pending == nil || m.pendingMailbox() != m.rk.left || m.recoveryWaits(m.st.Relay.Pending) ||
 		m.freshWaitRuns(m.st.Relay.Pending) {
@@ -1258,7 +1259,9 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 		// clock: a reading of this release (the spec should confirm).
 		rec := m.st.Relay.Recipients[p.ID]
 		if rec == nil {
-			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC()}
+			// RK13: a message accepted before the second write within the
+			// quiet window counts (LastActiveAt, to the minute).
+			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC(), LastAuth: p.LastActiveAt}
 			m.st.Relay.Recipients[p.ID] = rec
 		}
 		// A new update is owed: an earlier one's refusal (Ended) does not

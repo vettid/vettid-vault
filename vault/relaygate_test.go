@@ -209,7 +209,8 @@ func TestRelayGateClosedAtTheNextKey(t *testing.T) {
 	if k1 == "" {
 		t.Fatal("no pending key")
 	}
-	fx.shutGate()
+	fx.shutGate(fx.connID(), fx.devPeer.ID)
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Recovery: "r1"} }) // this rotation's mark
 	if err := fx.m.RotateIdentity(context.Background()); err != nil { // made while k1 is pending
 		t.Fatal(err)
 	}
@@ -225,8 +226,11 @@ func TestRelayGateClosedAtTheNextKey(t *testing.T) {
 	if o.RelayKey.IsZero() || o.Recovery != "" || o.Transfer != "" {
 		t.Fatalf("owed after the second write: %+v", o)
 	}
-	if a := fx.acts("identity.rotated"); len(a) != 2 {
-		t.Fatalf("identity.rotated %d times, want one per rotation", len(a))
+	if a := fx.acts("identity.rotated"); len(a) != 2 || a[1].Ref != "recovery" {
+		t.Fatalf("identity.rotated %+v, want one per rotation, the second naming its mark", a)
+	}
+	if !slices.Equal(o.RelayExempt, []string{fx.devPeer.ID}) {
+		t.Fatalf("the exempt app not kept with the mark: %+v", o)
 	}
 }
 
@@ -261,8 +265,9 @@ func TestRelayGateOwnAppFeedItem(t *testing.T) {
 		fx := newRotFx(t)
 		app := fx.devPeer.ID
 		fx.shutGate(app)
+		var desk *tdev
 		if desktop {
-			fx.addDevice(t, "desk1", KindDesktop, 0x60)
+			desk = fx.addDevice(t, "desk1", KindDesktop, 0x60)
 			fx.advertise("desk1", capRelayFollow)
 		}
 		if err := fx.m.RotateIdentity(context.Background()); err != nil {
@@ -281,5 +286,38 @@ func TestRelayGateOwnAppFeedItem(t *testing.T) {
 		if w := fx.statusWaiting(); w == nil || !slices.Equal(w.Devices, []string{app}) {
 			t.Fatalf("relay_waiting %+v", w)
 		}
+		if desk != nil { // relay_waiting is the app's alone
+			_ = fx.inbox(desk)
+			fx.sendAs(desk, "vault.status", `{}`)
+			got := fx.inbox(desk)["desk1"]
+			if len(got) != 1 || got[0].Type != "vault.status" || strings.Contains(string(got[0].Body), "relay_waiting") {
+				t.Fatalf("the desktop's vault.status: %v", got)
+			}
+		}
+	}
+}
+
+// The devices the rotating event hands the new keys to (here the app, at a
+// recovery's rotation) are not waited for, then or at a later unlock: the
+// mark keeps them.
+func TestRelayGateExemptsTheEventsNewPhone(t *testing.T) {
+	fx := newRotFx(t)
+	app := fx.devPeer.ID
+	fx.shutGate(app, fx.connID())
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Recovery: "r1"} })
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if o := fx.owed(); o.RelayKey.IsZero() || o.Recovery != "" || !slices.Equal(o.RelayExempt, []string{app}) {
+		t.Fatalf("owed %+v", o)
+	}
+	if w := fx.statusWaiting(); w == nil || len(w.Devices) != 0 {
+		t.Fatalf("relay_waiting waits for the exempt app: %+v", w)
+	}
+	mb := fx.mailbox()
+	fx.advertise(fx.connID(), capRelayFollow)
+	fx.restart()
+	if fx.mailbox() == mb || !fx.owed().RelayKey.IsZero() {
+		t.Fatalf("the unlock waited for the exempt app: owed %+v", fx.owed())
 	}
 }

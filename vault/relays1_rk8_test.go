@@ -138,3 +138,74 @@ func TestRK8CarriedAdoptable(t *testing.T) {
 		}
 	})
 }
+
+// A carried token naming an old key does not make carriedWait wait.
+func TestRK8CarriedWaitSkipsAnOldKeysToken(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		if len(p.LastEpochID) == 0 {
+			e := m.sessions[c].Current().ID()
+			p.LastEpochID = e[:]
+		}
+		p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), p.LastEpochID...)})
+		p.Confirmed = nil
+		now := m.now()
+		cur := fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "cw-cur")
+		old := fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "cw-old")
+		p.Carried = []CarriedTokens{{Epoch: append([]byte(nil), p.LastEpochID...), Standing: cur, Since: now}}
+		if !m.carriedWait(p, now) {
+			t.Skip("setup: carried tokens do not wait in this fixture")
+		}
+		p.Carried[0].Standing = old
+		if m.carriedWait(p, now) {
+			t.Fatal("a carried token naming an old key is waited for")
+		}
+		p.Carried = nil
+	})
+}
+
+// The second write's restart: none for a reconnect it cannot link, none at
+// a recovery's open; one made clears an owed S2 restart; with nothing old
+// left the owed mark goes.
+func TestRK8SecondWriteRestartGuards(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.markOldReconnect(c)
+	before := fx.ownReconnect(c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Reconnect = fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 100*24*time.Hour, "rc-old")
+		n := m.ownKeyRank(m.ownRelaySub())
+		links := m.st.Relay.OwnLinks
+		m.st.Relay.OwnLinks = nil // no link from the old key
+		m.restartReconnects(p, n, false, m.now())
+		m.st.Relay.OwnLinks = links
+		if m.st.Outgoing[before.ID] == nil {
+			t.Fatal("a reconnect that cannot be linked was abandoned at the second write")
+		}
+		m.rk.openRecovery = "r1"
+		m.rk8AtSecondWrite(m.now())
+		m.rk.openRecovery = ""
+		if m.st.Outgoing[before.ID] == nil {
+			t.Fatal("the second write's restart ran at a recovery's open")
+		}
+		m.st.Relay.Recipients[c].RestartOwed = true
+		m.restartReconnects(p, n, false, m.now())
+		if m.st.Outgoing[before.ID] != nil {
+			t.Fatal("setup: the second write did not restart the old reconnect")
+		}
+		if m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("the restart made left the owed mark")
+		}
+		m.st.Relay.Recipients[c].RestartOwed = true
+		m.restartOwedTick(p, m.now())
+		if m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("the owed mark stays with nothing old to start again")
+		}
+	})
+}

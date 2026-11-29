@@ -1263,6 +1263,9 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 			if p.LastActiveAt.After(last) {
 				last = p.LastActiveAt
 			}
+			// RestartOwed is not carried: this second write's restart
+			// (rk8AtSecondWrite, restartReconnects) restarts an old
+			// reconnect still open, or sets it owed again.
 			*rec = RelayRecipient{KeyFor: oldSub, S1Since: now.UTC(), LastAuth: last}
 		}
 		if rec == nil {

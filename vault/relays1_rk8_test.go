@@ -136,6 +136,11 @@ func TestRK8CarriedAdoptable(t *testing.T) {
 		if !m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: old}) {
 			t.Error("a carried token for the key for the peer in S1 does not count")
 		}
+		gone := rkPub(rkKey(0x5d)) // a key for the peer the vault no longer holds
+		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(gone)
+		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: fx.peerTok(m, c, gone, 10*24*time.Hour, "ad-gone")}) {
+			t.Error("a carried token for a key no longer held counts as adoptable")
+		}
 		m.st.Relay.Recipients[c].KeyFor = m.ownRelaySub() // it acknowledged: the old key is no longer its key
 		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: old}) {
 			t.Error("an old key's carried token counts as adoptable")

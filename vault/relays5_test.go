@@ -52,15 +52,10 @@ func s1Rec(t *testing.T, fx *rotFx, id string) (t0 time.Time) {
 			t.Fatalf("setup: no record for %s", id)
 		}
 		t0 = rec.S1Since
-		rec.LastAuth = time.Time{} // nothing heard before the second write
-		m.drainedOnce = true       // the mailbox collected to its end since the unlock
+		rec.LastAuth = time.Time{}              // nothing heard before the second write
+		m.drainedOnce, m.s1Drained = true, true // the mailbox collected to its end since the unlock
 	})
 	return t0
-}
-
-func (fx *rotFx) inS1At(id string) (in bool) {
-	fx.do(func(m *Manager) { in = m.inS1(id) })
-	return in
 }
 
 // RK13's paused clock between two vaults: a message from Q stops it for 16
@@ -184,7 +179,7 @@ func TestOldKeyDeletion(t *testing.T) {
 	}
 	tick := func() {
 		fx.do(func(m *Manager) {
-			m.drainedOnce = true
+			m.drainedOnce, m.s1Drained = true, true
 			m.s1Tick(m.now())
 		})
 	}
@@ -357,12 +352,12 @@ func TestS1NotBeforeTheMailboxIsCollected(t *testing.T) {
 	}
 	t0 := s1Rec(t, fx, "dev1")
 	fx.do(func(m *Manager) {
-		m.drainedOnce = false
+		m.s1Drained = false
 		m.s1Tick(t0.Add(31 * 24 * time.Hour))
 		if m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("stale before the mailbox was collected to its end")
 		}
-		m.drainedOnce = true
+		m.drainedOnce, m.s1Drained = true, true
 		m.s1Tick(t0.Add(31 * 24 * time.Hour))
 		if !m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("not stale once the mailbox was collected")
@@ -389,7 +384,7 @@ func TestS1RestartsAfterAnAcknowledgedRotation(t *testing.T) {
 		if !rec.S1Since.After(first) || rec.S1Run != 0 {
 			t.Fatalf("the app's S1 did not start again at the second rotation: since %v run %v", rec.S1Since, rec.S1Run)
 		}
-		m.drainedOnce = true
+		m.drainedOnce, m.s1Drained = true, true
 		m.s1Tick(m.now())
 		if rec.Stale || m.peer("dev1").State == PeerStale {
 			t.Fatal("the app went stale at the second rotation")
@@ -437,7 +432,7 @@ func TestS1RemovedRecipientGoes(t *testing.T) {
 	}
 	fx.do(func(m *Manager) {
 		delete(m.st.Devices, "dev1")
-		m.drainedOnce = true
+		m.drainedOnce, m.s1Drained = true, true
 		m.s1Tick(m.now())
 		if m.st.Relay.Recipients["dev1"] != nil {
 			t.Fatal("a removed peer's record stays")
@@ -485,10 +480,115 @@ func TestS1StaleRecordKeepsNoKey(t *testing.T) {
 			e.Done = true
 		}
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce = true
+		m.drainedOnce, m.s1Drained = true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a stale recipient's record kept the old key")
 		}
 	})
+}
+
+// A suspended connection at S1's end stays suspended, not stale and not
+// replaceable: its record ends, so nothing is held for it (the lead,
+// GC #20719).
+func TestS1EndKeepsASuspension(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	c := fx.connID()
+	t0 := s1Rec(t, fx, c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Conflict = &RotationConflict{At: m.now()}
+		m.s1Tick(t0.Add(61 * 24 * time.Hour))
+		if p.State == PeerStale || p.replaceable() {
+			t.Fatal("S1's end made a suspended connection stale or replaceable")
+		}
+		if !p.suspended() {
+			t.Fatal("the suspension did not stand")
+		}
+		if m.st.Relay.Recipients[c] != nil || m.inS1(c) || m.s1Waits(c, nil) {
+			t.Fatal("its record did not end: something is still held for it")
+		}
+	})
+}
+
+// A recipient whose S1 ended keeps no key through its deposits, whatever
+// its state since: back active by a reconnect through the old mailbox, its
+// undone deposits on its standing token for the old key keep nothing.
+func TestS1StaleRecordActiveAgainKeepsNoKey(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.ackKey(fx.connID())
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients["dev1"].Stale = true // its S1 ended; the peer came back
+		p := m.peer("dev1")
+		p.State = PeerActive
+		p.Standing = fx.peerTok(m, "dev1", pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "st-old")
+		for _, e := range m.st.Outbox {
+			e.Done = true
+		}
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "held-to-dev1", Op: OpDeposit, PeerID: "dev1"})
+		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
+		m.drainedOnce, m.s1Drained = true, true
+		m.s1Tick(m.now())
+		if len(m.st.Relay.Old) != 0 {
+			t.Fatal("a stale record's deposit kept the old key")
+		}
+	})
+}
+
+// An acknowledged recipient's record started again at the next rotation
+// keeps a restart still owed: its old reconnect is restarted then, or the
+// restart stays owed.
+func TestS1RestartKeepsAnOwedRestart(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.markOldReconnect(c)
+	before := fx.ownReconnect(c)
+	fx.ackKey(c)
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients[c].RestartOwed = true
+		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(pubOf(m.keys.relay)) // acknowledged: the reset applies at the next write
+	})
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients[c]
+		if m.st.Outgoing[before.ID] != nil && (rec == nil || !rec.RestartOwed) {
+			t.Fatal("the old reconnect is still open and its restart is no longer owed")
+		}
+	})
+}
+
+// S1's tick waits for every old mailbox still collected to have been
+// collected to its end: a failed one holds the batch back, which reads as
+// drained.
+func TestS1DrainedNeedsTheOldMailboxes(t *testing.T) {
+	main := &collectPart{mailbox: "cur", main: true}
+	old := &collectPart{mailbox: "old"}
+	mc := &multiCollector{parts: []*collectPart{main, old}}
+	if partsDrained(mc) {
+		t.Fatal("an old mailbox never collected to its end counts as drained")
+	}
+	old.to = time.Now()
+	if !partsDrained(mc) {
+		t.Fatal("collected to its end, not drained")
+	}
+	old.to, old.gone = time.Time{}, true
+	if !partsDrained(mc) {
+		t.Fatal("a mailbox that left the set holds the tick back")
+	}
+	if !partsDrained(idleCollector{}) {
+		t.Fatal("a collector of one mailbox holds the tick back")
+	}
 }

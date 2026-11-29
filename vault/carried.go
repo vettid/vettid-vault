@@ -325,7 +325,9 @@ func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 	cur := m.ownRelaySub()
 	keyFor := ""
 	if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
-		keyFor = rec.KeyFor // adoptHeld takes one naming it too (keyForTokenFrom)
+		if m.ownKeyRank(rec.KeyFor) >= 0 {
+			keyFor = rec.KeyFor // adoptHeld takes one naming it too, while the key is held (keyForTokenFrom)
+		}
 	}
 	any := false
 	for _, t := range []string{c.Standing.Token, c.Reconnect.Token} {

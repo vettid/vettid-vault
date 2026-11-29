@@ -297,6 +297,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	if len(msgs) < MaxBatch {
 		m.attDrained()
 		m.drainedOnce = true
+		if partsDrained(c) {
+			m.s1Drained = true
+		}
 	}
 	if m.holdAnswers {
 		m.holdAnswers = false

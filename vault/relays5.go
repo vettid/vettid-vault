@@ -79,10 +79,11 @@ func (m *Manager) s1Tick(now time.Time) {
 	if !m.relayRotation() || m.st == nil || m.locked || m.Panicked() || m.st.Relay.Recipients == nil {
 		return
 	}
-	if !m.drainedOnce {
-		// Not before the mailbox has been collected to its end since the
-		// unlock: a token or a counted message waiting there would come
-		// too late for the recipient it would have kept.
+	if !m.s1Drained {
+		// Not before every mailbox collected, the old ones too, has been
+		// collected to its end since the unlock: a token or a counted
+		// message waiting there would come too late for the recipient it
+		// would have kept.
 		return
 	}
 	for _, id := range sortedKeys(m.st.Relay.Recipients) {
@@ -98,6 +99,16 @@ func (m *Manager) s1Tick(now time.Time) {
 		}
 		m.s1Bring(p, rec, now)
 		if !m.s1Ended(p, rec, now) {
+			continue
+		}
+		if p.suspended() {
+			// A rule-C suspension (a possible fork or compromise) is the
+			// member's to resolve (connection.rotation.resolve): S1's end
+			// does not make it stale, which would let a new invitation
+			// replace it. Its record ends, so nothing is held for it and it
+			// keeps no key; the suspension stands (the lead, GC #20719).
+			delete(m.st.Relay.Recipients, id)
+			m.dirty = true
 			continue
 		}
 		rec.Stale, m.dirty = true, true
@@ -157,8 +168,13 @@ func (m *Manager) oldKeyKept(i int, now time.Time) bool {
 		if tok == "" && p != nil {
 			tok = p.Standing.Token
 		}
-		if p != nil && p.State == PeerStale {
-			continue // a stale recipient no longer keeps a key (§3.4.1 S1)
+		if p != nil && (p.State == PeerStale || p.suspended()) {
+			// A stale recipient no longer keeps a key (§3.4.1 S1); a
+			// suspended one keeps it through its record while that lasts.
+			continue
+		}
+		if rec := m.st.Relay.Recipients[e.PeerID]; rec != nil && rec.Stale {
+			continue // its S1 ended, whatever its state since (a reconnect, a device not active)
 		}
 		if tok != "" && m.depositSub(tok) == sub {
 			return true

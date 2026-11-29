@@ -450,6 +450,11 @@ type Manager struct {
 	// this unlock; holdAnswers: housekeeping keeps back the due held
 	// neutral answers until then (0.80.0, §10.4.1).
 	drainedOnce, holdAnswers bool
+	// s1Drained: as drainedOnce, and every old mailbox still collected has
+	// been collected to its end too (a failed or not yet collected one
+	// holds the batch back, which would read as drained): S1's tick waits
+	// for it (RK13).
+	s1Drained bool
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.

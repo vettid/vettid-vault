@@ -462,6 +462,22 @@ func (c *multiCollector) isHeld(id string) bool {
 	return false
 }
 
+// partsDrained reports whether c's old mailboxes still in the set have
+// each been collected to their end at least once (a collector of one
+// mailbox has none).
+func partsDrained(c Collector) bool {
+	mc, ok := c.(*multiCollector)
+	if !ok {
+		return true
+	}
+	for _, p := range mc.parts {
+		if !p.main && !p.gone && !p.stream && p.to.IsZero() {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *multiCollector) hasMain() bool {
 	for _, p := range c.parts {
 		if p.main && !p.gone {

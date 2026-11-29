@@ -606,10 +606,8 @@ func (m *Manager) sealHeld(p *Peer) {
 			continue
 		}
 		if in.Type == peerwire.TypeRelayAddressUpdate && !m.remakeUpdate(p, in, now) {
-			// §3.4.2 RK5 "Sealed afresh": one no longer owed is not sent.
-			if e.InnerID == "" {
-				e.InnerID = in.ID
-			}
+			// §3.4.2 RK5 "Sealed afresh": one no longer owed is not sent (its
+			// inner id was kept when it was held, reholdOpened).
 			wipeInner(in)
 			suite.Wipe(e.Held)
 			e.Done, e.Held, m.dirty = true, nil, true

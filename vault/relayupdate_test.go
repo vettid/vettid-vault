@@ -697,7 +697,7 @@ func TestRelayRotHeldUpdateNoLongerOwedIsDropped(t *testing.T) {
 		}
 		delete(m.st.Relay.Recipients, "c1")
 		m.sealHeld(p)
-		if !e.Done || e.Held != nil || len(e.Payload) != 0 && !e.Done || e.InnerID == "" {
+		if !e.Done || e.Held != nil || e.InnerID == "" {
 			t.Fatal("an update no longer owed was sealed again, or dropped without its inner id")
 		}
 	})
@@ -820,6 +820,30 @@ func TestRelayRotUpdateLinksBounds(t *testing.T) {
 		m.st.Relay.Recipients = map[string]*RelayRecipient{"c1": {KeyFor: sub(30)}}
 		if m.addressUpdateBody(m.st.Connections["c1"], m.now()) != nil {
 			t.Fatal("an update was made without a standing token")
+		}
+	})
+}
+
+// The update's identity links start at the signer of the epoch it travels
+// under (RK5): with the epoch made after the first of two ik rotations,
+// only the second is carried.
+func TestRelayRotUpdateRotationsSinceTheEpochsSigner(t *testing.T) {
+	fx := newRotFx(t)
+	for range 2 {
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+		fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	}
+	fx.do(func(m *Manager) {
+		if len(m.st.Rotations) != 2 {
+			t.Fatalf("setup: %d own rotations", len(m.st.Rotations))
+		}
+		p := m.st.Connections["c1"]
+		p.OwnChainAtEpoch = 1 // the epoch was made between the two
+		u, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(p, m.now()))
+		if err != nil || len(u.Rotations) != 1 {
+			t.Fatal("the update does not carry the identity links since the epoch's signer only")
 		}
 	})
 }

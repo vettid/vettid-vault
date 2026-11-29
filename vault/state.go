@@ -1013,6 +1013,11 @@ type OutgoingHS struct {
 	// Named is the epoch a reconnect named (its ctx; after a demotion or by
 	// strict F1 another than the current one, §3.4.1).
 	Named []byte `json:"named,omitempty"`
+	// RelaySub (only with Options.RelayKeyRotation) is the sub of the
+	// vault's relay key a reconnect's hs.init announced: S2 starts one again
+	// that announced a key older than the recipient's new key for the vault
+	// (§3.4.1). "" in a record written before: judged by its time.
+	RelaySub string `json:"relay_sub,omitempty"`
 
 	// An outgoing connection request in state waiting (§6.4, §10.4):
 	// what the accept learned from the bundle, and when it ends.

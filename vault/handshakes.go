@@ -2017,6 +2017,9 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 	m.queueDeposit(oe, now)
 	og.InitOutbox = oe.ID // so a reconnect abandoned before the deposit sends nothing (§6.6, 0.72.1)
 	og.Named = append([]byte(nil), ctx...)
+	if m.relayRotation() {
+		og.RelaySub = m.ownRelaySub() // §3.4.1 S2 (a): the key cfg.Relay announced
+	}
 	return og
 }
 

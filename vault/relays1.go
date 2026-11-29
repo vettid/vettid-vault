@@ -109,12 +109,59 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 	if !ok {
 		return
 	}
-	if n := m.ownKeyRank(sub); n < 0 || n <= m.ownKeyRank(rec.KeyFor) {
+	n := m.ownKeyRank(sub)
+	if n < 0 || n <= m.ownKeyRank(rec.KeyFor) {
 		return
 	}
 	rec.KeyFor, m.dirty = sub, true
+	m.restartOldReconnects(p, n, now)
 	m.endUntriedUpdates(p.ID, now)
 	if sub != m.ownRelaySub() && !rec.UpdateDue && !rec.Ended && m.st.Relay.Pending == nil {
 		m.depositAddressUpdate(p, rec, now)
 	}
+}
+
+// restartOldReconnects is S2 (a): the vault's own open reconnect to p whose
+// hs.init announced a key older than p's new key for the vault (rank n)
+// and has sent no hs.fin (it is still outgoing: an hs.fin moves it to the
+// pending epoch) is abandoned and started again, announcing the current
+// key, naming the epoch it named.
+func (m *Manager) restartOldReconnects(p *Peer, n int, now time.Time) {
+	var named []byte
+	restart := false
+	for _, id := range sortedKeys(m.st.Outgoing) {
+		og, ok := m.st.Outgoing[id]
+		if !ok || og.PeerID != p.ID || og.New != nil || og.Purpose != handshake.PurposeReconnect {
+			continue
+		}
+		if m.announcedRank(og) >= n {
+			continue
+		}
+		named, restart = og.Named, true
+		m.abandonOutgoing(id, now)
+	}
+	if !restart {
+		return
+	}
+	if len(named) > 0 {
+		m.startReconnectCtx(p, named, now)
+	} else {
+		m.startReconnect(p, now)
+	}
+}
+
+// announcedRank is the age order (ownKeyRank) of the relay key og's hs.init
+// announced: its RelaySub, or for a record without one the key current when
+// it was made (each old key was current until its MadeOld).
+func (m *Manager) announcedRank(og *OutgoingHS) int {
+	if og.RelaySub != "" {
+		return m.ownKeyRank(og.RelaySub)
+	}
+	r := 0
+	for _, o := range m.st.Relay.Old {
+		if !o.MadeOld.After(og.Created) {
+			r++
+		}
+	}
+	return r
 }

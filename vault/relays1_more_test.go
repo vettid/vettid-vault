@@ -615,12 +615,14 @@ func TestRelayS2SameKeyChangesNothing(t *testing.T) {
 		if !m.depositAddressUpdate(m.peer(c), m.st.Relay.Recipients[c], m.now()) {
 			t.Fatal("setup: no update queued")
 		}
+		upd := m.st.Outbox[len(m.st.Outbox)-1]
+		n := len(m.st.Outbox)
 		tok := rkTok(t, rkKey(0x62), pubOf(m.keys.oldRelay[0]), m.now().Add(time.Hour), "same-key")
 		m.s2Advance(m.peer(c), tok, m.now())
+		if upd.Done || len(m.st.Outbox) != n {
+			t.Fatal("a token for the same key ended the update or queued another")
+		}
 	})
-	if fx.waitingTo(c, peerwire.TypeRelayAddressUpdate) == 0 {
-		t.Fatal("a token for the same key ended the update")
-	}
 }
 
 // The kept copy records the key the deposit was signed with: a token whose
@@ -778,5 +780,70 @@ func TestRelayS1DemotedDeviceGetsItsUpdateAfterTheRekey(t *testing.T) {
 	}
 	if n == 0 {
 		t.Fatal("the demoted device's owed update did not go after its rekey")
+	}
+}
+
+// A connection suspended (a rotation conflict or fork evidence) is sent
+// nothing: its token does not advance its key.
+func TestRelayS2NotForASuspendedConnection(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) { m.peer(c).Fork = &ForkSuspension{} })
+	fx.ackKey(c)
+	fx.do(func(m *Manager) {
+		if !m.inS1(c) {
+			t.Fatal("the key for a suspended connection advanced")
+		}
+	})
+}
+
+// S2 (a) does not restart a reconnect while the current epoch is demoted:
+// the demotion's own rules start it (RK1), never one naming that epoch.
+func TestRelayS2NoRestartWhileDemoted(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	before := fx.ownReconnect(c)
+	if before == nil {
+		t.Fatal("setup: no open reconnect after the rotation")
+	}
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), p.LastEpochID...), Demoted: true})
+		if !m.currentDemoted(p) {
+			t.Fatal("setup: the current epoch is not demoted")
+		}
+	})
+	fx.ackKey(c)
+	if after := fx.ownReconnect(c); after == nil || after.ID != before.ID {
+		t.Fatal("a reconnect was restarted while the current epoch is demoted")
+	}
+}
+
+// A re-armed entry goes only once a write stores the adoption that re-armed
+// it: after a failed write it waits.
+func TestRelayS2ReArmedWaitsForAWrite(t *testing.T) {
+	fx, c := s1Fx(t)
+	resp := fx.queueTo(c, &OutboxEntry{Handshake: true})
+	fx.do(func(m *Manager) {
+		m.st.Awaiting["aw-1"] = &AwaitingHS{ID: "aw-1", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
+		for _, e := range m.st.Outbox {
+			if e.ID == resp {
+				e.Done, e.KeptSub = true, relayauth.EncodeKey(pubOf(m.keys.oldRelay[0]))
+			}
+		}
+	})
+	fx.drain()
+	fx.ackKey(c)
+	fx.fs.mu.Lock()
+	fx.fs.failState = 1
+	fx.fs.mu.Unlock()
+	if got := fx.depositedIDs(fx.drain); got[resp] {
+		t.Fatal("the re-armed entry went before a write stored it")
+	}
+	if got := fx.depositedIDs(fx.drain); !got[resp] {
+		t.Fatal("the re-armed entry did not go once a write stored it")
 	}
 }

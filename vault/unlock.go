@@ -453,13 +453,11 @@ func UnlockAlt(ctx context.Context, p AltUnlockParams) (*Manager, *AltUnlockOutc
 	err = json.Unmarshal(pt, &st)
 	suite.Wipe(pt)
 	if err != nil || st.VaultID != p.VaultID || st.StateSeq != blobSeq {
-		suite.Wipe(dek)
-		dropDecoded(&st)
+		dropRefused(&st, &op)
 		return nil, out.fail(CodeMissing, ErrState)
 	}
 	if st.StateSeq < hdr.StateSeq || st.StateSeq < p.MinStateSeq {
-		suite.Wipe(dek)
-		dropDecoded(&st)
+		dropRefused(&st, &op)
 		return nil, out.fail(CodeRollback, ErrRollback)
 	}
 	st.init()
@@ -481,10 +479,7 @@ func UnlockAlt(ctx context.Context, p AltUnlockParams) (*Manager, *AltUnlockOutc
 		// §12.5's deleting check: no state write and no header write but
 		// §11.8's reset of the PIN count (resetCount), nothing sent, no
 		// unlocked, locked again.
-		suite.Wipe(op.dek1)
-		suite.Wipe(op.uk)
-		suite.Wipe(dek)
-		dropDecoded(&st)
+		dropRefused(&st, &op)
 		out.StateSeq = st.StateSeq // as state_unreadable: the state read, not run
 		return nil, out.fail(CodeStateUnsupported, ErrStateUnsupported)
 	}
@@ -1038,13 +1033,29 @@ func uitoa(n uint64) string {
 }
 
 // testDroppedStateHook, when set (tests), sees each decoded state an unlock
-// refuses, after its plaintexts are wiped.
+// or a recovery open refuses, after it is wiped.
 var testDroppedStateHook func(*State)
 
-// dropDecoded wipes the message plaintexts of a state an unlock decoded and
-// then refused (it never runs): as zeroize does for a running vault's state.
+// testRefusedKeysHook, when set (tests), sees the opened keys of each decoded
+// state an unlock refuses, after they are wiped.
+var testRefusedKeysHook func(*opened)
+
+// dropRefused wipes what an unlock that decoded the state and then refused
+// it holds: the DEK, DEK_1 and the unlock key (op.wipe), and the state
+// (dropDecoded).
+func dropRefused(st *State, op *opened) {
+	op.wipe()
+	if testRefusedKeysHook != nil {
+		testRefusedKeysHook(op)
+	}
+	dropDecoded(st)
+}
+
+// dropDecoded wipes a state an unlock or a recovery open decoded and then
+// refused (it never runs): its keys, seeds and stored plaintexts, as zeroize
+// does for a running vault's state (State.wipe).
 func dropDecoded(st *State) {
-	st.wipePlaintexts()
+	st.wipe()
 	if testDroppedStateHook != nil {
 		testDroppedStateHook(st)
 	}

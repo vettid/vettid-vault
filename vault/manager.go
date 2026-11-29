@@ -268,6 +268,9 @@ type Hooks struct {
 	// FitsCopy, if set, is handed the plaintext copy fits() makes of an
 	// answer before it is wiped (a test of the wipe).
 	FitsCopy func([]byte)
+	// UpdateBody, if set, is handed the plaintext body depositAddressUpdate
+	// makes before it is sealed and wiped (a test of the wipe).
+	UpdateBody func([]byte)
 	// Adopt, if set, is called in the write in which the vault starts to
 	// hold token tok of kind (standing, reconnect) for the peer; from is
 	// "carried" (an adoption of a handshake's carried tokens, 0.88.2

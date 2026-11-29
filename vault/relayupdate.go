@@ -169,6 +169,9 @@ func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Ti
 	if body == nil {
 		return false
 	}
+	if h := m.opt.Hooks.UpdateBody; h != nil {
+		h(body)
+	}
 	id := m.sendTo(p, peerwire.TypeRelayAddressUpdate, json.RawMessage(body), now)
 	suite.Wipe(body) // sealed or held as a copy: the plaintext goes
 	if id == "" || !m.inOutbox(p.ID, id) {

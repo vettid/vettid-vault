@@ -256,9 +256,11 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 			}
 			if !m.replacesHeld(p.Reconnect, ht) {
 				// As §6.3.1 adopts a carried token: it replaces the held
-				// token of its kind only if its exp is later. An older or
-				// shorter-lived one (a late honest one, or an old copy's)
-				// is refused, so the held reconnect token stays.
+				// token of its kind only if its exp is later, or (relay-key
+				// rotation, §3.4.1 S2) if it names the vault's current key
+				// and the held one an older key (replacesHeld). Any other
+				// (a late honest one, or an old copy's) is refused, so the
+				// held reconnect token stays.
 				m.audit(now, "issued_token_not_newer", p.ID)
 				return
 			}

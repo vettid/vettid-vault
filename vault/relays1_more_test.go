@@ -840,7 +840,15 @@ func TestRelayS2ReArmedWaitsForAWrite(t *testing.T) {
 	fx.fs.mu.Lock()
 	fx.fs.failState = 1
 	fx.fs.mu.Unlock()
-	if got := fx.depositedIDs(fx.drain); got[resp] {
+	drainAfterFailedWrite := func() {
+		fx.do(func(m *Manager) {
+			if err := m.persist(context.Background(), false); err == nil {
+				t.Fatal("setup: the write did not fail")
+			}
+			m.drainOutbox(context.Background())
+		})
+	}
+	if got := fx.depositedIDs(drainAfterFailedWrite); got[resp] {
 		t.Fatal("the re-armed entry went before a write stored it")
 	}
 	if got := fx.depositedIDs(fx.drain); !got[resp] {

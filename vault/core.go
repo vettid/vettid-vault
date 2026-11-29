@@ -152,6 +152,11 @@ func (m *Manager) hStatus(_ context.Context, s *Session, _ *envelope.Inner) (jso
 	if s.peer.Kind == KindApp && m.relayRefusedState() {
 		b.String("relay", "refused")
 	}
+	// §3.4.1 "What the member sees": to the app only, while the relay-key
+	// rotation owed waits for some.
+	if conns, devs, ok := m.relayWaiting(); ok && s.peer.Kind == KindApp {
+		b.Raw("relay_waiting", relayWaitingJSON(conns, devs))
+	}
 	return b.Bytes(), nil
 }
 
@@ -859,8 +864,13 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 		if !relayMet { // a recovery's fresh key is its relay key (§3.4 "A recovery's inherited key")
 			m.startRelayRotation(relaySeed, byCredential, now)
 		}
-		m.profileCoreChanged(now)
-		return nil
+		if relayMet || m.st.Relay.Pending != nil {
+			m.profileCoreChanged(now)
+			return nil
+		}
+		// The gate is closed and no key is pending (§3.4.1 "The gate"): the
+		// owed marks clear in this flush and identity.rotated is audited,
+		// as release 28 does; the relay-key rotation stays owed.
 	}
 	// One rotation clears every owed mark (§11.14.10); its audit entry
 	// says which: the transfer_id when it cleared a transfer's, ref
@@ -874,7 +884,11 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 		case o.Recovery != "":
 			ref = "recovery"
 		}
-		m.st.RotationOwed = nil
+		if o.RelayKey.IsZero() {
+			m.st.RotationOwed = nil
+		} else {
+			o.Recovery, o.Transfer, o.DEKVersion, o.At = "", "", 0, time.Time{}
+		}
 	}
 	m.record(Activity{Kind: "identity.rotated", Ref: ref, Audit: true}, now)
 	// §10.8 (0.18.0): the core's ik changed; each connection gets the

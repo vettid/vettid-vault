@@ -1161,6 +1161,7 @@ func statusOf(err error) (int, bool) {
 // (BatchEndObserver).
 func (m *Manager) batchEndFeatures(now time.Time) {
 	m.syncAppFeatures(now)
+	m.syncRelayWaiting(now)
 	for _, f := range m.features {
 		if o, ok := f.(BatchEndObserver); ok {
 			o.BatchEnd(m.session(now))

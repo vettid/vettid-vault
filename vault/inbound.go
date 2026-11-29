@@ -71,6 +71,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 	m.ownerCheckTick(now) // past the deadline: held from the unlock on (§3.6.3)
 	m.attLateAtUnlock(m.attNow())
+	m.relayOwedAtUnlock(now) // §3.4.1 "The gate": checked again at each unlock, the key stored by this write
 	if err := m.persist(ctx, false); err != nil {
 		return err
 	}

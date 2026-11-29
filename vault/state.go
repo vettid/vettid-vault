@@ -236,6 +236,17 @@ type RelayState struct {
 	// (§3.4.2 RK14 step 1): kept while a key is pending, and passed to
 	// the old key at the second write.
 	Collect MailboxCollect `json:"collect,omitzero"`
+	// Waiting is what the apps were last told relay_waiting carries, and
+	// the app the desktops' feed item last named (§3.4.1 "What the member
+	// sees", syncRelayWaiting).
+	Waiting RelayWaiting `json:"waiting,omitzero"`
+}
+
+// RelayWaiting is RelayState.Waiting.
+type RelayWaiting struct {
+	Connections []string `json:"connections,omitempty"`
+	Devices     []string `json:"devices,omitempty"`
+	AppTold     string   `json:"app_told,omitempty"`
 }
 
 // MailboxCollect is RK14 step 1's record of one of the vault's own
@@ -366,6 +377,10 @@ type RotationOwed struct {
 	// a relay key is pending"), with the time it was set: the pending
 	// key's second write stores the next key, which meets it.
 	RelayKey time.Time `json:"relay_key,omitzero"`
+	// RelayExempt are the devices the gate does not wait for while
+	// RelayKey is owed: those the event that set it handed the vault's new
+	// keys to (§3.4.1 "The gate", gateExempt).
+	RelayExempt []string `json:"relay_exempt,omitempty"`
 }
 
 // RetiredKEM is a retired static KEM key, kept 400 days for reconnects.

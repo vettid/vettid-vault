@@ -125,9 +125,10 @@ func TestRelayGateClosedRotatesWithoutARelayKey(t *testing.T) {
 	if w := fx.statusWaiting(); w == nil || !slices.Equal(w.Connections, []string{fx.connID()}) || len(w.Devices) != 0 {
 		t.Fatalf("relay_waiting %+v", w)
 	}
+	ik2 := fx.ik()
 	fx.restart()
-	if fx.pending() != nil || fx.owed().RelayKey.IsZero() {
-		t.Fatal("an unlock with the gate still closed generated a key or lost the mark")
+	if fx.pending() != nil || fx.owed().RelayKey.IsZero() || fx.ik() != ik2 {
+		t.Fatal("an unlock with the gate still closed generated a key, lost the mark or rotated ik again")
 	}
 }
 
@@ -363,4 +364,117 @@ func TestRelayGateUnlockCheckLeavesAPendingKey(t *testing.T) {
 		m.dirty = false
 	})
 	fx.crash()
+}
+
+// "The gate never holds back a fresh key for a mailbox that no longer
+// exists": a key refused past the grace (its registration refused, the
+// current mailbox gone) is replaced at credential.rotate's way out even
+// while the gate is closed, so the vault keeps a live mailbox.
+func TestRelayGateWayOutWithTheMailboxGone(t *testing.T) {
+	fx := newRotFx(t)
+	fx.w.rotate = []error{relayErr(404, CodeMailboxUnknown)}
+	fx.w.register = []error{relayErr(403, "forbidden")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	k1 := fx.pendingMailbox()
+	if pr := fx.pending(); pr == nil || pr.Refused == "" {
+		t.Fatalf("not refused: %+v", pr)
+	}
+	fx.shutGate()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	if mb := fx.mailbox(); fx.pending() != nil || mb == k1 || !fx.owed().RelayKey.IsZero() {
+		t.Fatalf("the way out with the mailbox gone: pending %+v, owed %+v", fx.pending(), fx.owed())
+	}
+}
+
+// The recovered phone, which a recovery's rotation cannot name (it is an
+// invitation then), is exempted when it pairs.
+func TestRelayGateExemptsTheRecoveredPhoneAtItsPairing(t *testing.T) {
+	fx := newRotFx(t)
+	app := fx.devPeer.ID
+	fx.shutGate(app, fx.connID())
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if len(m.st.RotationOwed.RelayExempt) != 0 {
+			t.Fatalf("exempt before the pairing: %v", m.st.RotationOwed.RelayExempt)
+		}
+		m.recoveredPhonePaired(m.st.Devices[app], m.now())
+		if !slices.Equal(m.st.RotationOwed.RelayExempt, []string{app}) {
+			t.Fatalf("the pairing did not exempt the phone: %v", m.st.RotationOwed.RelayExempt)
+		}
+	})
+	mb := fx.mailbox()
+	fx.advertise(fx.connID(), capRelayFollow)
+	fx.restart()
+	if fx.mailbox() == mb {
+		t.Fatal("the unlock waited for the recovered phone")
+	}
+}
+
+// The closed gate's flush names no mark an earlier audit named: a next key
+// (whose Named holds the transfer its predecessor's second write audited)
+// refused, then dropped at the way out with the gate closed.
+func TestRelayGateClosedFlushNamesNoMarkTwice(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Transfer: "t1", DEKVersion: 0, At: m.now()} })
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.m.RotateIdentity(context.Background()); err != nil { // while k1 is pending: a next key owed
+		t.Fatal(err)
+	}
+	fx.w.rotate = []error{nil, relayErr(403, "forbidden")} // k1 completes; the next key is refused
+	fx.setClk(fx.clk.Add(2 * time.Minute))
+	fx.batch()
+	fx.setClk(fx.clk.Add(2 * time.Minute))
+	fx.batch()
+	if pr := fx.pending(); pr == nil || pr.Refused == "" || pr.Named == nil || pr.Named.Transfer != "t1" {
+		t.Fatalf("no refused next key naming t1: %+v", pr)
+	}
+	if a := fx.acts("identity.rotated"); len(a) != 1 || a[0].Ref != "t1" {
+		t.Fatalf("identity.rotated %+v", a)
+	}
+	fx.shutGate()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	a := fx.acts("identity.rotated")
+	if len(a) != 2 || a[1].Ref != "" || fx.pending() != nil {
+		t.Fatalf("the closed flush's audit %+v, pending %+v", a, fx.pending())
+	}
+	if o := fx.owed(); o.Transfer != "" || o.RelayKey.IsZero() {
+		t.Fatalf("owed %+v", o)
+	}
+	fx.do(func(m *Manager) {
+		if m.rk.carryNamed != nil {
+			t.Error("the named marks outlive the flush")
+		}
+	})
+}
+
+// Without relay-key rotation, a mark (from a state written with it) shows
+// no relay_waiting and sends no sync.event.
+func TestRelayGateNothingWithRotationOff(t *testing.T) {
+	fx := newRotFx(t)
+	fx.shutGate()
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.opt.RelayKeyRotation = false })
+	_ = fx.syncWaiting()
+	fx.do(func(m *Manager) { m.st.Relay.Waiting = RelayWaiting{} })
+	fx.batch()
+	if n := fx.syncWaiting(); n != 0 {
+		t.Fatalf("%d sync.events with rotation off", n)
+	}
+	if w := fx.statusWaiting(); w != nil {
+		t.Fatalf("relay_waiting with rotation off: %+v", w)
+	}
 }

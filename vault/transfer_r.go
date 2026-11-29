@@ -371,6 +371,7 @@ func (m *Manager) recoveredPhonePaired(p *Peer, now time.Time) {
 		m.st.RecoveredSigner = nil
 	}
 	p.Recovering = false
+	m.exemptPaired(p) // §3.4.1 "The gate": the recovered phone is not waited for
 	m.signerMoved(wasDigest, wasClass, p, now)
 	m.replaceApps(p.ID, now) // device.unlinked{reason: "replaced"}
 	sess := m.session(now)

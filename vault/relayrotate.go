@@ -512,7 +512,7 @@ func (m *Manager) clearMarks(marks *RotationOwed) {
 // the refused state (§3.4 "The way out of the refused state").
 func (m *Manager) relaySeedNeeded(byCredential bool) bool {
 	pr := m.st.Relay.Pending
-	return m.relayGateOpen() && (pr == nil || byCredential && pr.Refused != "")
+	return m.relayKeyMayStart() && (pr == nil || byCredential && pr.Refused != "")
 }
 
 // startRelayRotation is the relay part of a rotation, in memory; the
@@ -530,7 +530,9 @@ func (m *Manager) startRelayRotation(seed []byte, byCredential bool, now time.Ti
 	case seed == nil && byCredential && pr.Refused != "":
 		// The way out of the refused state with the gate closed: the
 		// refused key, its tokens, held updates and refused mark are
-		// discarded, and the same mark is recorded.
+		// discarded, and the same mark is recorded. The marks its audit
+		// already named are not named again (rotateKeys).
+		m.rk.carryNamed = unionMarks(m.rk.carryNamed, pr.Named)
 		m.dropPendingRelay()
 		m.owedRelayKey(now)
 	case pr == nil:
@@ -1277,18 +1279,18 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 		// at the next key's own second write.
 		m.meetRelayMark()
 		m.newPendingRelay(nextSeed, unionMarks(pr.Marks, pr.Next), unionMarks(pr.Named, pr.Marks), now)
+	} else if pr.Next != nil && o != nil && !o.RelayKey.IsZero() {
+		// The gate is closed for the next key (§3.4.1 "The gate"): the
+		// rotation made while this key was pending rotated ik, kem and the
+		// wake key, and its marks clear here, as release 28 clears them;
+		// the relay-key rotation stays owed, with the devices the gate
+		// exempted for them (recorded before they clear).
+		m.owedRelayKey(now)
+		m.clearMarks(pr.Marks)
+		m.record(Activity{Kind: "identity.rotated", Ref: markRef(pr.Next, unionMarks(pr.Named, pr.Marks)), Audit: true}, now)
+		m.clearMarks(pr.Next)
 	} else {
 		m.clearMarks(pr.Marks)
-		if pr.Next != nil && o != nil && !o.RelayKey.IsZero() {
-			// The gate is closed for the next key (§3.4.1 "The gate"): the
-			// rotation made while this key was pending rotated ik, kem and
-			// the wake key, and its marks clear here, as release 28 clears
-			// them; the relay-key rotation stays owed, with the devices
-			// that rotation exempts.
-			m.owedRelayKey(now)
-			m.record(Activity{Kind: "identity.rotated", Ref: markRef(pr.Next, unionMarks(pr.Named, pr.Marks)), Audit: true}, now)
-			m.clearMarks(pr.Next)
-		}
 	}
 	m.dirty = true
 	return true

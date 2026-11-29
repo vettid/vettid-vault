@@ -872,6 +872,7 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 		// owed marks clear in this flush and identity.rotated is audited,
 		// as release 28 does; the relay-key rotation stays owed.
 	}
+	defer func() { m.rk.carryNamed = nil }() // used here, or by no key
 	// One rotation clears every owed mark (§11.14.10); its audit entry
 	// says which: the transfer_id when it cleared a transfer's, ref
 	// "recovery" when it cleared a recovery's only, none when nothing was
@@ -883,6 +884,12 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 			ref = o.Transfer // wins when one rotation clears both
 		case o.Recovery != "":
 			ref = "recovery"
+		}
+		if named := m.rk.carryNamed; named != nil {
+			// The closed gate's flush (relay rotation only): the marks an
+			// earlier audit already named are not named again (§3.4 "What
+			// is audited").
+			ref = markRef(o, named)
 		}
 		if o.RelayKey.IsZero() {
 			m.st.RotationOwed = nil

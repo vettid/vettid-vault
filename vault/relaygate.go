@@ -82,6 +82,30 @@ func (m *Manager) relayGateOpen() bool {
 	return len(conns) == 0 && len(devs) == 0
 }
 
+// relayKeyMayStart reports whether a new relay key may be generated now:
+// the gate is open, or the current mailbox is gone (its collects ended on
+// mailbox_unknown, which every registration past the grace records
+// first). "The gate never holds back a fresh key for a mailbox that no
+// longer exists": a closed gate there would leave the vault with no live
+// mailbox, and the relay_follow it waits for could not reach it.
+func (m *Manager) relayKeyMayStart() bool {
+	return m.relayGateOpen() || !m.st.Relay.Collect.Stopped.IsZero()
+}
+
+// exemptPaired adds the recovered phone, once it has paired, to the
+// devices the relay-key mark exempts: the recovery's rotation is made at
+// its event, before the phone is a device (§11.14.6), so gateExempt could
+// not name it then.
+func (m *Manager) exemptPaired(p *Peer) {
+	o := m.st.RotationOwed
+	if !m.relayRotation() || o == nil || o.RelayKey.IsZero() || slices.Contains(o.RelayExempt, p.ID) {
+		return
+	}
+	o.RelayExempt = append(o.RelayExempt, p.ID)
+	slices.Sort(o.RelayExempt)
+	m.dirty = true
+}
+
 // owedRelayKey records the relay-key rotation owed by a path the closed
 // gate held back, with the time it was first set and the devices that
 // path exempts.
@@ -119,7 +143,7 @@ func (m *Manager) meetRelayMark() {
 // were rotated when the mark was set.
 func (m *Manager) relayOwedAtUnlock(now time.Time) {
 	o := m.st.RotationOwed
-	if !m.relayRotation() || o == nil || o.RelayKey.IsZero() || m.st.Relay.Pending != nil || m.st.Deleting != nil || !m.relayGateOpen() {
+	if !m.relayRotation() || o == nil || o.RelayKey.IsZero() || m.st.Relay.Pending != nil || m.st.Deleting != nil || !m.relayKeyMayStart() {
 		return
 	}
 	draw := suite.RandomBytes

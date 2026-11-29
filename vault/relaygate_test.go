@@ -478,6 +478,7 @@ func TestRelayGateUnlockCheckHolds(t *testing.T) {
 		},
 			func() { delete(m.st.Invites, "rinv") })
 		check("rotation off", func() { m.opt.RelayKeyRotation = false }, func() { m.opt.RelayKeyRotation = true })
+		m.st.Invites["inv1"] = &Invite{ID: "inv1", CreatedBy: "dev1", Exp: m.now().Add(time.Hour)} // an ordinary invitation holds nothing
 		m.relayOwedAtUnlock(m.now())
 		if m.st.Relay.Pending == nil {
 			t.Error("no key with nothing holding it: the checks are not what held it back")
@@ -494,6 +495,10 @@ func TestRelayGateNoWaitingWithoutTheMark(t *testing.T) {
 	fx.shutGate()
 	if w := fx.statusWaiting(); w != nil {
 		t.Fatalf("relay_waiting with no mark: %+v", w)
+	}
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Transfer: "t1", At: m.now()} }) // other marks only
+	if w := fx.statusWaiting(); w != nil {
+		t.Fatalf("relay_waiting with no relay-key mark: %+v", w)
 	}
 }
 
@@ -578,9 +583,9 @@ func TestRelayGateNothingWithRotationOff(t *testing.T) {
 	if err := fx.m.RotateIdentity(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	fx.batch() // what the apps were told is stored, and differs from nothing
 	fx.do(func(m *Manager) { m.opt.RelayKeyRotation = false })
 	_ = fx.syncWaiting()
-	fx.do(func(m *Manager) { m.st.Relay.Waiting = RelayWaiting{} })
 	fx.batch()
 	if n := fx.syncWaiting(); n != 0 {
 		t.Fatalf("%d sync.events with rotation off", n)

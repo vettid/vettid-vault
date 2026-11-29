@@ -193,7 +193,7 @@ func (m *Manager) sendLocking(ctx context.Context) map[string]bool {
 	ok := map[string]bool{}
 	for _, p := range m.ownerDevices() {
 		kr := m.sessions[p.ID]
-		if kr == nil || kr.Current() == nil || p.Standing.Token == "" || m.outboxPending(p.ID) {
+		if kr == nil || kr.Current() == nil || p.Standing.Token == "" || m.outboxPending(p.ID) || m.s1Waits(p.ID, nil) {
 			// vault.locking is best effort and is deposited directly; it
 			// must not overtake queued messages to the device (an hs.fin
 			// still in the outbox would let it arrive in an epoch the
@@ -638,7 +638,13 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 	blocked := map[string]bool{}
 	awaiting := map[string]bool{}
 	held := map[string]bool{} // held for a pending reconnect (§6.3.1)
+	unanswered := map[string]bool{} // a deposit may have reached the relay, with no definite answer (S1)
+	var prev *OutboxEntry
 	for _, e := range m.st.Outbox {
+		if prev != nil && prev.Op == OpDeposit && prev.Tried && !prev.Done && prev.PeerID != "" {
+			unanswered[prev.PeerID] = true
+		}
+		prev = e
 		if e.Done {
 			continue
 		}
@@ -677,6 +683,16 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			// mailbox: a new invitation's first contact to the same
 			// mailbox is not held, review 2), the handshake excepted.
 			held[e.PeerID] = true
+			continue
+		}
+		if e.Op == OpDeposit && m.s1Waits(e.PeerID, e) {
+			// §3.4.1 S1: the vault's key for the recipient is not its
+			// current key; only S1's list goes, the rest waits in order.
+			continue
+		}
+		if e.Op == OpDeposit && e.Type == peerwire.TypeRelayAddressUpdate && unanswered[e.PeerID] {
+			// §3.4.1 S1: an update goes only once every earlier deposit
+			// to the recipient has had a definite answer.
 			continue
 		}
 		if e.Op == OpDeposit && !e.Handshake && m.pendingReconnectHold(e.PeerID) {
@@ -791,10 +807,12 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 	}
 	var kept []*OutboxEntry
 	for _, e := range vol {
-		if callWaiting[e.RelayURL+"|"+e.Mailbox] {
+		if callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) {
 			// Behind a held call message: kept within the bounds, else lost;
 			// never deposited ahead of it, whatever holds the marker (a
 			// marker waiting for a fresh token does not block the mailbox).
+			// So too while S1 holds the recipient's deposits (§3.4.1: they
+			// wait until its token for the current key arrives).
 			if ctx.Err() == nil && now.Sub(e.Created) < keptMaxAge && len(kept) < keptMax {
 				kept = append(kept, e)
 			} else {

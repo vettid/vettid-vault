@@ -278,6 +278,7 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 		if h := m.opt.Hooks.Adopt; h != nil {
 			h(p.ID, TokStanding, ht.Token, "issued")
 		}
+		m.s2Advance(p, ht.Token, now) // §3.4.1 S2, in the same write
 		m.retryPeer(p.ID)
 	}
 }

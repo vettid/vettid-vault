@@ -163,6 +163,7 @@ func TestRelayRotRefusedState(t *testing.T) {
 // "refused".
 func (fx *rotFx) statusRefused() bool {
 	fx.t.Helper()
+	fx.ackAll() // the answer waits while the app is in S1 (§3.4.1)
 	_ = fx.responses(fx.t)
 	if err := fx.send("vault.status", []byte(`{}`)); err != nil {
 		fx.t.Fatal(err)

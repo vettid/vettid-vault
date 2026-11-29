@@ -63,6 +63,7 @@ func (fx *rotFx) connID() string { return fx.conn.peer.ID }
 // statusWaiting is vault.status's relay_waiting to the app (nil: absent).
 func (fx *rotFx) statusWaiting() *struct{ Connections, Devices []string } {
 	fx.t.Helper()
+	fx.ackAll() // the answer waits while the app is in S1 (§3.4.1)
 	_ = fx.responses(fx.t)
 	if err := fx.send("vault.status", []byte(`{}`)); err != nil {
 		fx.t.Fatal(err)

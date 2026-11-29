@@ -107,7 +107,10 @@ func TestRelayS1UpdateWaitsForAnAnswer(t *testing.T) {
 	fx.do(func(m *Manager) {
 		for _, e := range m.st.Outbox {
 			if e.ID == earlier {
-				e.Tried, e.NotBefore = true, m.now().Add(time.Hour) // unanswered, its retry later
+				// Unanswered, its retry later, to another mailbox of the
+				// recipient's (an address it had): the mailbox order alone
+				// does not hold the update behind it.
+				e.Tried, e.NotBefore, e.Mailbox = true, m.now().Add(time.Hour), "earlier-mailbox"
 			}
 		}
 	})
@@ -178,6 +181,11 @@ func TestRelayS1NoLockingNotice(t *testing.T) {
 	fx.do(func(m *Manager) {
 		if !m.inS1("dev1") {
 			t.Fatal("setup: the app is not in S1")
+		}
+		for _, e := range m.st.Outbox {
+			if e.PeerID == "dev1" {
+				e.Done = true // nothing queued: only S1 keeps vault.locking back
+			}
 		}
 		ok = m.sendLocking(context.Background())
 	})
@@ -479,6 +487,13 @@ func TestRelayRK3CarriedTokenKey(t *testing.T) {
 		if !found {
 			t.Error("the drop was not audited")
 		}
+		noted := false
+		for _, a := range m.st.Audit {
+			noted = noted || a.Event == "answer_ended_carried_key_gone"
+		}
+		if !noted {
+			t.Error("the answer's end was not noted with its cause")
+		}
 	})
 }
 
@@ -508,5 +523,198 @@ func TestRelayS1UpdateNotHeldBehindAnS1Wait(t *testing.T) {
 	}
 	if got[earlier] {
 		t.Fatal("the deposit S1 holds went")
+	}
+}
+
+// S2 (a) abandons nothing for a reconnect that cannot start: with no
+// valid reconnect token the open reconnect stays, and the connection is
+// not made stale.
+func TestRelayS2NoRestartWithoutAReconnectToken(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	fx.openReconnect(c)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	before := fx.ownReconnect(c)
+	if before == nil {
+		t.Fatal("setup: no open reconnect after the rotation")
+	}
+	fx.do(func(m *Manager) { m.peer(c).Reconnect = HeldToken{} })
+	fx.ackKey(c)
+	if after := fx.ownReconnect(c); after == nil || after.ID != before.ID {
+		t.Fatal("the open reconnect was abandoned for one that cannot start")
+	}
+	fx.do(func(m *Manager) {
+		if m.peer(c).State == PeerStale {
+			t.Fatal("the connection was made stale")
+		}
+	})
+}
+
+// A device under rule C (two successors of one relay key) is sent nothing
+// more: its token does not advance its key, so nothing kept is re-armed.
+func TestRelayS2NotForARelayConflict(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.do(func(m *Manager) { m.peer("dev1").RelayConflict = &RelayConflict{} })
+	fx.ackKey("dev1")
+	fx.do(func(m *Manager) {
+		if !m.inS1("dev1") {
+			t.Fatal("the key for a device under rule C advanced")
+		}
+	})
+}
+
+// At S2 to the current key every update to the recipient ends, a tried
+// one included, and an update still owed is not sent.
+func TestRelayS2EndsATriedUpdate(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		if !m.depositAddressUpdate(m.peer(c), m.st.Relay.Recipients[c], m.now()) {
+			t.Fatal("setup: no update queued")
+		}
+		m.st.Outbox[len(m.st.Outbox)-1].Tried = true
+	})
+	fx.ackKey(c)
+	if n := fx.waitingTo(c, peerwire.TypeRelayAddressUpdate); n != 0 {
+		t.Fatalf("%d updates still queued after S2", n)
+	}
+	got := fx.typesTo(c, func() {
+		fx.do(func(m *Manager) {
+			m.st.Relay.Recipients[c].UpdateDue = true // owed, as a second write leaves it
+			m.sendAddressUpdates(m.now())
+		})
+		fx.drain()
+	})
+	if containsStr(got, peerwire.TypeRelayAddressUpdate) {
+		t.Fatal("an update was sent to a recipient that already follows")
+	}
+}
+
+// With rotation off nothing waits for S1, whatever records the state holds.
+func TestRelayS1OffWithRotationOff(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		m.opt.RelayKeyRotation = false
+		defer func() { m.opt.RelayKeyRotation = true }()
+		if m.inS1(c) || m.s1Waits(c, &OutboxEntry{Type: "test.note"}) {
+			t.Fatal("S1 holds with rotation off")
+		}
+	})
+}
+
+// A token for the key the recipient already holds for the vault changes
+// nothing: an untried update stays queued.
+func TestRelayS2SameKeyChangesNothing(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		if !m.depositAddressUpdate(m.peer(c), m.st.Relay.Recipients[c], m.now()) {
+			t.Fatal("setup: no update queued")
+		}
+		tok := rkTok(t, rkKey(0x62), pubOf(m.keys.oldRelay[0]), m.now().Add(time.Hour), "same-key")
+		m.s2Advance(m.peer(c), tok, m.now())
+	})
+	if fx.waitingTo(c, peerwire.TypeRelayAddressUpdate) == 0 {
+		t.Fatal("a token for the same key ended the update")
+	}
+}
+
+// The kept copy records the key the deposit was signed with: a token whose
+// sub names a key the vault does not hold is deposited with the current
+// key (relayFor), so that is the key recorded.
+func TestRelayS2KeptKeyIsTheSigningKey(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) {
+		foreign := rkTok(t, rkKey(0x62), rkPub(rkKey(0x66)), m.now().Add(time.Hour), "foreign")
+		if got := m.depositSub(foreign); got != m.ownRelaySub() {
+			t.Fatal("a token naming another key is recorded with that key, not the signing one")
+		}
+		own := rkTok(t, rkKey(0x62), pubOf(m.keys.relay), m.now().Add(time.Hour), "own")
+		if got := m.depositSub(own); got != m.ownRelaySub() {
+			t.Fatal("a token naming the current key is not recorded with it")
+		}
+	})
+}
+
+// S2's re-deposit is the recipient's own: a kept entry to another peer
+// stays as it is.
+func TestRelayS2RedepositsOnlyTheRecipients(t *testing.T) {
+	fx, c := s1Fx(t)
+	other := fx.queueTo("dev1", &OutboxEntry{Handshake: true})
+	fx.do(func(m *Manager) {
+		m.st.Awaiting["aw-dev"] = &AwaitingHS{ID: "aw-dev", PeerID: "dev1", Purpose: handshake.PurposeRekey, RespOutbox: other, Created: m.now()}
+		for _, e := range m.st.Outbox {
+			if e.ID == other {
+				e.Done, e.KeptSub = true, relayauth.EncodeKey(pubOf(m.keys.oldRelay[0]))
+			}
+		}
+	})
+	fx.ackKey(c)
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.ID == other && !e.Done {
+				t.Fatal("another peer's kept entry was re-armed")
+			}
+		}
+	})
+}
+
+// RK3's drop is for carried tokens only: an entry that names its own token
+// without being carried is deposited as before.
+func TestRelayRK3OnlyCarried(t *testing.T) {
+	fx, c := s1Fx(t)
+	var id string
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
+			Type: peerwire.TypeTokenIssued, Token: rkTok(t, rkKey(0x76), rkPub(rkKey(0x77)), m.now().Add(time.Hour), "own-tok")}
+		m.queueDeposit(e, m.now())
+		id = e.ID
+	})
+	if got := fx.depositedIDs(fx.drain); !got[id] {
+		t.Fatal("an entry on a token of its own, not carried, was dropped")
+	}
+}
+
+// S2 to a key still older than the current one: the update made from the
+// earlier key gives way to one made from the new key.
+func TestRelayS2ToAnIntermediateKey(t *testing.T) {
+	fx := newRotFx(t)
+	for range 2 {
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := fx.connID()
+	fx.drain()
+	var k1 string
+	fx.do(func(m *Manager) {
+		if len(m.keys.oldRelay) != 2 {
+			t.Fatalf("setup: %d old keys", len(m.keys.oldRelay))
+		}
+		k1 = relayauth.EncodeKey(pubOf(m.keys.oldRelay[1]))
+	})
+	got := fx.captureUpdates()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.st.Relay.Recipients[c].UpdateDue = false
+		m.s2Advance(p, rkTok(t, rkKey(0x62), pubOf(m.keys.oldRelay[1]), m.now().Add(time.Hour), "k1"), m.now())
+		if m.st.Relay.Recipients[c].KeyFor != k1 {
+			t.Fatal("the key for the connection did not advance to the intermediate key")
+		}
+	})
+	fx.drain()
+	n := 0
+	for _, e := range got() {
+		if e.PeerID == c {
+			n++
+		}
+	}
+	if n == 0 {
+		t.Fatal("no update made from the intermediate key")
 	}
 }

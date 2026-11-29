@@ -126,6 +126,10 @@ func (m *Manager) sendAddressUpdates(now time.Time) {
 		if rec == nil || !rec.UpdateDue {
 			continue
 		}
+		if rec.KeyFor == relayauth.EncodeKey(pubOf(m.keys.relay)) {
+			rec.UpdateDue = false // it already follows (S2): nothing to announce
+			continue
+		}
 		m.endUntriedUpdates(p.ID, now)
 		if m.depositAddressUpdate(p, rec, now) {
 			rec.UpdateDue = false

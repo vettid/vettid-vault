@@ -8,6 +8,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // S1 and S2 on the rotating side (VAULT-MESSAGING §3.4.1 S1, S2), only with
@@ -102,8 +103,8 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 		return
 	}
 	rec := m.st.Relay.Recipients[p.ID]
-	if rec == nil {
-		return
+	if rec == nil || m.relayBlocked(p.ID) || p.suspended() {
+		return // rule C, a suspension: nothing more is sent to it
 	}
 	sub, ok := tokenSub(tok)
 	if !ok {
@@ -116,8 +117,16 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 	rec.KeyFor, m.dirty = sub, true
 	m.restartOldReconnects(p, n, now)
 	m.redepositKept(p, n)
+	if sub == m.ownRelaySub() {
+		// It follows: every update to it ends, tried or not (one tried
+		// would go on with links from a key it no longer holds), and none
+		// is owed any more.
+		m.endUpdates(p.ID)
+		rec.UpdateDue = false
+		return
+	}
 	m.endUntriedUpdates(p.ID, now)
-	if sub != m.ownRelaySub() && !rec.UpdateDue && !rec.Ended && m.st.Relay.Pending == nil {
+	if !rec.UpdateDue && !rec.Ended && m.st.Relay.Pending == nil {
 		m.depositAddressUpdate(p, rec, now)
 	}
 }
@@ -128,6 +137,12 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 // pending epoch) is abandoned and started again, announcing the current
 // key, naming the epoch it named.
 func (m *Manager) restartOldReconnects(p *Peer, n int, now time.Time) {
+	if !m.canReconnect(p, now) || m.currentDemoted(p) {
+		// Nothing is abandoned for a reconnect that cannot start (as
+		// reconnectNaming); after a demotion the demotion's own restart
+		// rules apply (RK1), never one naming a demoted epoch.
+		return
+	}
 	var named []byte
 	restart := false
 	for _, id := range sortedKeys(m.st.Outgoing) {
@@ -144,11 +159,10 @@ func (m *Manager) restartOldReconnects(p *Peer, n int, now time.Time) {
 	if !restart {
 		return
 	}
-	if len(named) > 0 {
-		m.startReconnectCtx(p, named, now)
-	} else {
-		m.startReconnect(p, now)
+	if len(named) == 0 {
+		named = p.LastEpochID
 	}
+	m.startReconnectCtx(p, named, now)
 }
 
 // announcedRank is the age order (ownKeyRank) of the relay key og's hs.init
@@ -218,7 +232,8 @@ func (m *Manager) redepositKept(p *Peer, n int) {
 			continue
 		}
 		e.Done, e.KeptSub, e.Token = false, "", ""
-		e.NotBefore, e.AwaitToken, e.Attempts, m.dirty = time.Time{}, false, 0, true
+		e.NotBefore, e.AwaitToken, e.Attempts = time.Time{}, false, 0
+		m.markUnstored(e) // deposited again only once a write stores the adoption
 	}
 }
 
@@ -240,4 +255,15 @@ func (m *Manager) carriedKeyGone(p *Peer, e *OutboxEntry, tok string, now time.T
 	m.audit(now, "carried_key_gone", p.ID)
 	m.discardCarried(p, e, tok, "key_gone", now)
 	return true
+}
+
+// endUpdates ends every update to the recipient id still in the outbox.
+func (m *Manager) endUpdates(id string) {
+	for _, e := range m.st.Outbox {
+		if e.Done || e.PeerID != id || e.Type != peerwire.TypeRelayAddressUpdate {
+			continue
+		}
+		suite.Wipe(e.Held)
+		e.Done, e.Held, m.dirty = true, nil, true
+	}
 }

@@ -42,9 +42,12 @@ func (m *Manager) ownKeyRank(sub string) int {
 }
 
 // inS1 reports whether the vault's key for the recipient id is not its
-// current key (§3.4.1 S1).
+// current key (§3.4.1 S1). Not while a deletion runs: the vault ends, so
+// no S2 can come, and its last notices (connection.removed,
+// device.unlinked) go with the key the recipient holds, which it accepts
+// in S1 (a reading of this release).
 func (m *Manager) inS1(id string) bool {
-	if !m.relayRotation() || id == "" || m.st.Relay.Recipients == nil {
+	if !m.relayRotation() || id == "" || m.st.Relay.Recipients == nil || m.st.Deleting != nil {
 		return false
 	}
 	rec := m.st.Relay.Recipients[id]

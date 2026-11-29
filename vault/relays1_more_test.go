@@ -855,3 +855,16 @@ func TestRelayS2ReArmedWaitsForAWrite(t *testing.T) {
 		t.Fatal("the re-armed entry did not go once a write stored it")
 	}
 }
+
+// A deletion's last notices are not held by S1: no S2 can come for a
+// vault that ends.
+func TestRelayS1NotDuringADeletion(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		m.st.Deleting = &Deletion{At: m.now()}
+		defer func() { m.st.Deleting = nil }()
+		if m.s1Waits(c, &OutboxEntry{Type: peerwire.TypeConnectionRemoved}) {
+			t.Fatal("S1 holds a deletion's notice")
+		}
+	})
+}

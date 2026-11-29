@@ -224,9 +224,15 @@ func (m *Manager) oldRelayClient(i int) Relay {
 // vault holds, read only to choose the key that signs a deposit on it
 // (the relay checks the token).
 func tokenSub(tok string) (string, bool) {
+	c, ok := unverifiedClaims(tok)
+	return c.Sub, ok
+}
+
+// unverifiedClaims reads a token's claims without verifying it (as tokenSub).
+func unverifiedClaims(tok string) (relayauth.Claims, bool) {
 	const prefix = "v4.public."
 	if !strings.HasPrefix(tok, prefix) {
-		return "", false
+		return relayauth.Claims{}, false
 	}
 	body := strings.TrimPrefix(tok, prefix)
 	if i := strings.IndexByte(body, '.'); i >= 0 {
@@ -234,13 +240,13 @@ func tokenSub(tok string) (string, bool) {
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(body)
 	if err != nil || len(raw) <= ed25519.SignatureSize {
-		return "", false
+		return relayauth.Claims{}, false
 	}
 	c, err := relayauth.ParseClaims(raw[:len(raw)-ed25519.SignatureSize])
 	if err != nil {
-		return "", false
+		return relayauth.Claims{}, false
 	}
-	return c.Sub, true
+	return c, true
 }
 
 // relayFor is the Relay whose key a deposit on tok is signed with: a token
@@ -990,14 +996,14 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 			return false
 		}
 		m.rk.fails = 0
-		if m.persist(ctx, false) != nil {
-			return false // memory is ahead on failure: the next write that succeeds stores it
-		}
+		stored := m.persist(ctx, false) == nil
 		// §3.4 "Nothing is announced before the relay has the new mailbox":
-		// the second write is stored, so the updates go out now (queued,
-		// stored by the next write, deposited after it).
+		// the updates are queued now, unstored, and deposited only after a
+		// write stores them; that write stores the second write too (if
+		// this one failed, memory is ahead and the next write that
+		// succeeds stores both).
 		m.sendAddressUpdates(now)
-		return true
+		return stored
 	case relayRefused:
 		m.rk.noOK = true
 		// It fails secure: the refused state, in a write of its own.

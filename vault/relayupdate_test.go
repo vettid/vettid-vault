@@ -12,6 +12,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayauth"
 
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/suite"
@@ -844,6 +845,224 @@ func TestRelayRotUpdateRotationsSinceTheEpochsSigner(t *testing.T) {
 		u, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(p, m.now()))
 		if err != nil || len(u.Rotations) != 1 {
 			t.Fatal("the update does not carry the identity links since the epoch's signer only")
+		}
+	})
+}
+
+// A second write that fails still queues the owed updates: unstored, they
+// go once a later write stores them with the second write (§3.4 "Nothing
+// is announced before…"; memory is ahead until then).
+func TestRelayRotUpdatesQueuedWhenTheSecondWriteFails(t *testing.T) {
+	fx := newRotFx(t)
+	fx.w.mu.Lock()
+	fx.w.onRotate = func() { fx.fs.setFail(1) } // the second write
+	fx.w.mu.Unlock()
+	got := fx.captureUpdates()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if rec := m.st.Relay.Recipients["c1"]; rec == nil || rec.UpdateDue || !m.updateWaits("c1") {
+			t.Fatal("the update was not queued after the failed second write")
+		}
+	})
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) }) // a write that stores both, then the deposit
+	if c1Updates(got) != 1 {
+		t.Fatalf("%d updates deposited, want 1", c1Updates(got))
+	}
+	fx.crash()
+	if fx.pending() != nil {
+		t.Fatal("the second write was not stored by the later write")
+	}
+}
+
+// A second rotation while the first's update is still in the outbox: an
+// untried one is ended and replaced (one update at a time); a tried one
+// (it may have reached the relay) goes as it is.
+func TestRelayRotSecondRotationSupersedesAnUntriedUpdate(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		err   error
+		count int
+	}{{"untried", relayErr(429, "rate_limited"), 1}, {"tried", relayErr(503, ""), 2}} {
+		t.Run(c.name, func(t *testing.T) {
+			fx := newRotFx(t)
+			var mb string
+			fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+			fx.w.mu.Lock()
+			fx.w.depositErr = map[string]error{mb: c.err}
+			fx.w.mu.Unlock()
+			// Only the updates reach the relay, so the error is theirs.
+			fx.do(func(m *Manager) {
+				m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool { return e.Type != peerwire.TypeRelayAddressUpdate }
+			})
+			for range 2 {
+				if err := fx.credRotate(); err != nil {
+					t.Fatal(err)
+				}
+				fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+			}
+			fx.do(func(m *Manager) {
+				n := 0
+				for _, e := range m.st.Outbox {
+					if !e.Done && e.PeerID == "c1" && e.Type == peerwire.TypeRelayAddressUpdate {
+						n++
+					}
+				}
+				if n != c.count {
+					t.Fatalf("%d updates to the connection in the outbox, want %d", n, c.count)
+				}
+			})
+		})
+	}
+}
+
+// A recipient made stale after the second write is sent nothing: neither an
+// owed update nor a resend.
+func TestRelayRotStaleAfterTheSecondWrite(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	got := fx.captureUpdates()
+	fx.setClk(fx.clk.Add(2 * time.Hour))
+	fx.do(func(m *Manager) {
+		m.st.Connections["c1"].State = PeerStale
+		m.resendAddressUpdates(m.now())
+		m.st.Relay.Recipients["c1"].UpdateDue = true
+		m.sendAddressUpdates(m.now())
+		m.flushThenDrain(context.Background())
+	})
+	if c1Updates(got) != 0 {
+		t.Fatal("an update was sent to a connection made stale")
+	}
+}
+
+// A recipient whose key for the vault is the current one (it acknowledged)
+// is resent nothing.
+func TestRelayRotNoResendOnceAcknowledged(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	got := fx.captureUpdates()
+	fx.setClk(fx.clk.Add(2 * time.Hour))
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients["c1"].KeyFor = relayauth.EncodeKey(pubOf(m.keys.relay))
+		m.resendAddressUpdates(m.now())
+		m.flushThenDrain(context.Background())
+	})
+	if c1Updates(got) != 0 {
+		t.Fatal("resent to a recipient that holds the current key")
+	}
+}
+
+// An update that cannot be queued (the connection is sent nothing, rule C)
+// stays owed.
+func TestRelayRotUpdateNotQueuedStaysOwed(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) { m.st.Connections["c1"].RelayConflict = &RelayConflict{At: m.now()} })
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if rec := m.st.Relay.Recipients["c1"]; rec == nil || !rec.UpdateDue || m.updateWaits("c1") {
+			t.Fatal("an update that was not queued is no longer owed")
+		}
+	})
+}
+
+// A restamp finds the update no longer owed: it is ended, not deposited.
+func TestRelayRotRestampDropsAnUpdateNoLongerOwed(t *testing.T) {
+	fx := newRotFx(t)
+	var mb string
+	fx.do(func(m *Manager) { mb = m.st.Connections["c1"].Relay.Mailbox })
+	fx.w.mu.Lock()
+	fx.w.depositErr = map[string]error{mb: relayErr(429, "rate_limited")}
+	fx.w.mu.Unlock()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		delete(m.st.Relay.Recipients, "c1")
+		m.st.Connections["c1"].Standing.Exp = m.now().Add(30 * 24 * time.Hour)
+	})
+	got := fx.captureUpdates()
+	fx.setClk(fx.clk.Add(RestampAfter + time.Hour))
+	fx.w.mu.Lock()
+	fx.w.depositErr = nil
+	fx.w.mu.Unlock()
+	for range 3 {
+		fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	}
+	if c1Updates(got) != 0 {
+		t.Fatal("an update no longer owed was deposited at its restamp")
+	}
+	fx.do(func(m *Manager) {
+		if m.updateWaits("c1") {
+			t.Fatal("the update no longer owed was not ended")
+		}
+	})
+}
+
+// A service connection is a recipient like any other (§6.4 lets it be sent
+// relay.address.update).
+func TestRelayRotServiceConnectionGetsTheUpdate(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) { m.st.Connections["c1"].PeerKind = "service" })
+	got := fx.captureUpdates()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	if c1Updates(got) != 1 {
+		t.Fatalf("%d updates to the service connection, want 1", c1Updates(got))
+	}
+}
+
+// remakeUpdate wipes the body it replaces.
+func TestRelayRotRemakeWipesTheOldBody(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		old := []byte(`{"token":"v4.public.old"}`)
+		in := &envelope.Inner{Type: peerwire.TypeRelayAddressUpdate, Body: old}
+		if !m.remakeUpdate(m.st.Connections["c1"], in, m.now()) {
+			t.Fatal("setup: no update owed")
+		}
+		if !bytes.Equal(old, make([]byte, len(old))) {
+			t.Fatal("the replaced body was not wiped")
+		}
+		if _, err := peerwire.ParseAddressUpdate(in.Body); err != nil {
+			t.Fatal("the remade body does not parse")
+		}
+	})
+}
+
+// A resend re-mints a standing token nearly spent as the second write does
+// (§7.2 "On unlock").
+func TestRelayRotResendRemintsANearlySpentToken(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.flushThenDrain(context.Background())
+		p := m.st.Connections["c1"]
+		short := rkTok(t, m.keys.relay, p.Relay.PK, m.now().Add(24*time.Hour), "short")
+		m.st.Relay.Recipients["c1"].Standing = short
+		u, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(p, m.now()))
+		if err != nil || u.Token == short {
+			t.Fatal("a standing token with a day left was sent as it is")
+		}
+		c, err := relayauth.ParseToken(u.Token, pubOf(m.keys.relay))
+		if err != nil || c.Exp.Sub(m.now()) < StandingRemintBelow {
+			t.Fatal("the re-minted standing token is not fresh")
 		}
 	})
 }

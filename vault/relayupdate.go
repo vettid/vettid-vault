@@ -51,13 +51,24 @@ func (m *Manager) addressUpdateBody(p *Peer, now time.Time) []byte {
 
 // recipientTokens mints rec's tokens again on the current key when they
 // were minted for an earlier relay key of p (§3.4 (b): "the links and
-// tokens made again for the recipient's current relay key", S3); the new
-// ones enter the registry. A token that cannot be minted is left as it is.
+// tokens made again for the recipient's current relay key", S3), or are
+// nearly spent as the second write judges it (§7.2 "On unlock": a standing
+// token with less than StandingRemintBelow left, a reconnect token
+// ReconnectRemintDue); the new ones enter the registry. A token that cannot
+// be minted is left as it is.
 func (m *Manager) recipientTokens(p *Peer, rec *RelayRecipient, now time.Time) {
 	sub := relayauth.EncodeKey(p.Relay.PK)
 	remint := func(tok *string, kind string) {
-		if s, ok := tokenSub(*tok); ok && s == sub {
-			return
+		if c, ok := unverifiedClaims(*tok); ok && c.Sub == sub {
+			spent := false
+			if kind == TokStanding {
+				spent = c.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow
+			} else {
+				spent = handshake.ReconnectRemintDue(c.Exp, now)
+			}
+			if !spent {
+				return
+			}
 		}
 		t, it, err := m.mintOnKey(m.keys.relay, p, kind, now)
 		if err != nil {
@@ -115,6 +126,7 @@ func (m *Manager) sendAddressUpdates(now time.Time) {
 		if rec == nil || !rec.UpdateDue {
 			continue
 		}
+		m.endUntriedUpdates(p.ID, now)
 		if m.depositAddressUpdate(p, rec, now) {
 			rec.UpdateDue = false
 		}
@@ -150,18 +162,35 @@ func (m *Manager) resendAddressUpdates(now time.Time) {
 
 // depositAddressUpdate queues p's update (sealed under its current epoch,
 // deposited on its standing token, so signed with the key that token names:
-// relayFor). It reports whether one was queued.
+// relayFor). It reports whether one is in the outbox (queued or held): a
+// message to a device under a demoted epoch is not held, so it stays owed.
 func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Time) bool {
 	body := m.addressUpdateBody(p, now)
 	if body == nil {
 		return false
 	}
-	if m.sendTo(p, peerwire.TypeRelayAddressUpdate, json.RawMessage(body), now) == "" {
+	id := m.sendTo(p, peerwire.TypeRelayAddressUpdate, json.RawMessage(body), now)
+	suite.Wipe(body) // sealed or held as a copy: the plaintext goes
+	if id == "" || !m.updateWaits(p.ID) {
 		return false
 	}
 	rec.Sent = now.UTC()
 	m.dirty = true
 	return true
+}
+
+// endUntriedUpdates ends the earlier updates to the recipient id that no
+// deposit may have reached the relay (not Tried) before a new one is
+// queued: the new one supersedes them, so the recipient gets one update at
+// a time. One that may have reached the relay goes as it is.
+func (m *Manager) endUntriedUpdates(id string, now time.Time) {
+	for _, e := range m.st.Outbox {
+		if e.Done || e.PeerID != id || e.Type != peerwire.TypeRelayAddressUpdate || e.Tried {
+			continue
+		}
+		suite.Wipe(e.Held)
+		e.Done, e.Held, e.Payload, m.dirty = true, nil, nil, true
+	}
 }
 
 // updateWaits reports whether an update to the recipient id is still in

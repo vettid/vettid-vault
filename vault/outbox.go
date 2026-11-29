@@ -637,7 +637,7 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 	m.sweepCallMsgs(now) // (0.97.0 §10.10) a held call message that may no longer go ends here
 	blocked := map[string]bool{}
 	awaiting := map[string]bool{}
-	held := map[string]bool{} // held for a pending reconnect (§6.3.1)
+	held := map[string]bool{}       // held for a pending reconnect (§6.3.1)
 	unanswered := map[string]bool{} // a deposit may have reached the relay, with no definite answer (S1)
 	var prev *OutboxEntry
 	for _, e := range m.st.Outbox {

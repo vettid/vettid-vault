@@ -1479,39 +1479,72 @@ func (m *Manager) zeroize() {
 		i.Abort()
 	}
 	m.reqEpochs, m.awaiting, m.outgoing = nil, nil, nil
-	if m.st != nil && m.st.Attach != nil {
-		// k_att, blob keys and held thumbnails (§10.5.1).
-		for _, e := range m.st.Attach.Entries {
-			e.wipe()
-		}
-	}
 	if m.st != nil {
-		m.wipeSnapshots()
-		m.st.wipePlaintexts()
-		if m.st.PendingUnlink != nil {
-			m.st.PendingUnlink.wipe() // the kept send key (§11.14.10); stored under the DEK
-		}
-		suite.Wipe(m.st.Relay.Seed)
-		if pr := m.st.Relay.Pending; pr != nil {
-			suite.Wipe(pr.Seed)
-		}
-		for _, o := range m.st.Relay.Old {
-			suite.Wipe(o.Seed)
-		}
-		suite.Wipe(m.st.IdentitySeed)
-		suite.Wipe(m.st.KEMSeed)
-		suite.Wipe(m.st.WakeSeed)
-		if m.st.Push != nil {
-			suite.Wipe(m.st.Push.WakeSeed)
-		}
-		if m.st.PushPending != nil {
-			suite.Wipe(m.st.PushPending.WakeSeed)
-		}
-		for _, r := range m.st.RetiredKEMs {
-			suite.Wipe(r.Seed)
-		}
+		m.st.wipe()
 	}
 	m.st = nil
+}
+
+// wipe wipes every key, seed and stored plaintext of a state that is
+// dropped whole: a running vault's state at zeroize, and a decoded state an
+// unlock or a recovery open refuses (dropDecoded). One list for both, so
+// they cannot drift (#18022). Strings cannot be wiped in Go: a held
+// request's proxy host and folder paths have their references dropped,
+// and bearer tokens (held tokens, the pending unlink's) are left as they
+// are. A decoded state may hold a null map entry: every loop skips one.
+func (st *State) wipe() {
+	st.wipeSnapshots()
+	st.wipePlaintexts()
+	if st.Attach != nil {
+		// k_att, blob keys and held thumbnails (§10.5.1).
+		for _, e := range st.Attach.Entries {
+			if e != nil {
+				e.wipe()
+			}
+		}
+	}
+	if st.PendingUnlink != nil {
+		st.PendingUnlink.wipe() // the kept send key (§11.14.10); stored under the DEK
+	}
+	suite.Wipe(st.Relay.Seed)
+	if pr := st.Relay.Pending; pr != nil {
+		suite.Wipe(pr.Seed)
+	}
+	for _, o := range st.Relay.Old {
+		suite.Wipe(o.Seed)
+	}
+	suite.Wipe(st.IdentitySeed)
+	suite.Wipe(st.KEMSeed)
+	suite.Wipe(st.WakeSeed)
+	if st.Push != nil {
+		suite.Wipe(st.Push.WakeSeed)
+	}
+	if st.PushPending != nil {
+		suite.Wipe(st.PushPending.WakeSeed)
+	}
+	for _, r := range st.RetiredKEMs {
+		suite.Wipe(r.Seed)
+	}
+	// The features' saved parts (items, credentials, wallet...): each
+	// feature's Load copies what it reads, so these are the only copies left.
+	for _, raw := range st.Features {
+		suite.Wipe(raw)
+	}
+	for _, h := range st.Held {
+		if h != nil {
+			suite.Wipe(h.Note)
+			h.Proxy, h.Folders = nil, nil
+		}
+	}
+	for _, p := range st.peers() {
+		p.wipe()
+	}
+	for _, p := range st.pendingPeers() {
+		p.wipe() // a requester's name, an agent's pairing grants
+	}
+	if st.Account != nil {
+		suite.Wipe(st.Account.Snapshot)
+	}
 }
 
 // wipePlaintexts wipes the message plaintexts a state keeps: the held
@@ -1536,21 +1569,81 @@ func (st *State) wipePlaintexts() {
 }
 
 // wipeSnapshots wipes the state's session and handshake snapshots (every
-// peer's epochs, the outgoing, awaiting and request handshakes), for
-// zeroize. m.st is not nil.
-func (m *Manager) wipeSnapshots() {
-	for _, p := range m.allPeers() {
+// peer's epochs, the outgoing, awaiting and request handshakes), for wipe.
+func (st *State) wipeSnapshots() {
+	for _, p := range st.peers() {
 		p.Sessions.Wipe()
 	}
-	for _, og := range m.st.Outgoing {
-		og.Init.Wipe()
+	for _, p := range st.pendingPeers() {
+		p.Sessions.Wipe()
 	}
-	for _, aw := range m.st.Awaiting {
-		aw.Resp.Wipe()
+	for _, og := range st.Outgoing {
+		if og != nil {
+			og.Init.Wipe()
+		}
 	}
-	for _, r := range m.st.Requests {
-		r.Epoch.Wipe()
+	for _, aw := range st.Awaiting {
+		if aw != nil {
+			aw.Resp.Wipe()
+		}
 	}
+	for _, r := range st.Requests {
+		if r != nil {
+			r.Epoch.Wipe()
+		}
+	}
+}
+
+// wipe wipes what a peer record holds that is not a key: its profile, its
+// held asks' answers and an agent's pairing grants (State.wipe).
+func (p *Peer) wipe() {
+	suite.Wipe(p.Profile)
+	suite.Wipe(p.PairGrants)
+	if p.Asks != nil {
+		for i := range p.Asks.Held {
+			suite.Wipe(p.Asks.Held[i].Body)
+		}
+	}
+}
+
+// pendingPeers is the peers of the state's open handshakes and requests,
+// not yet among its devices and connections (an outgoing or awaiting
+// handshake's New, a request's Peer).
+func (st *State) pendingPeers() []*Peer {
+	var out []*Peer
+	for _, k := range sortedKeys(st.Outgoing) {
+		if og := st.Outgoing[k]; og != nil && og.New != nil {
+			out = append(out, og.New)
+		}
+	}
+	for _, k := range sortedKeys(st.Awaiting) {
+		if aw := st.Awaiting[k]; aw != nil && aw.New != nil {
+			out = append(out, aw.New)
+		}
+	}
+	for _, k := range sortedKeys(st.Requests) {
+		if r := st.Requests[k]; r != nil && r.Peer != nil {
+			out = append(out, r.Peer)
+		}
+	}
+	return out
+}
+
+// peers is every peer of the state, devices then connections (each in key
+// order), whatever their state.
+func (st *State) peers() []*Peer {
+	out := make([]*Peer, 0, len(st.Devices)+len(st.Connections))
+	for _, k := range sortedKeys(st.Devices) {
+		if p := st.Devices[k]; p != nil {
+			out = append(out, p)
+		}
+	}
+	for _, k := range sortedKeys(st.Connections) {
+		if p := st.Connections[k]; p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // track records a Relay the Manager made, for zeroize to close. m.mu is

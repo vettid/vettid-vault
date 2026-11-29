@@ -50,13 +50,22 @@ func s1Fx(t *testing.T) (*rotFx, string) {
 }
 
 // queueTo queues a stored deposit to the peer id as e, returning its id.
+// Any state the test sets for it goes in the same lock (queueIn): the
+// vault's own loop drains between two of them.
 func (fx *rotFx) queueTo(id string, e *OutboxEntry) string {
 	fx.t.Helper()
-	fx.do(func(m *Manager) {
-		p := m.peer(id)
-		e.Op, e.PeerID, e.RelayURL, e.Mailbox, e.Payload = OpDeposit, id, p.Relay.URL, p.Relay.Mailbox, []byte("x")
-		m.queueDeposit(e, m.now())
-	})
+	fx.do(func(m *Manager) { queueIn(m, id, e) })
+	return e.ID
+}
+
+// queueIn is queueTo under the vault's lock.
+func queueIn(m *Manager, id string, e *OutboxEntry) string {
+	p := m.peer(id)
+	e.Op, e.PeerID, e.RelayURL, e.Mailbox = OpDeposit, id, p.Relay.URL, p.Relay.Mailbox
+	if e.Payload == nil {
+		e.Payload = []byte("x")
+	}
+	m.queueDeposit(e, m.now())
 	return e.ID
 }
 
@@ -68,11 +77,12 @@ func TestRelayS1HandshakeList(t *testing.T) {
 	if got := fx.depositedIDs(fx.drain); !got[confirm] {
 		t.Error("hs.confirm waited behind S1")
 	}
-	rcResp := fx.queueTo(c, &OutboxEntry{Handshake: true})
-	rkResp := fx.queueTo(c, &OutboxEntry{Handshake: true})
-	rcFin := fx.queueTo(c, &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rc")})
-	staleFin := fx.queueTo(c, &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-other")})
+	var rcResp, rkResp, rcFin, staleFin string
 	fx.do(func(m *Manager) {
+		rcResp = queueIn(m, c, &OutboxEntry{Handshake: true})
+		rkResp = queueIn(m, c, &OutboxEntry{Handshake: true})
+		rcFin = queueIn(m, c, &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rc")})
+		staleFin = queueIn(m, c, &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-other")})
 		m.st.Awaiting["aw-rc"] = &AwaitingHS{ID: "aw-rc", PeerID: c, Purpose: handshake.PurposeReconnect, RespOutbox: rcResp, Created: m.now()}
 		m.st.Awaiting["aw-rk"] = &AwaitingHS{ID: "aw-rk", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: rkResp, Created: m.now()}
 		m.peer(c).Pending = &PendingEpoch{ID: []byte("epoch-rc"), Purpose: handshake.PurposeReconnect, FinAt: m.now()}
@@ -89,8 +99,9 @@ func TestRelayS1HandshakeList(t *testing.T) {
 		}
 	}
 	// A rekey's pending epoch: its hs.fin is not on the list.
-	rkFin := fx.queueTo(c, &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rk")})
+	var rkFin string
 	fx.do(func(m *Manager) {
+		rkFin = queueIn(m, c, &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rk")})
 		m.peer(c).Pending = &PendingEpoch{ID: []byte("epoch-rk"), Purpose: handshake.PurposeRekey, FinAt: m.now()}
 	})
 	if got := fx.depositedIDs(fx.drain); got[rkFin] {
@@ -103,8 +114,9 @@ func TestRelayS1HandshakeList(t *testing.T) {
 // it; its answer lets it go.
 func TestRelayS1UpdateWaitsForAnAnswer(t *testing.T) {
 	fx, c := s1Fx(t)
-	earlier := fx.queueTo(c, &OutboxEntry{Type: peerwire.TypeTokenIssued})
+	var earlier string
 	fx.do(func(m *Manager) {
+		earlier = queueIn(m, c, &OutboxEntry{Type: peerwire.TypeTokenIssued})
 		for _, e := range m.st.Outbox {
 			if e.ID == earlier {
 				// Unanswered, its retry later, to another mailbox of the
@@ -256,6 +268,21 @@ func TestRelayS2RestartsAnOldReconnect(t *testing.T) {
 		t.Fatal("setup: no open reconnect announcing the old key after the rotation")
 	}
 	fx.ackKey(c)
+	// The reconnect token held names the old key, which Q's follow revokes:
+	// the restart waits for Q's reconnect token for the current key.
+	if og := fx.ownReconnect(c); og == nil || og.ID != before.ID {
+		t.Fatal("the reconnect was restarted on a reconnect token for the old key")
+	}
+	fx.do(func(m *Manager) {
+		if !m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("the restart is not owed")
+		}
+		ht := fx.peerTok(m, c, pubOf(m.keys.relay), 100*24*time.Hour, "rc-cur")
+		m.storeIssuedTo(m.peer(c), peerwire.TokenIssuedBody(TokReconnect, ht.Token), m.now())
+		if m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("the owed restart was not made at the reconnect token")
+		}
+	})
 	after := fx.ownReconnect(c)
 	if after == nil || after.ID == before.ID || after.RelaySub != curSub {
 		t.Fatalf("the reconnect announcing the old key was not started again on the current key: %+v", after)
@@ -321,10 +348,10 @@ func (fx *rotFx) signersTo(id string, from int) []string {
 func TestRelayS2KeepsAnAcceptedHandshake(t *testing.T) {
 	fx := newRotFx(t)
 	c := fx.connID()
-	resp := fx.queueTo(c, &OutboxEntry{Handshake: true})
-	carried := fx.queueTo(c, &OutboxEntry{Handshake: true, CarriedTok: true})
-	var cur string
+	var resp, carried, cur string
 	fx.do(func(m *Manager) {
+		resp = queueIn(m, c, &OutboxEntry{Handshake: true})
+		carried = queueIn(m, c, &OutboxEntry{Handshake: true, CarriedTok: true})
 		cur = m.ownRelaySub()
 		m.st.Awaiting["aw-rk"] = &AwaitingHS{ID: "aw-rk", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
 		m.st.Awaiting["aw-rc"] = &AwaitingHS{ID: "aw-rc", PeerID: c, Purpose: handshake.PurposeReconnect, RespOutbox: carried, Created: m.now()}
@@ -373,10 +400,11 @@ func TestRelayS2RedepositsAnOpenHandshake(t *testing.T) {
 	fx, c := s1Fx(t)
 	var oldMB string
 	fx.do(func(m *Manager) { oldMB = relayauth.MailboxID(pubOf(m.keys.oldRelay[0])) })
-	resp := fx.queueTo(c, &OutboxEntry{Handshake: true})
-	same := fx.queueTo(c, &OutboxEntry{Handshake: true})
+	var resp, same string
 	var payload []byte
 	fx.do(func(m *Manager) {
+		resp = queueIn(m, c, &OutboxEntry{Handshake: true})
+		same = queueIn(m, c, &OutboxEntry{Handshake: true})
 		m.st.Awaiting["aw-1"] = &AwaitingHS{ID: "aw-1", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
 		m.st.Awaiting["aw-2"] = &AwaitingHS{ID: "aw-2", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: same, Created: m.now()}
 		for _, e := range m.st.Outbox {
@@ -502,8 +530,9 @@ func TestRelayRK3CarriedTokenKey(t *testing.T) {
 // key after S2, which needs the update.
 func TestRelayS1UpdateNotHeldBehindAnS1Wait(t *testing.T) {
 	fx, c := s1Fx(t)
-	earlier := fx.queueTo(c, &OutboxEntry{Type: "test.note"})
+	var earlier string
 	fx.do(func(m *Manager) {
+		earlier = queueIn(m, c, &OutboxEntry{Type: "test.note"})
 		for _, e := range m.st.Outbox {
 			if e.ID == earlier {
 				e.Tried = true
@@ -646,8 +675,9 @@ func TestRelayS2KeptKeyIsTheSigningKey(t *testing.T) {
 // stays as it is.
 func TestRelayS2RedepositsOnlyTheRecipients(t *testing.T) {
 	fx, c := s1Fx(t)
-	other := fx.queueTo("dev1", &OutboxEntry{Handshake: true})
+	var other string
 	fx.do(func(m *Manager) {
+		other = queueIn(m, "dev1", &OutboxEntry{Handshake: true})
 		m.st.Awaiting["aw-dev"] = &AwaitingHS{ID: "aw-dev", PeerID: "dev1", Purpose: handshake.PurposeRekey, RespOutbox: other, Created: m.now()}
 		for _, e := range m.st.Outbox {
 			if e.ID == other {
@@ -682,45 +712,6 @@ func TestRelayRK3OnlyCarried(t *testing.T) {
 	}
 }
 
-// S2 to a key still older than the current one: the update made from the
-// earlier key gives way to one made from the new key.
-func TestRelayS2ToAnIntermediateKey(t *testing.T) {
-	fx := newRotFx(t)
-	for range 2 {
-		if err := fx.credRotate(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	c := fx.connID()
-	fx.drain()
-	var k1 string
-	fx.do(func(m *Manager) {
-		if len(m.keys.oldRelay) != 2 {
-			t.Fatalf("setup: %d old keys", len(m.keys.oldRelay))
-		}
-		k1 = relayauth.EncodeKey(pubOf(m.keys.oldRelay[1]))
-	})
-	got := fx.captureUpdates()
-	fx.do(func(m *Manager) {
-		p := m.peer(c)
-		m.st.Relay.Recipients[c].UpdateDue = false
-		m.s2Advance(p, rkTok(t, rkKey(0x62), pubOf(m.keys.oldRelay[1]), m.now().Add(time.Hour), "k1"), m.now())
-		if m.st.Relay.Recipients[c].KeyFor != k1 {
-			t.Fatal("the key for the connection did not advance to the intermediate key")
-		}
-	})
-	fx.drain()
-	n := 0
-	for _, e := range got() {
-		if e.PeerID == c {
-			n++
-		}
-	}
-	if n == 0 {
-		t.Fatal("no update made from the intermediate key")
-	}
-}
-
 // A device whose epoch is demoted during S1 (pending the erratum, GC
 // #20412): the rekey's messages go to it although it is in S1, and once
 // the rekey has made a new epoch its owed update goes at the next unlock.
@@ -742,9 +733,10 @@ func TestRelayS1DemotedDeviceGetsItsUpdateAfterTheRekey(t *testing.T) {
 			t.Fatal("setup: the demoted device is not in S1 with its update owed")
 		}
 	})
-	rekey := fx.queueTo("dev1", &OutboxEntry{Handshake: true}) // the vault's rekey hs.init
-	fin := fx.queueTo("dev1", &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rk")})
+	var rekey, fin string
 	fx.do(func(m *Manager) {
+		rekey = queueIn(m, "dev1", &OutboxEntry{Handshake: true}) // the vault's rekey hs.init
+		fin = queueIn(m, "dev1", &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rk")})
 		m.peer("dev1").Pending = &PendingEpoch{ID: []byte("epoch-rk"), Purpose: handshake.PurposeRekey, FinAt: m.now()}
 	})
 	got := fx.depositedIDs(fx.drain)
@@ -826,8 +818,9 @@ func TestRelayS2NoRestartWhileDemoted(t *testing.T) {
 // it: after a failed write it waits.
 func TestRelayS2ReArmedWaitsForAWrite(t *testing.T) {
 	fx, c := s1Fx(t)
-	resp := fx.queueTo(c, &OutboxEntry{Handshake: true})
+	var resp string
 	fx.do(func(m *Manager) {
+		resp = queueIn(m, c, &OutboxEntry{Handshake: true})
 		m.st.Awaiting["aw-1"] = &AwaitingHS{ID: "aw-1", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
 		for _, e := range m.st.Outbox {
 			if e.ID == resp {

@@ -31,7 +31,11 @@ func (m *Manager) adoptHeld(p *Peer, kind string, held *HeldToken, c HeldToken) 
 			return
 		}
 	}
-	if c.Token != "" && c.Exp.After(held.Exp) {
+	if kind == TokStanding && held == &p.Standing && c.Token != "" {
+		m.offerStanding(p, c, "carried", m.now()) // §3.4.1 S2 at a carried token's adoption
+		return
+	}
+	if c.Token != "" && m.replacesHeld(*held, c) {
 		*held = c
 		if kind == TokReconnect {
 			p.RelayAwaitRC = time.Time{} // §3.4.2 RK6: the token it waited for
@@ -52,7 +56,8 @@ func (m *Manager) adoptCarried(p *Peer, c *CarriedTokens) {
 	if p.Kind == KindConnection {
 		m.adoptHeld(p, TokReconnect, &p.Reconnect, c.Reconnect)
 		if m.opt.RelayKeyRotation {
-			m.rk6Tick(p, m.now()) // §3.4.2 RK6: a token adopted at a confirmation
+			m.rk6Tick(p, m.now())         // §3.4.2 RK6: a token adopted at a confirmation
+			m.restartOwedTick(p, m.now()) // §3.4.1 S2 (a): likewise
 		}
 	}
 	m.retryPeer(p.ID)

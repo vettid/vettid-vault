@@ -360,6 +360,11 @@ type RelayRecipient struct {
 	UpdateDue bool      `json:"update_due,omitempty"`
 	Sent      time.Time `json:"sent,omitzero"`
 	Ended     bool      `json:"ended,omitempty"`
+	// RestartOwed (§3.4.1 S2 (a)): an own reconnect that announced an
+	// earlier key is to be started again once the recipient's reconnect
+	// token for the current key arrives (the one it held named the earlier
+	// key, which its follow revokes).
+	RestartOwed bool `json:"restart_owed,omitempty"`
 }
 
 // RotationOwed holds the owed rotation marks (see State.RotationOwed).

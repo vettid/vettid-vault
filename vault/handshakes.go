@@ -1915,7 +1915,7 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 		return
 	}
 	cfg := handshake.InitiatorConfig{
-		Purpose: handshake.PurposeRekey, Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.ownAddr(),
+		Purpose: handshake.PurposeRekey, Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.rekeyAddr(p),
 		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderRelayKey: p.Relay.PK, Current: kr.Current(),
 		PinnedSuite: p.Suite, Policy: policyFor(p.Kind), Now: now, Features: m.featuresFor(p),
 		Rotations: m.ownRotationsSince(p.OwnChainAtEpoch),
@@ -1931,6 +1931,9 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: ini.Envelope(), Handshake: true}
 	m.queueDeposit(oe, now)
 	og.InitOutbox = oe.ID // so a rekey abandoned before the deposit sends nothing (restoreLive)
+	if m.relayRotation() {
+		og.RelaySub = encodeRelayKey(cfg.Relay.PK) // §3.4.1 S2: the key this hs.init announced
+	}
 }
 
 // startReconnect initiates a reconnect to connection p with its reconnect

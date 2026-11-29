@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -101,45 +102,68 @@ func (m *Manager) reconnectMessage(e *OutboxEntry) bool {
 	return false
 }
 
-// s2Advance is S2 when Q's standing token tok is adopted (in the same
-// write): when it names a newer key of the vault than Q's key for it, that
-// key becomes Q's key for the vault. Once it is the current key, the
-// updates to Q not yet tried end and no more are resent (the update's
-// links would start at a key Q no longer holds: relay_unlinked); the
-// record stays for S1's clock and the old key's deletion. When it is still
-// an old key, the untried updates (made from the earlier key) give way to
-// one made from the new one.
+// s2Advance is S2 at the arrival of p's valid standing token tok, by any
+// path (relay.token.issued, a handshake's carried token, the app's unlock
+// token), whatever its exp, in the same write: a held token names the
+// vault's current key (VerifyHeldToken), so p's key for the vault becomes
+// the current key. Every update to p ends, tried or not (one tried would go
+// on with links from a key p no longer holds: relay_unlinked), none is
+// owed any more, and none is resent; the record stays for S1's clock and
+// the old key's deletion. Not toward a device under rule C or a suspended
+// connection: nothing more is sent to them.
 func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 	if !m.relayRotation() || m.st.Relay.Recipients == nil {
 		return
 	}
 	rec := m.st.Relay.Recipients[p.ID]
 	if rec == nil || m.relayBlocked(p.ID) || p.suspended() {
-		return // rule C, a suspension: nothing more is sent to it
-	}
-	sub, ok := tokenSub(tok)
-	if !ok {
 		return
 	}
-	n := m.ownKeyRank(sub)
-	if n < 0 || n <= m.ownKeyRank(rec.KeyFor) {
+	cur := m.ownRelaySub()
+	if sub, ok := tokenSub(tok); !ok || sub != cur || rec.KeyFor == cur {
 		return
 	}
-	rec.KeyFor, m.dirty = sub, true
+	n := m.ownKeyRank(cur)
+	rec.KeyFor, m.dirty = cur, true
 	m.restartOldReconnects(p, n, now)
+	m.restartOldRekeys(p, n, now)
 	m.redepositKept(p, n)
-	if sub == m.ownRelaySub() {
-		// It follows: every update to it ends, tried or not (one tried
-		// would go on with links from a key it no longer holds), and none
-		// is owed any more.
-		m.endUpdates(p.ID)
-		rec.UpdateDue = false
-		return
+	m.endUpdates(p.ID)
+	rec.UpdateDue = false
+}
+
+// offerStanding is the adoption of p's valid standing token ht (from:
+// "issued", "carried" or "unlock"): it replaces the held one if its exp is
+// later or, with rotation on, if the held one names an older key of the
+// vault (S2: "arrived", whatever its exp); S2 then runs. It reports whether
+// ht was adopted.
+func (m *Manager) offerStanding(p *Peer, ht HeldToken, from string, now time.Time) bool {
+	adopt := m.replacesHeld(p.Standing, ht)
+	if adopt {
+		p.Standing = ht
+		if h := m.opt.Hooks.Adopt; h != nil && from != "unlock" {
+			h(p.ID, TokStanding, ht.Token, from) // the unlock token was never reported (unchanged)
+		}
 	}
-	m.endUntriedUpdates(p.ID, now)
-	if !rec.UpdateDue && !rec.Ended && m.st.Relay.Pending == nil {
-		m.depositAddressUpdate(p, rec, now)
+	m.s2Advance(p, ht.Token, now)
+	return adopt
+}
+
+// replacesHeld reports whether the valid token ht replaces the held one
+// of its kind: its exp is later or, with rotation on, the held one names
+// an older key of the vault and ht the current key (S2: a token for the
+// new key is taken whatever its exp).
+func (m *Manager) replacesHeld(held, ht HeldToken) bool {
+	if ht.Exp.After(held.Exp) {
+		return true
 	}
+	if !m.relayRotation() {
+		return false
+	}
+	cur := m.ownRelaySub()
+	sub, ok := tokenSub(held.Token)
+	nsub, nok := tokenSub(ht.Token)
+	return ok && nok && sub != cur && nsub == cur
 }
 
 // restartOldReconnects is S2 (a): the vault's own open reconnect to p whose
@@ -148,6 +172,16 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 // pending epoch) is abandoned and started again, announcing the current
 // key, naming the epoch it named.
 func (m *Manager) restartOldReconnects(p *Peer, n int, now time.Time) {
+	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && m.hasOldReconnect(p, n) {
+		if sub, ok := tokenSub(p.Reconnect.Token); !ok || sub != m.ownRelaySub() {
+			// The reconnect token held names the earlier key, which Q's
+			// follow revokes: a restart on it would be refused, a counted
+			// try. It waits for Q's reconnect token for the current key.
+			rec.RestartOwed, m.dirty = true, true
+			return
+		}
+		rec.RestartOwed = false
+	}
 	if !m.canReconnect(p, now) || m.currentDemoted(p) {
 		// Nothing is abandoned for a reconnect that cannot start (as
 		// reconnectNaming); after a demotion the demotion's own restart
@@ -276,5 +310,101 @@ func (m *Manager) endUpdates(id string) {
 		}
 		suite.Wipe(e.Held)
 		e.Done, e.Held, m.dirty = true, nil, true
+	}
+}
+
+// updateKeyWrong is the guard of an update's deposit on tok: an update goes
+// only on a token naming p's key for the vault (§3.4.1 S1). A token naming
+// the current key while that is not yet p's key for the vault is S2's
+// arrival, which ends the update. It reports whether e is not to go.
+func (m *Manager) updateKeyWrong(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
+	if !m.relayRotation() || p == nil || e.Type != peerwire.TypeRelayAddressUpdate || m.st.Relay.Recipients == nil {
+		return false
+	}
+	rec := m.st.Relay.Recipients[p.ID]
+	sub, ok := tokenSub(tok)
+	if rec == nil || !ok || sub == rec.KeyFor {
+		return false
+	}
+	m.s2Advance(p, tok, now)
+	if !e.Done {
+		e.Done, m.dirty = true, true // a token for another key: not deposited
+	}
+	return true
+}
+
+// rekeyAddr is the relay address a rekey's hs.init to p announces: the
+// vault's current address, or toward a device in S1 the address of the
+// vault's key for it, which signs the deposit (S1: P deposits to Q only
+// with that key). A reading of this release, pending the VAULT-MESSAGING
+// erratum (lead, GC #20438).
+func (m *Manager) rekeyAddr(p *Peer) handshake.RelayAddr {
+	if p.Kind == KindConnection || !m.inS1(p.ID) {
+		return m.ownAddr()
+	}
+	i := m.ownKeyRank(m.st.Relay.Recipients[p.ID].KeyFor)
+	if i < 0 || i >= len(m.keys.oldRelay) || i >= len(m.st.Relay.Old) {
+		return m.ownAddr()
+	}
+	return handshake.RelayAddr{URL: m.st.Relay.URL, Mailbox: m.st.Relay.Old[i].Mailbox, PK: pubOf(m.keys.oldRelay[i])}
+}
+
+// restartOldRekeys is S2 for the vault's own open rekey with p whose
+// hs.init announced a key older than p's new key for the vault (rank n)
+// and has not been deposited (S1 held it): it would now go with the new
+// key, which the address it announced does not match, so it is abandoned
+// and started again, announcing the current key. One already deposited
+// went with the key it announced and stays.
+func (m *Manager) restartOldRekeys(p *Peer, n int, now time.Time) {
+	restart := false
+	for _, id := range sortedKeys(m.st.Outgoing) {
+		og, ok := m.st.Outgoing[id]
+		if !ok || og.PeerID != p.ID || og.New != nil || og.Purpose != handshake.PurposeRekey || m.announcedRank(og) >= n {
+			continue
+		}
+		if !m.initUndeposited(og) {
+			continue
+		}
+		restart = true
+		m.abandonOutgoing(id, now)
+	}
+	if restart {
+		m.startRekey(p, now)
+	}
+}
+
+// initUndeposited reports whether og's hs.init is still in the outbox and
+// no deposit of it may have reached the relay.
+func (m *Manager) initUndeposited(og *OutgoingHS) bool {
+	for _, e := range m.st.Outbox {
+		if e.ID == og.InitOutbox {
+			return !e.Done && !e.Tried
+		}
+	}
+	return false
+}
+
+// encodeRelayKey is a relay key's sub.
+func encodeRelayKey(pk ed25519.PublicKey) string { return relayauth.EncodeKey(pk) }
+
+// hasOldReconnect reports whether the vault has an open reconnect of its
+// own to p whose hs.init announced a key older than rank n.
+func (m *Manager) hasOldReconnect(p *Peer, n int) bool {
+	for _, id := range sortedKeys(m.st.Outgoing) {
+		if og := m.st.Outgoing[id]; og.PeerID == p.ID && og.New == nil && og.Purpose == handshake.PurposeReconnect && m.announcedRank(og) < n {
+			return true
+		}
+	}
+	return false
+}
+
+// restartOwedTick is S2 (a)'s owed restart at the adoption of p's reconnect
+// token: once it names the current key, the restart is made.
+func (m *Manager) restartOwedTick(p *Peer, now time.Time) {
+	if !m.relayRotation() || m.st.Relay.Recipients == nil {
+		return
+	}
+	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && rec.RestartOwed {
+		m.restartOldReconnects(p, m.ownKeyRank(m.ownRelaySub()), now)
 	}
 }

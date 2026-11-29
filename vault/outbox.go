@@ -907,6 +907,9 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		}
 		e.QuotaWait = false // under a fresh token (or the exp): the wait is over
 	}
+	if m.updateKeyWrong(p, e, tok, now) {
+		return nil // §3.4.1 S1: an update only on a token naming the key for the recipient
+	}
 	if m.carriedKeyGone(p, e, tok, now) {
 		return nil // §3.4.2 RK3: dropped, with its handshake
 	}

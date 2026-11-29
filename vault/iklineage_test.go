@@ -451,7 +451,8 @@ func TestARekeyAnswerUnderAnAncestorIKIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, renv, err := pi.Respond(handshake.ResponderConfig{Identity: f.k0.ik, Policy: policyFor(KindConnection),
-		CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(), KnownInitiatorIK: m.keys.ik.Public().(ed25519.PublicKey), Now: f.now()})
+		CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(), KnownInitiatorIK: m.keys.ik.Public().(ed25519.PublicKey), Now: f.now(),
+		Features: []string{"zz_old_copy"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,6 +465,9 @@ func TestARekeyAnswerUnderAnAncestorIKIsRefused(t *testing.T) {
 	}
 	if f.pinnedTo(handshake.PurposeRekey, f.ik1()) != 1 {
 		t.Fatal("no rekey was started again under ik1")
+	}
+	if f.hasFeature("zz_old_copy") {
+		t.Fatal("features were taken from the refused hs.resp")
 	}
 }
 
@@ -579,5 +583,83 @@ func TestAForkAnswerUnderAnAncestorIKStillSuspends(t *testing.T) {
 	}
 	if f.refusedAncestor() {
 		t.Fatal("the fork answer's hs.fin was refused as an ancestor key")
+	}
+}
+
+// hasFeature reports whether the connection recorded name among the
+// features it advertised (§10.8).
+func (f *ikl) hasFeature(name string) bool {
+	f.d.m.mu.Lock()
+	defer f.d.m.mu.Unlock()
+	for _, n := range f.p.PeerFeatures {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+// The answer side of the back-link rollback: the peer is at ik1, and an old
+// copy at ik0 starts a reconnect or a rekey whose hs.init links back from
+// ik1 to ik0. The vault answers it (the hs.init is judged elsewhere), but
+// its hs.fin, signed with ik0, is refused ancestor_ik: on main it took the
+// connection back to ik0. Nothing of the refused hs.fin is taken: its
+// features are not recorded.
+func TestAnInitLinkingBackToAnAncestorIKNeverFinishes(t *testing.T) {
+	for _, purpose := range []handshake.Purpose{handshake.PurposeReconnect, handshake.PurposeRekey} {
+		t.Run(string(purpose), func(t *testing.T) {
+			f := newIKL(t, "")
+			f.rotate(f.cur)
+			last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+			// The initiator does not copy its features: the hs.fin is built
+			// at HandleResp from the same slice, so changing it after the
+			// hs.init went tells the hs.fin's features from the hs.init's.
+			feats := []string{"zz_init"}
+			cfg := handshake.InitiatorConfig{
+				Purpose: purpose, Identity: f.k0.ik, StaticKEM: f.k0.kem.Public(), Relay: f.n.addr,
+				Rotations:   []*handshake.Rotation{rcLink(t, f.k1, f.k0)},
+				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
+				Policy: policyFor(KindConnection), Now: f.now(), Features: feats,
+			}
+			jti := f.stJTI
+			if purpose == handshake.PurposeReconnect {
+				id, _ := envelope.NewULID(f.now())
+				cfg.Ctx, cfg.ID = handshake.EpochCtx(epochIDOf(f.p.LastEpochID)), id
+				cfg.Token, cfg.ReconnectToken = f.mint(), f.mintReconnect()
+				cfg.ResponderEK = f.d.m.keys.kem.Public()
+				jti = ""
+			} else {
+				cfg.Current = f.cur
+			}
+			ini, err := handshake.NewInitiator(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.deliver(ini.Envelope(), jti)
+			resp := f.takeFor(func(env *envelope.Envelope) bool {
+				return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+			})
+			if resp == nil {
+				t.Fatal("setup: the old copy's hs.init was not answered")
+			}
+			feats[0] = "zz_fin"
+			res, err := ini.HandleResp(resp, f.vaultPK(), f.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Resp.Token != "" { // a reconnect's answer carries a new standing token; a rekey keeps it
+				jti = f.jtiOf(res.Resp.Token, f.vaultPK())
+			}
+			f.deliver(res.Fin, jti)
+			if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || len(f.p.Epochs) != epochs || f.p.Pending != nil {
+				t.Fatal("the old copy's hs.fin rolled the identity back or opened an epoch")
+			}
+			if !f.refusedAncestor() || f.awaiting() != 0 {
+				t.Fatal("the hs.fin was not refused ancestor_ik")
+			}
+			if f.hasFeature("zz_fin") {
+				t.Fatal("features were taken from the refused hs.fin")
+			}
+		})
 	}
 }

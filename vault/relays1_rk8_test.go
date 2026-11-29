@@ -328,3 +328,61 @@ func TestRK8RestartWaitsForAStoredWrite(t *testing.T) {
 		t.Fatal("the restart's hs.init did not go once a write stored it")
 	}
 }
+
+// keyForTokenFrom takes a token naming the vault's key for the peer while
+// it is in S1, never one naming an older key the vault still holds.
+func TestRK8KeyForTokenOnlyThatKey(t *testing.T) {
+	fx := newRotFx(t)
+	for range 2 {
+		if err := fx.credRotate(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(pubOf(m.keys.oldRelay[1]))
+		forKey := fx.peerTok(m, c, pubOf(m.keys.oldRelay[1]), 10*24*time.Hour, "kf-1")
+		older := fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "kf-0")
+		if _, err := m.keyForTokenFrom(forKey.Token, p, p.Relay, TokStanding); err != nil {
+			t.Fatal("a token for the vault's key for the peer was refused")
+		}
+		if _, err := m.keyForTokenFrom(older.Token, p, p.Relay, TokStanding); err == nil {
+			t.Fatal("a token for an older key was taken")
+		}
+	})
+}
+
+// No reconnect is started deposited with an earlier key whose links to the
+// current key do not chain: nothing is minted or queued.
+func TestRK8NoReconnectWithoutLinks(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Reconnect = fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 100*24*time.Hour, "rc-nolinks")
+		if len(p.LastEpochID) == 0 {
+			e := m.sessions[c].Current().ID()
+			p.LastEpochID = e[:]
+		}
+		for _, k := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[k]; og.PeerID == c {
+				m.abandonOutgoing(k, m.now())
+			}
+		}
+		issued := len(m.st.Issued)
+		m.st.Relay.OwnLinks = nil
+		m.startReconnect(p, m.now())
+		for _, og := range m.st.Outgoing {
+			if og.PeerID == c && og.Purpose == handshake.PurposeReconnect {
+				t.Fatal("a reconnect without links was started")
+			}
+		}
+		if len(m.st.Issued) != issued {
+			t.Fatal("tokens were minted for it")
+		}
+	})
+}

@@ -476,6 +476,12 @@ func TestRelayS1S2CrossingUpdates(t *testing.T) {
 	f.deliver(1, 0, kAny)
 	rotateSide(t, f, 0)
 	rotateSide(t, f, 1)
+	deliverAny(t, f, rs, 1, 0) // side 1's update: its tokens name side 0's earlier key
+	f.do(0, func(m *Manager, p *Peer) {
+		if sub, _ := tokenSub(p.Reconnect.Token); p.Reconnect.Token == "" || sub != m.st.Relay.Recipients[p.ID].KeyFor || !p.RelayAwaitRC.IsZero() {
+			t.Fatal("the update's reconnect token for the vault's earlier key was not taken")
+		}
+	})
 	for range 6 {
 		deliverAny(t, f, rs, 1, 0)
 		deliverAny(t, f, rs, 0, 1)
@@ -527,6 +533,35 @@ func TestRelayS2AtTheFollowedUpdateRestartsTheReconnect(t *testing.T) {
 		}
 		if m.st.Relay.Recipients[p.ID].RestartOwed {
 			t.Fatal("the restart was left owed although the update brought a reconnect token for the current key")
+		}
+	})
+}
+
+// A restart owed from an earlier S2 (it waited for a reconnect token for
+// the current key) is made at the follow that brings one.
+func TestRelayS2OwedRestartMadeAtTheFollow(t *testing.T) {
+	f, rs := rotatingPair(t)
+	var before string
+	f.do(0, func(m *Manager, p *Peer) {
+		if m.st.Relay.Recipients == nil {
+			m.st.Relay.Recipients = map[string]*RelayRecipient{}
+		}
+		m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: m.ownRelaySub(), RestartOwed: true} // S2 was earlier
+		m.startReconnect(p, f.clk)
+		for _, k := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[k]; og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
+				og.RelaySub, before = "an-earlier-key", og.ID
+			}
+		}
+	})
+	if before == "" {
+		t.Fatal("setup: no open reconnect")
+	}
+	rotateP(t, f)
+	rs.toQ(t, f)
+	f.do(0, func(m *Manager, p *Peer) {
+		if m.st.Outgoing[before] != nil || m.st.Relay.Recipients[p.ID].RestartOwed {
+			t.Fatal("the owed restart was not made at the follow")
 		}
 	})
 }

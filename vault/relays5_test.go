@@ -444,3 +444,51 @@ func TestS1RemovedRecipientGoes(t *testing.T) {
 		}
 	})
 }
+
+// At a restart of S1 the quiet window starts from the later of the record's
+// last counted message and the peer's last activity.
+func TestS1RestartKeepsTheLaterMessage(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.ackKey("dev1")
+	var active time.Time
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients["dev1"].LastAuth = m.now().Add(-48 * time.Hour)
+		active = m.now().Add(-time.Hour).Truncate(time.Minute)
+		m.peer("dev1").LastActiveAt = active
+	})
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if got := m.st.Relay.Recipients["dev1"].LastAuth; !got.Equal(active) {
+			t.Fatalf("the restarted S1's last message %v, want the later activity %v", got, active)
+		}
+	})
+}
+
+// A recipient whose S1 ended keeps no key: its record does not hold the old
+// key back from deletion.
+func TestS1StaleRecordKeepsNoKey(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.ackKey(fx.connID())
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients["dev1"].Stale = true // its S1 ended; still naming the old key
+		m.peer("dev1").State = PeerStale
+		for _, e := range m.st.Outbox {
+			e.Done = true
+		}
+		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
+		m.drainedOnce = true
+		m.s1Tick(m.now())
+		if len(m.st.Relay.Old) != 0 {
+			t.Fatal("a stale recipient's record kept the old key")
+		}
+	})
+}

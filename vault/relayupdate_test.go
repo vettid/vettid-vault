@@ -1066,3 +1066,26 @@ func TestRelayRotResendRemintsANearlySpentToken(t *testing.T) {
 		}
 	})
 }
+
+// An update to a device under a demoted epoch is not held (a device's
+// messages never are): it stays owed rather than counted as sent. Not a
+// path today (no device epoch is demoted); sendTo then returns an id with
+// nothing queued, which is what this guards.
+func TestRelayRotUpdateToADemotedDeviceStaysOwed(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) {
+		p := m.st.Devices["dev1"]
+		id := m.sessions["dev1"].Current().ID()
+		// A device keeps no epoch records today, so none is ever demoted;
+		// one is made here to reach holdDemoted's device branch.
+		p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), id[:]...), Demoted: true})
+	})
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if rec := m.st.Relay.Recipients["dev1"]; rec == nil || !rec.UpdateDue || m.updateWaits("dev1") {
+			t.Fatal("the update to a device under a demoted epoch is counted as sent")
+		}
+	})
+}

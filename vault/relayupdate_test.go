@@ -369,3 +369,82 @@ func TestRelayRotRefusedUpdateEndsTheResends(t *testing.T) {
 		}
 	})
 }
+
+// A device's update carries no reconnect token (a device is rekeyed, never
+// reconnected); its standing token is minted for the device's relay key.
+func TestRelayRotDeviceUpdateHasNoReconnectToken(t *testing.T) {
+	fx := newRotFx(t)
+	got := fx.captureUpdates()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	var raw []byte
+	for _, e := range got() {
+		if e.PeerID == "dev1" {
+			raw = e.Payload
+		}
+	}
+	if raw == nil {
+		t.Fatal("no update to the app")
+	}
+	in, err := fx.ep.Open(mustParse(t, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := peerwire.ParseAddressUpdate(in.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.ReconnectToken != "" || u.Token == "" {
+		t.Fatalf("the app's update: reconnect %q, standing %v", u.ReconnectToken, u.Token != "")
+	}
+	// Even a record that holds one (none is minted for a device) gives a
+	// device no reconnect token.
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients["dev1"].Reconnect = m.st.Relay.Recipients["dev1"].Standing
+		v, err := peerwire.ParseAddressUpdate(m.addressUpdateBody(m.st.Devices["dev1"]))
+		if err != nil || v.ReconnectToken != "" {
+			t.Fatal("a device's update carries a reconnect token")
+		}
+	})
+}
+
+// With a second key pending, an update still owed from the first rotation,
+// or a resend due, waits for the pending key's own second write.
+func TestRelayRotOwedUpdateWaitsForAPendingKey(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
+	fx.w.mu.Lock()
+	fx.w.rotate = []error{relayErr(503, "")}
+	fx.w.mu.Unlock()
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	if fx.pending() == nil {
+		t.Fatal("setup: no key pending")
+	}
+	got := fx.captureUpdates()
+	fx.setClk(fx.clk.Add(2 * time.Hour))
+	fx.do(func(m *Manager) {
+		m.resendAddressUpdates(m.now()) // a resend due
+		m.flushThenDrain(context.Background())
+	})
+	if len(got()) != 0 {
+		t.Fatal("resent while a key is pending")
+	}
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients["c1"].UpdateDue = true // an update owed
+		m.sendAddressUpdates(m.now())
+		m.flushThenDrain(context.Background())
+		if !m.st.Relay.Recipients["c1"].UpdateDue {
+			t.Fatal("an owed update was sent while a key is pending")
+		}
+	})
+	if len(got()) != 0 {
+		t.Fatal("sent while a key is pending")
+	}
+}

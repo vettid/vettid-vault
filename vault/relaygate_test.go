@@ -414,6 +414,35 @@ func TestRelayGateExemptsTheRecoveredPhoneAtItsPairing(t *testing.T) {
 	if fx.mailbox() == mb {
 		t.Fatal("the unlock waited for the recovered phone")
 	}
+	fx.do(func(m *Manager) { // no relay-key mark: nothing to exempt for
+		m.st.RotationOwed = &RotationOwed{Recovery: "r2"}
+		m.exemptPaired(m.st.Devices[app])
+		if len(m.st.RotationOwed.RelayExempt) != 0 {
+			t.Errorf("exempted with no relay-key mark: %v", m.st.RotationOwed.RelayExempt)
+		}
+		m.st.RotationOwed = nil
+	})
+}
+
+// The closed next key keeps the devices its gate exempted for the pending
+// key's own marks (a recovery's here), recorded before those clear.
+func TestRelayGateClosedAtTheNextKeyKeepsItsExemption(t *testing.T) {
+	fx := newRotFx(t)
+	app := fx.devPeer.ID
+	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Recovery: "r1"} })
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.shutGate(fx.connID(), app)
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.setClk(fx.clk.Add(2 * time.Minute))
+	fx.batch()
+	if o := fx.owed(); fx.pending() != nil || o.RelayKey.IsZero() || o.Recovery != "" || !slices.Equal(o.RelayExempt, []string{app}) {
+		t.Fatalf("pending %+v, owed %+v", fx.pending(), o)
+	}
 }
 
 // The closed gate's flush names no mark an earlier audit named: a next key

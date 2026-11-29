@@ -641,7 +641,9 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 	unanswered := map[string]bool{} // a deposit may have reached the relay, with no definite answer (S1)
 	var prev *OutboxEntry
 	for _, e := range m.st.Outbox {
-		if prev != nil && prev.Op == OpDeposit && prev.Tried && !prev.Done && prev.PeerID != "" {
+		if prev != nil && prev.Op == OpDeposit && prev.Tried && !prev.Done && prev.PeerID != "" && !m.s1Waits(prev.PeerID, prev) {
+			// One S1 holds is not waited for: it goes again with the new
+			// key after the recipient's token (S2), which needs the update.
 			unanswered[prev.PeerID] = true
 		}
 		prev = e

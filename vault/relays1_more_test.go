@@ -481,3 +481,32 @@ func TestRelayRK3CarriedTokenKey(t *testing.T) {
 		}
 	})
 }
+
+// An earlier deposit S1 holds (not on its list) that may have reached the
+// relay unanswered does not hold the update: it goes again with the new
+// key after S2, which needs the update.
+func TestRelayS1UpdateNotHeldBehindAnS1Wait(t *testing.T) {
+	fx, c := s1Fx(t)
+	earlier := fx.queueTo(c, &OutboxEntry{Type: "test.note"})
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.ID == earlier {
+				e.Tried = true
+			}
+		}
+	})
+	var upd string
+	fx.do(func(m *Manager) {
+		if !m.depositAddressUpdate(m.peer(c), m.st.Relay.Recipients[c], m.now()) {
+			t.Fatal("setup: no update queued")
+		}
+		upd = m.st.Outbox[len(m.st.Outbox)-1].ID
+	})
+	got := fx.depositedIDs(fx.drain)
+	if !got[upd] {
+		t.Fatal("the update waited behind a deposit S1 holds")
+	}
+	if got[earlier] {
+		t.Fatal("the deposit S1 holds went")
+	}
+}

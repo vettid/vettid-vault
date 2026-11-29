@@ -182,7 +182,7 @@ func (m *Manager) carriedWait(p *Peer, now time.Time) bool {
 		return false
 	}
 	c := p.carriedFor(p.LastEpochID)
-	if c == nil || !p.carriedUsable(c, now) {
+	if c == nil || !p.carriedUsable(c, now) || !m.carriedAdoptable(c) {
 		return false
 	}
 	cur := p.epochMeta(p.LastEpochID)
@@ -311,4 +311,27 @@ func (m *Manager) discardCarried(p *Peer, e *OutboxEntry, tok, why string, now t
 	}
 	m.dirty = true
 	m.afterCarriedDiscard(p, now)
+}
+
+// carriedAdoptable reports whether c's tokens could be adopted: with
+// relay-key rotation a carried token naming an earlier key of the vault's
+// (a peer in S1 toward it) serves only its handshake's deposits and is
+// never adopted (adoptHeld asks for the current key), so it is not waited
+// for.
+func (m *Manager) carriedAdoptable(c *CarriedTokens) bool {
+	if !m.opt.RelayKeyRotation {
+		return true
+	}
+	cur := m.ownRelaySub()
+	any := false
+	for _, t := range []string{c.Standing.Token, c.Reconnect.Token} {
+		if t == "" {
+			continue
+		}
+		any = true
+		if sub, ok := tokenSub(t); !ok || sub == cur {
+			return true // one that may be adopted (adoptHeld judges it)
+		}
+	}
+	return !any
 }

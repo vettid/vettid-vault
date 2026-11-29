@@ -422,8 +422,8 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		// key's mailbox, before the ctx is classified (and so before §6.6's
 		// refused-reconnect links).
 		a := relayOf(body.From.Relay)
-		_, err1 := m.heldTokenFrom(body.Token, p, a, TokStanding)
-		_, err2 := m.heldTokenFrom(body.ReconnectToken, p, a, TokReconnect)
+		_, err1 := m.carriedTokenFrom(body.Token, p, a, TokStanding)
+		_, err2 := m.carriedTokenFrom(body.ReconnectToken, p, a, TokReconnect)
 		if err1 != nil || err2 != nil {
 			// Rule U's reason (token_unusable). That a failing
 			// reconnect_token is refused too, as for any reconnect, is a
@@ -1209,7 +1209,7 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 		if !ok {
 			reason = "relay_unlinked"
 		} else if rk8Rest, reason = m.rk8Checks(p, links, pend.Announced.PK); reason == "" {
-			if _, err := m.heldTokenFrom(pend.Standing.Token, p, *pend.Announced, TokStanding); err != nil {
+			if _, err := m.carriedTokenFrom(pend.Standing.Token, p, *pend.Announced, TokStanding); err != nil {
 				reason = "token_unusable"
 			} else if !rk8IKOK(p, aw.Signer, parseRotations(pend.Rotations)) {
 				reason = ikReason(p, aw.Signer)
@@ -1658,7 +1658,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		}
 		if reason == "" {
 			if rk8Rest, reason = m.rk8Checks(p, res.Resp.RelayLinks, res.Resp.Relay.PK); reason == "" {
-				if _, err := m.heldTokenFrom(res.Resp.Token, p, relayOf(*res.Resp.Relay), TokStanding); err != nil {
+				if _, err := m.carriedTokenFrom(res.Resp.Token, p, relayOf(*res.Resp.Relay), TokStanding); err != nil {
 					reason = "token_unusable"
 				} else if !rk8IKOK(p, res.ResponderIK, res.Resp.Rotations) {
 					reason = ikReason(p, res.ResponderIK)
@@ -1735,10 +1735,12 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	var carried *CarriedTokens
 	if res.Resp.Token != "" || res.Resp.ReconnectToken != "" {
 		carried = &CarriedTokens{}
-		if t, err := m.heldToken(res.Resp.Token, p, TokStanding); err == nil && res.Resp.Token != "" {
+		// May name a key the vault still holds (a peer in S1 toward it):
+		// deposited with that key (RK3), adopted only for the current one.
+		if t, err := m.carriedTokenFrom(res.Resp.Token, p, p.Relay, TokStanding); err == nil && res.Resp.Token != "" {
 			carried.Standing = t
 		}
-		if t, err := m.heldToken(res.Resp.ReconnectToken, p, TokReconnect); err == nil && res.Resp.ReconnectToken != "" {
+		if t, err := m.carriedTokenFrom(res.Resp.ReconnectToken, p, p.Relay, TokReconnect); err == nil && res.Resp.ReconnectToken != "" {
 			carried.Reconnect = t
 		}
 	}

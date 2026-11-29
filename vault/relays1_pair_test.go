@@ -11,6 +11,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayauth"
 
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -290,4 +291,140 @@ func toPOld(t *testing.T, f *r29Fx, mb string) int {
 		}
 	}
 	return len(msgs)
+}
+
+// bothRotating makes both sides of a rotating pair rotate-capable, each
+// logging its deposits with the key that signed them.
+func bothRotating(t *testing.T) (*r29Fx, [2]*rotatingSide) {
+	t.Helper()
+	f, rs1 := rotatingPair(t)
+	rs0 := &rotatingSide{w: newRotWorld()}
+	rs0.w.now = func() time.Time { return f.clk }
+	f.do(0, func(m *Manager, _ *Peer) {
+		m.opt.RelayKeyRotationUnfinished = true
+		m.opt.Relay = func(base string, key ed25519.PrivateKey) Relay {
+			return &pairRelay{rotRelay: &rotRelay{stubRelay: &stubRelay{base: base, key: key, now: func() time.Time { return f.clk }}, key: key, w: rs0.w},
+				mu: &rs0.mu, log: &rs0.log}
+		}
+		m.relay = m.opt.Relay(m.st.Relay.URL, m.keys.relay)
+		rs0.w.live[m.st.Relay.Mailbox] = true
+	})
+	return f, [2]*rotatingSide{rs0, rs1}
+}
+
+// rotateSide rotates side s's relay key.
+func rotateSide(t *testing.T, f *r29Fx, s int) {
+	t.Helper()
+	old := pubOf(f.m(s).keys.relay)
+	f.do(s, func(m *Manager, _ *Peer) {
+		if err := (managerHost{m}).RotateIdentity(m.now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		m.relayKeyStep(context.Background(), false)
+		if m.st.Relay.Pending != nil || suite.EqualPublic(pubOf(m.keys.relay), old) {
+			t.Fatalf("setup: side %d's relay key did not rotate", s)
+		}
+	})
+}
+
+// deliverAny moves side from's logged deposits to any mailbox of side to's
+// (current or old), each with its signer, one batch per mailbox.
+func deliverAny(t *testing.T, f *r29Fx, rs [2]*rotatingSide, from, to int) int {
+	t.Helper()
+	f.do(from, func(*Manager, *Peer) {})
+	m := f.m(to)
+	m.mu.Lock()
+	mbs := []string{m.st.Relay.Mailbox}
+	for _, o := range m.st.Relay.Old {
+		mbs = append(mbs, o.Mailbox)
+	}
+	keys := []ed25519.PublicKey{pubOf(m.keys.relay)}
+	for _, k := range m.keys.oldRelay {
+		keys = append(keys, pubOf(k))
+	}
+	m.mu.Unlock()
+	jtiOf := func(tok string) string {
+		for _, k := range keys {
+			if c, err := relayauth.ParseToken(tok, k); err == nil {
+				return c.Jti
+			}
+		}
+		return ""
+	}
+	n := 0
+	for _, mb := range mbs {
+		r := rs[from]
+		r.mu.Lock()
+		var msgs []Message
+		kept := r.log[:0]
+		for _, d := range r.log {
+			if d.mailbox != mb {
+				kept = append(kept, d)
+				continue
+			}
+			pumped++
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("any%d", pumped), Sender: relayauth.EncodeKey(d.signer), JTI: jtiOf(d.token), Payload: d.payload})
+		}
+		r.log = kept
+		r.mu.Unlock()
+		if len(msgs) == 0 {
+			continue
+		}
+		var c Collector = &fakeCollector{}
+		if mb != mbs[0] {
+			c = &oneMailboxCollector{mb: mb}
+		}
+		if err := m.ProcessBatch(context.Background(), c, msgs); err != nil {
+			t.Fatal(err)
+		}
+		n += len(msgs)
+	}
+	return n
+}
+
+// RK8 with both sides rotated and both updates lost: P's reconnect (links
+// from its old key) reaches Q's old mailbox, Q answers with links from its
+// own old key, each side's tokens naming the other's old key; the hs.fin
+// completes it and each side follows the other.
+func TestRK8BothSidesRotated(t *testing.T) {
+	f, rs := bothRotating(t)
+	f.deliver(0, 1, kAny)
+	f.deliver(1, 0, kAny)
+	rotateSide(t, f, 0)
+	rotateSide(t, f, 1)
+	for s := range 2 {
+		f.do(s, func(*Manager, *Peer) {}) // drain: the updates are deposited
+		rs[s].mu.Lock()
+		rs[s].log = nil // and lost
+		rs[s].mu.Unlock()
+		f.lose(s, 1-s, kAny)
+	}
+	f.do(1, func(m *Manager, p *Peer) {
+		for _, k := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[k]; og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
+				return // the second write's restart is open already
+			}
+		}
+		m.startReconnect(p, f.clk)
+	})
+	for range 4 { // hs.init, hs.resp, hs.fin and what follows
+		deliverAny(t, f, rs, 1, 0)
+		deliverAny(t, f, rs, 0, 1)
+	}
+	if !suite.EqualPublic(f.p(0).Relay.PK, pubOf(f.m(1).keys.relay)) {
+		t.Fatal("Q did not follow P")
+	}
+	if !suite.EqualPublic(f.p(1).Relay.PK, pubOf(f.m(0).keys.relay)) {
+		t.Fatal("P did not follow Q")
+	}
+	for s := range 2 {
+		for _, a := range f.m(s).st.Audit {
+			if a.Event == "token_unusable" || a.Event == "reconnect_bad_token" || a.Event == "relay_unlinked" {
+				t.Fatalf("side %d refused: %s", s, a.Event)
+			}
+		}
+	}
 }

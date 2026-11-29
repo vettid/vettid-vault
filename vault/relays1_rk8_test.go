@@ -83,3 +83,58 @@ func TestRK8NoLinksFromTheCurrentKey(t *testing.T) {
 		}
 	})
 }
+
+// carriedTokenFrom: a token naming the current key or an old key the vault
+// holds is taken; one naming any other key is not, nor an old key's with
+// rotation off.
+func TestRK8CarriedTokenFrom(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		for name, c := range map[string]struct {
+			own []byte
+			ok  bool
+		}{
+			"current": {pubOf(m.keys.relay), true},
+			"old":     {pubOf(m.keys.oldRelay[0]), true},
+			"foreign": {rkPub(rkKey(0x6c)), false},
+		} {
+			ht := fx.peerTok(m, p.ID, c.own, 10*24*time.Hour, "ct-"+name)
+			if _, err := m.carriedTokenFrom(ht.Token, p, p.Relay, TokStanding); (err == nil) != c.ok {
+				t.Errorf("%s: taken %v, want %v", name, err == nil, c.ok)
+			}
+			if _, err := m.heldTokenFrom(ht.Token, p, p.Relay, TokStanding); (err == nil) != (name == "current") {
+				t.Errorf("%s: held %v", name, err == nil)
+			}
+		}
+		m.opt.RelayKeyRotation = false
+		defer func() { m.opt.RelayKeyRotation = true }()
+		ht := fx.peerTok(m, p.ID, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "ct-off")
+		if _, err := m.carriedTokenFrom(ht.Token, p, p.Relay, TokStanding); err == nil {
+			t.Error("an old key's token taken with rotation off")
+		}
+	})
+}
+
+// A carried token naming an old key is not waited for (it is never
+// adopted); one naming the current key, or one that does not read, is.
+func TestRK8CarriedAdoptable(t *testing.T) {
+	fx, c := s1Fx(t)
+	fx.do(func(m *Manager) {
+		old := fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "ad-old")
+		cur := fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "ad-cur")
+		if m.carriedAdoptable(&CarriedTokens{Standing: old}) {
+			t.Error("an old key's carried token counts as adoptable")
+		}
+		if !m.carriedAdoptable(&CarriedTokens{Standing: old, Reconnect: cur}) {
+			t.Error("a carried reconnect token for the current key does not count")
+		}
+		if !m.carriedAdoptable(&CarriedTokens{Standing: HeldToken{Token: "v4.public.VEVTVA"}}) {
+			t.Error("a token that does not read is judged unadoptable here")
+		}
+	})
+}

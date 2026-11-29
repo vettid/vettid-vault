@@ -179,7 +179,21 @@ func (m *Manager) restartOldReconnects(p *Peer, n int, now time.Time) {
 // second write (§3.4.2 RK8), where the recipient has not followed yet and
 // the reconnect token it holds for the earlier key is still good.
 func (m *Manager) restartReconnects(p *Peer, n int, waitToken bool, now time.Time) {
-	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && waitToken && m.hasOldReconnect(p, n) {
+	rec := m.st.Relay.Recipients[p.ID]
+	if rec != nil && rec.RestartOwed && !m.hasOldReconnect(p, n) {
+		rec.RestartOwed, m.dirty = false, true // nothing left to start again
+	}
+	if !waitToken {
+		if dep := m.depositSub(p.Reconnect.Token); dep != m.ownRelaySub() {
+			if _, links := m.rk8Announce(dep); links == nil {
+				// The links from the reconnect token's key do not chain: the
+				// restart would announce the current key without them and be
+				// refused. The open reconnect stays (S2 starts it again).
+				return
+			}
+		}
+	}
+	if rec != nil && waitToken && m.hasOldReconnect(p, n) {
 		if sub, ok := tokenSub(p.Reconnect.Token); !ok || sub != m.ownRelaySub() {
 			// The reconnect token held names the earlier key, which Q's
 			// follow revokes: a restart on it would be refused, a counted
@@ -215,6 +229,9 @@ func (m *Manager) restartReconnects(p *Peer, n int, waitToken bool, now time.Tim
 		named = p.LastEpochID
 	}
 	m.startReconnectCtx(p, named, now)
+	if rec != nil && rec.RestartOwed {
+		rec.RestartOwed = false // made
+	}
 }
 
 // announcedRank is the age order (ownKeyRank) of the relay key og's hs.init
@@ -437,6 +454,11 @@ func (m *Manager) rk8Announce(dep string) (*handshake.RelayAddr, []*handshake.Re
 // sent no hs.fin are abandoned and started again, announcing the current
 // key with the links from the key they are deposited with.
 func (m *Manager) rk8AtSecondWrite(now time.Time) {
+	if m.rk.openRecovery != "" {
+		// A recovery's open: its rotation (S5) abandons and starts the
+		// reconnects again in the same write, under the new ik.
+		return
+	}
 	n := m.ownKeyRank(m.ownRelaySub())
 	for _, p := range m.relayRecipients() {
 		if p.Kind == KindConnection {

@@ -261,8 +261,10 @@ func TestRelayS2RestartsAnOldReconnect(t *testing.T) {
 	}
 	var oldSub, curSub string
 	fx.do(func(m *Manager) { oldSub, curSub = relayauth.EncodeKey(pubOf(m.keys.oldRelay[0])), m.ownRelaySub() })
-	// One the second write could not start again (RK8), as one left by an
-	// earlier release: its hs.init announced the old key.
+	// A record of one the second write could not start again (RK8: an
+	// answer of ours awaiting hs.fin, no reconnect token, a demotion), as
+	// S2 (a) finds it: only RelaySub is set, the hs.init's bytes are not
+	// what S2 judges.
 	fx.markOldReconnect(c)
 	before = fx.ownReconnect(c)
 	if before == nil || before.RelaySub != oldSub {

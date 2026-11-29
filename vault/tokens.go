@@ -254,7 +254,7 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 			if sameJTI(ht.Token, p.Reconnect.Token, p) {
 				return // the held one offered again: nothing to adopt or refuse
 			}
-			if !ht.Exp.After(p.Reconnect.Exp) {
+			if !m.replacesHeld(p.Reconnect, ht) {
 				// As §6.3.1 adopts a carried token: it replaces the held
 				// token of its kind only if its exp is later. An older or
 				// shorter-lived one (a late honest one, or an old copy's)
@@ -268,16 +268,13 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 				h(p.ID, TokReconnect, ht.Token, "issued")
 			}
 			if m.opt.RelayKeyRotation {
-				m.rk6Tick(p, now) // §3.4.2 RK6: a restart owed for want of this token
+				m.rk6Tick(p, now)         // §3.4.2 RK6: a restart owed for want of this token
+				m.restartOwedTick(p, now) // §3.4.1 S2 (a): likewise
 			}
 		}
 		return
 	}
-	if ht.Exp.After(p.Standing.Exp) {
-		p.Standing = ht
-		if h := m.opt.Hooks.Adopt; h != nil {
-			h(p.ID, TokStanding, ht.Token, "issued")
-		}
+	if m.offerStanding(p, ht, "issued", now) { // §3.4.1 S2 runs in the same write
 		m.retryPeer(p.ID)
 	}
 }

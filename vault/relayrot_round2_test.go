@@ -239,6 +239,7 @@ func TestRelayRotInheritedAttemptAtTheOpenUnit(t *testing.T) {
 // fetches and deletes its blob there, with the old key.
 func TestRelayRotBlobCallFromTheOldMailbox(t *testing.T) {
 	fx, old, _ := rotated(t)
+	fx.ackAll() // the answer waits while the app is in S1 (§3.4.1)
 	st := &blobStub{}
 	fx.do(func(m *Manager) {
 		m.addFeature(st)

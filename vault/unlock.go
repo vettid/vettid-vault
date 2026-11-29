@@ -1001,8 +1001,8 @@ func (m *Manager) unlockTokens(k *UnlockKey, deviceToken string, now time.Time) 
 		}
 		p = &Peer{ID: enrollDeviceID, Kind: KindApp, Relay: PeerRelay{PK: inv.EnrollRelayPK}}
 	} else if deviceToken != "" {
-		if ht, err := m.heldToken(deviceToken, p, TokStanding); err == nil && ht.Exp.After(p.Standing.Exp) {
-			p.Standing = ht
+		if ht, err := m.heldToken(deviceToken, p, TokStanding); err == nil {
+			m.offerStanding(p, ht, "unlock", now) // §3.4.1 S2 at the app's unlock token too
 		}
 	}
 	tok, issued, err := m.mintStanding(p, now, nil)

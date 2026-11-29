@@ -360,6 +360,11 @@ type RelayRecipient struct {
 	UpdateDue bool      `json:"update_due,omitempty"`
 	Sent      time.Time `json:"sent,omitzero"`
 	Ended     bool      `json:"ended,omitempty"`
+	// RestartOwed (§3.4.1 S2 (a)): an own reconnect that announced an
+	// earlier key is to be started again once the recipient's reconnect
+	// token for the current key arrives (the one it held named the earlier
+	// key, which its follow revokes).
+	RestartOwed bool `json:"restart_owed,omitempty"`
 }
 
 // RotationOwed holds the owed rotation marks (see State.RotationOwed).
@@ -1013,6 +1018,11 @@ type OutgoingHS struct {
 	// Named is the epoch a reconnect named (its ctx; after a demotion or by
 	// strict F1 another than the current one, §3.4.1).
 	Named []byte `json:"named,omitempty"`
+	// RelaySub (only with Options.RelayKeyRotation) is the sub of the
+	// vault's relay key a reconnect's hs.init announced: S2 starts one again
+	// that announced a key older than the recipient's new key for the vault
+	// (§3.4.1). "" in a record written before: judged by its time.
+	RelaySub string `json:"relay_sub,omitempty"`
 
 	// An outgoing connection request in state waiting (§6.4, §10.4):
 	// what the accept learned from the bundle, and when it ends.
@@ -1178,6 +1188,12 @@ type OutboxEntry struct {
 	Ephemeral bool   `json:"ephemeral,omitempty"`
 	FinEpoch  []byte `json:"fin_epoch,omitempty"`
 	Handshake bool   `json:"handshake,omitempty"`
+	// KeptSub (only with Options.RelayKeyRotation; §3.4.1 S2, §3.4.2 RK4):
+	// an hs.resp or hs.fin the relay accepted on a held token, deposited
+	// with the vault's relay key whose sub this is. Done, it stays in the
+	// outbox while its handshake is open, so that the recipient's token for
+	// a newer key deposits it again, the same bytes (relays1.go).
+	KeptSub string `json:"kept_sub,omitempty"`
 	// CallHeld (0.97.0 §10.10) marks the marker of a call message held in
 	// memory (callheld.go): it has no payload and holds only the message's
 	// place in its mailbox's order; the message, with its TURN

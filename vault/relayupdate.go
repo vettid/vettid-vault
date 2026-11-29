@@ -126,6 +126,10 @@ func (m *Manager) sendAddressUpdates(now time.Time) {
 		if rec == nil || !rec.UpdateDue {
 			continue
 		}
+		if rec.KeyFor == relayauth.EncodeKey(pubOf(m.keys.relay)) {
+			rec.UpdateDue = false // it already follows (S2): nothing to announce
+			continue
+		}
 		m.endUntriedUpdates(p.ID, now)
 		if m.depositAddressUpdate(p, rec, now) {
 			rec.UpdateDue = false
@@ -168,6 +172,9 @@ func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Ti
 	body := m.addressUpdateBody(p, now)
 	if body == nil {
 		return false
+	}
+	if h := m.opt.Hooks.UpdateBody; h != nil {
+		h(body)
 	}
 	id := m.sendTo(p, peerwire.TypeRelayAddressUpdate, json.RawMessage(body), now)
 	suite.Wipe(body) // sealed or held as a copy: the plaintext goes

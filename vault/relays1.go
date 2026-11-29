@@ -67,6 +67,14 @@ func (m *Manager) s1Waits(peerID string, e *OutboxEntry) bool {
 	case e.Confirm:
 		return false // (0.88.2, owner decision a) hs.confirm
 	case e.Handshake:
+		// Toward a device a rekey's messages go too, as a reconnect's do
+		// between vaults: a device is rekeyed, never reconnected, and a
+		// demoted device's update waits for its new epoch (a reading of
+		// this release, pending the VAULT-MESSAGING erratum; lead, GC
+		// #20412).
+		if p := m.peer(peerID); p != nil && p.Kind != KindConnection {
+			return false
+		}
 		return !m.reconnectMessage(e)
 	}
 	return true

@@ -718,3 +718,65 @@ func TestRelayS2ToAnIntermediateKey(t *testing.T) {
 		t.Fatal("no update made from the intermediate key")
 	}
 }
+
+// A device whose epoch is demoted during S1 (pending the erratum, GC
+// #20412): the rekey's messages go to it although it is in S1, and once
+// the rekey has made a new epoch its owed update goes at the next unlock.
+func TestRelayS1DemotedDeviceGetsItsUpdateAfterTheRekey(t *testing.T) {
+	fx := newRotFx(t)
+	fx.do(func(m *Manager) {
+		p := m.st.Devices["dev1"]
+		id := m.sessions["dev1"].Current().ID()
+		// A device keeps no epoch records today, so none is ever demoted;
+		// one is made here (as TestRelayRotUpdateToADemotedDeviceStaysOwed).
+		p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), id[:]...), Demoted: true})
+	})
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.do(func(m *Manager) {
+		if !m.inS1("dev1") || !m.st.Relay.Recipients["dev1"].UpdateDue {
+			t.Fatal("setup: the demoted device is not in S1 with its update owed")
+		}
+	})
+	rekey := fx.queueTo("dev1", &OutboxEntry{Handshake: true}) // the vault's rekey hs.init
+	fin := fx.queueTo("dev1", &OutboxEntry{Handshake: true, FinEpoch: []byte("epoch-rk")})
+	fx.do(func(m *Manager) {
+		m.peer("dev1").Pending = &PendingEpoch{ID: []byte("epoch-rk"), Purpose: handshake.PurposeRekey, FinAt: m.now()}
+	})
+	got := fx.depositedIDs(fx.drain)
+	if !got[rekey] || !got[fin] {
+		t.Fatal("a rekey's messages to a device in S1 waited")
+	}
+	// The rekey made a new epoch: the demotion is over.
+	fx.do(func(m *Manager) {
+		p := m.st.Devices["dev1"]
+		p.Pending = nil
+		for i := range p.Epochs {
+			p.Epochs[i].Demoted = false
+		}
+		m.dirty = true
+		m.flushThenDrain(context.Background())
+	})
+	_ = fx.m.Lock(context.Background()) // the next unlock sends the owed update
+	m, _, err := fx.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.m = m
+	updates := fx.captureUpdates()
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	n := 0
+	for _, e := range updates() {
+		if e.PeerID == "dev1" {
+			n++
+		}
+	}
+	if n == 0 {
+		t.Fatal("the demoted device's owed update did not go after its rekey")
+	}
+}

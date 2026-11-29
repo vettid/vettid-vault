@@ -1,7 +1,9 @@
 package vault
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -284,6 +286,198 @@ func TestRelayS2KeepsACurrentReconnect(t *testing.T) {
 		og.Created = m.st.Relay.Old[0].MadeOld
 		if m.announcedRank(og) != 1 {
 			t.Error("a record made at the second write is not judged the current key's")
+		}
+	})
+}
+
+// signersTo are the mailboxes that signed the deposits to the peer id's
+// mailbox from the deposit log's index from on.
+func (fx *rotFx) signersTo(id string, from int) []string {
+	var mb string
+	fx.do(func(m *Manager) { mb = m.peer(id).Relay.Mailbox })
+	fx.w.mu.Lock()
+	defer fx.w.mu.Unlock()
+	var out []string
+	for _, d := range fx.w.deposits[from:] {
+		if signer, to, _ := strings.Cut(d, ">"); to == mb {
+			out = append(out, signer)
+		}
+	}
+	return out
+}
+
+// RK4's kept copy: an hs.resp the relay accepted on the standing token,
+// whose handshake is open, stays in the outbox, done, marked with the key
+// it was deposited with; a carried-token entry is not kept; once its
+// handshake closes it goes at the next flush.
+func TestRelayS2KeepsAnAcceptedHandshake(t *testing.T) {
+	fx := newRotFx(t)
+	c := fx.connID()
+	resp := fx.queueTo(c, &OutboxEntry{Handshake: true})
+	carried := fx.queueTo(c, &OutboxEntry{Handshake: true, CarriedTok: true})
+	var cur string
+	fx.do(func(m *Manager) {
+		cur = m.ownRelaySub()
+		m.st.Awaiting["aw-rk"] = &AwaitingHS{ID: "aw-rk", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
+		m.st.Awaiting["aw-rc"] = &AwaitingHS{ID: "aw-rc", PeerID: c, Purpose: handshake.PurposeReconnect, RespOutbox: carried, Created: m.now()}
+		for _, e := range m.st.Outbox {
+			if e.ID == carried {
+				e.Token = m.peer(c).Standing.Token
+			}
+		}
+	})
+	fx.drain()
+	fx.drain() // a second flush: a kept entry survives it
+	fx.do(func(m *Manager) {
+		var gotResp, gotCarried *OutboxEntry
+		for _, e := range m.st.Outbox {
+			switch e.ID {
+			case resp:
+				gotResp = e
+			case carried:
+				gotCarried = e
+			}
+		}
+		if gotResp == nil || !gotResp.Done || gotResp.KeptSub != cur {
+			t.Fatalf("the accepted hs.resp is not kept with its key: %+v", gotResp)
+		}
+		if gotCarried != nil {
+			t.Fatal("a carried-token entry is kept for S2's re-deposit")
+		}
+		delete(m.st.Awaiting, "aw-rk") // its hs.fin came (a write)
+		m.dirty = true
+	})
+	fx.drain()
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.ID == resp {
+				t.Fatal("kept after its handshake closed")
+			}
+		}
+	})
+}
+
+// S2 (b), RK4: at the recipient's token for the current key, an hs.resp
+// it holds with the old key, whose handshake is open, is deposited again,
+// the same bytes, with the new key; one deposited with the current key
+// already is not.
+func TestRelayS2RedepositsAnOpenHandshake(t *testing.T) {
+	fx, c := s1Fx(t)
+	var oldMB string
+	fx.do(func(m *Manager) { oldMB = relayauth.MailboxID(pubOf(m.keys.oldRelay[0])) })
+	resp := fx.queueTo(c, &OutboxEntry{Handshake: true})
+	same := fx.queueTo(c, &OutboxEntry{Handshake: true})
+	var payload []byte
+	fx.do(func(m *Manager) {
+		m.st.Awaiting["aw-1"] = &AwaitingHS{ID: "aw-1", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
+		m.st.Awaiting["aw-2"] = &AwaitingHS{ID: "aw-2", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: same, Created: m.now()}
+		for _, e := range m.st.Outbox {
+			switch e.ID {
+			case resp: // accepted with the old key before the second write
+				e.Done, e.KeptSub, payload = true, relayauth.EncodeKey(pubOf(m.keys.oldRelay[0])), append([]byte(nil), e.Payload...)
+			case same:
+				e.Done, e.KeptSub = true, m.ownRelaySub()
+			}
+		}
+	})
+	fx.drain()
+	n := fx.depositCount()
+	var again [][]byte
+	var sameAgain bool
+	fx.do(func(m *Manager) {
+		m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool {
+			switch e.ID {
+			case resp:
+				again = append(again, append([]byte(nil), e.Payload...))
+			case same:
+				sameAgain = true
+			}
+			return false
+		}
+	})
+	fx.ackKey(c)
+	fx.drain()
+	if len(again) != 1 || !bytes.Equal(again[0], payload) {
+		t.Fatalf("the hs.resp was deposited again %d times, or not as the same bytes", len(again))
+	}
+	if sameAgain {
+		t.Fatal("an entry deposited with the current key was deposited again")
+	}
+	if len(fx.signersTo(c, n)) == 0 {
+		t.Fatal("nothing deposited to the connection")
+	}
+	for _, s := range fx.signersTo(c, n) {
+		if s == oldMB {
+			t.Fatal("the re-deposit was signed with the old key")
+		}
+	}
+}
+
+// RK3: a message on a carried token is deposited with the key its sub
+// names while the vault holds it (the old key, after a rotation); when the
+// vault no longer holds that key, an hs.resp is dropped with its answer
+// and an hs.fin with its pending epoch.
+func TestRelayRK3CarriedTokenKey(t *testing.T) {
+	fx, c := s1Fx(t)
+	var oldMB string
+	var exp time.Time
+	fx.do(func(m *Manager) {
+		oldMB = relayauth.MailboxID(pubOf(m.keys.oldRelay[0]))
+		exp = m.now().Add(10 * 24 * time.Hour)
+	})
+	var held, gone, goneFin string
+	fx.do(func(m *Manager) {
+		heldTok := rkTok(t, rkKey(0x76), pubOf(m.keys.oldRelay[0]), exp, "carried-old")
+		goneTok := rkTok(t, rkKey(0x76), rkPub(rkKey(0x77)), exp, "carried-gone")
+		goneFinTok := rkTok(t, rkKey(0x76), rkPub(rkKey(0x77)), exp, "carried-gone-fin")
+		p := m.peer(c)
+		mk := func(tok string, fin []byte) string {
+			e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
+				Token: tok, CarriedTok: true, Handshake: true, FinEpoch: fin}
+			m.queueDeposit(e, m.now())
+			return e.ID
+		}
+		held, gone = mk(heldTok, nil), mk(goneTok, nil)
+		goneFin = mk(goneFinTok, []byte("epoch-rc"))
+		m.st.Awaiting["aw-held"] = &AwaitingHS{ID: "aw-held", PeerID: c, Purpose: handshake.PurposeReconnect, RespOutbox: held, Created: m.now()}
+		m.st.Awaiting["aw-gone"] = &AwaitingHS{ID: "aw-gone", PeerID: c, Purpose: handshake.PurposeReconnect, RespOutbox: gone, Created: m.now()}
+		p.Pending = &PendingEpoch{ID: []byte("epoch-rc"), Purpose: handshake.PurposeReconnect, FinAt: m.now()}
+	})
+	n := fx.depositCount()
+	var sent []string
+	fx.do(func(m *Manager) {
+		m.opt.Hooks.DropDeposit = func(e *OutboxEntry) bool {
+			sent = append(sent, e.ID)
+			return false
+		}
+	})
+	fx.drain()
+	if !containsStr(sent, held) {
+		t.Fatal("the hs.resp on a carried token for the old key was not deposited")
+	}
+	if containsStr(sent, gone) || containsStr(sent, goneFin) {
+		t.Fatal("an entry on a carried token for a key no longer held was deposited")
+	}
+	signers := fx.signersTo(c, n)
+	if len(signers) == 0 || signers[0] != oldMB {
+		t.Fatalf("the carried token for the old key was not deposited with it: %v", signers)
+	}
+	fx.do(func(m *Manager) {
+		if _, ok := m.st.Awaiting["aw-gone"]; ok {
+			t.Error("the answer whose hs.resp could not go was kept")
+		}
+		if _, ok := m.st.Awaiting["aw-held"]; !ok {
+			t.Error("the answer whose hs.resp went was dropped")
+		}
+		if p := m.peer(c); p.Pending != nil && bytes.Equal(p.Pending.ID, []byte("epoch-rc")) {
+			t.Error("the pending epoch whose hs.fin could not go was kept")
+		}
+		found := false
+		for _, a := range m.st.Audit {
+			found = found || a.Event == "carried_key_gone" && a.PeerID == c
+		}
+		if !found {
+			t.Error("the drop was not audited")
 		}
 	})
 }

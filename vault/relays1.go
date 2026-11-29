@@ -115,6 +115,7 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 	}
 	rec.KeyFor, m.dirty = sub, true
 	m.restartOldReconnects(p, n, now)
+	m.redepositKept(p, n)
 	m.endUntriedUpdates(p.ID, now)
 	if sub != m.ownRelaySub() && !rec.UpdateDue && !rec.Ended && m.st.Relay.Pending == nil {
 		m.depositAddressUpdate(p, rec, now)
@@ -164,4 +165,79 @@ func (m *Manager) announcedRank(og *OutgoingHS) int {
 		}
 	}
 	return r
+}
+
+// keepForS2 marks e, just accepted by the relay on tok, for S2's re-deposit
+// (RK4): an hs.resp or hs.fin to a peer on a held token (not a carried
+// one: RK3 keeps its token's key) whose handshake is open.
+func (m *Manager) keepForS2(e *OutboxEntry, tok string) {
+	if !m.relayRotation() || !e.Handshake || e.CarriedTok || e.PeerID == "" || !m.handshakeOpen(e) {
+		return
+	}
+	e.KeptSub = m.depositSub(tok)
+}
+
+// depositSub is the sub of the vault's relay key a deposit on tok is
+// signed with (relayFor): the old key the token names, else the current.
+func (m *Manager) depositSub(tok string) string {
+	if sub, ok := tokenSub(tok); ok && m.ownKeyRank(sub) >= 0 {
+		return sub
+	}
+	return m.ownRelaySub()
+}
+
+// keptForS2 reports whether the done entry e is kept for S2's re-deposit:
+// marked, and its handshake still open.
+func (m *Manager) keptForS2(e *OutboxEntry) bool {
+	return e.Done && e.KeptSub != "" && m.handshakeOpen(e)
+}
+
+// handshakeOpen reports whether the handshake of the hs.fin or hs.resp
+// entry e is open: an hs.fin's epoch is the peer's pending one (not yet
+// confirmed); an hs.resp's answer still awaits its hs.fin.
+func (m *Manager) handshakeOpen(e *OutboxEntry) bool {
+	if e.FinEpoch != nil {
+		p := m.peer(e.PeerID)
+		return p != nil && p.Pending != nil && bytes.Equal(e.FinEpoch, p.Pending.ID)
+	}
+	for _, id := range sortedKeys(m.st.Awaiting) {
+		if aw := m.st.Awaiting[id]; aw != nil && aw.RespOutbox == e.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// redepositKept is S2 (b): each hs.resp or hs.fin to p deposited on a held
+// token with a key older than p's new key for the vault (rank n), whose
+// handshake is still open, is deposited again, the same bytes, on p's
+// standing token: the one just adopted, so with the new key.
+func (m *Manager) redepositKept(p *Peer, n int) {
+	for _, e := range m.st.Outbox {
+		if e.PeerID != p.ID || !m.keptForS2(e) || m.ownKeyRank(e.KeptSub) >= n {
+			continue
+		}
+		e.Done, e.KeptSub, e.Token = false, "", ""
+		e.NotBefore, e.AwaitToken, e.Attempts, m.dirty = time.Time{}, false, 0, true
+	}
+}
+
+// carriedKeyGone is §3.4.2 RK3 when the vault no longer holds the relay key
+// the carried token tok names (deleted: §3.4 "When the old key is
+// deleted"): the entry is dropped, an hs.resp with its answer (as rule J),
+// an hs.fin or hs.confirm as "A carried token refused" drops one. It
+// reports whether e was dropped. A token whose sub does not read is
+// deposited as before (relayFor: the current key).
+func (m *Manager) carriedKeyGone(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
+	if !m.relayRotation() || !e.CarriedTok || e.Token == "" || p == nil {
+		return false
+	}
+	sub, ok := tokenSub(tok)
+	if !ok || m.ownKeyRank(sub) >= 0 {
+		return false
+	}
+	e.Done, m.dirty = true, true
+	m.audit(now, "carried_key_gone", p.ID)
+	m.discardCarried(p, e, tok, "key_gone", now)
+	return true
 }

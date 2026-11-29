@@ -1183,6 +1183,12 @@ type OutboxEntry struct {
 	Ephemeral bool   `json:"ephemeral,omitempty"`
 	FinEpoch  []byte `json:"fin_epoch,omitempty"`
 	Handshake bool   `json:"handshake,omitempty"`
+	// KeptSub (only with Options.RelayKeyRotation; §3.4.1 S2, §3.4.2 RK4):
+	// an hs.resp or hs.fin the relay accepted on a held token, deposited
+	// with the vault's relay key whose sub this is. Done, it stays in the
+	// outbox while its handshake is open, so that the recipient's token for
+	// a newer key deposits it again, the same bytes (relays1.go).
+	KeptSub string `json:"kept_sub,omitempty"`
 	// CallHeld (0.97.0 §10.10) marks the marker of a call message held in
 	// memory (callheld.go): it has no payload and holds only the message's
 	// place in its mailbox's order; the message, with its TURN

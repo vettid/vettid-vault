@@ -1181,7 +1181,7 @@ func (m *Manager) prune() {
 	}
 	kept := m.st.Outbox[:0]
 	for _, e := range m.st.Outbox {
-		if !e.Done {
+		if !e.Done || m.keptForS2(e) {
 			kept = append(kept, e)
 		} else {
 			suite.Wipe(e.Held) // a done entry's held plaintext, if a path left it, goes with the entry

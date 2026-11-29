@@ -265,6 +265,15 @@ func (m *Manager) carriedRevoked(p *Peer, e *OutboxEntry, tok string, now time.T
 	e.Done = true
 	m.dropHeldToken(p, tok, now) // never offered again (heldToken refuses it)
 	m.audit(now, "carried_token_revoked", p.ID)
+	m.discardCarried(p, e, tok, "revoked", now)
+	return true
+}
+
+// discardCarried drops the handshake whose entry e, on the carried token
+// tok, cannot go (why: "revoked", or "key_gone" for §3.4.2 RK3), and
+// discards that handshake's carried tokens: an hs.resp's answer ends; an
+// hs.fin's pending epoch ends and the reconnect starts again.
+func (m *Manager) discardCarried(p *Peer, e *OutboxEntry, tok, why string, now time.Time) {
 	// The responder's records, after hs.fin and before it.
 	for i := range p.Carried {
 		if c := &p.Carried[i]; c.Standing.Token == tok {
@@ -281,7 +290,7 @@ func (m *Manager) carriedRevoked(p *Peer, e *OutboxEntry, tok string, now time.T
 			// reconnect, so R's answer ends now, not after L (it would hold R's own reconnect back). Not a try of the
 			// reconnect bound: R's own reconnects are counted by their own handshakes.
 			m.abandonAwaiting(id, now)
-			m.note(now, "answer_ended_carried_revoked", p.ID)
+			m.note(now, "answer_ended_carried_"+why, p.ID)
 			continue
 		}
 		if aw.Reconnect != nil && aw.Reconnect.Standing.Token == tok {
@@ -293,9 +302,8 @@ func (m *Manager) carriedRevoked(p *Peer, e *OutboxEntry, tok string, now time.T
 		// (owner decision a, item 2) Its hs.fin refused: R dropped its answer, so the pending epoch ends now, not at B,
 		// and the reconnect starts again (not a failed try of the reconnect bound: the try did not expire).
 		pe.Carried = nil
-		m.abandonPending(p, "carried_revoked", true, now)
+		m.abandonPending(p, "carried_"+why, true, now)
 	}
 	m.dirty = true
 	m.afterCarriedDiscard(p, now)
-	return true
 }

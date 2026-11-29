@@ -565,3 +565,61 @@ func TestRelayS2OwedRestartMadeAtTheFollow(t *testing.T) {
 		}
 	})
 }
+
+// pLastAuth is side 1's record of when it last heard side 0 (RK13).
+func pLastAuth(f *r29Fx) (at time.Time) {
+	f.do(1, func(m *Manager, p *Peer) {
+		if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
+			at = rec.LastAuth
+		}
+	})
+	return at
+}
+
+// RK13: a verified hs.resp to P's reconnect counts as hearing Q.
+func TestS1ClockHeardAtTheResp(t *testing.T) {
+	f, rs := rotatingPair(t)
+	rotateP(t, f)
+	f.lose(1, 0, kAny)
+	rs.mu.Lock()
+	rs.log = nil
+	rs.mu.Unlock()
+	f.do(1, func(m *Manager, p *Peer) {
+		m.st.Relay.Recipients[p.ID].LastAuth = time.Time{}
+		m.startReconnect(p, f.clk)
+	})
+	if rs.toQ(t, f) == 0 {
+		t.Fatal("setup: P's hs.init did not go")
+	}
+	if !pLastAuth(f).IsZero() {
+		t.Fatal("setup: heard before the answer")
+	}
+	f.deliver(0, 1, kAny) // Q's hs.resp
+	if pLastAuth(f).IsZero() {
+		t.Fatal("a verified hs.resp did not count as hearing Q")
+	}
+}
+
+// RK13: a verified hs.fin to P's answer counts as hearing Q.
+func TestS1ClockHeardAtTheFin(t *testing.T) {
+	f, rs := rotatingPair(t)
+	rotateP(t, f)
+	f.lose(1, 0, kAny)
+	rs.mu.Lock()
+	rs.log = nil
+	rs.mu.Unlock()
+	oldMB := f.m(1).st.Relay.Old[0].Mailbox
+	f.do(1, func(m *Manager, p *Peer) { m.st.Relay.Recipients[p.ID].LastAuth = time.Time{} })
+	f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+	if toPOld(t, f, oldMB) == 0 {
+		t.Fatal("setup: Q's hs.init did not go")
+	}
+	if !pLastAuth(f).IsZero() {
+		t.Fatal("setup: heard at the hs.init (its signature is checked only at its hs.fin)")
+	}
+	rs.toQ(t, f)          // P's hs.resp
+	f.deliver(0, 1, kAny) // Q's hs.fin, to P's current mailbox
+	if pLastAuth(f).IsZero() {
+		t.Fatal("a verified hs.fin did not count as hearing Q")
+	}
+}

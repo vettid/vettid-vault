@@ -84,8 +84,9 @@ func TestS1ClockPausesAndResumes(t *testing.T) {
 			t.Fatalf("the clock ran %v, want 29 days", run)
 		}
 		m.s1Tick(t0.Add(45*day + 23*time.Hour)) // 29 days and 23 hours
-		if p.State == PeerStale {
-			t.Fatal("stale before 30 days of running")
+		m.s1Tick(t0.Add(45*day + 23*time.Hour + 30*time.Minute))
+		if run := m.st.Relay.Recipients[c].S1Run; run != 29*day+23*time.Hour+30*time.Minute || p.State == PeerStale {
+			t.Fatalf("after two ticks the clock ran %v: an interval was counted twice", run)
 		}
 		m.s1Tick(t0.Add(46*day + time.Minute)) // resumed from 29 days, not from zero
 		if p.State != PeerStale || m.st.Relay.Recipients[c] != nil {
@@ -154,6 +155,7 @@ func TestS1DeviceThirtyDays(t *testing.T) {
 	day := 24 * time.Hour
 	fx.do(func(m *Manager) {
 		p := m.peer("dev1")
+		m.st.Relay.Recipients["dev1"].LastAuth = t0.Add(20 * day) // heard: a device's clock does not pause
 		m.s1Tick(t0.Add(30*day - time.Minute))
 		if p.State == PeerStale {
 			t.Fatal("a device stale before 30 days")
@@ -228,11 +230,40 @@ func TestOldKeyDeletion(t *testing.T) {
 	if old() != 2 {
 		t.Fatal("deleted while the transfer's notice to the old app names it")
 	}
-	fx.do(func(m *Manager) { m.st.PendingUnlink = nil })
+	fx.do(func(m *Manager) { m.st.PendingUnlink.TokenExp = m.now().Add(-time.Minute) }) // its token expired
+	var seed, key []byte
+	var client Relay
+	fx.do(func(m *Manager) {
+		// A stale connection's deposit on a token for the old key keeps
+		// nothing (a stale recipient keeps no key).
+		p := m.peer(fx.connID())
+		p.State = PeerStale
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "stale-dep", Op: OpDeposit, PeerID: p.ID,
+			Token: rkTok(t, rkKey(0x6d), pubOf(m.keys.oldRelay[0]), m.now().Add(time.Hour), "stale")})
+		seed, key = m.st.Relay.Old[0].Seed, m.keys.oldRelay[0]
+		client = m.oldRelayClient(0)
+	})
 	tick()
 	if old() != 0 {
-		t.Fatal("the old key no one keeps was not deleted")
+		t.Fatal("the old key no one keeps was not deleted (an expired unlink token, a stale peer's deposit)")
 	}
+	for _, b := range [][]byte{seed, key} {
+		for _, x := range b {
+			if x != 0 {
+				t.Fatal("the deleted key's seed or key was not wiped")
+			}
+		}
+	}
+	fx.do(func(m *Manager) {
+		if len(m.rk.old) != 0 {
+			t.Fatal("the deleted key's relay client is still kept")
+		}
+		for _, r := range m.relays {
+			if client != nil && r == client {
+				t.Fatal("the deleted key's relay client was not released")
+			}
+		}
+	})
 	fx.do(func(m *Manager) {
 		if m.ownKeyRank(sub) >= 0 {
 			t.Fatal("the deleted key is still held")
@@ -283,4 +314,30 @@ func TestS1ClockHeard(t *testing.T) {
 			t.Fatal("a message from the connection under its epoch did not stop the clock")
 		}
 	})
+}
+
+// S1's clock runs at a batch's end and at an unlock.
+func TestS1ClockTicks(t *testing.T) {
+	for _, at := range []string{"batch", "unlock"} {
+		t.Run(at, func(t *testing.T) {
+			fx := newRotFx(t)
+			if err := fx.credRotate(); err != nil {
+				t.Fatal(err)
+			}
+			fx.do(func(m *Manager) {
+				rec := m.st.Relay.Recipients["dev1"]
+				rec.S1Since, rec.S1At = m.now().Add(-31*24*time.Hour), time.Time{}
+			})
+			if at == "batch" {
+				fx.batch()
+			} else {
+				fx.restart()
+			}
+			fx.do(func(m *Manager) {
+				if m.st.Relay.Recipients["dev1"] != nil {
+					t.Fatalf("S1's clock did not run at the %s", at)
+				}
+			})
+		})
+	}
 }

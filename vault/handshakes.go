@@ -505,8 +505,8 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 			answerTo = e.Relay
 		}
 	}
-	st, err1 := m.heldTokenFrom(body.Token, p, answerTo, TokStanding)
-	rt, err2 := m.heldTokenFrom(body.ReconnectToken, p, answerTo, TokReconnect)
+	st, err1 := m.carriedTokenFrom(body.Token, p, answerTo, TokStanding)
+	rt, err2 := m.carriedTokenFrom(body.ReconnectToken, p, answerTo, TokReconnect)
 	if err1 != nil || err2 != nil {
 		if rk8 {
 			m.refusePeerKey(p, "token_unusable", now) // cannot occur: checked above
@@ -531,6 +531,9 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		ExpectedCtx:         body.Ctx, Now: now, LinkedSender: rk8,
 		Rotations: m.ownRotationsSince(ownChain), Features: m.featuresFor(p),
 	}
+	// §3.4.2 RK8: deposited with an earlier key of the vault's (the carried
+	// token's sub), the answer announces the current key with the links.
+	cfg.Relay, cfg.RelayLinks = m.rk8Announce(m.depositSub(st.Token))
 	var issued []IssuedToken
 	var err error
 	if cfg.Token, issued, err = m.mintStanding(p, now, issued); err != nil {
@@ -2007,6 +2010,10 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 	if cfg.ReconnectToken, issued, err = m.mintReconnect(p, now, issued); err != nil {
 		return nil
 	}
+	// §3.4.2 RK8: deposited with an earlier key of the vault's (the
+	// reconnect token's sub), the hs.init carries the links to the current
+	// key it announces.
+	_, cfg.RelayLinks = m.rk8Announce(m.depositSub(p.Reconnect.Token))
 	ini, err := handshake.NewInitiator(cfg)
 	if err != nil {
 		return nil

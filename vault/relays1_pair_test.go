@@ -157,3 +157,137 @@ func TestRelayS1S2InARealPair(t *testing.T) {
 		}
 	}
 }
+
+// rotateP makes side 1's relay-key rotation in a rotating pair and returns
+// its old key.
+func rotateP(t *testing.T, f *r29Fx) ed25519.PublicKey {
+	t.Helper()
+	f.deliver(1, 0, kAny)
+	oldPK := pubOf(f.m(1).keys.relay)
+	f.do(1, func(m *Manager, _ *Peer) {
+		if err := (managerHost{m}).RotateIdentity(m.now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		m.relayKeyStep(context.Background(), false)
+		if m.st.Relay.Pending != nil || suite.EqualPublic(pubOf(m.keys.relay), oldPK) {
+			t.Fatal("setup: side 1's relay key did not rotate")
+		}
+	})
+	return oldPK
+}
+
+// RK8: during S1, Q's reconnect is answered by P with the hs.resp deposited
+// on the carried token, which names P's old key; it announces P's current
+// key with the link, so Q follows it at the hs.resp and the reconnect
+// completes.
+func TestRK8RespInARealPair(t *testing.T) {
+	f, rs := rotatingPair(t)
+	rotateP(t, f)
+	f.lose(1, 0, kAny) // the update is lost: only the reconnect can tell Q
+	rs.mu.Lock()
+	rs.log = nil
+	rs.mu.Unlock()
+	oldMB := f.m(1).st.Relay.Old[0].Mailbox
+	f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+	if toPOld(t, f, oldMB) == 0 {
+		t.Fatal("Q's reconnect hs.init did not go to P's old mailbox")
+	}
+	if rs.toQ(t, f) == 0 {
+		t.Fatal("P's hs.resp did not go in S1")
+	}
+	if !suite.EqualPublic(f.p(0).Relay.PK, pubOf(f.m(1).keys.relay)) {
+		t.Fatal("Q did not follow the hs.resp's links to P's current key")
+	}
+	for _, a := range f.m(0).st.Audit {
+		if a.Event == "reconnect_refused" || a.Event == "relay_unlinked" {
+			t.Fatalf("Q refused: %s", a.Event)
+		}
+	}
+}
+
+// RK8: during S1, P's own reconnect hs.init, deposited on Q's reconnect
+// token for P's old key, announces the current key with the link; Q
+// answers it and follows at the hs.fin.
+func TestRK8InitInARealPair(t *testing.T) {
+	f, rs := rotatingPair(t)
+	rotateP(t, f)
+	f.lose(1, 0, kAny)
+	rs.mu.Lock()
+	rs.log = nil
+	rs.mu.Unlock()
+	f.do(1, func(m *Manager, p *Peer) {
+		if !m.inS1(p.ID) {
+			t.Fatal("setup: P is not in S1 toward Q")
+		}
+		m.startReconnect(p, f.clk)
+	})
+	if rs.toQ(t, f) == 0 {
+		t.Fatal("P's hs.init did not go in S1")
+	}
+	f.deliver(0, 1, kAny) // Q's hs.resp
+	rs.toQ(t, f)          // P's hs.fin
+	if !suite.EqualPublic(f.p(0).Relay.PK, pubOf(f.m(1).keys.relay)) {
+		t.Fatal("Q did not follow the hs.init's links at the hs.fin")
+	}
+	for _, a := range f.m(0).st.Audit {
+		if a.Event == "reconnect_refused" || a.Event == "relay_unlinked" || a.Event == "superseded_relay" {
+			t.Fatalf("Q refused: %s", a.Event)
+		}
+	}
+}
+
+// Rule U's follow of the peer's update takes the token it carries for the
+// vault's current key: when the vault is itself in S1 toward that peer,
+// that is S2 (both sides rotated).
+func TestRelayS2AtTheFollowedUpdate(t *testing.T) {
+	f, rs := rotatingPair(t)
+	f.do(0, func(m *Manager, p *Peer) {
+		// Q is in S1 toward P from a rotation of its own (its record of
+		// P's key for it names a key it no longer uses as current).
+		if m.st.Relay.Recipients == nil {
+			m.st.Relay.Recipients = map[string]*RelayRecipient{}
+		}
+		m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key"}
+	})
+	rotateP(t, f)
+	rs.toQ(t, f) // P's update, its token naming Q's current key
+	f.do(0, func(m *Manager, p *Peer) {
+		if !suite.EqualPublic(p.Relay.PK, pubOf(f.m(1).keys.relay)) {
+			t.Fatal("setup: Q did not follow")
+		}
+		if m.inS1(p.ID) {
+			t.Fatal("the followed update's token for Q's current key did not run S2")
+		}
+	})
+}
+
+// toPOld delivers side 0's deposits to side 1's mailbox mb (an old one P
+// still collects) in one batch, collected from that mailbox.
+func toPOld(t *testing.T, f *r29Fx, mb string) int {
+	t.Helper()
+	f.do(0, func(*Manager, *Peer) {})
+	from, to := f.d[0], f.m(1)
+	fromPK := pubOf(from.m.keys.relay)
+	var msgs []Message
+	from.relay.mu.Lock()
+	kept := from.relay.deposits[:0]
+	for _, dep := range from.relay.deposits {
+		if dep.mailbox != mb {
+			kept = append(kept, dep)
+			continue
+		}
+		pumped++
+		msgs = append(msgs, Message{MsgID: fmt.Sprintf("old%d", pumped), Sender: relayauth.EncodeKey(fromPK), Payload: dep.payload})
+	}
+	from.relay.deposits = kept
+	from.relay.mu.Unlock()
+	if len(msgs) > 0 {
+		if err := to.ProcessBatch(context.Background(), &oneMailboxCollector{mb: mb}, msgs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return len(msgs)
+}

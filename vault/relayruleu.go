@@ -180,10 +180,11 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 		m.refusePeerKey(p, "relay_unlinked", now) // cannot happen after the checks above
 		return nil
 	}
-	p.Standing = st
+	p.Standing = st // the peer's new mailbox: the token held for the old one cannot deposit there
 	if h := m.opt.Hooks.Adopt; h != nil {
 		h(p.ID, TokStanding, st.Token, "update")
 	}
+	m.s2Advance(p, st.Token, now) // §3.4.1 S2: a token for the vault's current key arrived
 	if p.Kind == KindConnection {
 		// The reconnect token held for the passed mailbox cannot deposit at
 		// the new one: it counts as not held. The update's replaces it, as

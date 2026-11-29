@@ -261,8 +261,9 @@ func TestRelayS2RestartsAnOldReconnect(t *testing.T) {
 	}
 	var oldSub, curSub string
 	fx.do(func(m *Manager) { oldSub, curSub = relayauth.EncodeKey(pubOf(m.keys.oldRelay[0])), m.ownRelaySub() })
-	// The rotation's ik change started it again at its first write (S5),
-	// while the old key was still current: its hs.init announced that key.
+	// One the second write could not start again (RK8), as one left by an
+	// earlier release: its hs.init announced the old key.
+	fx.markOldReconnect(c)
 	before = fx.ownReconnect(c)
 	if before == nil || before.RelaySub != oldSub {
 		t.Fatal("setup: no open reconnect announcing the old key after the rotation")
@@ -858,6 +859,19 @@ func TestRelayS1NotDuringADeletion(t *testing.T) {
 		defer func() { m.st.Deleting = nil }()
 		if m.s1Waits(c, &OutboxEntry{Type: peerwire.TypeConnectionRemoved}) {
 			t.Fatal("S1 holds a deletion's notice")
+		}
+	})
+}
+
+// markOldReconnect makes the vault's open reconnect to id one whose hs.init
+// announced the old key (as one the second write could not start again).
+func (fx *rotFx) markOldReconnect(id string) {
+	fx.t.Helper()
+	fx.do(func(m *Manager) {
+		for _, k := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[k]; og.PeerID == id && og.Purpose == handshake.PurposeReconnect {
+				og.RelaySub = relayauth.EncodeKey(pubOf(m.keys.oldRelay[0]))
+			}
 		}
 	})
 }

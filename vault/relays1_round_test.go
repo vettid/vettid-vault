@@ -250,6 +250,7 @@ func TestRelayS2RestartScope(t *testing.T) {
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
+	fx.markOldReconnect(c)
 	before := fx.ownReconnect(c)
 	if before == nil {
 		t.Fatal("setup: no open reconnect after the rotation")
@@ -473,6 +474,7 @@ func TestRelayS2CarriedReconnectTokenMakesTheRestart(t *testing.T) {
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
+	fx.markOldReconnect(c)
 	before := fx.ownReconnect(c)
 	if before == nil {
 		t.Fatal("setup: no open reconnect after the rotation")

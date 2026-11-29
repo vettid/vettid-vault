@@ -172,7 +172,14 @@ func (m *Manager) replacesHeld(held, ht HeldToken) bool {
 // pending epoch) is abandoned and started again, announcing the current
 // key, naming the epoch it named.
 func (m *Manager) restartOldReconnects(p *Peer, n int, now time.Time) {
-	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && m.hasOldReconnect(p, n) {
+	m.restartReconnects(p, n, true, now)
+}
+
+// restartReconnects is restartOldReconnects; waitToken false at the
+// second write (§3.4.2 RK8), where the recipient has not followed yet and
+// the reconnect token it holds for the earlier key is still good.
+func (m *Manager) restartReconnects(p *Peer, n int, waitToken bool, now time.Time) {
+	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && waitToken && m.hasOldReconnect(p, n) {
 		if sub, ok := tokenSub(p.Reconnect.Token); !ok || sub != m.ownRelaySub() {
 			// The reconnect token held names the earlier key, which Q's
 			// follow revokes: a restart on it would be refused, a counted
@@ -406,5 +413,34 @@ func (m *Manager) restartOwedTick(p *Peer, now time.Time) {
 	}
 	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && rec.RestartOwed {
 		m.restartOldReconnects(p, m.ownKeyRank(m.ownRelaySub()), now)
+	}
+}
+
+// rk8Announce is §3.4.2 RK8 for a reconnect's message deposited with the
+// vault's key whose sub is dep: when that key is earlier than the current
+// one, the current address and the relay links from it (1 to 32); nil
+// otherwise, or with rotation off, or when the links do not chain.
+func (m *Manager) rk8Announce(dep string) (*handshake.RelayAddr, []*handshake.RelayLink) {
+	if !m.relayRotation() || dep == m.ownRelaySub() {
+		return nil, nil
+	}
+	links := m.ownLinksFrom(dep)
+	if len(links) == 0 {
+		return nil, nil
+	}
+	a := m.ownAddr()
+	return &a, links
+}
+
+// rk8AtSecondWrite is §3.4.2 RK8 at the second write: the vault's open
+// reconnects with each connection that announced an earlier key and have
+// sent no hs.fin are abandoned and started again, announcing the current
+// key with the links from the key they are deposited with.
+func (m *Manager) rk8AtSecondWrite(now time.Time) {
+	n := m.ownKeyRank(m.ownRelaySub())
+	for _, p := range m.relayRecipients() {
+		if p.Kind == KindConnection {
+			m.restartReconnects(p, n, false, now)
+		}
 	}
 }

@@ -1270,6 +1270,7 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 			delete(m.st.Relay.Recipients, id)
 		}
 	}
+	m.rk8AtSecondWrite(now)
 
 	// What is audited, and the owed marks (§3.4, §11.14.10).
 	m.record(Activity{Kind: "identity.rotated", Ref: markRef(pr.Marks, pr.Named), Audit: true}, now)

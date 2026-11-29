@@ -855,7 +855,9 @@ func TestRelayRotUpdateRotationsSinceTheEpochsSigner(t *testing.T) {
 func TestRelayRotUpdatesQueuedWhenTheSecondWriteFails(t *testing.T) {
 	fx := newRotFx(t)
 	fx.w.mu.Lock()
-	fx.w.onRotate = func() { fx.fs.setFail(1) } // the second write
+	// The second write and every write after it fail until the check below
+	// (the vault's own loop writes too): nothing can be stored or deposited.
+	fx.w.onRotate = func() { fx.fs.setFail(1 << 20) }
 	fx.w.mu.Unlock()
 	got := fx.captureUpdates()
 	if err := fx.credRotate(); err != nil {
@@ -866,6 +868,10 @@ func TestRelayRotUpdatesQueuedWhenTheSecondWriteFails(t *testing.T) {
 			t.Fatal("the update was not queued after the failed second write")
 		}
 	})
+	if c1Updates(got) != 0 {
+		t.Fatal("an update was deposited before a write stored it")
+	}
+	fx.fs.setFail(0)
 	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) }) // a write that stores both, then the deposit
 	if c1Updates(got) != 1 {
 		t.Fatalf("%d updates deposited, want 1", c1Updates(got))

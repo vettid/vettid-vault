@@ -372,6 +372,10 @@ type RelayRecipient struct {
 	S1Run    time.Duration `json:"s1_run,omitempty"`
 	S1At     time.Time     `json:"s1_at,omitzero"`
 	LastAuth time.Time     `json:"last_auth,omitzero"`
+	// Stale: S1 ran out (it became stale and keeps no key, §3.4.1 S1); the
+	// record stays so that S1 goes on holding what waits for it, until its
+	// token for the current key brings it back (S2) or it is removed.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // RotationOwed holds the owed rotation marks (see State.RotationOwed).

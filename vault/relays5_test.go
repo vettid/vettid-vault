@@ -53,6 +53,7 @@ func s1Rec(t *testing.T, fx *rotFx, id string) (t0 time.Time) {
 		}
 		t0 = rec.S1Since
 		rec.LastAuth = time.Time{} // nothing heard before the second write
+		m.drainedOnce = true       // the mailbox collected to its end since the unlock
 	})
 	return t0
 }
@@ -89,7 +90,7 @@ func TestS1ClockPausesAndResumes(t *testing.T) {
 			t.Fatalf("after two ticks the clock ran %v: an interval was counted twice", run)
 		}
 		m.s1Tick(t0.Add(46*day + time.Minute)) // resumed from 29 days, not from zero
-		if p.State != PeerStale || m.st.Relay.Recipients[c] != nil {
+		if p.State != PeerStale || !m.st.Relay.Recipients[c].Stale {
 			t.Fatal("not stale after 30 days of running (resumed from where it stopped)")
 		}
 	})
@@ -161,7 +162,7 @@ func TestS1DeviceThirtyDays(t *testing.T) {
 			t.Fatal("a device stale before 30 days")
 		}
 		m.s1Tick(t0.Add(30 * day))
-		if p.State != PeerStale || m.st.Relay.Recipients["dev1"] != nil {
+		if p.State != PeerStale || !m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("a device not stale at 30 days")
 		}
 	})
@@ -181,7 +182,12 @@ func TestOldKeyDeletion(t *testing.T) {
 		fx.do(func(m *Manager) { n = len(m.st.Relay.Old) + len(m.keys.oldRelay) })
 		return n
 	}
-	tick := func() { fx.do(func(m *Manager) { m.s1Tick(m.now()) }) }
+	tick := func() {
+		fx.do(func(m *Manager) {
+			m.drainedOnce = true
+			m.s1Tick(m.now())
+		})
+	}
 	if old() != 2 {
 		t.Fatal("setup: no old key")
 	}
@@ -224,7 +230,7 @@ func TestOldKeyDeletion(t *testing.T) {
 				e.Done = true
 			}
 		}
-		m.st.PendingUnlink = &PendingUnlink{Token: rkTok(t, rkKey(0x6d), pubOf(m.keys.oldRelay[0]), m.now().Add(time.Hour), "unlink"), TokenExp: m.now().Add(time.Hour)}
+		m.st.PendingUnlink = &PendingUnlink{Token: rkTok(t, rkKey(0x6d), pubOf(m.keys.oldRelay[0]), m.now().Add(time.Hour), "unlink"), TokenExp: m.now().Add(time.Hour), At: m.now()}
 	})
 	tick()
 	if old() != 2 {
@@ -328,16 +334,113 @@ func TestS1ClockTicks(t *testing.T) {
 				rec := m.st.Relay.Recipients["dev1"]
 				rec.S1Since, rec.S1At = m.now().Add(-31*24*time.Hour), time.Time{}
 			})
-			if at == "batch" {
-				fx.batch()
-			} else {
-				fx.restart()
+			if at == "unlock" {
+				fx.restart() // the clock runs at the batches after it, once the mailbox was collected to its end
 			}
+			fx.batch()
+			fx.batch()
 			fx.do(func(m *Manager) {
-				if m.st.Relay.Recipients["dev1"] != nil {
-					t.Fatalf("S1's clock did not run at the %s", at)
+				if rec := m.st.Relay.Recipients["dev1"]; rec == nil || !rec.Stale {
+					t.Fatalf("S1's clock did not run after the %s", at)
 				}
 			})
 		})
 	}
+}
+
+// S1 does not end before the mailbox has been collected to its end since
+// the unlock: an acknowledgement waiting there would come too late.
+func TestS1NotBeforeTheMailboxIsCollected(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	t0 := s1Rec(t, fx, "dev1")
+	fx.do(func(m *Manager) {
+		m.drainedOnce = false
+		m.s1Tick(t0.Add(31 * 24 * time.Hour))
+		if m.st.Relay.Recipients["dev1"].Stale {
+			t.Fatal("stale before the mailbox was collected to its end")
+		}
+		m.drainedOnce = true
+		m.s1Tick(t0.Add(31 * 24 * time.Hour))
+		if !m.st.Relay.Recipients["dev1"].Stale {
+			t.Fatal("not stale once the mailbox was collected")
+		}
+	})
+}
+
+// A recipient that acknowledged the previous key starts S1 again at the
+// next rotation's second write; one still in S1 keeps its clock.
+func TestS1RestartsAfterAnAcknowledgedRotation(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	var first time.Time
+	fx.do(func(m *Manager) { first = m.st.Relay.Recipients["dev1"].S1Since })
+	fx.ackKey("dev1")                          // the app acknowledges the first rotation
+	fx.setClk(fx.clk.Add(40 * 24 * time.Hour)) // well past its first S1's 30 days
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients["dev1"]
+		if !rec.S1Since.After(first) || rec.S1Run != 0 {
+			t.Fatalf("the app's S1 did not start again at the second rotation: since %v run %v", rec.S1Since, rec.S1Run)
+		}
+		m.drainedOnce = true
+		m.s1Tick(m.now())
+		if rec.Stale || m.peer("dev1").State == PeerStale {
+			t.Fatal("the app went stale at the second rotation")
+		}
+		// The connection never acknowledged: it keeps its first clock.
+		if c := m.st.Relay.Recipients[fx.connID()]; c.S1Since.After(first) {
+			t.Fatal("a recipient still in S1 got a new clock")
+		}
+	})
+}
+
+// When S1 ends the record stays, marked stale: what S1 held for the
+// recipient is not sent, and its token for the current key brings it back.
+func TestS1EndedKeepsHolding(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	t0 := s1Rec(t, fx, "dev1")
+	fx.do(func(m *Manager) { m.sendTo(m.peer("dev1"), "test.note", []byte(`{}`), m.now()) })
+	fx.drain()
+	fx.do(func(m *Manager) {
+		m.s1Tick(t0.Add(30 * 24 * time.Hour))
+		if !m.st.Relay.Recipients["dev1"].Stale {
+			t.Fatal("setup: not stale")
+		}
+	})
+	got := fx.typesTo("dev1", fx.drain)
+	if containsStr(got, "test.note") || fx.waitingTo("dev1", "test.note") != 1 {
+		t.Fatal("what S1 held was sent once S1 ended")
+	}
+	fx.ackKey("dev1")
+	fx.do(func(m *Manager) {
+		if m.st.Relay.Recipients["dev1"].Stale || m.inS1("dev1") {
+			t.Fatal("its token for the current key did not bring it back")
+		}
+	})
+}
+
+// A removed peer's record goes at the next tick: it keeps no key.
+func TestS1RemovedRecipientGoes(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		delete(m.st.Devices, "dev1")
+		m.drainedOnce = true
+		m.s1Tick(m.now())
+		if m.st.Relay.Recipients["dev1"] != nil {
+			t.Fatal("a removed peer's record stays")
+		}
+	})
 }

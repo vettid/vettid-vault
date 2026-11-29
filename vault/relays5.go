@@ -79,18 +79,28 @@ func (m *Manager) s1Tick(now time.Time) {
 	if !m.relayRotation() || m.st == nil || m.locked || m.Panicked() || m.st.Relay.Recipients == nil {
 		return
 	}
+	if !m.drainedOnce {
+		// Not before the mailbox has been collected to its end since the
+		// unlock: a token or a counted message waiting there would come
+		// too late for the recipient it would have kept.
+		return
+	}
 	for _, id := range sortedKeys(m.st.Relay.Recipients) {
 		rec := m.st.Relay.Recipients[id]
 		p := m.peer(id)
-		if p == nil || rec == nil || !m.inS1(id) {
+		if p == nil {
+			delete(m.st.Relay.Recipients, id) // removed: its notice keeps the key on its own token
+			m.dirty = true
+			continue
+		}
+		if rec == nil || rec.Stale || !m.inS1(id) {
 			continue
 		}
 		m.s1Bring(p, rec, now)
 		if !m.s1Ended(p, rec, now) {
 			continue
 		}
-		delete(m.st.Relay.Recipients, id)
-		m.dirty = true
+		rec.Stale, m.dirty = true, true
 		if p.Kind == KindConnection {
 			m.markStale(p, now)
 		} else if p.State == PeerActive {
@@ -134,7 +144,7 @@ func (m *Manager) oldKeyKept(i int, now time.Time) bool {
 	}
 	sub := encodeRelayKey(pubOf(m.keys.oldRelay[i]))
 	for _, rec := range m.st.Relay.Recipients {
-		if rec.KeyFor == sub {
+		if rec.KeyFor == sub && !rec.Stale {
 			return true
 		}
 	}
@@ -154,7 +164,7 @@ func (m *Manager) oldKeyKept(i int, now time.Time) bool {
 			return true
 		}
 	}
-	if u := m.st.PendingUnlink; u != nil && now.Before(u.TokenExp) && m.depositSub(u.Token) == sub {
+	if u := m.st.PendingUnlink; u != nil && !u.expired(now) && m.depositSub(u.Token) == sub {
 		return true
 	}
 	c := m.st.Relay.Old[i].Collect

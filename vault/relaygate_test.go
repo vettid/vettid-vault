@@ -211,7 +211,7 @@ func TestRelayGateClosedAtTheNextKey(t *testing.T) {
 	}
 	fx.shutGate(fx.connID(), fx.devPeer.ID)
 	fx.do(func(m *Manager) { m.st.RotationOwed = &RotationOwed{Recovery: "r1"} }) // this rotation's mark
-	if err := fx.m.RotateIdentity(context.Background()); err != nil { // made while k1 is pending
+	if err := fx.m.RotateIdentity(context.Background()); err != nil {             // made while k1 is pending
 		t.Fatal(err)
 	}
 	if fx.pendingMailbox() != k1 || fx.owed().RelayKey.IsZero() {

@@ -73,6 +73,9 @@ func TestRK8NoLinksFromTheCurrentKey(t *testing.T) {
 		if a == nil || !suite.EqualPublic(a.PK, pubOf(m.keys.relay)) || len(l) != 1 {
 			t.Fatal("no announcement from the old key")
 		}
+		if a, l := m.rk8Announce(encodeRelayKey(rkPub(rkKey(0x6b)))); a != nil || l != nil {
+			t.Fatal("an announcement without links (a key no link starts at)")
+		}
 		m.opt.RelayKeyRotation = false
 		defer func() { m.opt.RelayKeyRotation = true }()
 		if a, l := m.rk8Announce(encodeRelayKey(pubOf(m.keys.oldRelay[0]))); a != nil || l != nil {

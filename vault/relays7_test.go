@@ -843,3 +843,21 @@ func TestRK14FollowThroughRuleU(t *testing.T) {
 		t.Fatal("the rule U follow did not move the held message or end the episode")
 	}
 }
+
+// Re-addressed with no session to read it back with: it fails closed
+// (not delivered), never sent with its old bytes.
+func TestRK14ReaddressNoSession(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		kr := m.sessions[c]
+		delete(m.sessions, c)
+		defer func() { m.sessions[c] = kr }()
+		e.Mailbox = mb
+		m.readdress(p, e, true, m.now())
+		if !e.Done || !auditedIn(m, "undelivered_unreadable") {
+			t.Fatal("re-addressed with no session, not failed closed")
+		}
+	})
+}

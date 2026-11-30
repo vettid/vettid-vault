@@ -84,10 +84,10 @@ func (m *Manager) rk9Wait(p *Peer, now time.Time) bool {
 		return false
 	}
 	rec := m.st.Relay.Recipients[p.ID]
-	if !rec.RCWait || rec.Stale {
+	if !rec.RCWait {
 		return false
 	}
-	c, _ := m.rk13Cap(p)
+	c, _ := m.rk13Cap(p) // none for a stale record: no wait
 	return now.Before(c)
 }
 
@@ -202,7 +202,7 @@ func (m *Manager) rotationRefused(e *OutboxEntry, err error, now time.Time) bool
 	m.abandonOutgoing(id, now)
 	e.Done = true
 	m.dirty = true
-	if code == CodeTokenRevoked && inS1 && m.earlierOwnTok(e.Token) {
+	if code == CodeTokenRevoked && m.earlierOwnTok(e.Token) { // in S1 (else returned above)
 		rec := m.st.Relay.Recipients[p.ID]
 		rec.RCRevoked, rec.RCWait = true, true // RK9
 		return true

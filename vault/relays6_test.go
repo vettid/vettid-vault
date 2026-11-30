@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
 // RK9, RK10, RK11 and S9 (VAULT-MESSAGING §3.4.2, §3.4.1 S9).
@@ -894,6 +896,163 @@ func TestRK9HeldAtAdoption(t *testing.T) {
 		m.rk9Held(m.peer(c))
 		if rec.RCWait || !rec.RCRevoked {
 			t.Fatal("rk9Held")
+		}
+	})
+}
+
+// earlierOwnTok: only a token bound to a key of the vault's other than the
+// current one; never an open token.
+func TestEarlierOwnTok(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		open, err := relayauth.MintToken(rkKey(0x71), relayauth.Claims{Iss: p.Relay.Mailbox, Sub: relayauth.OpenSub, Aud: p.Relay.URL,
+			Iat: now.Add(-time.Minute), Exp: now.Add(time.Hour), Jti: "open-rc", Scope: relayauth.ScopeDepositOpen})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.earlierOwnTok(open) || m.earlierOwnTok("not-a-token") || m.earlierOwnTok(fx.peerTok(m, c, curKey(m), time.Hour, "cur").Token) {
+			t.Fatal("an open, unreadable or current-key token read as an earlier key's")
+		}
+		if !m.earlierOwnTok(fx.peerTok(m, c, oldKey0(m), time.Hour, "old").Token) {
+			t.Fatal("an earlier key's token not recognised")
+		}
+	})
+}
+
+// RK11 ends at RK13's cap even while the token lives.
+func TestRK11EndsAtTheCap(t *testing.T) {
+	fx, c := rk11Fx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Reconnect = fx.peerTok(m, c, curKey(m), 300*24*time.Hour, "rc-long")
+		c13, _ := m.rk13Cap(p)
+		if !m.rk11Wait(p, c13.Add(-time.Second)) || m.rk11Wait(p, c13) {
+			t.Fatal("RK11 does not end at RK13's cap")
+		}
+	})
+}
+
+// RK11 at a deposit's token_expired: no reconnect during the wait, one
+// without it.
+func TestRK11AtTokenExpired(t *testing.T) {
+	for _, follow := range []bool{true, false} {
+		fx, c := rk11Fx(t)
+		var mb string
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			if !follow {
+				p.EarlierRelays = nil
+			}
+			p.Standing = fx.peerTok(m, c, oldKey0(m), 24*time.Hour, "st-for")
+			mb = p.Relay.Mailbox
+		})
+		fx.w.mu.Lock()
+		fx.w.depositErr = map[string]error{mb: relayErr(401, CodeTokenExpired)}
+		fx.w.mu.Unlock()
+		fx.do(func(m *Manager) {
+			p := m.peer(c) // a token message: S1 does not hold it
+			m.queueDeposit(&OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"), Type: peerwire.TypeTokenIssued}, m.now())
+		})
+		fx.drain()
+		fx.do(func(m *Manager) {
+			opened := m.hasOutgoing(c, handshake.PurposeReconnect)
+			if follow && opened {
+				t.Fatal("token_expired reconnected during RK11's wait")
+			}
+			if !follow && !opened {
+				t.Fatal("no reconnect without the wait (vacuous)")
+			}
+		})
+	}
+}
+
+// rk10Waits ends with the connection no longer active, or rotation off.
+func TestRK10WaitEndsOffOrInactive(t *testing.T) {
+	for _, how := range []string{"stale", "off"} {
+		fx := outOfS1(t)
+		c := fx.connID()
+		e := rcInit(t, fx, c, nil)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			m.rotationRefused(e, relayErr(404, CodeMailboxUnknown), m.now())
+			if how == "stale" {
+				p.State = PeerStale
+			} else {
+				m.opt.RelayKeyRotation = false
+				defer func() { m.opt.RelayKeyRotation = true }()
+			}
+			if m.rk10Waits(p, m.now()) || p.RelayRefused != nil {
+				t.Fatalf("%s: still waits", how)
+			}
+		})
+	}
+}
+
+// Only the wait for the links has a limit: after another refusal in S1,
+// RK13's cap passing before the try's expiry makes nothing stale.
+func TestRK10LimitOnlyForTheLinks(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, curKey)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.st.Relay.Recipients[c].S1Since = m.now().Add(-S1Cap + time.Hour)
+		m.rotationRefused(e, relayErr(403, "forbidden"), m.now())
+		p.RelayRefused.Until = m.now().Add(10 * 24 * time.Hour)
+		m.rk10Ticks(m.now().Add(2 * time.Hour))
+		if p.State != PeerActive || p.RelayRefused == nil {
+			t.Fatal("a refusal's wait for its expiry ended stale at the cap")
+		}
+	})
+}
+
+// A short collect marks only the recipients whose S9 started, so no S9
+// fires for the others.
+func TestS9ShortOnlyAfterARevocation(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		m.s9Short(m.now())
+		rec := m.st.Relay.Recipients[c]
+		if !rec.S9Short.IsZero() {
+			t.Fatal("a short collect started S9 with no revocation")
+		}
+		m.s9Tick(m.peer(c), rec, m.now().Add(2*S9Wait))
+	})
+	if n, _ := fedKind(fx, "connection.fork_suspected", ""); n != 0 {
+		t.Fatal("S9 with no revocation")
+	}
+}
+
+// S9 is for the token issued for the vault's key for the peer: one naming
+// another earlier key is not.
+func TestS9OnlyForTheKeyForThePeer(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.st.Relay.Recipients[c].KeyFor = "some-other-earlier-key"
+		tok := fx.peerTok(m, c, oldKey0(m), time.Hour, "st-other")
+		if m.s9Start(p, &OutboxEntry{ID: "x"}, tok.Token, m.now()) {
+			t.Fatal("S9 for a token naming another key than the key for the peer")
+		}
+	})
+}
+
+// Housekeeping runs RK10's tick.
+func TestRK10AtHousekeeping(t *testing.T) {
+	fx := outOfS1(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, nil)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.rotationRefused(e, relayErr(404, CodeMailboxUnknown), m.now())
+		m.housekeeping(m.now().Add(RelayRestartWait))
+		if p.State != PeerStale {
+			t.Fatal("housekeeping did not run RK10's limit")
 		}
 	})
 }

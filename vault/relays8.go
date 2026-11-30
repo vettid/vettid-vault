@@ -139,6 +139,12 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 		// msg_id and type, no inner), so that step 6 can still tell the
 		// member it may not have been delivered.
 		m.note(now, "keep_unreadable", p.ID)
+		if e.InnerID == "" {
+			// No inner id to tell it by, nor to keep it apart from
+			// another marker: audited only.
+			m.note(now, "keep_unreadable_no_id", p.ID)
+			return
+		}
 		if e.Type != "" && keepable(e, e.Type) {
 			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: e.Type}, e, now)
 		}
@@ -179,7 +185,7 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 		// from: pinned from that follow.
 		m.pinMailbox(p, e.Mailbox, m.followedAt(p, e.Mailbox, now))
 	}
-	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID }); i >= 0 {
+	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
 		old := p.Keep.Entries[i]
 		k.First, k.Deleted = old.First, old.Deleted
 		wipeBytes(old.Inner)
@@ -310,7 +316,18 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 // away from (all but its current one), at a follow (rule U or RK8): they
 // are kept until P's relay.mailbox.closed for that mailbox or KeepWindow
 // after the follow. The drop record of such a mailbox is pinned with it.
-func (m *Manager) keepPin(p *Peer, now time.Time) {
+// The mailboxes this follow passed are pinned at now (the vault's clock)
+// even with nothing kept for them yet, so that a 201 still to come at one
+// of them joins this pin and never reads the relay's time.
+func (m *Manager) keepPin(p *Peer, passed []string, now time.Time) {
+	if m.holdApplies(p) {
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		for _, mb := range passed {
+			m.pinMailbox(p, mb, now)
+		}
+	}
 	if p.Keep == nil {
 		return
 	}
@@ -444,11 +461,13 @@ func keepBase(e *KeptEntry) time.Time {
 	return e.At
 }
 
-// followedAt is when the vault followed p away from mailbox mb (the
-// position of the message that made the follow), else now.
+// followedAt is when the vault followed p away from mailbox mb, for a 201
+// at a passed mailbox that has no pin (a follow made before the hold
+// applied): the position of the message that made the follow, which is the
+// relay's time, so never later than now (a zero time is now).
 func (m *Manager) followedAt(p *Peer, mb string, now time.Time) time.Time {
 	for _, r := range p.EarlierRelays {
-		if r.Relay.Mailbox == mb && !r.CutAt.IsZero() {
+		if r.Relay.Mailbox == mb && !r.CutAt.IsZero() && r.CutAt.Before(now) {
 			return r.CutAt
 		}
 	}

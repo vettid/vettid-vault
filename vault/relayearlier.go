@@ -162,18 +162,20 @@ func (m *Manager) followRelayLinks(p *Peer, links []*handshake.RelayLink, to han
 			return errRelayFollow
 		}
 	}
+	passed := make([]string, 0, len(links))
 	for i, l := range links {
 		r := PeerRelay{PK: append([]byte(nil), l.Old...), Mailbox: relayauth.MailboxID(ed25519.PublicKey(l.Old))}
 		if i == 0 {
 			r.URL, r.Mailbox = p.Relay.URL, p.Relay.Mailbox
 		}
+		passed = append(passed, r.Mailbox)
 		// CutMailbox: the vault's mailbox the message was collected from.
 		p.EarlierRelays = append(p.EarlierRelays, EarlierRelay{Relay: r, Link: l.Marshal(),
 			CutAt: m.relayAt, CutMsg: m.msgID, CutMailbox: m.collectedFrom()})
 	}
 	p.Relay = PeerRelay{URL: to.URL, Mailbox: to.Mailbox, PK: append([]byte(nil), to.PK...)}
-	pruneRelaySeen(p)     // a followed link is no longer only seen
-	m.keepPin(p, m.now()) // §3.4.2 RK14 step 3: the passed mailboxes' kept entries are pinned
+	pruneRelaySeen(p)             // a followed link is no longer only seen
+	m.keepPin(p, passed, m.now()) // §3.4.2 RK14 step 3: the passed mailboxes' kept entries are pinned
 	m.dirty = true
 	return nil
 }

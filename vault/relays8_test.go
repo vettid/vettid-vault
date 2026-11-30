@@ -247,7 +247,7 @@ func pinFollow(m *Manager, c string) string {
 	p := m.peer(c)
 	old := p.Relay.Mailbox
 	p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
-	m.keepPin(p, m.now())
+	m.keepPin(p, []string{old}, m.now())
 	return old
 }
 
@@ -685,22 +685,140 @@ func TestKeepDeletedWithRotationOff(t *testing.T) {
 func TestKeepPinAt201FromTheFollow(t *testing.T) {
 	fx, c := keepFx(t)
 	var e OutboxEntry
-	follow := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	var follow time.Time
 	fx.do(func(m *Manager) {
 		n := len(m.st.Outbox)
 		m.sendTo(m.peer(c), "message.deliver", []byte(`{"message_id":"m-1"}`), m.now())
 		e = *m.st.Outbox[n]
 		p := m.peer(c)
-		p.EarlierRelays = append(p.EarlierRelays, EarlierRelay{Relay: PeerRelay{Mailbox: e.Mailbox}, CutAt: follow})
-		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		// The relay's time for the follow, far off: never read for the pin.
+		p.EarlierRelays = append(p.EarlierRelays, EarlierRelay{Relay: PeerRelay{Mailbox: e.Mailbox}, CutAt: time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)})
+		follow = m.now()
+		pinFollow(m, c) // nothing kept yet: the passed mailbox is pinned all the same
+		if at, ok := p.Keep.Pins[e.Mailbox]; !ok || !at.Equal(follow.UTC()) {
+			t.Fatalf("the follow pinned %v (%v), want %v", at, ok, follow)
+		}
+	})
+	fx.setClk(fx.clk.Add(time.Hour))
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
 		m.keepDeposit(p, &e, "01JAAAAAAAAAAAAAAAAAAAAAAA", m.now())
-		if at := p.Keep.Pins[e.Mailbox]; !at.Equal(follow) {
+		if at := p.Keep.Pins[e.Mailbox]; !at.Equal(follow.UTC()) {
 			t.Fatalf("pinned from %v, want the follow %v", at, follow)
 		}
 		if p.Keep.Entries[0].Mailbox != e.Mailbox {
 			t.Fatal("not the entry's own mailbox")
 		}
 	})
+}
+
+// A 201 at a passed mailbox with no pin (a follow from before the hold
+// applied) is pinned from the follow's relay time only when that is before
+// the vault's now; a far-future or zero time is now.
+func TestKeepFollowedAtClamped(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		past := now.Add(-10 * 24 * time.Hour)
+		for _, tc := range []struct {
+			name string
+			cut  time.Time
+			want time.Time
+		}{
+			{"far future", time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC), now},
+			{"zero", time.Time{}, now},
+			{"far past", past, past},
+		} {
+			p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{Mailbox: "passed"}, CutAt: tc.cut}}
+			if got := m.followedAt(p, "passed", now); !got.Equal(tc.want) {
+				t.Fatalf("%s: %v, want %v", tc.name, got, tc.want)
+			}
+		}
+		// Two earlier mailboxes: each its own follow's time.
+		p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{Mailbox: "a"}, CutAt: past}, {Relay: PeerRelay{Mailbox: "b"}, CutAt: past.Add(time.Hour)}}
+		if got := m.followedAt(p, "b", now); !got.Equal(past.Add(time.Hour)) {
+			t.Fatalf("b: %v", got)
+		}
+		if got := m.followedAt(p, "c", now); !got.Equal(now) {
+			t.Fatalf("a mailbox never followed: %v", got)
+		}
+	})
+}
+
+// A follow through a real rule U update pins the passed mailbox even with
+// nothing kept for it yet.
+func TestKeepPinThroughRuleUWithNothingKept(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	p.PeerFeatures = append(p.PeerFeatures, capRelayFollow)
+	old := p.Relay.Mailbox
+	k1 := rkKey(0x61)
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))))
+	if p.Keep == nil {
+		t.Fatal("no pin made")
+	}
+	if _, ok := p.Keep.Pins[old]; !ok {
+		t.Fatal("the follow did not pin the passed mailbox")
+	}
+}
+
+// The unreadable-entry marker follows the same rules as an entry: none for
+// a type that is not kept, and none without an inner id (audited), so that
+// two such markers never overwrite each other.
+func TestKeepUnreadableMarkerRules(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		n := len(m.st.Outbox)
+		m.sendTo(m.peer("dev1"), "test.note", []byte(`{}`), m.now())
+		sealed := m.st.Outbox[n].Payload // c's epoch cannot read it back
+		for _, e := range []*OutboxEntry{
+			{Op: OpDeposit, PeerID: c, Mailbox: p.Relay.Mailbox, Type: "connection.removed", InnerID: "not-kept", Payload: sealed},
+			{Op: OpDeposit, PeerID: c, Mailbox: p.Relay.Mailbox, Type: "message.deliver", Payload: sealed},
+			{Op: OpDeposit, PeerID: c, Mailbox: p.Relay.Mailbox, Type: "message.deliver", Payload: sealed},
+		} {
+			m.keepDeposit(p, e, "01JAAAAAAAAAAAAAAAAAAAAAAA", m.now())
+		}
+		if p.Keep != nil && len(p.Keep.Entries) != 0 {
+			t.Fatalf("markers kept: %+v", p.Keep.Entries)
+		}
+		if !auditedIn(m, "keep_unreadable_no_id") {
+			t.Fatal("a marker without an inner id was not audited")
+		}
+		// Two entries without an inner id stay two.
+		m.keepAdd(p, KeptEntry{Type: "message.deliver", Mailbox: p.Relay.Mailbox, At: m.now(), First: m.now()}, &OutboxEntry{Mailbox: p.Relay.Mailbox}, m.now())
+		m.keepAdd(p, KeptEntry{Type: "message.deliver", Mailbox: p.Relay.Mailbox, At: m.now(), First: m.now()}, &OutboxEntry{Mailbox: p.Relay.Mailbox}, m.now())
+		if len(p.Keep.Entries) != 2 {
+			t.Fatalf("%d entries, want 2", len(p.Keep.Entries))
+		}
+	})
+}
+
+// A drop record lasts its latest entry's window from that entry's latest
+// 201 (a retried deposit's), not its first.
+func TestKeepDropRecordUntilFromTheRetry(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		t0 := m.now()
+		p.Keep = &RelayKeep{}
+		m.keepDrop(p, &KeptEntry{InnerID: "a", MsgID: "01J0001", Type: "message.deliver", Mailbox: "mb", At: t0.Add(time.Hour), First: t0}, t0)
+		if r := p.Keep.Dropped[0]; !r.Until.Equal(t0.Add(time.Hour).Add(KeepWindow)) {
+			t.Fatalf("until %v", r.Until)
+		}
+	})
+}
+
+// Upkeep and receipts are never told; a member message is.
+func TestKeepToldTypes(t *testing.T) {
+	for typ, want := range map[string]bool{"message.deliver": true, "profile.update": false, "relay.address.update": false, "message.receipt": false} {
+		if got := keepTold(&KeptEntry{Type: typ}); got != want {
+			t.Fatalf("%s told: %v", typ, got)
+		}
+	}
+	if keepTold(&KeptEntry{Type: "message.deliver", Deleted: true}) {
+		t.Fatal("a deleted message told")
+	}
 }
 
 // An entry unreadable at its 201 keeps a marker, told at step 6.
@@ -838,7 +956,7 @@ func TestKeepPinsAndRecords(t *testing.T) {
 		}
 		fx.setClk(fx.clk.Add(time.Hour))
 		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newest-mailbox", PK: rkPub(rkKey(0x62))}
-		m.keepPin(p, m.now())
+		m.keepPin(p, []string{"newer-mailbox"}, m.now())
 		if !p.Keep.Pins[old].Equal(first) {
 			t.Fatal("a second follow moved the pin")
 		}
@@ -922,10 +1040,17 @@ func TestKeepStep6AuditsAndUpkeep(t *testing.T) {
 		}
 	})
 	fx.do(func(m *Manager) {
+		refs := map[string]int{}
 		for _, a := range fx.sink.got {
-			if a.Kind == NoticeUnconfirmed && a.Ref == "prof" {
-				t.Fatal("upkeep was told")
+			if a.Kind == NoticeUnconfirmed {
+				refs[a.Ref]++
 			}
+		}
+		if refs["prof"] != 0 {
+			t.Fatal("upkeep was told")
+		}
+		if refs["msg"] != 1 || refs["rec-ref"] != 2 {
+			t.Fatalf("the notices' refs: %v", refs)
 		}
 	})
 }

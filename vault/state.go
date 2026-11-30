@@ -376,6 +376,20 @@ type RelayRecipient struct {
 	// record stays so that S1 goes on holding what waits for it, until its
 	// token for the current key brings it back (S2) or it is removed.
 	Stale bool `json:"stale,omitempty"`
+	// RCRevoked (§3.4.2 RK9): during this S1 a reconnect token the
+	// recipient issued for an earlier key of the vault's was revoked: "no
+	// reconnect token" waits (rk9Wait), and S1's end shows S9's feed item.
+	RCRevoked bool `json:"rc_revoked,omitempty"`
+	// RCWait (RK9): the vault holds no reconnect token for the recipient
+	// only because of such a revocation; cleared once it holds one.
+	RCWait bool `json:"rc_wait,omitempty"`
+	// S9 (§3.4.1): S9At is the first token_revoked on a standing token
+	// issued for the vault's key for the recipient (an earlier key), S9Short
+	// the first collect returning fewer than MaxBatch messages after it, from
+	// which S9Wait runs; S9Done once S9's feed item was given.
+	S9At    time.Time `json:"s9_at,omitzero"`
+	S9Short time.Time `json:"s9_short,omitzero"`
+	S9Done  bool      `json:"s9_done,omitempty"`
 }
 
 // RotationOwed holds the owed rotation marks (see State.RotationOwed).
@@ -599,6 +613,9 @@ type Peer struct {
 	// mailbox was dropped); until one arrives, a reconnect it wants waits
 	// (relayAwaitsRC). Zero otherwise.
 	RelayAwaitRC time.Time `json:"relay_await_rc,omitzero"`
+	// RelayRefused is §3.4.2 RK10's wait after a definite refusal of the
+	// vault's reconnect hs.init tied to rotation (relays6.go).
+	RelayRefused *RelayRefusal `json:"relay_refused,omitempty"`
 	// RelayClosures are §3.4.2 RK7's records: per epoch, the latest relay
 	// key of the peer's that a message accepted under it came from, kept
 	// only while the peer has an earlier relay key and pruned to those no

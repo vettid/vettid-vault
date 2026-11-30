@@ -40,6 +40,7 @@ func s1Fx(t *testing.T) (*rotFx, string) {
 		t.Fatal(err)
 	}
 	fx.drain()
+	fx.quiet() // only the test's own drains (relays6_test.go)
 	c := fx.connID()
 	fx.do(func(m *Manager) {
 		if !m.inS1(c) {

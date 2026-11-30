@@ -402,6 +402,7 @@ func outOfS1(t *testing.T) *rotFx {
 	}
 	fx.drain()
 	fx.ackKey(fx.connID())
+	fx.quiet() // only the test's own drains (relays6_test.go)
 	return fx
 }
 

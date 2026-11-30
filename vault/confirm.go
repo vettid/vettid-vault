@@ -377,8 +377,8 @@ func (m *Manager) tickPending(p *Peer, now time.Time) {
 	case pe == nil:
 	case m.bPassed(p, now):
 		m.abandonPending(p, "b_passed", true, now)
-	case pe.Purpose == handshake.PurposeRekey && (p.Standing.Token == "" || !now.Before(p.Standing.Exp)) && !m.carriedWait(p, now):
-		m.abandonPending(p, "no_token", true, now) // 0.88.2: not while carried tokens wait (review F4)
+	case pe.Purpose == handshake.PurposeRekey && (p.Standing.Token == "" || !now.Before(p.Standing.Exp)) && !m.carriedWait(p, now) && !m.rk11Wait(p, now):
+		m.abandonPending(p, "no_token", true, now) // 0.88.2: not while carried tokens wait (review F4), nor during §3.4.2 RK11
 	}
 }
 

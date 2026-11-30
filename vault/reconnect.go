@@ -28,11 +28,14 @@ func (m *Manager) reconnectNaming(p *Peer, ctx []byte, why string, now time.Time
 		// while the vault's own is open or pending, and none is tried.
 		return false
 	}
+	if m.rk10Waits(p, now) {
+		return false // §3.4.2 RK10: the next try waits, with or without a token (lead, #20889)
+	}
 	if noReconnectToken(p, now) {
 		if m.relayAwaitsRC(p, ctx, now) {
 			return false // §3.4.2 RK6: owed until a token for the new mailbox arrives
 		}
-		if !m.carriedWait(p, now) { // 0.88.2 §6.3.1: not judged while carried tokens wait
+		if !m.carriedWait(p, now) && !m.noRCWait(p, now) { // 0.88.2 §6.3.1, §3.4.2 RK9, RK11: not judged while they wait
 			m.markStale(p, now) // §3.4.1 "The reconnect bound": no reconnect token
 		}
 		return false
@@ -151,7 +154,11 @@ func (m *Manager) tickStale(p *Peer, now time.Time) {
 // final: the peer's rekey or reconnect can make it active again
 // (activate, connection.active_again), so the outbox keeps its entries,
 // held ones included; a removal or a replacement ends them (notDelivered).
-func (m *Manager) markStale(p *Peer, now time.Time) {
+func (m *Manager) markStale(p *Peer, now time.Time) { m.markStaleFeed(p, true, now) }
+
+// markStaleFeed is markStale with or without connection.stale's feed item
+// (without: S9's item is shown instead, §3.4.2 RK9).
+func (m *Manager) markStaleFeed(p *Peer, feed bool, now time.Time) {
 	if p.State == PeerStale {
 		return
 	}
@@ -163,6 +170,6 @@ func (m *Manager) markStale(p *Peer, now time.Time) {
 		m.abandonPending(p, "stale", false, now)
 	}
 	m.notifyDevices("connection.event", connEvent(p.ID, "stale"), "", now)
-	m.record(Activity{Kind: "connection.stale", ConnectionID: p.ID, Ref: p.ID, Audit: true, Feed: true}, now)
+	m.record(Activity{Kind: "connection.stale", ConnectionID: p.ID, Ref: p.ID, Audit: true, Feed: feed}, now)
 	m.dirty = true
 }

@@ -591,9 +591,7 @@ func (m *Manager) quotaReconnect(p *Peer, now time.Time) {
 	if now.Before(p.Standing.Exp) && noReconnectToken(p, now) {
 		return
 	}
-	if !m.carriedWait(p, now) {
-		m.startReconnect(p, now)
-	}
+	m.noStandingReconnect(p, now)
 }
 
 // retryPeer makes p's waiting entries eligible again (after a token
@@ -931,6 +929,9 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		m.keepForS2(e, tok)
 		return nil
 	}
+	if m.rotationRefused(e, err, now) {
+		return err // §3.4.2 RK9, RK10: a reconnect's hs.init refused, tied to rotation
+	}
 	switch RelayCode(err) {
 	case CodeTokenExpired:
 		m.addressUpdateRefused(e, tok) // §3.4 (b): ends the resends to it
@@ -938,8 +939,8 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 			// 0.86.6 S5: with an epoch pending, token_expired abandons it
 			// only if the token's exp has passed on the vault's own clock
 			// (as rule J); a device is rekeyed, never reconnected (S7).
-			if p.Kind == KindConnection && (p.Pending == nil || !now.Before(p.Standing.Exp)) && !m.carriedWait(p, now) {
-				m.startReconnect(p, now) // §6.6 "When to use it"; 0.88.2: not while carried tokens wait
+			if p.Kind == KindConnection && (p.Pending == nil || !now.Before(p.Standing.Exp)) {
+				m.noStandingReconnect(p, now) // §6.6 "When to use it"; 0.88.2: not while carried tokens wait
 			} else if p.Kind != KindConnection && p.Pending != nil && !now.Before(p.Standing.Exp) {
 				m.abandonPending(p, "token_expired", true, now) // a device: rekeyed from the current epoch
 			}
@@ -1165,6 +1166,7 @@ func (m *Manager) housekeeping(now time.Time) {
 		m.stopOldCollects(now)
 		m.pruneDeferred(now) // §3.4.1 rule T's deferrals whose message is gone
 		m.rk6Ticks(now)      // §3.4.2 RK6: owed restarts
+		m.rk10Ticks(now)     // §3.4.2 RK10: refused reconnects' next tries
 	}
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {
@@ -1237,6 +1239,9 @@ func (m *Manager) tokenRevoked(p *Peer, e *OutboxEntry, tok string, now time.Tim
 	}
 	if m.carriedRevoked(p, e, tok, now) {
 		return true // 0.88.2 §6.3.1 "A carried token refused"
+	}
+	if m.s9Start(p, e, tok, now) {
+		return true // §3.4.1 S9: waits for the token for the current key
 	}
 	m.dropHeldToken(p, tok, now)
 	m.audit(now, "standing_token_revoked", p.ID)
@@ -1320,6 +1325,9 @@ func (m *Manager) recordRevokedHeld(p *Peer, tok string, now time.Time) {
 // p: a pending rekey is abandoned (§6.3.1, restarting as a reconnect),
 // otherwise the vault reconnects (§6.6).
 func (m *Manager) noStandingToken(p *Peer, now time.Time) {
+	if m.rk11Wait(p, now) {
+		return // §3.4.2 RK11: not judged while tokens naming a newer key of the vault's are held
+	}
 	if pe := p.Pending; pe != nil && pe.Purpose == handshake.PurposeRekey {
 		m.abandonPending(p, "no_token", true, now)
 		return

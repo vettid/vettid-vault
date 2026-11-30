@@ -39,6 +39,7 @@ func (m *Manager) adoptHeld(p *Peer, kind string, held *HeldToken, c HeldToken) 
 		*held = c
 		if kind == TokReconnect {
 			p.RelayAwaitRC = time.Time{} // §3.4.2 RK6: the token it waited for
+			m.rk9Held(p)                 // §3.4.2 RK9: no longer without one
 		}
 		if h := m.opt.Hooks.Adopt; h != nil {
 			h(p.ID, kind, c.Token, "carried")

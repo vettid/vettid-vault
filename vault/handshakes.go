@@ -857,8 +857,8 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		// rekey block nor §6.6's holds the vault back from reconnecting.
 		m.audit(now, "rekey_undepositable", p.ID)
 		pi.Discard()
-		if p.Kind == KindConnection && !m.carriedWait(p, now) { // 0.88.2 §6.3.1
-			m.startReconnect(p, now)
+		if p.Kind == KindConnection {
+			m.noStandingReconnect(p, now)
 		}
 		return ackAfterFlush
 	}
@@ -1975,6 +1975,9 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 		// (§6.3.1); it ends only by confirmation or abandonment.
 		return nil
 	}
+	if m.rk10Waits(p, now) {
+		return nil // §3.4.2 RK10: the next try waits, with or without a token (lead, #20889)
+	}
 	if noReconnectToken(p, now) {
 		// §3.4.1 "The reconnect bound": Q cannot start a try because it
 		// holds no reconnect token for P; (0.88.2) not judged while
@@ -1983,8 +1986,8 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 		if m.relayAwaitsRC(p, ctx, now) {
 			return nil
 		}
-		if p.State == PeerActive && !m.carriedWait(p, now) {
-			m.markStale(p, now)
+		if p.State == PeerActive && !m.carriedWait(p, now) && !m.noRCWait(p, now) {
+			m.markStale(p, now) // not judged while RK9 or RK11 waits (§3.4.2)
 		}
 		return nil
 	}
@@ -2052,8 +2055,8 @@ func (m *Manager) reconnectExpired(now time.Time) {
 		if !sortedOK {
 			continue // removed earlier in this loop
 		}
-		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) && !m.carriedWait(p, now) {
-			m.startReconnect(p, now) // 0.88.2: not while carried tokens wait (§6.3.1)
+		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) {
+			m.noStandingReconnect(p, now) // 0.88.2: not while carried tokens wait (§6.3.1), nor during §3.4.2 RK11
 		}
 	}
 }

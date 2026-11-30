@@ -98,6 +98,7 @@ func (m *Manager) s1Tick(now time.Time) {
 			continue
 		}
 		m.s1Bring(p, rec, now)
+		m.s9Tick(p, rec, now)
 		if !m.s1Ended(p, rec, now) {
 			continue
 		}
@@ -113,7 +114,7 @@ func (m *Manager) s1Tick(now time.Time) {
 		}
 		rec.Stale, m.dirty = true, true
 		if p.Kind == KindConnection {
-			m.markStale(p, now)
+			m.s1EndStale(p, rec, now) // with RK9's S9 at S1's end
 		} else if p.State == PeerActive {
 			// §3.4.1 S1: device.list shows it "stale"; the member pairs it
 			// again. Nothing more is sent to it.

@@ -1983,10 +1983,13 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 		if m.relayAwaitsRC(p, ctx, now) {
 			return nil
 		}
-		if p.State == PeerActive && !m.carriedWait(p, now) {
-			m.markStale(p, now)
+		if p.State == PeerActive && !m.carriedWait(p, now) && !m.noRCWait(p, now) {
+			m.markStale(p, now) // not judged while RK9 or RK11 waits (§3.4.2)
 		}
 		return nil
+	}
+	if m.rk10Waits(p, now) {
+		return nil // §3.4.2 RK10: the next try waits
 	}
 	kem, err := suite.ParsePublicKey(p.KEM)
 	if err != nil {

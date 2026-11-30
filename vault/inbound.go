@@ -297,6 +297,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	if len(msgs) < MaxBatch {
 		m.attDrained()
 		m.drainedOnce = true
+		m.s9Short(now) // §3.4.1 S9: its 24 hours run from a short collect
 		if partsDrained(c) {
 			m.s1Drained = true
 		}

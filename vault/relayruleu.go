@@ -57,9 +57,9 @@ import (
 const MaxEarlierRelays = handshake.MaxRelayLinks
 
 // RelayRestartWait is how long §3.4.2 RK6 waits for a reconnect token for
-// the peer's current mailbox before an owed restart is given up (60 days
-// after the follow, the vault not being in S1 itself: it rotates no relay
-// key of its own).
+// the peer's current mailbox before an owed restart is given up: 60 days
+// after the follow, or RK13's cap while the vault is in its own S1 toward
+// the peer (relayWaitCap).
 // It is scaled with the vault's time scale (STAGING-TIME-SCALE), as RK13's
 // clocks are.
 const RelayRestartWait = 60 * 24 * time.Hour
@@ -521,7 +521,7 @@ func (m *Manager) rk6(p *Peer, passed []ed25519.PublicKey, now time.Time) {
 // rk6Tick starts an owed RK6 restart once the vault holds a reconnect token
 // for p's current mailbox (one kept under rule T: an update's, a
 // relay.token.issued, or one adopted at a confirmation; never a carried
-// one not yet adopted). Past RelayRestartWait it is given up: the vault
+// one not yet adopted). Past relayWaitCap it is given up: the vault
 // holds no reconnect token for p, and "The reconnect bound" makes the
 // connection stale (not while carried tokens wait).
 func (m *Manager) rk6Tick(p *Peer, now time.Time) {
@@ -553,7 +553,7 @@ func (m *Manager) rk6Tick(p *Peer, now time.Time) {
 		m.startReconnectCtx(p, r.Named, now)
 		return
 	}
-	if now.Sub(r.Since) >= m.opt.scale(RelayRestartWait) {
+	if !now.Before(m.relayWaitCap(p, r.Since)) {
 		p.RelayRestart = nil
 		m.dirty = true
 		if !m.carriedWait(p, now) {
@@ -626,7 +626,7 @@ func (m *Manager) issuedRecorded(jti string) bool {
 // reconnect token for p's new mailbox (the one it held was for the passed
 // mailbox: not held): instead of "no reconnect token" (stale), the
 // reconnect naming ctx is owed and started by rk6Tick once a token for the
-// current mailbox arrives, within RelayRestartWait of the follow. It
+// current mailbox arrives, before relayWaitCap from the follow. It
 // reports whether the reconnect waits.
 func (m *Manager) relayAwaitsRC(p *Peer, ctx []byte, now time.Time) bool {
 	if !m.opt.RelayKeyRotation || p.RelayAwaitRC.IsZero() {
@@ -637,7 +637,7 @@ func (m *Manager) relayAwaitsRC(p *Peer, ctx []byte, now time.Time) bool {
 		m.dirty = true
 		return false
 	}
-	if now.Sub(p.RelayAwaitRC) >= m.opt.scale(RelayRestartWait) {
+	if !now.Before(m.relayWaitCap(p, p.RelayAwaitRC)) {
 		p.RelayAwaitRC = time.Time{}
 		m.dirty = true
 		return false

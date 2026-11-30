@@ -426,6 +426,12 @@ func (f *Feature) updateFromPeer(s *vault.Session, body []byte) {
 		drop("drop.call_update")
 		return
 	}
+	// One offer is open at a time: the peer's second offer while its first
+	// is open fails check 5 (as busy) and is dropped with nothing recorded.
+	if peerOpen {
+		drop("drop.call_update")
+		return
+	}
 	// Signature-valid and in range: its seq counts from here, whether or
 	// not it is forwarded, so that a lagging side catches up.
 	c.Upd = st
@@ -433,11 +439,6 @@ func (f *Feature) updateFromPeer(s *vault.Session, body []byte) {
 	switch {
 	case ownOpen && c.Dir == DirOut:
 		// Glare: the caller's offer wins; this vault placed the call.
-		drop("drop.call_update")
-		return
-	case peerOpen:
-		// One offer is open at a time (chosen; not in the spec: the peer's
-		// second offer while its first is open is dropped, as busy).
 		drop("drop.call_update")
 		return
 	case !now.Before(u.Exp):

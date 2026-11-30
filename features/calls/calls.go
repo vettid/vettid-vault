@@ -81,9 +81,13 @@ type Call struct {
 	// Watched: its device said it sends call.keepalive (keepalive: true in
 	// its call.start or call.answer, C2): the 90 s rule applies to it.
 	Watched bool `json:"watched,omitempty"`
-	// (0.98.0, C4) Form2: the call was answered in form 2; only such a call
-	// can be changed by call.update (update.go).
-	Form2 bool `json:"form2,omitempty"`
+	// (0.98.0, C4) Offer2: the call's offer carried form 2 (suites: in
+	// call.start for an outgoing call, in the peer's call.offer for an
+	// incoming one). Form2: it was set up in form 2, an offer with form 2
+	// answered in form 2; only such a call can be changed by call.update
+	// (update.go).
+	Offer2 bool `json:"offer2,omitempty"`
+	Form2  bool `json:"form2,omitempty"`
 	// PeerDeviceIK is the device_ik that signed the peer's side of the call
 	// (its offer for an incoming call, its answer for an outgoing one),
 	// kept with the call from then on (chosen; not in the spec: §10.10
@@ -715,7 +719,7 @@ func (f *Feature) start(ctx context.Context, s *vault.Session, body []byte) (jso
 		return nil, errConn
 	}
 	f.calls[id] = &Call{ID: id, Conn: st.ConnectionID, Dir: DirOut, Media: st.Media, State: StateRinging, Device: s.From().ID,
-		Created: now, Exp: exp, Watched: st.Keepalive}
+		Created: now, Exp: exp, Watched: st.Keepalive, Offer2: st.Suites != nil}
 	// Placed: its credential serves this call alone. A pool left short asks again at the next tick or configuration
 	// (at most a collect's wait later).
 	f.iceSrc.Retire(id)
@@ -856,7 +860,7 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	// The device_ik that signed the offer (both forms carry the same) is kept
 	// with the call: the peer's call.update must be signed by it (0.98.0).
 	c := &Call{ID: of.CallID, Conn: conn, Dir: DirIn, Media: of.Media, State: StateRinging, Created: now, Exp: in.Exp,
-		PeerDeviceIK: append([]byte(nil), of.DeviceIK...)}
+		PeerDeviceIK: append([]byte(nil), of.DeviceIK...), Offer2: of.Suites != nil}
 	f.calls[of.CallID] = c
 	f.syncRinging(c)
 	f.prune(now)
@@ -1115,7 +1119,7 @@ func (f *Feature) answerFromDevice(s *vault.Session, body []byte) error {
 		return unavailable(s, a.CallID)
 	}
 	c.State, c.Device, c.Answered, c.Watched = StateActive, s.From().ID, now, a.Keepalive
-	c.Form2 = a.Form2 != nil // (0.98.0) the form the call was set up in: only form 2 can be updated
+	c.Form2 = c.Offer2 && a.Form2 != nil // (0.98.0) form 2 both ways: only such a call can be updated
 	f.notRinging(c.ID)
 	f.clearUnanswered(s, c.Conn, now) // an answered call from the connection clears the counts
 	f.alive[c.ID] = now               // the 90 s count from the answer until the first keep-alive
@@ -1170,7 +1174,7 @@ func (f *Feature) answerFromPeer(s *vault.Session, body []byte) error {
 	c.State, c.Answered = StateActive, s.Now()
 	// (0.98.0) The form the call was set up in, and the device_ik that signed
 	// the answer, kept with the call for its updates.
-	c.Form2, c.PeerDeviceIK = a.Form2 != nil, append([]byte(nil), a.DeviceIK...)
+	c.Form2, c.PeerDeviceIK = c.Offer2 && a.Form2 != nil, append([]byte(nil), a.DeviceIK...)
 	f.notRinging(c.ID)
 	f.alive[c.ID] = c.Answered // the 90 s count from the answer until the first keep-alive
 	s.Record(vault.Activity{Kind: "call.answered", ConnectionID: c.Conn, Ref: c.ID, Direction: DirOut, Audit: true})

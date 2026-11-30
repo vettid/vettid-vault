@@ -493,15 +493,79 @@ func TestUpdateSeqAndBusy(t *testing.T) {
 		t.Fatalf("16 above: %+v", st)
 	}
 	b3.h.Reset()
-	// Its second offer while the first is open is dropped, but counts.
+	// Its second offer while the first is open fails check 5: dropped,
+	// audited (coalesced here with the drop above), and nothing recorded.
 	b3.peer(t1.Add(time.Second), "cA", peerUpd{conn: "cA", id: id3, seq: 18, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: inP("cA")}.body())
-	if st := b3.upd(t, id3); st.Highest != 18 || st.Open.Seq != 16 || len(b3.h.SentOfType("call.update")) != 0 {
+	if st := b3.upd(t, id3); st.Highest != 16 || st.Open.Seq != 16 || len(b3.h.SentOfType("call.update")) != 0 {
 		t.Fatalf("second while open: %+v", st)
 	}
-	// A stale one after its exp: dropped, not recorded.
-	b3.peer(t1.Add(time.Minute), "cA", peerUpd{conn: "cA", id: id3, seq: 18, role: UpdateOffer, media: "audio", exp: t1.Add(time.Minute + UpdateTTL), p: inP("cA")}.body())
+	// A stale one after its exp: dropped, not recorded; the next one is taken.
+	b3.peer(t1.Add(time.Minute), "cA", peerUpd{conn: "cA", id: id3, seq: 16, role: UpdateOffer, media: "audio", exp: t1.Add(time.Minute + UpdateTTL), p: inP("cA")}.body())
 	if len(b3.h.SentOfType("call.update")) != 0 {
 		t.Fatal("a replayed seq went through")
+	}
+	// 17 is above the highest (the dropped 18 was not recorded).
+	b3.peer(t1.Add(time.Minute), "cA", peerUpd{conn: "cA", id: id3, seq: 17, role: UpdateOffer, media: "audio", exp: t1.Add(time.Minute + UpdateTTL), p: inP("cA")}.body())
+	if len(b3.h.SentOfType("call.update")) != 1 || b3.upd(t, id3).Highest != 17 {
+		t.Fatalf("the next seq: %+v", b3.upd(t, id3))
+	}
+}
+
+// A peer's answer to its own open offer (only an offer of this vault's
+// device can be answered by the peer) is dropped, nothing forwarded.
+func TestUpdatePeerAnswersItsOwnOffer(t *testing.T) {
+	b, id := activeIn(t, "cA", false)
+	b.peer(t1, "cA", peerUpd{conn: "cA", id: id, seq: 1, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: inP("cA")}.body())
+	b.h.Reset()
+	b.peer(t1.Add(time.Second), "cA", peerUpd{conn: "cA", id: id, seq: 1, role: UpdateAnswer, media: "audio", p: inP("cA")}.body())
+	if st := b.upd(t, id); len(b.h.SentOfType("call.update")) != 0 || b.drops("drop.call_update") != 1 || st.Open == nil || st.Open.Seq != 1 {
+		t.Fatalf("forwarded or closed: %+v %+v", b.h.Sent, st)
+	}
+}
+
+// A call is form 2 only when its offer had form 2 and its answer did too: a
+// form 2 answer to a form 1 offer leaves it not updatable, both ways.
+func TestUpdateForm2BothWays(t *testing.T) {
+	sk, _ := callwire.NewOfferKey()
+	ek := sk.Public().Bytes()
+	// Incoming: a form 1 offer, answered in form 2 by the device.
+	b := newSide("cA")
+	id := newCallID("upd-mixed-in")
+	featuretest.CallExp(b.f, b.h, t0, t0.Add(OfferTTL), "connection:cA", "call.offer", peerOffer("cA", id, "audio", ek))
+	enc, _, _ := callwire.Answer2(ek, id, inP("cA"))
+	if r := featuretest.Call(b.f, b.h, t0.Add(time.Second), "app", "call.answer", answerBody2P("dev-app", id, enc, 1, []int{1}, make([]byte, 32), inP("cA"))); !r.OK() {
+		t.Fatalf("answer: %q", r.Code)
+	}
+	if c, _ := b.f.Get(id); c.State != StateActive || c.Offer2 || c.Form2 {
+		t.Fatalf("incoming %+v", c)
+	}
+	if r := featuretest.Call(b.f, b.h, t1, "app", "call.update", devUpdate("dev-app", id, 1, UpdateOffer, "audio", inP("cA"), "")); r.Code != "bad_request" {
+		t.Fatalf("incoming device: %q", r.Code)
+	}
+	b.h.Reset()
+	b.peer(t1, "cA", peerUpd{conn: "cA", id: id, seq: 1, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: inP("cA")}.body())
+	if len(b.h.SentOfType("call.update")) != 0 || b.drops("drop.call_update") != 1 {
+		t.Fatal("incoming: a peer's update went through")
+	}
+	// Outgoing: a form 1 call.start, answered in form 2 by the peer.
+	a := newSide("cB")
+	oid := newCallID("upd-mixed-out")
+	if r := featuretest.Call(a.f, a.h, t0, "app", "call.start", startBodyID("cB", oid, ek)); !r.OK() {
+		t.Fatalf("start: %q", r.Code)
+	}
+	enc2, _, _ := callwire.Answer2(ek, oid, outP("cB"))
+	featuretest.Call(a.f, a.h, t0.Add(time.Second), "connection:cB", "call.answer", peerAnswerSigned("cB", oid, enc2,
+		callwire.AnswerMessage2(oid, 1, []int{1}, outP("cB"), enc2), `,"suite":1,"offered":[1],"confirm":"`+b64(make([]byte, 32))+`"`))
+	if c, _ := a.f.Get(oid); c.State != StateActive || c.Offer2 || c.Form2 {
+		t.Fatalf("outgoing %+v", c)
+	}
+	if r := featuretest.Call(a.f, a.h, t1, "app", "call.update", devUpdate("dev-app", oid, 1, UpdateOffer, "audio", outP("cB"), "")); r.Code != "bad_request" {
+		t.Fatalf("outgoing device: %q", r.Code)
+	}
+	a.h.Reset()
+	a.peer(t1, "cB", peerUpd{conn: "cB", id: oid, seq: 1, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: outP("cB")}.body())
+	if len(a.h.SentOfType("call.update")) != 0 || a.drops("drop.call_update") != 1 {
+		t.Fatal("outgoing: a peer's update went through")
 	}
 }
 
@@ -657,7 +721,25 @@ func TestUpdateRateCap(t *testing.T) {
 	if r := featuretest.Call(b.f, b.h, later, "app", "call.update", devUpdate("dev-app", id, pseq, UpdateOffer, "audio", inP("cA"), "")); !r.OK() {
 		t.Fatalf("after the window: %q", r.Code)
 	}
-	// Lock and unlock: counts gone.
+	// Lock and unlock: counts gone. The same feature value loads its state
+	// again with all 10 of the device's offers in the window; an 11th is
+	// taken.
+	b2, id2 := activeIn(t, "cA", false)
+	at2, seq2 := t1, 0
+	for i := 0; i < UpdateRateMax; i++ {
+		seq2++
+		if r := featuretest.Call(b2.f, b2.h, at2, "app", "call.update", devUpdate("dev-app", id2, seq2, UpdateOffer, "audio", inP("cA"), "")); !r.OK() {
+			t.Fatalf("offer %d: %q", i, r.Code)
+		}
+		at2 = at2.Add(UpdateTTL)
+	}
+	raw, err := b2.f.Save()
+	if err != nil || b2.f.Load(raw) != nil {
+		t.Fatal("reload")
+	}
+	if r := featuretest.Call(b2.f, b2.h, at2, "app", "call.update", devUpdate("dev-app", id2, seq2+1, UpdateOffer, "audio", inP("cA"), "")); !r.OK() {
+		t.Fatalf("after an unlock: %q %s", r.Code, r.Body)
+	}
 	g := New(Options{})
 	featuretest.RoundTrip(t, b.f, g)
 	if len(g.updRate) != 0 {

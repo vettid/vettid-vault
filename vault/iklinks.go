@@ -678,6 +678,8 @@ const NoticeOwnRemoval = false
 // tokens (relay.token.refresh, relay.token.issued, and the answers to the
 // peer's own, which carry the request's type) and attachment transfers.
 var (
+	// (VAULT-MESSAGING 0.98.0 §8.3) call.update is upkeep too: add it here when
+	// the vault's call.update lands (V7).
 	upkeepTypes    = map[string]bool{"profile.update": true, "identity.rotate": true, "vault.held": true}
 	upkeepPrefixes = []string{"relay.", "att."}
 )

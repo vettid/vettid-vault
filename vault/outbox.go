@@ -778,6 +778,14 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 		if err != nil && e.Done && e.QuotaRefresh {
 			m.quotaRefreshEnded(e) // refused: no answer can come
 		}
+		if err != nil && e.Op == OpDeposit && e.RelayHeld {
+			// §3.4.2 RK14: refused at a mailbox the vault has followed the peer
+			// away from, it waits for the next pass to be moved (releaseHeld):
+			// the later deposits to the peer's current mailbox wait behind it.
+			if p := m.peer(e.PeerID); p != nil && e.Mailbox != p.Relay.Mailbox {
+				blocked[p.Relay.URL+"|"+p.Relay.Mailbox] = true
+			}
+		}
 		if err == nil || e.BestEffort {
 			e.Done = true
 			continue

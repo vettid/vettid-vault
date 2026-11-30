@@ -134,9 +134,14 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	in, err := kr.Current().OpenSent(env)
 	if err != nil {
 		// Sealed under an epoch a key change left it on (reholdAt leaves
-		// such an entry as it is): its inner cannot be read back, so it is
-		// not kept. A reading of this release.
+		// such an entry as it is): its inner cannot be read back, so it
+		// cannot be deposited again. A marker is kept instead (its inner id,
+		// msg_id and type, no inner), so that step 6 can still tell the
+		// member it may not have been delivered.
 		m.note(now, "keep_unreadable", p.ID)
+		if e.Type != "" && keepable(e, e.Type) {
+			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: e.Type}, e, now)
+		}
 		return
 	}
 	defer wipeInner(in)
@@ -154,6 +159,13 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 			k.MessageID, _ = o.String("message_id")
 		}
 	}
+	m.keepAdd(p, k, e, now)
+}
+
+// keepAdd adds kept entry k (of outbox entry e) to p's keep: one kept
+// already (a deposit retried) takes the new msg_id and 201 and keeps its
+// first and whether it was deleted; then the cap.
+func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if p.Keep == nil {
 		p.Keep = &RelayKeep{}
 	}
@@ -161,7 +173,9 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 		k.Deleted = true // deleted locally before its 201
 	}
 	if e.Mailbox != p.Relay.Mailbox {
-		m.pinMailbox(p, e.Mailbox, now) // a 201 at a mailbox the vault has since followed the peer away from
+		// A 201 at a mailbox the vault has since followed the peer away
+		// from: pinned from that follow.
+		m.pinMailbox(p, e.Mailbox, m.followedAt(p, e.Mailbox, now))
 	}
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID }); i >= 0 {
 		old := p.Keep.Entries[i]
@@ -222,7 +236,7 @@ func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
 	if e.MsgID > r.MaxMsgID {
 		r.MaxMsgID = e.MsgID
 	}
-	if end := e.First.Add(KeepWindow); end.After(r.Until) {
+	if end := e.At.Add(KeepWindow); end.After(r.Until) {
 		r.Until = end
 	}
 }
@@ -267,17 +281,22 @@ func (m *Manager) keepRemove(p *Peer, match func(*KeptEntry) bool) {
 // deposited again if needed, but are audited only, never told.
 func (m *Manager) keepDeleted(conn, messageID string) {
 	p := m.st.Connections[conn]
-	if p == nil || messageID == "" || !m.holdApplies(p) {
+	if p == nil || messageID == "" {
 		return
 	}
+	if m.holdApplies(p) {
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		if p.Keep.Deleted == nil {
+			p.Keep.Deleted = map[string]time.Time{}
+		}
+		p.Keep.Deleted[messageID] = m.now().UTC() // for a 201 still to come
+		m.dirty = true
+	}
 	if p.Keep == nil {
-		p.Keep = &RelayKeep{}
+		return // whatever the switch says now, kept entries are marked below
 	}
-	if p.Keep.Deleted == nil {
-		p.Keep.Deleted = map[string]time.Time{}
-	}
-	p.Keep.Deleted[messageID] = m.now().UTC() // for a 201 still to come
-	m.dirty = true
 	for i := range p.Keep.Entries {
 		if e := &p.Keep.Entries[i]; keptDeliver(e.Type) && e.MessageID == messageID && !e.Deleted {
 			e.Deleted, m.dirty = true, true
@@ -349,7 +368,10 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 		case pinned && pinEnded(e.Mailbox):
 			m.keepUnconfirmed(p, &e, now)
 			gone = true
-		case !now.Before(e.First.Add(KeepWindow)) && (!pinned || e.Deleted):
+		case !now.Before(keepBase(&e).Add(KeepWindow)) && (!pinned || e.Deleted):
+			if pinned {
+				m.auditRef(now, "keep_deleted_ended", p.ID, e.InnerID) // deleted, pinned: audited only
+			}
 			gone = true
 		}
 		if gone {
@@ -408,6 +430,27 @@ func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Tim
 	for i := 0; i < r.Count; i++ {
 		m.notice(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, now)
 	}
+}
+
+// keepBase is when an entry's window starts: its latest 201, or for an
+// entry the member deleted locally its first (§8.3 "A local delete": a
+// re-deposit's 201 does not extend it).
+func keepBase(e *KeptEntry) time.Time {
+	if e.Deleted {
+		return e.First
+	}
+	return e.At
+}
+
+// followedAt is when the vault followed p away from mailbox mb (the
+// position of the message that made the follow), else now.
+func (m *Manager) followedAt(p *Peer, mb string, now time.Time) time.Time {
+	for _, r := range p.EarlierRelays {
+		if r.Relay.Mailbox == mb && !r.CutAt.IsZero() {
+			return r.CutAt
+		}
+	}
+	return now
 }
 
 // keepClear deletes p's keep (its removal or a block, §7.4), wiping the

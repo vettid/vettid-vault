@@ -1577,6 +1577,13 @@ func (st *State) wipePlaintexts() {
 			suite.Wipe(e.Held)
 		}
 	}
+	for _, p := range st.peers() {
+		if p != nil && p.Keep != nil {
+			for _, k := range p.Keep.Entries {
+				suite.Wipe(k.Inner) // §3.4.2 RK14 step 3: the kept inners, up to 8 MiB per peer
+			}
+		}
+	}
 }
 
 // wipeSnapshots wipes the state's session and handshake snapshots (every

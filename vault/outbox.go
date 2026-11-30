@@ -665,6 +665,12 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 		if e.Op == OpDeposit && (blocked[key] || awaiting[key] && e.Token == "" && !e.QuotaRefresh || e.PeerID != "" && held[e.PeerID] && !e.Handshake) {
 			continue
 		}
+		if e.Op == OpDeposit && e.RelayHeld {
+			// §3.4.2 RK14: held for mailbox_unknown until a follow; what
+			// follows it to that mailbox waits behind it, in order.
+			blocked[key] = true
+			continue
+		}
 		if e.Op == OpDeposit && e.Held != nil && !e.HeldExp.IsZero() && !now.Before(e.HeldExp) {
 			if e.InnerID == "" {
 				e.InnerID = heldID(e.Held)
@@ -954,6 +960,9 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		}
 		e.Done = true
 	case CodeTokenRevoked, CodeMailboxUnknown:
+		if RelayCode(err) == CodeMailboxUnknown && m.muRefused(p, e, tok, now) {
+			return err // §3.4.2 RK14: held (replacing §3.4 (b)'s end of the resends), or ended as it says
+		}
 		m.addressUpdateRefused(e, tok) // §3.4 (b): ends the resends to it
 		if RelayCode(err) == CodeTokenRevoked && m.tokenRevoked(p, e, tok, now) {
 			return err // 0.88.2 §8.6: between two vaults, that token only
@@ -1167,6 +1176,7 @@ func (m *Manager) housekeeping(now time.Time) {
 		m.pruneDeferred(now) // §3.4.1 rule T's deferrals whose message is gone
 		m.rk6Ticks(now)      // §3.4.2 RK6: owed restarts
 		m.rk10Ticks(now)     // §3.4.2 RK10: refused reconnects' next tries
+		m.rk14Ticks(now)     // §3.4.2 RK14: the hold's limit
 	}
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {

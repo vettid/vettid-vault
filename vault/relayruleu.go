@@ -428,18 +428,32 @@ func updateIKOK(ik, signer []byte, rots []*handshake.Rotation) bool {
 // for the passed key. Rule U says only that relay.pk becomes current; the
 // re-addressing and the sealed messages' tokens are this release's reading
 // and the spec should confirm them.
+//
+// §3.4.2 RK14: a deposit held for mailbox_unknown (at old or an earlier
+// mailbox) moves too, sealed again with a fresh ts and seq, and the hold's
+// episode ends.
 func (m *Manager) readdressQueued(p *Peer, old PeerRelay, now time.Time) {
+	fresh := false
 	for _, e := range m.st.Outbox {
-		if e.Done || e.Op != OpDeposit || e.PeerID != p.ID || e.Token != "" || e.Mailbox != old.Mailbox {
+		if !e.Done && e.RelayHeld && e.PeerID == p.ID && e.Token != "" {
+			m.endHeld(e, now) // RK14: on a token the passed mailbox minted, it cannot be re-addressed
+			continue
+		}
+		if e.Done || e.Op != OpDeposit || e.PeerID != p.ID || e.Token != "" || e.Mailbox != old.Mailbox && !e.RelayHeld {
 			continue
 		}
 		if e.Type == tokenIssuedType {
-			e.Done = true
+			e.Done, e.RelayHeld = true, false
 		} else {
-			e.RelayURL, e.Mailbox = p.Relay.URL, p.Relay.Mailbox
+			fresh = fresh || e.RelayHeld
+			m.readdress(p, e, e.RelayHeld, now)
 		}
 		m.markUnstored(e)
 	}
+	if fresh {
+		m.sealReaddressed(p)
+	}
+	m.rk14EndEpisode(p, now)
 	m.dirty = true
 }
 

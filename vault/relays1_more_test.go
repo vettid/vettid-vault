@@ -706,7 +706,7 @@ func TestRelayRK3OnlyCarried(t *testing.T) {
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
-			Type: peerwire.TypeTokenIssued, Token: rkTok(t, rkKey(0x76), rkPub(rkKey(0x77)), m.now().Add(time.Hour), "own-tok")}
+			Type: peerwire.TypeTokenIssued, Token: rkTok(t, rkKey(0x76), pubOf(m.keys.relay), m.now().Add(time.Hour), "own-tok")}
 		m.queueDeposit(e, m.now())
 		id = e.ID
 	})

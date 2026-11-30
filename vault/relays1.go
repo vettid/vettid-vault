@@ -341,6 +341,32 @@ func (m *Manager) carriedKeyGone(p *Peer, e *OutboxEntry, tok string, now time.T
 	return true
 }
 
+// depositKeyGone ends the deposit e on tok when the token names a key of
+// the vault's that it no longer holds (deleted): relayFor would sign it
+// with the current key, which the token was not issued to. Fail closed:
+// it ends, as carriedKeyGone's (the lead, GC #20787). A token whose sub
+// does not read is left to the relay.
+func (m *Manager) depositKeyGone(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
+	if !m.relayRotation() || tok == "" {
+		return false
+	}
+	sub, ok := tokenSub(tok)
+	if !ok || m.ownKeyRank(sub) >= 0 {
+		return false
+	}
+	if m.keys != nil && m.keys.pendingRelay != nil && encodeRelayKey(pubOf(m.keys.pendingRelay)) == sub {
+		return false
+	}
+	suite.Wipe(e.Held)
+	e.Done, e.Held, m.dirty = true, nil, true
+	id := e.PeerID
+	if p != nil {
+		id = p.ID
+	}
+	m.audit(now, "deposit_key_gone", id)
+	return true
+}
+
 // endUpdates ends every update to the recipient id still in the outbox.
 func (m *Manager) endUpdates(id string) {
 	for _, e := range m.st.Outbox {

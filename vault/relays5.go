@@ -124,9 +124,29 @@ func (m *Manager) s1Tick(now time.Time) {
 	m.deleteOldKeys(now)
 }
 
+// staleAfterSuspendedS1 marks stale a connection kept active by a
+// resolve whose S1 ended while it was suspended: its record ended (none),
+// and the token it holds still names an earlier key of the vault's, so
+// it cannot sit active while what is sent to it is lost (the lead, GC
+// #20787).
+func (m *Manager) staleAfterSuspendedS1(p *Peer, now time.Time) {
+	if !m.relayRotation() || p.suspended() || p.State != PeerActive {
+		return
+	}
+	if m.st.Relay.Recipients != nil && m.st.Relay.Recipients[p.ID] != nil {
+		return // still in S1 (or acknowledged): S1's own rules hold
+	}
+	if sub, ok := tokenSub(p.Standing.Token); ok && sub != m.ownRelaySub() {
+		m.markStale(p, now)
+	}
+}
+
 // deleteOldKeys deletes each old relay key no one keeps any more (§3.4
 // "When the old key is deleted"; each old key on its own, 0.90.2).
 func (m *Manager) deleteOldKeys(now time.Time) {
+	if m.st.Deleting != nil {
+		return // the vault's deletion runs: it ends every key itself
+	}
 	for i := len(m.st.Relay.Old) - 1; i >= 0; i-- {
 		if m.oldKeyKept(i, now) {
 			continue
@@ -155,7 +175,7 @@ func (m *Manager) oldKeyKept(i int, now time.Time) bool {
 	}
 	sub := encodeRelayKey(pubOf(m.keys.oldRelay[i]))
 	for _, rec := range m.st.Relay.Recipients {
-		if rec.KeyFor == sub && !rec.Stale {
+		if rec != nil && rec.KeyFor == sub && !rec.Stale {
 			return true
 		}
 	}

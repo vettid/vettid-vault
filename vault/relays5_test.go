@@ -570,20 +570,34 @@ func TestS1RestartKeepsAnOwedRestart(t *testing.T) {
 	})
 }
 
-// S1's tick waits for every old mailbox still collected to have been
-// collected to its end: a failed one holds the batch back, which reads as
-// drained.
+// S1's tick waits for every mailbox still collected, the current one too,
+// to have been collected to its end, with nothing held back: a failed one
+// holds the batch back, which reads as drained, and so does a full
+// batch's rest or a message within the collected-to window.
 func TestS1DrainedNeedsTheOldMailboxes(t *testing.T) {
 	main := &collectPart{mailbox: "cur", main: true}
 	old := &collectPart{mailbox: "old"}
 	mc := &multiCollector{parts: []*collectPart{main, old}}
 	if partsDrained(mc) {
+		t.Fatal("no mailbox collected to its end counts as drained")
+	}
+	main.to = time.Now()
+	if partsDrained(mc) {
 		t.Fatal("an old mailbox never collected to its end counts as drained")
 	}
-	old.to = time.Now()
+	old.to, main.to = time.Now(), time.Time{}
+	if partsDrained(mc) {
+		t.Fatal("the current mailbox never collected to its end counts as drained")
+	}
+	main.to = time.Now()
 	if !partsDrained(mc) {
 		t.Fatal("collected to its end, not drained")
 	}
+	mc.held = []heldMsg{{msg: Message{MsgID: "m1"}, part: main}}
+	if partsDrained(mc) {
+		t.Fatal("a message still held back counts as drained")
+	}
+	mc.held = nil
 	old.to, old.gone = time.Time{}, true
 	if !partsDrained(mc) {
 		t.Fatal("a mailbox that left the set holds the tick back")
@@ -593,17 +607,18 @@ func TestS1DrainedNeedsTheOldMailboxes(t *testing.T) {
 	}
 }
 
-// A batch that comes back short while an old mailbox has not been
-// collected to its end yet (it failed, or its turn has not come) does not
-// let S1's tick run; once each has, it does.
+// A batch that comes back short while a mailbox has not been collected to
+// its end yet (it failed, or its turn has not come) does not let S1's
+// tick run; once each has, it does.
 func TestS1DrainedAtTheBatch(t *testing.T) {
 	fx := newRotFx(t)
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) { m.s1Drained = false })
+	cur := &collectPart{mailbox: "cur", main: true, to: time.Now()}
 	old := &collectPart{mailbox: "old"}
-	mc := &multiCollector{parts: []*collectPart{{mailbox: "cur", main: true}, old}, from: map[string]*collectPart{}}
+	mc := &multiCollector{parts: []*collectPart{cur, old}, from: map[string]*collectPart{}}
 	if err := fx.m.ProcessBatch(context.Background(), mc, nil); err != nil {
 		t.Fatal(err)
 	}

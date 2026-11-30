@@ -498,10 +498,10 @@ func TestRK14ReaddressUnreadable(t *testing.T) {
 // Past the limit, a refused update ends its resends (§3.4 (b)).
 func TestRK14OverUpdateEndsResends(t *testing.T) {
 	fx := newRotFx(t)
+	fx.quiet() // before the rotation: no background drain sends the update
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
-	fx.quiet()
 	c := fx.connID()
 	fx.do(func(m *Manager) {
 		p := m.peer(c)

@@ -172,7 +172,8 @@ func (m *Manager) followRelayLinks(p *Peer, links []*handshake.RelayLink, to han
 			CutAt: m.relayAt, CutMsg: m.msgID, CutMailbox: m.collectedFrom()})
 	}
 	p.Relay = PeerRelay{URL: to.URL, Mailbox: to.Mailbox, PK: append([]byte(nil), to.PK...)}
-	pruneRelaySeen(p) // a followed link is no longer only seen
+	pruneRelaySeen(p)     // a followed link is no longer only seen
+	m.keepPin(p, m.now()) // §3.4.2 RK14 step 3: the passed mailboxes' kept entries are pinned
 	m.dirty = true
 	return nil
 }

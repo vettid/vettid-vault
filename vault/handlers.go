@@ -639,6 +639,15 @@ func (s *Session) SendToConnection(id, typ string, body json.RawMessage) error {
 	return s.host.SendToConnection(id, typ, body, s.now)
 }
 
+// KeptDeleted tells the vault that the member deleted message messageID
+// to connection conn locally (§8.3 "A local delete"): a copy kept for a
+// relay-key rotation's telling (§3.4.2 RK14 step 3) stays, audited only.
+func (s *Session) KeptDeleted(conn, messageID string) {
+	if h, ok := s.host.(interface{ KeptDeleted(conn, messageID string) }); ok {
+		h.KeptDeleted(conn, messageID)
+	}
+}
+
 // NotifyDevices sends a durable event to every owner device except the
 // sender of the current message (§9.1: side effects reach the owner's other
 // devices as events).

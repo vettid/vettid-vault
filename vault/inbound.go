@@ -524,6 +524,9 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
+	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" {
+		m.keepReceipt(p, in.Body) // §3.4.2 RK14 step 3: delivered or read ends the keep
+	}
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
 		// §3.4.1 rule U, "When it is refused": a link's form or the
 		// chain's count, at parse time, before acceptFrom step 1.

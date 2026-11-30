@@ -53,6 +53,9 @@ func (h managerHost) Connections() []PeerInfo {
 	return out
 }
 
+// KeptDeleted marks the kept copies of a locally deleted message (relays8.go).
+func (h managerHost) KeptDeleted(conn, messageID string) { h.m.keepDeleted(conn, messageID) }
+
 func (h managerHost) SendToConnection(id, typ string, body json.RawMessage, now time.Time) error {
 	p, ok := h.m.st.Connections[id]
 	if !ok || p.State != PeerActive {

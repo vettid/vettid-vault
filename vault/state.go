@@ -619,6 +619,9 @@ type Peer struct {
 	// RelayHold is §3.4.2 RK14's hold episode toward the peer (relays7.go):
 	// since the first mailbox_unknown; nil when none.
 	RelayHold *RelayHold `json:"relay_hold,omitempty"`
+	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
+	// the peer, with its drop records and pins (relays8.go).
+	Keep *RelayKeep `json:"keep,omitempty"`
 	// RelayClosures are §3.4.2 RK7's records: per epoch, the latest relay
 	// key of the peer's that a message accepted under it came from, kept
 	// only while the peer has an earlier relay key and pruned to those no

@@ -551,7 +551,7 @@ func (m *Manager) holdAllows(p *Peer, typ string, body []byte, state string) boo
 			return m.alarmState() == "rotation_required"
 		case "device.transfer.approve", "device.transfer.reject":
 			return m.st.Transfer != nil // a transfer opened before the hold
-		case "call.ice", "call.keepalive": // a call answered before the deadline continues (C2: its liveness too)
+		case "call.ice", "call.update", "call.keepalive": // a call answered before the deadline continues (C2: its liveness too; 0.98.0: its updates)
 			return m.callAnsweredBefore(p.ID, body, deadline)
 		}
 		return false
@@ -562,7 +562,7 @@ func (m *Manager) holdAllows(p *Peer, typ string, body []byte, state string) boo
 		switch typ {
 		case "vault.status", "vault.lock", "device.session.end", "location.share.stop":
 			return true
-		case "call.end", "call.ice", "call.keepalive":
+		case "call.end", "call.ice", "call.update", "call.keepalive":
 			return m.callAnsweredBefore(p.ID, body, deadline)
 		}
 		return false
@@ -587,7 +587,8 @@ func (m *Manager) holdDelivers(p *Peer, typ string, body json.RawMessage, now ti
 	}
 	switch typ {
 	case "vault.held", "vault.locking", "credential.alarm", "device.transfer.pending", "device.unlinked", TypePushTokenNeeded,
-		tokenIssuedType, tokenRefreshType, "relay.address.update", "identity.rotate", "call.end", "call.ice":
+		tokenIssuedType, tokenRefreshType, "relay.address.update", "identity.rotate", "call.end", "call.ice",
+		"call.update": // (0.98.0) a continuing call's updates, as its call.ice
 		return true
 	case "sync.event", "feed.event":
 		o, err := strictjson.ParseObject(body)

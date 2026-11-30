@@ -81,6 +81,17 @@ type Call struct {
 	// Watched: its device said it sends call.keepalive (keepalive: true in
 	// its call.start or call.answer, C2): the 90 s rule applies to it.
 	Watched bool `json:"watched,omitempty"`
+	// (0.98.0, C4) Form2: the call was answered in form 2; only such a call
+	// can be changed by call.update (update.go).
+	Form2 bool `json:"form2,omitempty"`
+	// PeerDeviceIK is the device_ik that signed the peer's side of the call
+	// (its offer for an incoming call, its answer for an outgoing one),
+	// kept with the call from then on (chosen; not in the spec: §10.10
+	// "Changing a call" names this card to confirm it): a peer's
+	// call.update is taken only under this key.
+	PeerDeviceIK []byte `json:"peer_device_ik,omitempty"`
+	// Upd is the call's update record (update.go): never an SDP.
+	Upd *updateState `json:"upd,omitempty"`
 }
 
 func (c *Call) live(now time.Time) bool {
@@ -122,6 +133,11 @@ type Feature struct {
 	off         map[string]bool
 	unanswered  map[string][]time.Time
 	limitedSent map[string]bool
+	// (0.98.0) call.update (update.go), memory only: the offers accepted
+	// per call and side in the rate cap's window, and when each call's
+	// peer drops were last audited (coalescing).
+	updRate  map[string][]time.Time
+	updAudit map[string]time.Time
 }
 
 // New returns the feature.
@@ -130,7 +146,8 @@ func New(o Options) *Feature {
 		o.ICE = &Pool{}
 	}
 	return &Feature{iceSrc: o.ICE, calls: map[string]*Call{}, alive: map[string]time.Time{},
-		off: map[string]bool{}, unanswered: map[string][]time.Time{}, limitedSent: map[string]bool{}}
+		off: map[string]bool{}, unanswered: map[string][]time.Time{}, limitedSent: map[string]bool{},
+		updRate: map[string][]time.Time{}, updAudit: map[string]time.Time{}}
 }
 
 var (
@@ -199,6 +216,8 @@ func (f *Feature) Types() []vault.TypeSpec {
 		{Type: "call.ice", Ephemeral: true, From: both},
 		{Type: "call.ringing", Ephemeral: true, From: both},
 		{Type: "call.keepalive", Ephemeral: true, From: owners},
+		// (0.98.0) D→V a request, V↔V a message that is never answered.
+		{Type: "call.update", DeviceRequest: true, From: both},
 		{Type: "call.permission.set", Request: true, From: owners},
 		{Type: "call.permission.list", Request: true, From: owners},
 	}
@@ -225,6 +244,9 @@ func (f *Feature) Load(data json.RawMessage) error {
 	}
 	f.alive = map[string]time.Time{} // memory only: counted again from the first look after the unlock
 	f.lastTick = time.Time{}
+	// (0.98.0) The update rate counts are gone at lock and unlock, as is the
+	// audit coalescing.
+	f.updRate, f.updAudit = map[string][]time.Time{}, map[string]time.Time{}
 	return nil
 }
 
@@ -275,6 +297,12 @@ func (f *Feature) Handle(ctx context.Context, s *vault.Session, in *envelope.Inn
 		return nil, f.ringing(s, in.Body, fromConn)
 	case "call.keepalive":
 		return nil, f.keepalive(s, in.Body)
+	case "call.update":
+		if fromConn {
+			f.updateFromPeer(s, in.Body) // a peer's update is dropped, never answered
+			return nil, nil
+		}
+		return f.updateFromDevice(s, in.Body)
 	case "call.permission.set":
 		return f.setPermission(s, in.Body)
 	case "call.permission.list":
@@ -825,7 +853,10 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	if !f.glare(s, conn, of.CallID, now) {
 		return nil // our own call to this connection wins
 	}
-	c := &Call{ID: of.CallID, Conn: conn, Dir: DirIn, Media: of.Media, State: StateRinging, Created: now, Exp: in.Exp}
+	// The device_ik that signed the offer (both forms carry the same) is kept
+	// with the call: the peer's call.update must be signed by it (0.98.0).
+	c := &Call{ID: of.CallID, Conn: conn, Dir: DirIn, Media: of.Media, State: StateRinging, Created: now, Exp: in.Exp,
+		PeerDeviceIK: append([]byte(nil), of.DeviceIK...)}
 	f.calls[of.CallID] = c
 	f.syncRinging(c)
 	f.prune(now)
@@ -938,6 +969,7 @@ func (f *Feature) finish(s *vault.Session, c *Call, reason string) {
 	c.State, c.Reason, c.Ended = StateEnded, reason, s.Now()
 	f.notRinging(c.ID)
 	delete(f.alive, c.ID)
+	f.forgetUpdates(c.ID)
 	s.Record(vault.Activity{Kind: "call.ended", ConnectionID: c.Conn, Ref: c.ID, Direction: c.Dir, Audit: true})
 }
 
@@ -1083,6 +1115,7 @@ func (f *Feature) answerFromDevice(s *vault.Session, body []byte) error {
 		return unavailable(s, a.CallID)
 	}
 	c.State, c.Device, c.Answered, c.Watched = StateActive, s.From().ID, now, a.Keepalive
+	c.Form2 = a.Form2 != nil // (0.98.0) the form the call was set up in: only form 2 can be updated
 	f.notRinging(c.ID)
 	f.clearUnanswered(s, c.Conn, now) // an answered call from the connection clears the counts
 	f.alive[c.ID] = now               // the 90 s count from the answer until the first keep-alive
@@ -1135,6 +1168,9 @@ func (f *Feature) answerFromPeer(s *vault.Session, body []byte) error {
 		return nil
 	}
 	c.State, c.Answered = StateActive, s.Now()
+	// (0.98.0) The form the call was set up in, and the device_ik that signed
+	// the answer, kept with the call for its updates.
+	c.Form2, c.PeerDeviceIK = a.Form2 != nil, append([]byte(nil), a.DeviceIK...)
 	f.notRinging(c.ID)
 	f.alive[c.ID] = c.Answered // the 90 s count from the answer until the first keep-alive
 	s.Record(vault.Activity{Kind: "call.answered", ConnectionID: c.Conn, Ref: c.ID, Direction: DirOut, Audit: true})

@@ -519,7 +519,7 @@ func TestHoldAllowList(t *testing.T) {
 		}
 	}
 	for _, typ := range []string{"credential.alarm.confirm", "credential.rotate", "device.transfer.approve", "device.transfer.reject",
-		"call.ice", "call.keepalive", "call.answer", "credential.unlock", "credential.reset", "device.transfer.create", "settings.set", "vault.delete", "pin.change",
+		"call.ice", "call.update", "call.keepalive", "call.answer", "credential.unlock", "credential.reset", "device.transfer.create", "settings.set", "vault.delete", "pin.change",
 		"approval.decide", "device.session.approve", "account.get", TypeAccountNameSet, "message.send", "location.update", "device.unlink",
 		"location.share.start", "location.share.list", "location.get", "location.request", "location.history.share",
 		"pending.list"} {
@@ -552,12 +552,12 @@ func TestHoldAllowList(t *testing.T) {
 	if m.holdAllows(agent, "location.share.stop", callBody, OwnerCheckHeld) {
 		t.Fatal("agent location.share.stop allowed while held")
 	}
-	if m.holdAllows(desk, "call.ice", callBody, OwnerCheckHeld) || m.holdAllows(desk, "call.end", callBody, OwnerCheckHeld) || !m.holdAllows(desk, "message.send", callBody, OwnerCheckDue) {
+	if m.holdAllows(desk, "call.ice", callBody, OwnerCheckHeld) || m.holdAllows(desk, "call.update", callBody, OwnerCheckHeld) || m.holdAllows(desk, "call.end", callBody, OwnerCheckHeld) || !m.holdAllows(desk, "message.send", callBody, OwnerCheckDue) {
 		t.Fatal("desktop calls / due")
 	}
 	cg := &callGate{device: "desk1", at: m.st.OwnerCheck.Deadline.Add(-time.Minute)}
 	m.addFeature(cg)
-	for _, typ := range []string{"call.ice", "call.end", "call.keepalive"} {
+	for _, typ := range []string{"call.ice", "call.update", "call.end", "call.keepalive"} {
 		if !m.holdAllows(desk, typ, callBody, OwnerCheckHeld) {
 			t.Fatalf("desktop's call answered before the deadline: %s", typ)
 		}
@@ -566,11 +566,11 @@ func TestHoldAllowList(t *testing.T) {
 		t.Fatal("another call's id, or none, passed the hold")
 	}
 	cg.at = m.st.OwnerCheck.Deadline.Add(time.Minute)
-	if m.holdAllows(desk, "call.ice", callBody, OwnerCheckHeld) || m.holdAllows(desk, "call.keepalive", callBody, OwnerCheckHeld) {
+	if m.holdAllows(desk, "call.ice", callBody, OwnerCheckHeld) || m.holdAllows(desk, "call.update", callBody, OwnerCheckHeld) || m.holdAllows(desk, "call.keepalive", callBody, OwnerCheckHeld) {
 		t.Fatal("call answered after the deadline")
 	}
 	cg.device, cg.at = app.ID, m.st.OwnerCheck.Deadline.Add(-time.Minute)
-	for _, typ := range []string{"call.ice", "call.keepalive"} {
+	for _, typ := range []string{"call.ice", "call.update", "call.keepalive"} {
 		if !m.holdAllows(app, typ, callBody, OwnerCheckHeld) || !m.holdAllows(app, typ, callBody, OwnerCheckDue) {
 			t.Fatalf("app's call answered before the deadline: %s", typ)
 		}
@@ -587,7 +587,7 @@ func TestHoldAllowList(t *testing.T) {
 	// What still reaches the owner's devices while held.
 	now := time.Now()
 	for _, typ := range []string{"vault.held", "vault.locking", "credential.alarm", "device.transfer.pending", "device.unlinked",
-		"relay.token.issued", "relay.token.refresh", "relay.address.update", "identity.rotate", "call.end", "call.ice"} {
+		"relay.token.issued", "relay.token.refresh", "relay.address.update", "identity.rotate", "call.end", "call.ice", "call.update"} {
 		if !m.holdDelivers(app, typ, []byte(`{}`), now) {
 			t.Fatalf("%s not delivered", typ)
 		}
@@ -718,6 +718,7 @@ func (k *kaFeature) Types() []TypeSpec {
 	return []TypeSpec{{Type: "call.keepalive", Ephemeral: true, From: []string{KindApp, KindDesktop}},
 		{Type: "call.ice", Ephemeral: true, From: []string{KindApp, KindDesktop}},
 		{Type: "call.end", From: []string{KindApp, KindDesktop}},
+		{Type: "call.update", DeviceRequest: true, From: []string{KindApp, KindDesktop, KindConnection}},
 		{Type: "call.answer", From: []string{KindApp, KindDesktop}}}
 }
 func (k *kaFeature) Handle(_ context.Context, _ *Session, in *envelope.Inner) (json.RawMessage, error) {
@@ -831,8 +832,8 @@ func TestExpiredSessionKeepsTheCall(t *testing.T) {
 	if r := find(f.inbox(f.desk)["desk1"], reply(id)); errCode(r) != "session_required" {
 		t.Fatalf("another type on an expired session: %+v", r)
 	}
-	// call.ice and call.end pass too; another call type doesn't.
-	for _, typ := range []string{"call.ice", "call.end", "call.answer"} {
+	// call.ice, call.update and call.end pass too; another call type doesn't.
+	for _, typ := range []string{"call.ice", "call.update", "call.end", "call.answer"} {
 		f.seq++
 		mid, _ := envelope.NewULID(testNow())
 		raw, err := f.desk.ep.Seal(&envelope.Inner{ID: mid, Type: typ, TS: testNow(), Exp: testNow().Add(30 * time.Second),
@@ -843,7 +844,7 @@ func TestExpiredSessionKeepsTheCall(t *testing.T) {
 		msg := Message{MsgID: fmt.Sprintf("t%d", f.seq), Sender: relayauth.EncodeKey(f.desk.peer.Relay.PK), Payload: raw}
 		_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg})
 	}
-	if k.types["call.ice"] != 1 || k.types["call.end"] != 1 || k.types["call.answer"] != 0 {
+	if k.types["call.ice"] != 1 || k.types["call.update"] != 1 || k.types["call.end"] != 1 || k.types["call.answer"] != 0 {
 		t.Fatalf("handled on an expired session: %v", k.types)
 	}
 }
@@ -872,9 +873,13 @@ func TestCallSignalReachesADesktopWithoutASession(t *testing.T) {
 	if err := h.SendCallSignal("desk1", "call.ice", ice, SendOptions{}, testNow()); err != nil {
 		t.Fatal(err)
 	}
+	// (0.98.0) And a call's call.update.
+	if err := h.SendCallSignal("desk1", "call.update", []byte(`{"call_id":"c1"}`), SendOptions{}, testNow()); err != nil {
+		t.Fatal(err)
+	}
 	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil) // flush
 	in := f.inbox(f.desk)["desk1"]
-	if find(in, ofType("call.end")) == nil || find(in, ofType("call.ice")) == nil {
+	if find(in, ofType("call.end")) == nil || find(in, ofType("call.ice")) == nil || find(in, ofType("call.update")) == nil {
 		t.Fatal("the call's end and ICE did not reach the desktop without a session")
 	}
 	// Never a keep-alive, never an agent, a recovering device or one that

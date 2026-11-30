@@ -3,12 +3,14 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
 // RK14's hold (VAULT-MESSAGING §3.4.2 RK14).
@@ -95,6 +97,7 @@ func TestRK14MailboxUnknownHolds(t *testing.T) {
 			t.Fatalf("connection.list has no relay_held: %s", list)
 		}
 	})
+	fx.do(func(m *Manager) { e.NotBefore = time.Time{} }) // only the hold keeps it back, not the backoff
 	if got := fx.depositedIDs(fx.drain); got[e.ID] {
 		t.Fatal("a held entry was deposited again")
 	}
@@ -226,6 +229,9 @@ func TestRK14RefusedAfterAFollow(t *testing.T) {
 		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
 		if !m.muRefused(p, e, "", m.now()) || e.Done || e.RelayHeld || e.Mailbox != "newer-mailbox" || p.RelayHold != nil {
 			t.Fatal("not re-addressed at once")
+		}
+		if e.Held != nil || len(e.Payload) == 0 {
+			t.Fatal("re-addressed at once but not sealed again")
 		}
 		own := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("x"), Type: "message", Token: "own-token"}
 		m.queueDeposit(own, m.now())
@@ -432,7 +438,7 @@ func TestRK14RotationOffReleases(t *testing.T) {
 	fx.gateShut = true
 	fx.do(func(m *Manager) {
 		m.opt.RelayKeyRotation = false
-		m.rk14Ticks(m.now())
+		m.housekeeping(m.now())
 		if m.peer(c).RelayHold != nil {
 			t.Fatal("the episode outlived rotation off")
 		}
@@ -470,7 +476,9 @@ func TestRK14ReaddressUnreadable(t *testing.T) {
 			Payload: []byte("not an envelope")}
 		m.queueDeposit(e, m.now())
 		m.readdress(p, e, true, m.now())
-		_ = e
+		if !e.Done || !auditedIn(m, "undelivered_unreadable") {
+			t.Fatal("an unreadable entry was re-addressed with its old bytes")
+		}
 	})
 	// An envelope that parses but does not open: one sealed by another vault's epoch.
 	fx.do(func(m *Manager) {
@@ -626,5 +634,212 @@ func TestRK14LimitAtHousekeepingOnce(t *testing.T) {
 	})
 	if n := syncsDuring(fx, func() { fx.do(func(m *Manager) { m.housekeeping(at.Add(time.Hour)) }) }); n != 0 {
 		t.Fatalf("%d connection.changed at a later tick, want 0", n)
+	}
+}
+
+// A refused rekey hs.init starts the episode (nothing durable held), the
+// rekey ends, and no new rekey starts until a follow; with nothing ever
+// held the limit still makes the connection stale, with its feed item.
+func TestRK14RekeyStartsTheEpisode(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	fx.do(func(m *Manager) {
+		for _, id := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[id]; og.PeerID == c {
+				m.abandonOutgoing(id, m.now()) // the fixture's own, whose hs.init heldFx ended
+			}
+		}
+		m.startRekey(m.peer(c), m.now())
+	})
+	if og := fx.ownRekey(c); og == nil {
+		t.Fatal("setup: no rekey")
+	}
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		if m.hasOutgoing(c, handshake.PurposeRekey) || p.RelayHold == nil || p.State != PeerActive {
+			t.Fatal("the refused rekey did not end and start the episode")
+		}
+		m.startRekey(p, m.now())
+		if m.hasOutgoing(c, handshake.PurposeRekey) {
+			t.Fatal("a rekey started during the episode")
+		}
+		m.rk14Ticks(p.RelayHold.Since.Add(HoldLimit))
+		if p.State != PeerStale {
+			t.Fatal("an idle connection's episode did not end stale at the limit")
+		}
+	})
+	if _, fed := fedKind(fx, "connection.stale", ""); fed != 1 {
+		t.Fatal("the member was not told")
+	}
+	follow(fx, c)
+	fx.do(func(m *Manager) {
+		if m.rekeyHeld(m.peer(c)) {
+			t.Fatal("the follow did not end the rekey's wait")
+		}
+	})
+}
+
+func (fx *rotFx) ownRekey(id string) *OutgoingHS {
+	var out *OutgoingHS
+	fx.do(func(m *Manager) {
+		for _, og := range m.st.Outgoing {
+			if og.PeerID == id && og.Purpose == handshake.PurposeRekey && og.New == nil {
+				c := *og
+				out = &c
+			}
+		}
+	})
+	return out
+}
+
+// A refused hs.fin ends its pending epoch.
+func TestRK14RefusedFinEndsThePending(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Pending = &PendingEpoch{ID: []byte("pend-fin"), Purpose: handshake.PurposeRekey, FinAt: m.now()}
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("f"), Handshake: true, FinEpoch: []byte("pend-fin")}
+		m.queueDeposit(e, m.now())
+		m.muRefused(p, e, "", m.now())
+		if p.Pending != nil && bytes.Equal(p.Pending.ID, []byte("pend-fin")) {
+			t.Fatal("the refused hs.fin's pending epoch was kept")
+		}
+	})
+}
+
+// Two connections: the limit ends one's held entries only.
+func TestRK14LimitPerPeer(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	fx.devFixture.asConnection(t, "c2", 0x80)
+	fx.gateShut = false
+	e1 := send(t, fx, c, "test.note")
+	fx.drain()
+	var e2 *OutboxEntry
+	fx.do(func(m *Manager) {
+		p2 := m.peer("c2")
+		p2.PeerFeatures = append(p2.PeerFeatures, capRelayFollow)
+		e2 = &OutboxEntry{Op: OpDeposit, PeerID: "c2", RelayURL: p2.Relay.URL, Mailbox: p2.Relay.Mailbox, Payload: []byte("x"), Type: "message"}
+		m.queueDeposit(e2, m.now())
+		m.muRefused(p2, e2, "", m.now().Add(time.Hour))
+		m.rk14Ticks(m.peer(c).RelayHold.Since.Add(HoldLimit))
+		if !e1.Done || e2.Done || !e2.RelayHeld || m.peer("c2").State != PeerActive {
+			t.Fatal("one connection's limit touched the other's hold")
+		}
+	})
+}
+
+// The limit is exact, and after it a refused member's message is told.
+func TestRK14LimitExactAndTold(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		end := p.RelayHold.Since.Add(HoldLimit)
+		m.rk14Ticks(end.Add(-time.Nanosecond))
+		if p.RelayHold.Over {
+			t.Fatal("over before the limit")
+		}
+		m.rk14Ticks(end)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("x"), Type: "message", InnerID: "after-limit"}
+		m.queueDeposit(e, m.now())
+		m.muRefused(p, e, "", end.Add(time.Hour))
+	})
+	told := false
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			told = told || a.Kind == NoticeNotDelivered && a.Ref == "after-limit"
+		}
+	})
+	if !told {
+		t.Fatal("a message ended after the limit was not told")
+	}
+}
+
+// A call message held in memory is not held: it ends.
+func TestRK14CallHeldNotHeld(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, CallHeld: true}
+		m.queueDeposit(e, m.now())
+		if !m.muRefused(p, e, "", m.now()) || !e.Done || e.RelayHeld || p.RelayHold != nil {
+			t.Fatal("a call message was held")
+		}
+	})
+}
+
+// A suspended peer's RK8 follow ends the episode (no stale at the limit).
+func TestRK14SuspendedFollowEndsEpisode(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Conflict = &RotationConflict{At: m.now()}
+		m.rk8After(p, []ed25519.PublicKey{rkPub(rkKey(0x71))}, p.Relay, m.now())
+		if p.RelayHold != nil {
+			t.Fatal("a suspended peer's follow left the episode")
+		}
+	})
+}
+
+// The drain's re-address seals fresh, and later deposits to the new
+// mailbox wait behind it in that pass.
+func TestRK14DrainReaddressSealsAndBlocks(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.drain()
+	var ts time.Time
+	fx.do(func(m *Manager) { ts = openEntry(t, m, c, e).TS })
+	fx.setClk(fx.clk.Add(time.Hour))
+	later := send(t, fx, c, "test.note")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		later.Mailbox = "newer-mailbox"
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	got := fx.depositedIDs(func() { fx.do(func(m *Manager) { m.drainOutbox(context.Background()) }) })
+	if got[later.ID] {
+		t.Fatal("a later deposit went ahead of the re-addressed one")
+	}
+	fx.do(func(m *Manager) {
+		if e.Held != nil || e.Mailbox != "newer-mailbox" || !openEntry(t, m, c, e).TS.After(ts) {
+			t.Fatal("the drain's re-address did not seal fresh")
+		}
+	})
+}
+
+// The follow through a real rule U update moves the held message.
+func TestRK14FollowThroughRuleU(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	p.PeerFeatures = append(p.PeerFeatures, capRelayFollow)
+	old := p.Relay.Mailbox
+	d.relay.check = func(mailbox, _ string) error {
+		if mailbox == old {
+			return relayErr(404, CodeMailboxUnknown)
+		}
+		return nil
+	}
+	var e *OutboxEntry
+	d.withLock(func(m *Manager) {
+		n := len(m.st.Outbox)
+		m.sendTo(p, "test.note", []byte(`{}`), m.now())
+		e = m.st.Outbox[n]
+		_ = m.flushThenDrain(context.Background())
+	})
+	if !e.RelayHeld || p.RelayHold == nil {
+		t.Fatal("setup: not held")
+	}
+	k1 := rkKey(0x61)
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))))
+	if refs := peerKeyRefs(d); len(refs) != 0 {
+		t.Fatalf("setup: the update was refused: %v", refs)
+	}
+	if e.RelayHeld || e.Mailbox != p.Relay.Mailbox || e.Mailbox == old || p.RelayHold != nil {
+		t.Fatal("the rule U follow did not move the held message or end the episode")
 	}
 }

@@ -667,7 +667,10 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			continue
 		}
 		if e.Op == OpDeposit && e.RelayHeld && m.releaseHeld(e, now) {
-			continue // moved to the mailbox the vault follows (sealed again, unstored), or released
+			// Moved to the mailbox the vault follows (sealed again, unstored):
+			// the later deposits to that mailbox wait behind it, in order.
+			blocked[e.RelayURL+"|"+e.Mailbox] = true
+			continue
 		}
 		if e.Op == OpDeposit && e.RelayHeld {
 			// §3.4.2 RK14: held for mailbox_unknown until a follow; the
@@ -1184,8 +1187,8 @@ func (m *Manager) housekeeping(now time.Time) {
 		m.pruneDeferred(now) // §3.4.1 rule T's deferrals whose message is gone
 		m.rk6Ticks(now)      // §3.4.2 RK6: owed restarts
 		m.rk10Ticks(now)     // §3.4.2 RK10: refused reconnects' next tries
-		m.rk14Ticks(now)     // §3.4.2 RK14: the hold's limit
 	}
+	m.rk14Ticks(now) // §3.4.2 RK14: the hold's limit; with rotation off, an episode left from before ends
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {
 			delete(m.featureReqs, id)

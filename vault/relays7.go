@@ -2,10 +2,12 @@ package vault
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
@@ -15,6 +17,9 @@ import (
 // relay_follow (the lead's reading: applied to every peer it would replace
 // today's immediate stale on mailbox_unknown with a 60-day hold, which
 // nobody chose; an erratum is owed).
+
+// errNoSession: no session to read a re-addressed entry back with.
+var errNoSession = errors.New("vault: no session")
 
 // HoldLimit is the hold's limit: 60 days after the first refusal (divided
 // by time_scale, STAGING-TIME-SCALE S22).
@@ -66,6 +71,13 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 	m.dirty = true
 	switch {
 	case e.Handshake || e.Confirm:
+		if m.ownRekeyInit(p, e) {
+			// A refused rekey hs.init starts the episode as a durable
+			// deposit does, so that the limit (stale, the member told)
+			// bounds it with nothing held; no rekey starts while it runs
+			// (rekeyHeld). The lead's ruling, GC #21062; erratum owed.
+			m.startEpisode(p, now)
+		}
 		m.muHandshake(p, e, tok, now)
 	case e.Ephemeral || e.CallHeld:
 		e.Done = true
@@ -78,14 +90,39 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 		m.addressUpdateRefused(e, tok) // past the limit, a refused update ends its resends (§3.4 (b))
 		m.endHeld(e, now)
 	default:
-		if p.RelayHold == nil {
-			p.RelayHold = &RelayHold{Since: now.UTC()}
-			m.connChanged(p, now)
-		}
+		m.startEpisode(p, now)
 		e.RelayHeld, e.Tried = true, false // mailbox_unknown proves the relay never stored it
-		m.audit(now, "deposit_held_mailbox_unknown", p.ID)
+		m.note(now, "deposit_held_mailbox_unknown", p.ID)
 	}
 	return true
+}
+
+// startEpisode starts p's hold episode at its first refusal (relay_held's
+// since), with connection.changed; one under way keeps its since.
+func (m *Manager) startEpisode(p *Peer, now time.Time) {
+	if p.RelayHold == nil {
+		p.RelayHold = &RelayHold{Since: now.UTC()}
+		m.connChanged(p, now)
+		m.dirty = true
+	}
+}
+
+// ownRekeyInit reports whether e is the hs.init of the vault's own rekey
+// to p.
+func (m *Manager) ownRekeyInit(p *Peer, e *OutboxEntry) bool {
+	for _, og := range m.st.Outgoing {
+		if og != nil && og.New == nil && og.PeerID == p.ID && og.InitOutbox == e.ID && og.Purpose == handshake.PurposeRekey {
+			return true
+		}
+	}
+	return false
+}
+
+// rekeyHeld reports whether a rekey toward p waits for its hold episode
+// to end (a follow), as RK10 holds a reconnect: one started now would be
+// refused at the same gone mailbox (the lead's ruling, GC #21062).
+func (m *Manager) rekeyHeld(p *Peer) bool {
+	return m.relayRotation() && p.Kind == KindConnection && p.RelayHold != nil
 }
 
 // muHandshake ends a handshake message refused mailbox_unknown, with its
@@ -94,7 +131,7 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 // ends, an own hs.init's handshake is abandoned. None is a failed try.
 func (m *Manager) muHandshake(p *Peer, e *OutboxEntry, tok string, now time.Time) {
 	e.Done = true
-	m.audit(now, "handshake_mailbox_unknown", p.ID)
+	m.note(now, "handshake_mailbox_unknown", p.ID)
 	if e.CarriedTok && tok != "" {
 		m.discardCarried(p, e, tok, "mailbox_unknown", now)
 		return
@@ -143,18 +180,17 @@ func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) 
 		return // already held for sealing
 	}
 	kr := m.sessions[p.ID]
-	if kr == nil || kr.Current() == nil {
-		return
-	}
+	var in *envelope.Inner
 	env, err := envelope.Parse(e.Payload)
-	if err != nil {
-		return
+	if err == nil && kr != nil && kr.Current() != nil {
+		in, err = kr.Current().OpenSent(env)
+	} else if err == nil {
+		err = errNoSession
 	}
-	in, err := kr.Current().OpenSent(env)
 	if err != nil {
-		// Sealed under an epoch whose send key is gone: it cannot be sealed
-		// again fresh, and its old ts and seq must not go (as reholdAt at a
-		// key change).
+		// Unreadable, or sealed under an epoch whose send key is gone: it
+		// cannot be sealed again fresh, and its old ts and seq must not go
+		// (fail closed, as reholdAt at a key change).
 		if memberDeposit(e) {
 			m.notDelivered(e, "undelivered_unreadable", now)
 		} else {

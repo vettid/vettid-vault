@@ -153,7 +153,14 @@ func (m *Manager) rk8Follow(p *Peer, rest []*handshake.RelayLink, to handshake.R
 // at an hs.resp it is no longer open; at an hs.init's hs.fin the vault's
 // own open reconnect was dropped when the peer's was established.
 func (m *Manager) rk8After(p *Peer, passed []ed25519.PublicKey, old PeerRelay, now time.Time) {
-	if len(passed) == 0 || p.suspended() {
+	if len(passed) == 0 {
+		return
+	}
+	if p.suspended() {
+		// The follow is made, but nothing more is sent: the hold's episode
+		// ends with it, so that its limit does not make a suspended
+		// connection stale (the drain still moves a held deposit, unsent).
+		m.rk14EndEpisode(p, now)
 		return
 	}
 	m.readdressQueued(p, old, now)

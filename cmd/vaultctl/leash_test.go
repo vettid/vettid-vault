@@ -63,9 +63,17 @@ func TestLeashItemSet(t *testing.T) {
 	if o, ok := out.(strictjson.Object); !ok || string(o["version"]) != "3" {
 		t.Fatalf("item-set's answer: %#v", out)
 	}
-	out, err = leashItemOp(context.Background(), &fakeItems{}, "item-list", "agent1", "", "", 0)
-	if m, ok := out.(map[string][]json.RawMessage); err != nil || !ok || len(m["items"]) != 1 {
-		t.Fatalf("item-list: %#v %v", out, err)
+	f = &fakeItems{}
+	out, err = leashItemOp(context.Background(), f, "item-list", "agent1", "item1", "", 0)
+	if m, ok := out.(map[string][]json.RawMessage); err != nil || !ok || len(m["items"]) != 1 || !reflect.DeepEqual(f.calls, []string{"list agent1 item1"}) {
+		t.Fatalf("item-list: %#v %v %v", out, err, f.calls)
+	}
+	// The vault's error is passed on by each.
+	for _, op := range []string{"item-set", "item-list"} {
+		f = &fakeItems{err: &client.OpError{Type: "leash.item.set", Code: "conflict"}}
+		if _, err := leashItemOp(context.Background(), f, op, "agent1", "item1", "use", 0); client.Code(err) != "conflict" {
+			t.Errorf("%s's error: %v", op, err)
+		}
 	}
 }
 
@@ -84,6 +92,10 @@ func TestLeashItemArgs(t *testing.T) {
 		{"reveal", "a", "i", "", 1, false},
 		{"item-set", "a", "i", "use,reveal", 0, true},
 		{"item-set", "a", "i", "use,reveal", 4, true},
+		{"item-set", "a", "i", "use", 0, true},
+		{"item-set", "a", "i", "use,run", 0, false},
+		{"item-set", "a", "i", "use,proxy", 0, false},
+		{"item-set", "a", "i", "use, reveal", 0, false},
 		{"item-set", "a", "i", "", 0, false},
 		{"item-set", "a", "i", "use,,reveal", 0, false},
 		{"item-set", "a", "i", "use,use", 0, false},

@@ -663,8 +663,9 @@ func TestUpdateVeryLateAnswer(t *testing.T) {
 	if len(a2.h.SentOfType("call.update")) != 0 {
 		t.Fatal("a late answer after a newer offer")
 	}
-	// A newer seq recorded since (the callee's offer dropped in a glare at
-	// this, the caller's, vault): none either (fail closed).
+	// A newer seq only recorded since (the callee's offer dropped in a glare
+	// at this, the caller's, vault) was not accepted: the very late answer
+	// still goes, once.
 	a3, id3 := activeOut(t, "cB", false)
 	featuretest.Call(a3.f, a3.h, t1, "app", "call.update", devUpdate("dev-app", id3, 1, UpdateOffer, "audio", outP("cB"), ""))
 	a3.peer(t1.Add(time.Second), "cB", peerUpd{conn: "cB", id: id3, seq: 2, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: outP("cB")}.body())
@@ -673,8 +674,12 @@ func TestUpdateVeryLateAnswer(t *testing.T) {
 	}
 	a3.h.Reset()
 	a3.peer(late, "cB", peerUpd{conn: "cB", id: id3, seq: 1, role: UpdateAnswer, media: "audio", p: outP("cB")}.body())
-	if len(a3.h.SentOfType("call.update")) != 0 {
-		t.Fatal("a late answer after a newer seq was recorded")
+	if len(a3.h.SentOfType("call.update")) != 1 || a3.upd(t, id3).Highest != 2 {
+		t.Fatal("a very late answer after a recorded (not accepted) offer was dropped")
+	}
+	a3.peer(late, "cB", peerUpd{conn: "cB", id: id3, seq: 1, role: UpdateAnswer, media: "audio", p: outP("cB")}.body())
+	if len(a3.h.SentOfType("call.update")) != 1 {
+		t.Fatal("forwarded twice")
 	}
 }
 
@@ -953,5 +958,114 @@ func TestUpdateBetweenVaults(t *testing.T) {
 	if mustStr(t, back, "role") != "answer" || a.upd(t, id).Open != nil || b.upd(t, id).Open != nil ||
 		a.upd(t, id).Highest != 1 || b.upd(t, id).Highest != 1 {
 		t.Fatalf("after the exchange: %v", back)
+	}
+}
+
+// An outgoing call still ringing cannot be updated by its own device.
+func TestUpdateOutgoingRinging(t *testing.T) {
+	a := newSide("cB")
+	sk, _ := callwire.NewOfferKey()
+	id := newCallID("upd-ring-out")
+	if r := featuretest.Call(a.f, a.h, t0, "app", "call.start", startBody2("cB", id, sk.Public().Bytes(), []int{1})); !r.OK() {
+		t.Fatalf("start: %q", r.Code)
+	}
+	if r := featuretest.Call(a.f, a.h, t0.Add(time.Second), "app", "call.update", devUpdate("dev-app", id, 1, UpdateOffer, "audio", outP("cB"), "")); r.Code != "not_found" {
+		t.Fatalf("ringing: %q", r.Code)
+	}
+}
+
+// The callee's offer reaching the caller's vault during the grace of the
+// caller's own offer (exp to exp + 5 s) is accepted and ends that grace: an
+// answer to the caller's offer no longer goes.
+func TestUpdatePeerOfferInTheGrace(t *testing.T) {
+	a, id := activeOut(t, "cB", false)
+	featuretest.Call(a.f, a.h, t1, "app", "call.update", devUpdate("dev-app", id, 1, UpdateOffer, "audio", outP("cB"), ""))
+	exp := t1.Add(UpdateTTL)
+	a.h.Reset()
+	a.peer(exp.Add(2*time.Second), "cB", peerUpd{conn: "cB", id: id, seq: 2, role: UpdateOffer, media: "video", exp: exp.Add(UpdateTTL), p: outP("cB")}.body())
+	if st := a.upd(t, id); len(a.h.SentOfType("call.update")) != 1 || st.Open == nil || st.Open.Own || st.Open.Seq != 2 || st.OwnLast != 0 {
+		t.Fatalf("in the grace: %+v", st)
+	}
+	a.h.Reset()
+	a.peer(exp.Add(3*time.Second), "cB", peerUpd{conn: "cB", id: id, seq: 1, role: UpdateAnswer, media: "audio", p: outP("cB")}.body())
+	if len(a.h.SentOfType("call.update")) != 0 {
+		t.Fatal("an answer to the offer whose grace ended went through")
+	}
+}
+
+// The recorded highest never goes down: on the called side the caller's
+// offer may be below the callee's own open one, and the highest stays.
+func TestUpdateHighestNeverDown(t *testing.T) {
+	b, id := activeIn(t, "cA", false)
+	if r := featuretest.Call(b.f, b.h, t1, "app", "call.update", devUpdate("dev-app", id, 5, UpdateOffer, "audio", inP("cA"), "")); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	b.peer(t1.Add(time.Second), "cA", peerUpd{conn: "cA", id: id, seq: 2, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: inP("cA")}.body())
+	if st := b.upd(t, id); st.Open == nil || st.Open.Seq != 2 || st.Highest != 5 {
+		t.Fatalf("%+v", st)
+	}
+	featuretest.Call(b.f, b.h, t1.Add(2*time.Second), "app", "call.update", devUpdate("dev-app", id, 2, UpdateAnswer, "audio", inP("cA"), ""))
+	if r := featuretest.Call(b.f, b.h, t1.Add(3*time.Second), "app", "call.update", devUpdate("dev-app", id, 5, UpdateOffer, "audio", inP("cA"), "")); r.Code != "bad_request" || string(r.Body) != `{"highest":5}` {
+		t.Fatalf("seq 5 again: %q %s", r.Code, r.Body)
+	}
+}
+
+// A peer's offer's SDP is never in the state either.
+func TestUpdatePeerSDPNotStored(t *testing.T) {
+	b, id := activeIn(t, "cA", false)
+	body := strings.Replace(peerUpd{conn: "cA", id: id, seq: 1, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: inP("cA")}.body(),
+		`"sdp":"v=1"`, `"sdp":"v=0 peer-sdp-marker"`, 1)
+	b.peer(t1, "cA", body)
+	if !strings.Contains(string(b.sent(t, "dev-app", "call.update").Body), "peer-sdp-marker") {
+		t.Fatal("not forwarded")
+	}
+	raw, _ := b.f.Save()
+	if bytes.Contains(raw, []byte("peer-sdp-marker")) || b.upd(t, id).Open == nil {
+		t.Fatalf("state %s", raw)
+	}
+}
+
+// The rate window is 10 minutes: an offer counts until 10 minutes after it.
+func TestUpdateRateWindow(t *testing.T) {
+	b, id := activeIn(t, "cA", false)
+	at := t1
+	for seq := 1; seq <= UpdateRateMax; seq++ {
+		if r := featuretest.Call(b.f, b.h, at, "app", "call.update", devUpdate("dev-app", id, seq, UpdateOffer, "audio", inP("cA"), "")); !r.OK() {
+			t.Fatalf("offer %d: %q", seq, r.Code)
+		}
+		at = at.Add(UpdateTTL)
+	}
+	off := func(now time.Time) string {
+		return featuretest.Call(b.f, b.h, now, "app", "call.update", devUpdate("dev-app", id, UpdateRateMax+1, UpdateOffer, "audio", inP("cA"), "")).Code
+	}
+	if c := off(t1.Add(UpdateRateWindow - time.Millisecond)); c != "limit" {
+		t.Fatalf("just inside the window: %q", c)
+	}
+	if c := off(t1.Add(UpdateRateWindow)); c != "" {
+		t.Fatalf("at the window's end: %q", c)
+	}
+}
+
+// A send that fails records nothing: an offer is not recorded or counted,
+// an answer leaves the peer's offer open.
+func TestUpdateFailedSend(t *testing.T) {
+	b, id := activeIn(t, "cA", false)
+	b.h.DownConns["cA"] = true
+	if r := featuretest.Call(b.f, b.h, t1, "app", "call.update", devUpdate("dev-app", id, 1, UpdateOffer, "audio", inP("cA"), "")); r.Code != "connection_unavailable" {
+		t.Fatalf("offer: %q", r.Code)
+	}
+	if st := b.upd(t, id); st.Highest != 0 || st.Open != nil || len(b.f.updRate[updateRateKey(id, true)]) != 0 {
+		t.Fatalf("recorded %+v", st)
+	}
+	b.peer(t1, "cA", peerUpd{conn: "cA", id: id, seq: 1, role: UpdateOffer, media: "audio", exp: t1.Add(UpdateTTL), p: inP("cA")}.body())
+	if r := featuretest.Call(b.f, b.h, t1.Add(time.Second), "app", "call.update", devUpdate("dev-app", id, 1, UpdateAnswer, "audio", inP("cA"), "")); r.Code != "connection_unavailable" {
+		t.Fatalf("answer: %q", r.Code)
+	}
+	if st := b.upd(t, id); st.Open == nil || st.Open.Seq != 1 {
+		t.Fatalf("closed %+v", st)
+	}
+	delete(b.h.DownConns, "cA")
+	if r := featuretest.Call(b.f, b.h, t1.Add(2*time.Second), "app", "call.update", devUpdate("dev-app", id, 1, UpdateAnswer, "audio", inP("cA"), "")); !r.OK() {
+		t.Fatalf("answer after: %q", r.Code)
 	}
 }

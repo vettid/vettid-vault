@@ -400,11 +400,12 @@ func (f *Feature) updateFromPeer(s *vault.Session, body []byte) {
 		}
 		// A very late answer: to the device's last offer, once its open offer
 		// was cleared (or is past its limit), while no newer offer has been
-		// accepted since (chosen; not in the spec). (Chosen; not in the
-		// spec) at most one answer per offer is forwarded: OwnLast is
-		// cleared by the first.
+		// accepted since (chosen; not in the spec): accepting a peer's offer
+		// clears OwnLast and a new own offer replaces it; a peer offer only
+		// recorded (dropped) does not count. (Chosen; not in the spec) at most
+		// one answer per offer is forwarded: OwnLast is cleared by the first.
 		if op := st.Open; (op == nil || op.Own && !now.Before(op.limit())) &&
-			st.OwnLast != 0 && u.Seq == st.OwnLast && st.Highest == st.OwnLast {
+			st.OwnLast != 0 && u.Seq == st.OwnLast {
 			st.Open, st.OwnLast = nil, 0
 			toDevice(time.Time{}, nil)
 			return

@@ -759,9 +759,11 @@ func TestRK10ReconnectNamingWaits(t *testing.T) {
 		m.rotationRefused(e, relayErr(403, "forbidden"), m.now())
 		p.Reconnect = fx.peerTok(m, c, curKey(m), 50*24*time.Hour, "rc-other") // a new token would end it: keep the refused one's tag
 		p.RelayRefused.Tok = tokenTag(p.Reconnect.Token)
+		pend := &PendingEpoch{Purpose: handshake.PurposeRekey}
+		p.Pending = pend
 		m.reconnectNaming(p, p.LastEpochID, "f1", m.now())
-		if m.hasOutgoing(c, handshake.PurposeReconnect) {
-			t.Fatal("reconnectNaming started during RK10's wait")
+		if m.hasOutgoing(c, handshake.PurposeReconnect) || p.Pending != pend {
+			t.Fatal("reconnectNaming started, or abandoned the own rekey, during RK10's wait")
 		}
 		p.RelayRefused = nil
 		m.reconnectNaming(p, p.LastEpochID, "f1", m.now())
@@ -1055,4 +1057,25 @@ func TestRK10AtHousekeeping(t *testing.T) {
 			t.Fatal("housekeeping did not run RK10's limit")
 		}
 	})
+}
+
+// RK10's next try names the refused try's epoch while it is still one to
+// reconnect from.
+func TestRK10NextTryNamesTheRefusedEpoch(t *testing.T) {
+	fx := outOfS1(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, nil)
+	older := []byte("an-older-epoch-id-32-bytes-long!")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Epochs = append(p.Epochs, EpochMeta{ID: older})
+		m.rotationRefused(e, relayErr(404, CodeMailboxUnknown), m.now())
+		p.RelayRefused.Named = older
+		p.Relay.Mailbox = "newer-mailbox"
+		m.rk10Ticks(m.now())
+	})
+	og := fx.ownReconnect(c)
+	if og == nil || string(og.Named) != string(older) {
+		t.Fatal("the next try does not name the refused try's epoch")
+	}
 }

@@ -59,12 +59,21 @@ func inS1Fx(t *testing.T) *rotFx {
 		t.Fatal(err)
 	}
 	fx.drain()
+	fx.quiet()
 	fx.do(func(m *Manager) {
 		if !m.inS1(fx.connID()) {
 			t.Fatal("setup: not in S1")
 		}
 	})
 	return fx
+}
+
+// quiet stops the attachment runner, whose background pass drains the
+// outbox (attWrites): a test that queues, hooks and drains in separate
+// steps then sees only its own drains. These fixtures move no blob.
+func (fx *rotFx) quiet() {
+	fx.t.Helper()
+	fx.do(func(m *Manager) { m.attStop() })
 }
 
 func tries(p *Peer) int {
@@ -1330,21 +1339,96 @@ func TestRK10NotWhileBWaits(t *testing.T) {
 }
 
 // Rule U's update brings a reconnect token for the peer's new mailbox:
-// RK9's wait ends at it too.
+// RK9's wait ends at it too. The update's standing token names the
+// vault's key for the peer (an earlier key, rule T), so S2 does not run
+// and clear the wait first.
 func TestRK9WaitEndsAtAnUpdatesToken(t *testing.T) {
 	d, td, p, k := rkConnU(t)
 	k1 := rkKey(0x61)
+	old := rkKey(0x6a) // an earlier relay key of the vault's, its key for the peer
+	d.m.keys.oldRelay = append(d.m.keys.oldRelay, old)
 	if d.m.st.Relay.Recipients == nil {
 		d.m.st.Relay.Recipients = map[string]*RelayRecipient{}
 	}
-	d.m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key", S1Since: time.Now(), RCRevoked: true, RCWait: true}
+	d.m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: relayauth.EncodeKey(rkPub(old)), S1Since: time.Now(), RCRevoked: true, RCWait: true}
 	u := rkBody(t, d, k1, rkLink(t, k, k1))
+	exp := testNow().Add(20 * 24 * time.Hour)
+	u.Token = rkTok(t, k1, rkPub(old), exp, "st-for")
 	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, u))
-	if p.Reconnect.Token != u.ReconnectToken {
-		t.Fatal("setup: the update's reconnect token is not kept")
+	if refs := peerKeyRefs(d); len(refs) != 0 {
+		t.Fatalf("setup: the update was refused: %v", refs)
 	}
 	rec := d.m.st.Relay.Recipients[p.ID]
-	if rec.RCWait {
-		t.Fatal("RK9's wait outlived the update's reconnect token")
+	if p.Reconnect.Token != u.ReconnectToken || rec.KeyFor != relayauth.EncodeKey(rkPub(old)) {
+		t.Fatal("setup: the update's reconnect token not kept, or S2 ran")
+	}
+	if rec.RCWait || !rec.RCRevoked {
+		t.Fatal("RK9's wait outlived the update's reconnect token, or S9's mark went")
+	}
+}
+
+// RK11 at an upload's token_expired: the attachment runner's reconnect for
+// want of a valid standing token waits too (noStandingReconnect).
+func TestRK11AtAnUploadsTokenExpired(t *testing.T) {
+	for _, follow := range []bool{true, false} {
+		fx, c := rk11Fx(t)
+		const id = "01JB2Z6V9K3M4N5P6Q7R8S9T90"
+		var r *attRunner
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			if !follow {
+				p.EarlierRelays = nil
+			}
+			p.Standing = fx.peerTok(m, c, oldKey0(m), 24*time.Hour, "st-up") // the key for the peer: rk11Wait still holds
+			m.st.attach().Entries[id] = &AttEntry{ID: id, Conn: c, Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T91", Dir: DirOut, State: AttSending, SentAt: m.now()}
+			m.attStart(context.Background())
+			r = m.att
+			m.attStop() // not its loop: the test runs the one delivery
+			m.att = r
+		})
+		fx.w.mu.Lock()
+		fx.w.blobErr = relayErr(401, CodeTokenExpired)
+		fx.w.mu.Unlock()
+		fx.m.deliver(context.Background(), r, id, []byte("content"), false, false)
+		fx.do(func(m *Manager) {
+			m.att = nil
+			opened := m.hasOutgoing(c, handshake.PurposeReconnect)
+			if follow && opened {
+				t.Fatal("an upload's token_expired reconnected during RK11's wait")
+			}
+			if !follow && !opened {
+				t.Fatal("no reconnect without the wait (vacuous)")
+			}
+		})
+	}
+}
+
+// RK11 at an undepositable rekey (rule J): the reconnect it would start
+// for want of a valid standing token waits too (noStandingReconnect).
+func TestRK11AtAnUndepositableRekey(t *testing.T) {
+	for _, follow := range []bool{true, false} {
+		f := newR29Fx(t)
+		f.do(1, func(m *Manager, p *Peer) {
+			p.Standing.Exp = f.clk.Add(-time.Minute)
+			if !follow {
+				return
+			}
+			m.opt.RelayKeyRotation = true
+			m.st.Relay.Recipients = map[string]*RelayRecipient{p.ID: {KeyFor: "an-earlier-key", S1Since: f.clk}}
+			p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{Mailbox: "passed", PK: rkPub(rkKey(0x55))}}}
+			// a token issued to the passed key that can still deposit keeps it earlier (pruneEarlierRelays)
+			m.st.Issued = append(m.st.Issued, IssuedToken{JTI: "to-passed", Kind: TokStanding, Sub: relayauth.EncodeKey(rkPub(rkKey(0x55))), PeerID: p.ID, Exp: f.clk.Add(30 * 24 * time.Hour)})
+			if !m.rk11Wait(p, f.clk) {
+				t.Fatal("setup: no RK11 wait")
+			}
+		})
+		f.rekey(0)
+		f.deliver(0, 1, kHSInit)
+		if !f.audited(1, "rekey_undepositable") {
+			t.Fatal("setup: the rekey was not undepositable")
+		}
+		if opened := f.m(1).hasOutgoing(f.id[1], handshake.PurposeReconnect); opened == follow {
+			t.Fatalf("follow=%v: reconnected %v", follow, opened)
+		}
 	}
 }

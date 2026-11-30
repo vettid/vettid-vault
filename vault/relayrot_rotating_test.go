@@ -43,6 +43,7 @@ type rotWorld struct {
 	revokes     []string
 	claimDels   []string         // "mailbox:claim|code:id" per claim deletion (relayrot_claims_test.go)
 	claimErr    map[string]error // a mailbox's answer to claim deletions (nil: deleted)
+	blobErr     error            // every blob upload's answer (nil: stored; relays6_test.go)
 	deleteErr   map[string]error // a mailbox's answer to its deletion (nil: deleted, then in deleted)
 	deletedOnce []string         // the mailboxes asked to be deleted with one attempt (withOneAttempt)
 	deleteStall map[string]bool  // mailboxes whose deletion never answers (until its context ends)
@@ -243,7 +244,11 @@ func (r *rotRelay) Deposit(ctx context.Context, url, mailbox, token string, payl
 func (r *rotRelay) PutBlob(ctx context.Context, url, mailbox, token string, data []byte) (string, time.Time, error) {
 	r.w.mu.Lock()
 	r.w.blobSigners = append(r.w.blobSigners, mailboxOf(r.key))
+	err := r.w.blobErr
 	r.w.mu.Unlock()
+	if err != nil {
+		return "", time.Time{}, err
+	}
 	return "01JB2Z6V9K3M4N5P6Q7R8S0001", time.Now().Add(time.Hour), nil
 }
 

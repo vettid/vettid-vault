@@ -205,6 +205,7 @@ func pruneRelayClosures(p *Peer) {
 // of this release, the one that closes passes sooner; the spec should
 // confirm).
 func (m *Manager) rk7Established(p *Peer, id []byte, sender ed25519.PublicKey) {
+	m.s1Heard(p, m.now()) // §3.4.2 RK13: a verified hs.fin
 	if p != nil && !p.suspended() && bytes.Equal(p.LastEpochID, id) {
 		m.rk7Accepted(p, id, sender)
 	}

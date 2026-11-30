@@ -124,7 +124,7 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 		return
 	}
 	n := m.ownKeyRank(cur)
-	rec.KeyFor, m.dirty = cur, true
+	rec.KeyFor, rec.Stale, m.dirty = cur, false, true
 	m.restartOldReconnects(p, n, now)
 	m.restartOldRekeys(p, n, now)
 	m.redepositKept(p, n)
@@ -138,7 +138,7 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 // vault (S2: "arrived", whatever its exp); S2 then runs. It reports whether
 // ht was adopted.
 func (m *Manager) offerStanding(p *Peer, ht HeldToken, from string, now time.Time) bool {
-	adopt := m.replacesHeld(p.Standing, ht)
+	adopt := m.replacesHeldTok(p.Standing, ht)
 	if adopt {
 		p.Standing = ht
 		if h := m.opt.Hooks.Adopt; h != nil && from != "unlock" {
@@ -164,6 +164,21 @@ func (m *Manager) replacesHeld(held, ht HeldToken) bool {
 	sub, ok := tokenSub(held.Token)
 	nsub, nok := tokenSub(ht.Token)
 	return ok && nok && sub != cur && nsub == cur
+}
+
+// replacesHeldTok is replacesHeld that, with rotation on, never lets a token
+// naming an earlier key of the vault's replace one naming the current key,
+// whatever their exp.
+func (m *Manager) replacesHeldTok(held, ht HeldToken) bool {
+	if m.relayRotation() {
+		cur := m.ownRelaySub()
+		if sub, ok := tokenSub(held.Token); ok && sub == cur {
+			if nsub, ok := tokenSub(ht.Token); ok && nsub != cur {
+				return false
+			}
+		}
+	}
+	return m.replacesHeld(held, ht)
 }
 
 // restartOldReconnects is S2 (a): the vault's own open reconnect to p whose
@@ -323,6 +338,42 @@ func (m *Manager) carriedKeyGone(p *Peer, e *OutboxEntry, tok string, now time.T
 	e.Done, m.dirty = true, true
 	m.audit(now, "carried_key_gone", p.ID)
 	m.discardCarried(p, e, tok, "key_gone", now)
+	return true
+}
+
+// depositKeyGone ends the deposit e on tok when the token is bound to a
+// key of the vault's that it does not hold (one since deleted, or one it
+// never had): relayFor would sign it with the current key, which the
+// token was not issued to. Fail closed: it ends, as carriedKeyGone's (the
+// lead, GC #20787); a member's message to a connection is said not
+// delivered, never dropped silently (§8.3, GC #20811). An open token
+// (sub "*", bound to no sender) and one whose sub does not read are left
+// to the relay, as is one naming the pending key.
+func (m *Manager) depositKeyGone(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
+	if !m.relayRotation() || tok == "" {
+		return false
+	}
+	sub, ok := tokenSub(tok)
+	if !ok || m.ownKeyRank(sub) >= 0 {
+		return false
+	}
+	if _, bound := relayauth.DecodeKey(sub); !bound {
+		return false // not sender-bound: any key deposits on it
+	}
+	if m.keys != nil && m.keys.pendingRelay != nil && encodeRelayKey(pubOf(m.keys.pendingRelay)) == sub {
+		return false
+	}
+	if p != nil && p.Kind == KindConnection && memberDeposit(e) {
+		m.notDelivered(e, "undelivered_key_gone", now)
+		return true
+	}
+	suite.Wipe(e.Held)
+	e.Done, e.Held, m.dirty = true, nil, true
+	id := e.PeerID
+	if p != nil {
+		id = p.ID
+	}
+	m.audit(now, "deposit_key_gone", id)
 	return true
 }
 

@@ -365,6 +365,17 @@ type RelayRecipient struct {
 	// token for the current key arrives (the one it held named the earlier
 	// key, which its follow revokes).
 	RestartOwed bool `json:"restart_owed,omitempty"`
+	// S1's clock between two vaults (§3.4.2 RK13, a paused clock: lead's
+	// ruling, GC #20660): S1Run is the time it has run, brought up to date
+	// at S1At; it does not run while LastAuth, the last authenticated
+	// message accepted from the recipient, is within S1Quiet.
+	S1Run    time.Duration `json:"s1_run,omitempty"`
+	S1At     time.Time     `json:"s1_at,omitzero"`
+	LastAuth time.Time     `json:"last_auth,omitzero"`
+	// Stale: S1 ran out (it became stale and keeps no key, §3.4.1 S1); the
+	// record stays so that S1 goes on holding what waits for it, until its
+	// token for the current key brings it back (S2) or it is removed.
+	Stale bool `json:"stale,omitempty"`
 }
 
 // RotationOwed holds the owed rotation marks (see State.RotationOwed).

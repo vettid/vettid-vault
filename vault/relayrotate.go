@@ -1255,10 +1255,23 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 		// §3.4.1 S1, §3.4.2 RK13: the recipient's key for the vault (the
 		// old key) and the start of S1's clock. A recipient still in S1
 		// from an earlier rotation keeps its key for the vault and its
-		// clock: a reading of this release (the spec should confirm).
+		// clock (the lead's ruling D, GC #20657); one that acknowledged
+		// the key now made old starts S1 again from this second write.
 		rec := m.st.Relay.Recipients[p.ID]
+		if rec != nil && rec.KeyFor == oldSub && !rec.Stale {
+			last := rec.LastAuth
+			if p.LastActiveAt.After(last) {
+				last = p.LastActiveAt
+			}
+			// RestartOwed is not carried: this second write's restart
+			// (rk8AtSecondWrite, restartReconnects) restarts an old
+			// reconnect still open, or sets it owed again.
+			*rec = RelayRecipient{KeyFor: oldSub, S1Since: now.UTC(), LastAuth: last}
+		}
 		if rec == nil {
-			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC()}
+			// RK13: a message accepted before the second write within the
+			// quiet window counts (LastActiveAt, to the minute).
+			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC(), LastAuth: p.LastActiveAt}
 			m.st.Relay.Recipients[p.ID] = rec
 		}
 		// A new update is owed: an earlier one's refusal (Ended) does not

@@ -462,6 +462,29 @@ func (c *multiCollector) isHeld(id string) bool {
 	return false
 }
 
+// partsDrained reports whether every mailbox of c still in the set, the
+// current one too, has been collected to its end at least once, and
+// nothing collected is held back here (a full batch's rest, or messages
+// within the collected-to window): what S1's tick waits for (a collector
+// of one mailbox: its short batch says it).
+func partsDrained(c Collector) bool {
+	mc, ok := c.(*multiCollector)
+	if !ok {
+		return true
+	}
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	if len(mc.held) > 0 {
+		return false
+	}
+	for _, p := range mc.parts {
+		if !p.gone && !p.stream && p.to.IsZero() {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *multiCollector) hasMain() bool {
 	for _, p := range c.parts {
 		if p.main && !p.gone {
@@ -543,6 +566,7 @@ func (idleCollector) Close() error                      { return nil }
 // old mailboxes still collected; nil main: the current one is not
 // collected. Called with the lock held.
 func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collector {
+	m.s1Drained = false // a new set of mailboxes: none collected to its end yet
 	parts := []*collectPart{}
 	if main != nil {
 		_, ws := main.(*wsCollector)

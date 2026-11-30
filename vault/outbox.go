@@ -913,6 +913,9 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if m.carriedKeyGone(p, e, tok, now) {
 		return nil // §3.4.2 RK3: dropped, with its handshake
 	}
+	if m.depositKeyGone(p, e, tok, now) {
+		return nil // fail closed: never signed with another key than the one the token names
+	}
 	if h := m.opt.Hooks.DropDeposit; h != nil && h(e) {
 		e.Done = true
 		return nil
@@ -1189,6 +1192,7 @@ func statusOf(err error) (int, bool) {
 func (m *Manager) batchEndFeatures(now time.Time) {
 	m.syncAppFeatures(now)
 	m.syncRelayWaiting(now)
+	m.s1Tick(now) // §3.4.2 RK13, §3.4 "When the old key is deleted"
 	for _, f := range m.features {
 		if o, ok := f.(BatchEndObserver); ok {
 			o.BatchEnd(m.session(now))

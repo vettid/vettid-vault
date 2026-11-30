@@ -297,6 +297,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	if len(msgs) < MaxBatch {
 		m.attDrained()
 		m.drainedOnce = true
+		if partsDrained(c) {
+			m.s1Drained = true
+		}
 	}
 	if m.holdAnswers {
 		m.holdAnswers = false
@@ -652,6 +655,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			m.st.SeenInner[key] = now
 		}
 	}
+	m.s1Heard(p, now) // §3.4.2 RK13: past dedupe and the ts window, under an epoch
 	// rkey is the key the answers below are cached under: none for a
 	// volatile request, errors included (§8.2), so that no answer to its id
 	// is ever resent from a cache.

@@ -35,7 +35,7 @@ func (m *Manager) adoptHeld(p *Peer, kind string, held *HeldToken, c HeldToken) 
 		m.offerStanding(p, c, "carried", m.now()) // §3.4.1 S2 at a carried token's adoption
 		return
 	}
-	if c.Token != "" && m.replacesHeld(*held, c) {
+	if c.Token != "" && m.replacesHeldTok(*held, c) {
 		*held = c
 		if kind == TokReconnect {
 			p.RelayAwaitRC = time.Time{} // §3.4.2 RK6: the token it waited for
@@ -182,7 +182,7 @@ func (m *Manager) carriedWait(p *Peer, now time.Time) bool {
 		return false
 	}
 	c := p.carriedFor(p.LastEpochID)
-	if c == nil || !p.carriedUsable(c, now) || !m.carriedAdoptable(c) {
+	if c == nil || !p.carriedUsable(c, now) || !m.carriedAdoptable(p, c) {
 		return false
 	}
 	cur := p.epochMeta(p.LastEpochID)
@@ -318,18 +318,24 @@ func (m *Manager) discardCarried(p *Peer, e *OutboxEntry, tok, why string, now t
 // (a peer in S1 toward it) serves only its handshake's deposits and is
 // never adopted (adoptHeld asks for the current key), so it is not waited
 // for.
-func (m *Manager) carriedAdoptable(c *CarriedTokens) bool {
+func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 	if !m.opt.RelayKeyRotation {
 		return true
 	}
 	cur := m.ownRelaySub()
+	keyFor := ""
+	if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
+		if m.ownKeyRank(rec.KeyFor) >= 0 {
+			keyFor = rec.KeyFor // adoptHeld takes one naming it too, while the key is held (keyForTokenFrom)
+		}
+	}
 	any := false
 	for _, t := range []string{c.Standing.Token, c.Reconnect.Token} {
 		if t == "" {
 			continue
 		}
 		any = true
-		if sub, ok := tokenSub(t); !ok || sub == cur {
+		if sub, ok := tokenSub(t); !ok || sub == cur || keyFor != "" && sub == keyFor {
 			return true // one that may be adopted (adoptHeld judges it)
 		}
 	}

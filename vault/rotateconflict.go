@@ -170,6 +170,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		p.Conflict = nil
 		m.dirty = true
 		m.record(Activity{Kind: "identity.rotate_resolved", ConnectionID: p.ID, Ref: fingerprint(r.NewIK), Audit: true}, s.now)
+		m.staleAfterSuspendedS1(p, s.now)
 		return json.RawMessage(`{}`), nil
 	}
 	return nil, errNotFound

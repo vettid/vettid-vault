@@ -442,3 +442,122 @@ func TestRK14FollowLeavesOtherPeersOwnToken(t *testing.T) {
 }
 
 var _ = handshake.PurposeRekey
+
+// A receipt the vault refuses (here: the connection suspended for a fork)
+// does not end the keep: only an accepted one does.
+func TestKeepRefusedReceiptKeeps(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Fork = &ForkSuspension{At: m.now()}
+		in := &envelope.Inner{Type: "message.receipt", Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
+		m.dispatch(context.Background(), p, in, nil, nil, nil, m.now())
+		if len(p.Keep.Entries) != 1 {
+			t.Fatal("a refused receipt ended the keep")
+		}
+	})
+}
+
+// A message deleted locally before its 201 is kept as deleted.
+func TestKeepDeletedBefore201(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) { m.keepDeleted(c, "m-early") })
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-early"}`)
+	ks := kept(fx, c)
+	if len(ks) != 1 || !ks[0].Deleted {
+		t.Fatal("deleted before its 201, kept as told")
+	}
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.keepTick(p, m.now().Add(KeepWindow))
+		if p.Keep != nil {
+			t.Fatal("the deleted id's record outlived its window")
+		}
+	})
+}
+
+// keepDeleted marks only a message.deliver or attachment's entries.
+func TestKeepDeletedOnlyDeliveries(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep = &RelayKeep{Entries: []KeptEntry{{InnerID: "r", Type: "message.receipt", MessageID: "m-1", First: m.now()}}}
+		m.keepDeleted(c, "m-1")
+		if p.Keep.Entries[0].Deleted {
+			t.Fatal("a receipt was marked deleted")
+		}
+	})
+}
+
+// A drop record keeps the highest msg_id and the latest window; one not
+// pinned ends silently at its window.
+func TestKeepDropRecordMaxAndLife(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		t0 := m.now()
+		p.Keep = &RelayKeep{}
+		m.keepDrop(p, &KeptEntry{InnerID: "a", MsgID: "01J0009", Type: "message.deliver", Mailbox: "mb", First: t0.Add(time.Hour)}, t0)
+		m.keepDrop(p, &KeptEntry{InnerID: "b", MsgID: "01J0001", Type: "message.deliver", Mailbox: "mb", First: t0}, t0)
+		r := p.Keep.Dropped[0]
+		if r.Count != 2 || r.MaxMsgID != "01J0009" || r.Ref != "a" || !r.Until.Equal(t0.Add(time.Hour).Add(KeepWindow)) {
+			t.Fatalf("the record: %+v", r)
+		}
+		m.keepTick(p, r.Until.Add(-time.Second))
+		if len(p.Keep.Dropped) != 1 {
+			t.Fatal("ended before its window")
+		}
+		m.keepTick(p, r.Until)
+		if p.Keep != nil {
+			t.Fatal("an unpinned record outlived its window")
+		}
+	})
+	if n, _ := fedKind(fx, NoticeUnconfirmed, ""); n != 0 {
+		t.Fatal("an unpinned record told")
+	}
+}
+
+// The current mailbox is never pinned; the pin's 60 days are real time.
+func TestKeepPinRealTimeNotCurrent(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.pinMailboxForTest(p)
+		if _, ok := p.Keep.Pins[p.Relay.Mailbox]; ok {
+			t.Fatal("the current mailbox was pinned")
+		}
+		fillKeep(m, c, 1, "message.deliver", 10, m.now())
+		pinFollow(m, c)
+		m.opt.TimeScale = 24
+		defer func() { m.opt.TimeScale = 0 }()
+		m.keepTick(p, m.now().Add(KeepWindow/24))
+		if len(p.Keep.Entries) != 1 {
+			t.Fatal("the pin is scaled")
+		}
+	})
+}
+
+func (m *Manager) pinMailboxForTest(p *Peer) {
+	if p.Keep == nil {
+		p.Keep = &RelayKeep{}
+	}
+	m.pinMailbox(p, p.Relay.Mailbox, m.now())
+}
+
+// A 201 at a mailbox the vault has followed away from pins it.
+func TestKeep201AtPassedMailboxPins(t *testing.T) {
+	fx, c := keepFx(t)
+	var e OutboxEntry
+	fx.do(func(m *Manager) {
+		n := len(m.st.Outbox)
+		m.sendTo(m.peer(c), "message.deliver", []byte(`{"message_id":"m-1"}`), m.now())
+		e = *m.st.Outbox[n]
+		p := m.peer(c)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		m.keepDeposit(p, &e, "01JAAAAAAAAAAAAAAAAAAAAAAA", m.now())
+		if _, ok := p.Keep.Pins[e.Mailbox]; !ok {
+			t.Fatal("a 201 at a passed mailbox was not pinned")
+		}
+	})
+}

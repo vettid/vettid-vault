@@ -301,3 +301,30 @@ func TestAttachmentGetShape(t *testing.T) {
 		}
 	}
 }
+
+// keptHost records the vault's KeptDeleted calls.
+type keptHost struct {
+	featuretest.Host
+	deleted []string
+}
+
+func (h *keptHost) KeptDeleted(conn, id string) { h.deleted = append(h.deleted, conn+"/"+id) }
+
+// §8.3 "A local delete": deleting an outgoing message tells the vault (a
+// copy kept for a relay-key rotation's telling stays, audited only); an
+// incoming one does not (its id is the peer's).
+func TestDeleteTellsTheKeepOutgoingOnly(t *testing.T) {
+	f := New()
+	f.convs["c1"] = []*Message{{ID: "out-1", Dir: DirOut}, {ID: "in-1", Dir: DirIn}}
+	h := &keptHost{}
+	for _, id := range []string{"out-1", "in-1"} {
+		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"c1","message_id":"` + id + `"}`)}
+		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, time.Now(), in)
+		if _, err := f.Handle(context.Background(), s, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(h.deleted) != 1 || h.deleted[0] != "c1/out-1" {
+		t.Fatalf("KeptDeleted calls: %v", h.deleted)
+	}
+}

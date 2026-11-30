@@ -2,6 +2,7 @@ package vault
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -33,6 +34,10 @@ type RelayKeep struct {
 	Entries []KeptEntry          `json:"entries,omitempty"`
 	Dropped []KeepDropRecord     `json:"dropped,omitempty"`
 	Pins    map[string]time.Time `json:"pins,omitempty"` // mailbox → the follow away from it
+	// Deleted are the messaging message_ids the member deleted locally,
+	// with the time: one deleted before its deposit's 201 is kept as
+	// deleted when the 201 comes. Dropped after KeepWindow.
+	Deleted map[string]time.Time `json:"deleted,omitempty"`
 }
 
 // KeptEntry is one kept deposit: its inner message (sealed-mode JSON, no
@@ -88,8 +93,14 @@ func keptDeliver(typ string) bool { return typ == "message.deliver" || typ == Ty
 
 // keepable reports whether outbox entry e, of inner type typ, is kept.
 func keepable(e *OutboxEntry, typ string) bool {
-	return e.Op == OpDeposit && !e.Handshake && !e.Confirm && !e.Ephemeral && !e.CallHeld && !e.QuotaRefresh &&
-		e.PeerID != "" && !notKeptTypes[typ]
+	return keepableEntry(e) && !notKeptTypes[typ]
+}
+
+// keepableEntry is keepable's check of the entry alone, before its inner
+// is read: a handshake message, an hs.confirm, an ephemeral or in-memory
+// call message and a quota refresh are never kept.
+func keepableEntry(e *OutboxEntry) bool {
+	return e.Op == OpDeposit && !e.Handshake && !e.Confirm && !e.Ephemeral && !e.CallHeld && !e.QuotaRefresh && e.PeerID != ""
 }
 
 // keepTold reports whether a kept entry is told (a member message, not a
@@ -103,8 +114,11 @@ func keepTold(k *KeptEntry) bool {
 // key. One kept already (a deposit retried) takes the new msg_id and 201
 // and keeps its first.
 func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Time) {
-	if !m.holdApplies(p) || len(e.Payload) == 0 {
+	if !m.holdApplies(p) || len(e.Payload) == 0 || !keepableEntry(e) {
 		return
+	}
+	if envelope.ValidULID(strings.ToUpper(msgID)) {
+		msgID = strings.ToUpper(msgID) // one form, so that msg_ids order as strings (step 5)
 	}
 	kr := m.sessions[p.ID]
 	if kr == nil || kr.Current() == nil {
@@ -114,13 +128,19 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	if err != nil {
 		return
 	}
+	if env.Mode() != envelope.ModeSession {
+		return // not a session message (a sealed-mode first contact): not kept
+	}
 	in, err := kr.Current().OpenSent(env)
 	if err != nil {
-		m.note(now, "keep_unreadable", p.ID) // sealed under another epoch: not kept
+		// Sealed under an epoch a key change left it on (reholdAt leaves
+		// such an entry as it is): its inner cannot be read back, so it is
+		// not kept. A reading of this release.
+		m.note(now, "keep_unreadable", p.ID)
 		return
 	}
 	defer wipeInner(in)
-	if !keepable(e, in.Type) {
+	if te := m.registry[in.Type]; !keepable(e, in.Type) || te != nil && te.spec.Ephemeral {
 		return
 	}
 	in.Seq, in.Features = 0, nil
@@ -136,6 +156,12 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	}
 	if p.Keep == nil {
 		p.Keep = &RelayKeep{}
+	}
+	if _, ok := p.Keep.Deleted[k.MessageID]; ok && k.MessageID != "" {
+		k.Deleted = true // deleted locally before its 201
+	}
+	if e.Mailbox != p.Relay.Mailbox {
+		m.pinMailbox(p, e.Mailbox, now) // a 201 at a mailbox the vault has since followed the peer away from
 	}
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID }); i >= 0 {
 		old := p.Keep.Entries[i]
@@ -241,9 +267,17 @@ func (m *Manager) keepRemove(p *Peer, match func(*KeptEntry) bool) {
 // deposited again if needed, but are audited only, never told.
 func (m *Manager) keepDeleted(conn, messageID string) {
 	p := m.st.Connections[conn]
-	if p == nil || p.Keep == nil || messageID == "" {
+	if p == nil || messageID == "" || !m.holdApplies(p) {
 		return
 	}
+	if p.Keep == nil {
+		p.Keep = &RelayKeep{}
+	}
+	if p.Keep.Deleted == nil {
+		p.Keep.Deleted = map[string]time.Time{}
+	}
+	p.Keep.Deleted[messageID] = m.now().UTC() // for a 201 still to come
+	m.dirty = true
 	for i := range p.Keep.Entries {
 		if e := &p.Keep.Entries[i]; keptDeliver(e.Type) && e.MessageID == messageID && !e.Deleted {
 			e.Deleted, m.dirty = true, true
@@ -339,10 +373,16 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			delete(k.Pins, mb)
 		}
 	}
+	for id, at := range k.Deleted {
+		if !now.Before(at.Add(KeepWindow)) {
+			delete(k.Deleted, id)
+			m.dirty = true
+		}
+	}
 	if len(k.Entries) != n || len(k.Dropped) != nd {
 		m.dirty = true
 	}
-	if len(k.Entries) == 0 && len(k.Dropped) == 0 && len(k.Pins) == 0 {
+	if len(k.Entries) == 0 && len(k.Dropped) == 0 && len(k.Pins) == 0 && len(k.Deleted) == 0 {
 		p.Keep, m.dirty = nil, true
 	}
 }

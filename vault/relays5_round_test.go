@@ -458,10 +458,13 @@ func TestDepositOnAnOpenTokenGoes(t *testing.T) {
 	fx := outOfS1(t)
 	e := queueOn(t, fx, func(m *Manager, p *Peer) *OutboxEntry {
 		now := m.now()
-		tok, err := relayauth.MintToken(rkKey(0x76), relayauth.Claims{Iss: p.Relay.Mailbox, Sub: "*", Aud: p.Relay.URL,
-			Iat: now.Add(-time.Minute), Exp: now.Add(time.Hour), Jti: "open-tok"})
+		tok, err := relayauth.MintToken(rkKey(0x76), relayauth.Claims{Iss: p.Relay.Mailbox, Sub: relayauth.OpenSub, Aud: p.Relay.URL,
+			Iat: now.Add(-time.Minute), Exp: now.Add(time.Hour), Jti: "open-tok", Scope: relayauth.ScopeDepositOpen})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if sub, ok := tokenSub(tok); !ok || sub != relayauth.OpenSub {
+			t.Fatalf("setup: an open token whose sub reads %q, %v", sub, ok)
 		}
 		return &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
 			Type: "message", Token: tok}

@@ -144,7 +144,9 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 		}
 		return
 	}
-	defer wipeInner(in)
+	// Wiped directly, not through wipeInner's test hook: this runs on every
+	// accepted deposit, also from the attachment runner's background drain.
+	defer in.Wipe()
 	if te := m.registry[in.Type]; !keepable(e, in.Type) || te != nil && te.spec.Ephemeral {
 		return
 	}

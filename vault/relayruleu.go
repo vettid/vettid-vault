@@ -195,6 +195,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 		p.RelayAwaitRC = time.Time{}
 		if rt.Token != "" {
 			p.Reconnect = rt
+			m.rk9Held(p) // §3.4.2 RK9: no longer without one
 			if h := m.opt.Hooks.Adopt; h != nil {
 				h(p.ID, TokReconnect, rt.Token, "update")
 			}

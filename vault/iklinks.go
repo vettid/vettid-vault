@@ -817,8 +817,8 @@ func (m *Manager) reconnectFailed(p *Peer, named []byte, now time.Time) {
 // bounded by the handshake lifetime).
 func (m *Manager) tickDemoted(p *Peer, now time.Time) {
 	if p.Kind != KindConnection || p.State != PeerActive || p.suspended() || p.Pending != nil ||
-		m.hasOutgoing(p.ID, handshake.PurposeReconnect) || !m.currentDemoted(p) {
-		return
+		m.hasOutgoing(p.ID, handshake.PurposeReconnect) || !m.currentDemoted(p) || m.rk10Waits(p, now) {
+		return // (§3.4.2 RK10: the next try waits, lead #20889)
 	}
 	if !m.canReconnect(p, now) {
 		if noReconnectToken(p, now) && !m.relayAwaitsRC(p, p.LastEpochID, now) && !m.noRCWait(p, now) {

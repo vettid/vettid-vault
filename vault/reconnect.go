@@ -28,6 +28,9 @@ func (m *Manager) reconnectNaming(p *Peer, ctx []byte, why string, now time.Time
 		// while the vault's own is open or pending, and none is tried.
 		return false
 	}
+	if m.rk10Waits(p, now) {
+		return false // §3.4.2 RK10: the next try waits, with or without a token (lead, #20889)
+	}
 	if noReconnectToken(p, now) {
 		if m.relayAwaitsRC(p, ctx, now) {
 			return false // §3.4.2 RK6: owed until a token for the new mailbox arrives
@@ -36,9 +39,6 @@ func (m *Manager) reconnectNaming(p *Peer, ctx []byte, why string, now time.Time
 			m.markStale(p, now) // §3.4.1 "The reconnect bound": no reconnect token
 		}
 		return false
-	}
-	if m.rk10Waits(p, now) {
-		return false // §3.4.2 RK10: the next try waits
 	}
 	if !m.canReconnect(p, now) {
 		return false // nothing is abandoned for a reconnect that cannot start

@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -134,6 +135,15 @@ func (m *Manager) rk11Wait(p *Peer, now time.Time) bool {
 	return false
 }
 
+// noStandingReconnect is the reconnect for want of a valid standing token
+// (§6.6, §8.6), not while carried tokens wait (0.88.2 §6.3.1) nor during
+// RK11's wait: every such site goes through it.
+func (m *Manager) noStandingReconnect(p *Peer, now time.Time) {
+	if !m.carriedWait(p, now) && !m.rk11Wait(p, now) {
+		m.startReconnect(p, now)
+	}
+}
+
 // noRCWait reports whether "no reconnect token" is not judged toward p
 // now for rotation's sake (RK9 or RK11).
 func (m *Manager) noRCWait(p *Peer, now time.Time) bool {
@@ -185,6 +195,9 @@ func (m *Manager) rotationRefused(e *OutboxEntry, err error, now time.Time) bool
 		return false
 	}
 	code := RelayCode(err)
+	if code == CodeTimestampStale || code == CodeReplayDetected {
+		return false // about the attempt, not the message: retried, never ended (§8.3 0.88.7; lead, #20889)
+	}
 	inS1 := m.inS1(p.ID)
 	if !inS1 && code != CodeMailboxUnknown {
 		return false
@@ -277,12 +290,12 @@ func (m *Manager) rk10Tick(p *Peer, now time.Time) {
 	}
 }
 
-// rk10Restart starts RK10's next try, naming the refused try's epoch
-// while it is still one to reconnect from (not demoted, destroyed or
-// abandoned, the current one not demoted), else as any reconnect does.
+// rk10Restart starts RK10's next try. As RK6's restart: if another
+// epoch was established since the refused try, and the current one is not
+// demoted, nothing is owed; otherwise the try is started as any reconnect
+// (after a demotion, naming the newest epoch not demoted).
 func (m *Manager) rk10Restart(p *Peer, named []byte, now time.Time) {
-	if e := p.epochMeta(named); e != nil && !e.Demoted && !e.Destroyed && !e.Abandoned && !e.Pending && !m.currentDemoted(p) {
-		m.startReconnectCtx(p, named, now)
+	if !bytes.Equal(named, p.LastEpochID) && !m.currentDemoted(p) {
 		return
 	}
 	m.startReconnect(p, now)
@@ -364,6 +377,11 @@ func (m *Manager) s1EndStale(p *Peer, rec *RelayRecipient, now time.Time) {
 	if !rec.RCRevoked {
 		m.markStale(p, now)
 		return
+	}
+	if p.State == PeerStale {
+		// Already stale, with its feed item: S9 is audited, and the member
+		// gets no second item (one feed item, RK9).
+		rec.S9Done = true
 	}
 	m.markStaleFeed(p, false, now)
 	m.record(Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: "relay_revoked", Audit: true, Feed: !rec.S9Done, Priority: "high"}, now)

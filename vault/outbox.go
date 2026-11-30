@@ -591,9 +591,7 @@ func (m *Manager) quotaReconnect(p *Peer, now time.Time) {
 	if now.Before(p.Standing.Exp) && noReconnectToken(p, now) {
 		return
 	}
-	if !m.carriedWait(p, now) {
-		m.startReconnect(p, now)
-	}
+	m.noStandingReconnect(p, now)
 }
 
 // retryPeer makes p's waiting entries eligible again (after a token
@@ -941,8 +939,8 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 			// 0.86.6 S5: with an epoch pending, token_expired abandons it
 			// only if the token's exp has passed on the vault's own clock
 			// (as rule J); a device is rekeyed, never reconnected (S7).
-			if p.Kind == KindConnection && (p.Pending == nil || !now.Before(p.Standing.Exp)) && !m.carriedWait(p, now) && !m.rk11Wait(p, now) {
-				m.startReconnect(p, now) // §6.6 "When to use it"; 0.88.2: not while carried tokens wait
+			if p.Kind == KindConnection && (p.Pending == nil || !now.Before(p.Standing.Exp)) {
+				m.noStandingReconnect(p, now) // §6.6 "When to use it"; 0.88.2: not while carried tokens wait
 			} else if p.Kind != KindConnection && p.Pending != nil && !now.Before(p.Standing.Exp) {
 				m.abandonPending(p, "token_expired", true, now) // a device: rekeyed from the current epoch
 			}

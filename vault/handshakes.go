@@ -1914,7 +1914,7 @@ func (m *Manager) hasOutgoing(peerID string, purpose handshake.Purpose) bool {
 // the epoch's signer (S8, 0.85.0: the whole chain).
 func (m *Manager) startRekey(p *Peer, now time.Time) {
 	kr := m.sessions[p.ID]
-	if kr == nil || kr.Current() == nil || m.hasOutgoing(p.ID, handshake.PurposeRekey) || p.Standing.Token == "" || p.suspended() ||
+	if kr == nil || kr.Current() == nil || m.hasOutgoing(p.ID, handshake.PurposeRekey) || p.Standing.Token == "" || p.suspended() || m.rekeyHeld(p) ||
 		(m.rekeyBlocked(p) || m.hasOutgoing(p.ID, handshake.PurposeReconnect)) { // 0ee0078 handshakes.go:966: neither
 		// An open reconnect of the vault's own makes the new epoch: a rekey
 		// beside it would only cross it (and replace its pending epoch).

@@ -561,3 +561,27 @@ func TestKeep201AtPassedMailboxPins(t *testing.T) {
 		}
 	})
 }
+
+// A type the registry marks ephemeral is not kept, whatever the entry's
+// own flag (an entry queued before 0.88.7 recorded none).
+func TestKeepNotRegistryEphemeral(t *testing.T) {
+	fx, c := keepFx(t)
+	const typ = "test.ephemeral"
+	fx.do(func(m *Manager) {
+		m.registry[typ] = &typeEntry{spec: TypeSpec{Type: typ, Ephemeral: true}}
+	})
+	var e OutboxEntry
+	fx.do(func(m *Manager) {
+		n := len(m.st.Outbox)
+		m.sendTo(m.peer(c), typ, []byte(`{}`), m.now())
+		if len(m.st.Outbox) == n {
+			t.Fatal("setup: not queued")
+		}
+		e = *m.st.Outbox[n]
+		e.Ephemeral = false // as queued before 0.88.7
+		m.keepDeposit(m.peer(c), &e, "01JAAAAAAAAAAAAAAAAAAAAAAA", m.now())
+		if p := m.peer(c); p.Keep != nil && len(p.Keep.Entries) != 0 {
+			t.Fatalf("the ephemeral %s was kept", typ)
+		}
+	})
+}

@@ -341,11 +341,14 @@ func (m *Manager) carriedKeyGone(p *Peer, e *OutboxEntry, tok string, now time.T
 	return true
 }
 
-// depositKeyGone ends the deposit e on tok when the token names a key of
-// the vault's that it no longer holds (deleted): relayFor would sign it
-// with the current key, which the token was not issued to. Fail closed:
-// it ends, as carriedKeyGone's (the lead, GC #20787). A token whose sub
-// does not read is left to the relay.
+// depositKeyGone ends the deposit e on tok when the token is bound to a
+// key of the vault's that it does not hold (one since deleted, or one it
+// never had): relayFor would sign it with the current key, which the
+// token was not issued to. Fail closed: it ends, as carriedKeyGone's (the
+// lead, GC #20787); a member's message to a connection is said not
+// delivered, never dropped silently (§8.3, GC #20811). An open token
+// (sub "*", bound to no sender) and one whose sub does not read are left
+// to the relay, as is one naming the pending key.
 func (m *Manager) depositKeyGone(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
 	if !m.relayRotation() || tok == "" {
 		return false
@@ -354,8 +357,15 @@ func (m *Manager) depositKeyGone(p *Peer, e *OutboxEntry, tok string, now time.T
 	if !ok || m.ownKeyRank(sub) >= 0 {
 		return false
 	}
+	if _, bound := relayauth.DecodeKey(sub); !bound {
+		return false // not sender-bound: any key deposits on it
+	}
 	if m.keys != nil && m.keys.pendingRelay != nil && encodeRelayKey(pubOf(m.keys.pendingRelay)) == sub {
 		return false
+	}
+	if p != nil && p.Kind == KindConnection && memberDeposit(e) {
+		m.notDelivered(e, "undelivered_key_gone", now)
+		return true
 	}
 	suite.Wipe(e.Held)
 	e.Done, e.Held, m.dirty = true, nil, true

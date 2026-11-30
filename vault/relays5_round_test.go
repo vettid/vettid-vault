@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -312,8 +314,8 @@ func TestS1NotDrainedOnAFullBatch(t *testing.T) {
 }
 
 // A token for an earlier key never replaces one held for the current key,
-// at each place a token is adopted: a standing token offered, a reconnect
-// token issued, a carried reconnect token adopted.
+// where a token naming an earlier key can be offered: a standing token,
+// a carried reconnect token adopted.
 func TestReplacesHeldTokCallSites(t *testing.T) {
 	fx := newRotFx(t)
 	if err := fx.credRotate(); err != nil {
@@ -332,11 +334,8 @@ func TestReplacesHeldTokCallSites(t *testing.T) {
 		rcur := fx.peerTok(m, c, pubOf(m.keys.relay), 5*24*time.Hour, "cs-rcur")
 		rold := fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 20*24*time.Hour, "cs-rold")
 		p.Reconnect = rcur
-		body, _ := json.Marshal(map[string]string{"kind": TokReconnect, "token": rold.Token})
-		m.storeIssuedTo(p, body, m.now())
-		if p.Reconnect.Token != rcur.Token {
-			t.Error("storeIssuedTo: an earlier key's reconnect token replaced the current one's")
-		}
+		// storeIssuedTo is the third site: it takes only a token naming the
+		// current key (heldTokenFrom), so the stricter rule cannot differ there.
 		m.adoptHeld(p, TokReconnect, &p.Reconnect, rold)
 		if p.Reconnect.Token != rcur.Token {
 			t.Error("adoptHeld: an earlier key's carried token replaced the current one's")
@@ -374,40 +373,123 @@ func TestRK8NoLinksKeepsThePendingEpoch(t *testing.T) {
 	})
 }
 
-// A deposit on a token naming a key the vault no longer holds ends, with
-// an audit, and is not deposited with the current key.
-func TestDepositOnADeletedKeyEnds(t *testing.T) {
+func auditedFx(fx *rotFx, event string) (found bool) {
+	fx.do(func(m *Manager) {
+		for _, a := range m.st.Audit {
+			found = found || a.Event == event
+		}
+	})
+	return found
+}
+
+// queueOn queues a deposit to connection c on tok, out of S1 (nothing
+// holds it before its deposit), and returns it.
+func queueOn(t *testing.T, fx *rotFx, mk func(m *Manager, p *Peer) *OutboxEntry) *OutboxEntry {
+	t.Helper()
+	c := fx.connID()
+	var e *OutboxEntry
+	fx.do(func(m *Manager) {
+		e = mk(m, m.peer(c))
+		m.queueDeposit(e, m.now())
+	})
+	return e
+}
+
+func outOfS1(t *testing.T) *rotFx {
 	fx := newRotFx(t)
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
-	c := fx.connID()
 	fx.drain()
-	fx.ackKey(c) // out of S1: nothing holds the entry before its deposit
-	var id string
-	fx.do(func(m *Manager) {
-		p := m.peer(c)
-		gone := rkPub(rkKey(0x5e)) // a key of the vault's since deleted
-		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
-			Type: "message", Token: rkTok(t, rkKey(0x76), gone, m.now().Add(time.Hour), "gone-tok")}
-		m.queueDeposit(e, m.now())
-		id = e.ID
+	fx.ackKey(fx.connID())
+	return fx
+}
+
+// A member's message on a token bound to a key the vault does not hold is
+// not deposited with another key, and is said not delivered (§8.3).
+func TestDepositOnADeletedKeyEnds(t *testing.T) {
+	fx := outOfS1(t)
+	e := queueOn(t, fx, func(m *Manager, p *Peer) *OutboxEntry {
+		return &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
+			Type: "message", Token: rkTok(t, rkKey(0x76), rkPub(rkKey(0x5e)), m.now().Add(time.Hour), "gone-tok")}
 	})
-	if got := fx.depositedIDs(fx.drain); got[id] {
+	if got := fx.depositedIDs(fx.drain); got[e.ID] {
 		t.Fatal("a deposit on a token for a deleted key was made with another key")
 	}
 	fx.do(func(m *Manager) {
-		found := false
-		for _, a := range m.st.Audit {
-			found = found || a.Event == "deposit_key_gone"
+		if !e.Done {
+			t.Fatal("the entry did not end")
 		}
-		for _, e := range m.st.Outbox {
-			if e.ID == id && !e.Done {
-				t.Fatal("the entry did not end")
-			}
+	})
+	if !auditedFx(fx, "undelivered_key_gone") {
+		t.Fatal("a member's message ended without being said not delivered")
+	}
+}
+
+// Upkeep (not a member's message) on such a token ends with an audit, its
+// held plaintext wiped.
+func TestDepositOnADeletedKeyUpkeepEnds(t *testing.T) {
+	fx := outOfS1(t)
+	held := []byte("held plaintext")
+	fx.do(func(m *Manager) {
+		p := m.peer(fx.connID())
+		e := &OutboxEntry{ID: "upkeep", Op: OpDeposit, PeerID: p.ID, Type: peerwire.TypeTokenIssued, BestEffort: true, Held: held,
+			Token: rkTok(t, rkKey(0x76), rkPub(rkKey(0x5e)), m.now().Add(time.Hour), "gone-up")}
+		if !m.depositKeyGone(p, e, e.Token, m.now()) || !e.Done || e.Held != nil {
+			t.Fatal("the upkeep deposit did not end")
 		}
-		if !found {
-			t.Fatal("not audited")
+	})
+	if !auditedFx(fx, "deposit_key_gone") {
+		t.Fatal("not audited")
+	}
+	if auditedFx(fx, "undelivered_key_gone") {
+		t.Fatal("upkeep said not delivered to the member")
+	}
+	for _, b := range held {
+		if b != 0 {
+			t.Fatal("the held plaintext was not wiped")
+		}
+	}
+}
+
+// An open token (sub "*", bound to no sender: an invitation's, a new
+// app's) is deposited as before with rotation on.
+func TestDepositOnAnOpenTokenGoes(t *testing.T) {
+	fx := outOfS1(t)
+	e := queueOn(t, fx, func(m *Manager, p *Peer) *OutboxEntry {
+		now := m.now()
+		tok, err := relayauth.MintToken(rkKey(0x76), relayauth.Claims{Iss: p.Relay.Mailbox, Sub: "*", Aud: p.Relay.URL,
+			Iat: now.Add(-time.Minute), Exp: now.Add(time.Hour), Jti: "open-tok"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: []byte("x"),
+			Type: "message", Token: tok}
+	})
+	if got := fx.depositedIDs(fx.drain); !got[e.ID] {
+		t.Fatal("a deposit on an open token was not made with rotation on")
+	}
+	if auditedFx(fx, "undelivered_key_gone") || auditedFx(fx, "deposit_key_gone") {
+		t.Fatal("an open token read as a deleted key's")
+	}
+}
+
+// A token naming the pending key is not one the vault lacks: left alone.
+func TestDepositOnThePendingKeyIsLeft(t *testing.T) {
+	fx := outOfS1(t)
+	var e *OutboxEntry
+	fx.do(func(m *Manager) {
+		pend := rkKey(0x5f)
+		m.keys.pendingRelay = pend
+		p := m.peer(fx.connID())
+		e = &OutboxEntry{ID: "on-pending", Op: OpDeposit, PeerID: p.ID, Type: "message",
+			Token: rkTok(t, rkKey(0x76), rkPub(pend), m.now().Add(time.Hour), "pend-tok")}
+		if m.depositKeyGone(p, e, e.Token, m.now()) || e.Done {
+			t.Fatal("a token for the pending key was ended")
+		}
+		m.keys.pendingRelay = nil
+		if !m.depositKeyGone(p, e, e.Token, m.now()) {
+			t.Fatal("setup: without the pending key it is not ended")
 		}
 	})
 }
@@ -464,6 +546,43 @@ func TestResolveInS1LeavesItActive(t *testing.T) {
 		m.staleAfterSuspendedS1(p, m.now())
 		if p.State == PeerStale {
 			t.Fatal("a connection holding a token for the current key made stale")
+		}
+	})
+}
+
+// A connection still suspended on fork evidence after the resolve (its
+// identity conflict resolved) is not made stale: it stays suspended.
+func TestResolveWithAForkLeftStaysSuspended(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Fork = &ForkSuspension{}
+		delete(m.st.Relay.Recipients, c)
+		p.Standing = fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "st-fork")
+		m.staleAfterSuspendedS1(p, m.now())
+		if p.State == PeerStale {
+			t.Fatal("a connection still suspended was made stale")
+		}
+	})
+}
+
+// A locked vault ticks nothing.
+func TestS1TickNotWhenLocked(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	t0 := s1Rec(t, fx, "dev1")
+	fx.do(func(m *Manager) {
+		m.locked = true
+		m.s1Tick(t0.Add(31 * 24 * time.Hour))
+		m.locked = false
+		if m.st.Relay.Recipients["dev1"].Stale {
+			t.Fatal("S1 ended in a locked vault")
 		}
 	})
 }

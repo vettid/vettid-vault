@@ -616,6 +616,9 @@ type Peer struct {
 	// RelayRefused is §3.4.2 RK10's wait after a definite refusal of the
 	// vault's reconnect hs.init tied to rotation (relays6.go).
 	RelayRefused *RelayRefusal `json:"relay_refused,omitempty"`
+	// RelayHold is §3.4.2 RK14's hold episode toward the peer (relays7.go):
+	// since the first mailbox_unknown; nil when none.
+	RelayHold *RelayHold `json:"relay_hold,omitempty"`
 	// RelayClosures are §3.4.2 RK7's records: per epoch, the latest relay
 	// key of the peer's that a message accepted under it came from, kept
 	// only while the peer has an earlier relay key and pruned to those no
@@ -1227,6 +1230,10 @@ type OutboxEntry struct {
 	// place in its mailbox's order; the message, with its TURN
 	// credential, is never stored. Its InnerID names the message.
 	CallHeld bool `json:"call_held,omitempty"`
+	// RelayHeld (§3.4.2 RK14, relays7.go): refused mailbox_unknown and held
+	// until the vault follows the peer to a newer mailbox, or the hold's
+	// limit; it is not deposited meanwhile.
+	RelayHeld bool `json:"relay_held,omitempty"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

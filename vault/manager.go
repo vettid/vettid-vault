@@ -192,7 +192,10 @@ type Options struct {
 	// vault is made or opened (ErrRelayKeyRotationUnfinished): tests and
 	// the harness only, until relay.address.update and relay.mailbox.closed
 	// are sent. Without them a vault that rotated its relay key would lose
-	// everything deposited to its old mailbox after RK14's stop.
+	// everything deposited to its old mailbox after RK14's stop. Also owed
+	// before the switch: RK14 step 2's dedupe of inner ids (76 days), which
+	// a held deposit that an earlier try may have stored relies on, since
+	// its re-address takes a fresh ts (relays7.go).
 	RelayKeyRotationUnfinished bool
 }
 

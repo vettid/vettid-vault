@@ -1328,3 +1328,23 @@ func TestRK10NotWhileBWaits(t *testing.T) {
 		}
 	})
 }
+
+// Rule U's update brings a reconnect token for the peer's new mailbox:
+// RK9's wait ends at it too.
+func TestRK9WaitEndsAtAnUpdatesToken(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	k1 := rkKey(0x61)
+	if d.m.st.Relay.Recipients == nil {
+		d.m.st.Relay.Recipients = map[string]*RelayRecipient{}
+	}
+	d.m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key", S1Since: time.Now(), RCRevoked: true, RCWait: true}
+	u := rkBody(t, d, k1, rkLink(t, k, k1))
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, u))
+	if p.Reconnect.Token != u.ReconnectToken {
+		t.Fatal("setup: the update's reconnect token is not kept")
+	}
+	rec := d.m.st.Relay.Recipients[p.ID]
+	if rec.RCWait {
+		t.Fatal("RK9's wait outlived the update's reconnect token")
+	}
+}

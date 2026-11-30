@@ -373,7 +373,8 @@ func TestRelayRotHeldUpdateIsMadeAgain(t *testing.T) {
 
 // A deposit of the update refused for good (token revoked or expired, the
 // mailbox gone) on the recipient's standing token ends the resends to it
-// (§3.4 (b)).
+// (§3.4 (b)); a mailbox_unknown toward a peer that advertises relay_follow
+// holds it instead (§3.4.2 RK14).
 func TestRelayRotRefusedUpdateEndsTheResends(t *testing.T) {
 	for _, code := range []string{CodeTokenRevoked, CodeTokenExpired, CodeMailboxUnknown} {
 		t.Run(code, func(t *testing.T) {
@@ -393,7 +394,20 @@ func TestRelayRotRefusedUpdateEndsTheResends(t *testing.T) {
 			}
 			fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
 			fx.do(func(m *Manager) {
-				if rec := m.st.Relay.Recipients["c1"]; rec == nil || !rec.Ended {
+				rec := m.st.Relay.Recipients["c1"]
+				if code == CodeMailboxUnknown {
+					// §3.4.2 RK14: toward a peer that advertises relay_follow
+					// the update is held, replacing (b)'s end of the resends.
+					held := false
+					for _, e := range m.st.Outbox {
+						held = held || !e.Done && e.RelayHeld && e.Type == peerwire.TypeRelayAddressUpdate
+					}
+					if rec == nil || rec.Ended || !held {
+						t.Fatal("the update refused mailbox_unknown is not held (RK14), or its resends ended")
+					}
+					return
+				}
+				if rec == nil || !rec.Ended {
 					t.Fatal("the refused update did not end the resends")
 				}
 			})

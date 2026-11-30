@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -662,6 +663,103 @@ func TestS1SuspendedKeepsNoKey(t *testing.T) {
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a suspended connection's held deposit kept the old key")
+		}
+	})
+}
+
+// queueCollector gives its batches in turn, then nothing.
+type queueCollector struct{ batches [][]Message }
+
+func (c *queueCollector) Next(context.Context) ([]Message, error) {
+	if len(c.batches) == 0 {
+		return nil, nil
+	}
+	b := c.batches[0]
+	c.batches = c.batches[1:]
+	return b, nil
+}
+func (*queueCollector) Ack(context.Context, string) error { return nil }
+func (*queueCollector) Close() error                      { return nil }
+
+// s1DrainedAfter runs one collect of mc and its batch, and reports
+// whether S1's tick may run after it.
+func s1DrainedAfter(t *testing.T, fx *rotFx, mc *multiCollector) bool {
+	t.Helper()
+	msgs, err := mc.Next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fx.m.ProcessBatch(context.Background(), mc, msgs); err != nil {
+		t.Fatal(err)
+	}
+	var d bool
+	fx.do(func(m *Manager) { d = m.s1Drained })
+	return d
+}
+
+func waiting(n int, at time.Time, tag string) []Message {
+	out := make([]Message, n)
+	for i := range out {
+		out[i] = Message{MsgID: fmt.Sprintf("%s-%02d", tag, i), DepositedAt: at.UTC().Format(time.RFC3339Nano)}
+	}
+	return out
+}
+
+// A full batch waiting in the current mailbox: the old one drained, the
+// collector releases nothing yet, and the empty batch it hands on is not
+// a drain (the reviewer's 40-message case).
+func TestS1NotDrainedWithAFullBatchWaiting(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.s1Drained = false })
+	at := fx.m.now().Add(-time.Hour)
+	mc := &multiCollector{
+		parts: []*collectPart{
+			{mailbox: "old", c: &queueCollector{batches: [][]Message{nil}}},
+			{mailbox: "cur", main: true, c: &queueCollector{batches: [][]Message{waiting(MaxBatch, at, "cur"), waiting(8, at, "cur2")}}},
+		},
+		from: map[string]*collectPart{}, now: fx.m.now, idle: time.Millisecond,
+		stopped: func(string) bool { return false }, given: func(string, []string) {},
+	}
+	if s1DrainedAfter(t, fx, mc) {
+		t.Fatal("drained for S1 with a full batch still waiting in the current mailbox")
+	}
+}
+
+// A message within the collected-to window is held back: the short, empty
+// batch handed on is not a drain either (the reviewer's freshness case).
+func TestS1NotDrainedWithAFreshMessageHeld(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) { m.s1Drained = false })
+	mc := &multiCollector{
+		parts: []*collectPart{
+			{mailbox: "old", c: &queueCollector{}},
+			{mailbox: "cur", main: true, c: &queueCollector{batches: [][]Message{waiting(1, fx.m.now(), "fresh")}}},
+		},
+		from: map[string]*collectPart{}, now: fx.m.now, idle: time.Millisecond,
+		stopped: func(string) bool { return false }, given: func(string, []string) {},
+	}
+	if s1DrainedAfter(t, fx, mc) {
+		t.Fatal("drained for S1 with a message still held back")
+	}
+}
+
+// A new set of mailboxes starts the drain again.
+func TestS1DrainedStartsAgainWithANewCollector(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		m.s1Drained = true
+		_ = m.rotationCollector(context.Background(), &fakeCollector{})
+		if m.s1Drained {
+			t.Fatal("still drained for a new set of mailboxes")
 		}
 	})
 }

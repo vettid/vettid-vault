@@ -1381,9 +1381,10 @@ func TestRK11AtAnUploadsTokenExpired(t *testing.T) {
 			}
 			p.Standing = fx.peerTok(m, c, oldKey0(m), 24*time.Hour, "st-up") // the key for the peer: rk11Wait still holds
 			m.st.attach().Entries[id] = &AttEntry{ID: id, Conn: c, Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T91", Dir: DirOut, State: AttSending, SentAt: m.now()}
-			m.attStart(context.Background())
-			r = m.att
-			m.attStop() // not its loop: the test runs the one delivery
+			// a runner without its loop: the test runs the one delivery
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			r = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
 			m.att = r
 		})
 		fx.w.mu.Lock()

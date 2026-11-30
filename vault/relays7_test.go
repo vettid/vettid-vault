@@ -224,15 +224,23 @@ func openEntry(t *testing.T, m *Manager, c string, e *OutboxEntry) *envelope.Inn
 func TestRK14RefusedAfterAFollow(t *testing.T) {
 	fx, c, mb := heldFx(t)
 	e := send(t, fx, c, "test.note")
+	var ts time.Time
 	fx.do(func(m *Manager) {
+		ts = openEntry(t, m, c, e).TS
 		p := m.peer(c)
 		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
-		if !m.muRefused(p, e, "", m.now()) || e.Done || e.RelayHeld || e.Mailbox != "newer-mailbox" || p.RelayHold != nil {
-			t.Fatal("not re-addressed at once")
+		e.Tried = true
+		if !m.muRefused(p, e, "", m.now()) || e.Done || !e.RelayHeld || p.RelayHold != nil || e.Tried {
+			t.Fatal("not held for the drain's re-address, or an episode started")
 		}
-		if e.Held != nil || len(e.Payload) == 0 {
-			t.Fatal("re-addressed at once but not sealed again")
+	})
+	fx.setClk(fx.clk.Add(time.Hour))
+	fx.drain()
+	fx.do(func(m *Manager) {
+		if e.RelayHeld || e.Mailbox != "newer-mailbox" || e.Held != nil || !openEntry(t, m, c, e).TS.After(ts) {
+			t.Fatal("not re-addressed and sealed fresh by the drain")
 		}
+		p := m.peer(c)
 		own := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("x"), Type: "message", Token: "own-token"}
 		m.queueDeposit(own, m.now())
 		if !m.muRefused(p, own, own.Token, m.now()) || !own.Done || !auditedIn(m, "undelivered_mailbox_unknown") {

@@ -1,0 +1,444 @@
+package vault
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
+)
+
+// RK14 step 3: Q keeps its recent deposits (VAULT-MESSAGING §3.4.2 RK14).
+
+// keepFx is a connection out of S1 that advertises relay_follow, the
+// attachment runner stopped, nothing waiting.
+func keepFx(t *testing.T) (*rotFx, string) {
+	t.Helper()
+	fx := outOfS1(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			e.Done = true
+		}
+	})
+	return fx, c
+}
+
+// sendBody queues typ with body to c and drains it (the relay takes it).
+func sendBody(t *testing.T, fx *rotFx, c, typ, body string) string {
+	t.Helper()
+	var id string
+	fx.do(func(m *Manager) { id = m.sendTo(m.peer(c), typ, []byte(body), m.now()) })
+	fx.drain()
+	return id
+}
+
+func kept(fx *rotFx, c string) (out []KeptEntry) {
+	fx.do(func(m *Manager) {
+		if k := m.peer(c).Keep; k != nil {
+			out = append(out, k.Entries...)
+		}
+	})
+	return out
+}
+
+// A member's message the relay accepted is kept: its inner (the same id,
+// readable, no seq), the relay's msg_id, its 201, the mailbox, its type,
+// and a message.deliver's message_id.
+func TestKeepAcceptedDeposit(t *testing.T) {
+	fx, c := keepFx(t)
+	id := sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	ks := kept(fx, c)
+	if len(ks) != 1 {
+		t.Fatalf("%d kept, want 1", len(ks))
+	}
+	k := ks[0]
+	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+	if err != nil || in.ID != id || in.Seq != 0 || in.Type != "message.deliver" {
+		t.Fatalf("the kept inner: %v %+v", err, in)
+	}
+	if k.InnerID != id || k.MsgID == "" || k.At.IsZero() || !k.First.Equal(k.At) || k.Type != "message.deliver" || k.MessageID != "m-1" {
+		t.Fatalf("the kept entry: %+v", k)
+	}
+	fx.do(func(m *Manager) {
+		if k.Mailbox != m.peer(c).Relay.Mailbox {
+			t.Fatal("not the mailbox it went to")
+		}
+	})
+}
+
+// What is not kept, each with its own recovery.
+func TestKeepNotKept(t *testing.T) {
+	for _, typ := range []string{peerwire.TypeTokenIssued, "relay.token.refresh", "identity.rotate", peerwire.TypeRelayAddressUpdate,
+		peerwire.TypeConnectionRemoved, "connection.declined", "sync.since"} {
+		if keepable(&OutboxEntry{Op: OpDeposit, PeerID: "c"}, typ) {
+			t.Errorf("%s kept", typ)
+		}
+	}
+	for name, e := range map[string]*OutboxEntry{
+		"handshake": {Handshake: true}, "confirm": {Confirm: true}, "ephemeral": {Ephemeral: true}, "call": {CallHeld: true},
+		"quota refresh": {QuotaRefresh: true},
+	} {
+		e.Op, e.PeerID = OpDeposit, "c"
+		if keepable(e, "message.deliver") {
+			t.Errorf("%s kept", name)
+		}
+	}
+	for _, typ := range []string{"message.deliver", TypeAttDeliver, "message.receipt", TypeAttStatus, "data.shared", "intro.offer", "call.offer", "profile.update", "relay.mailbox.closed"} {
+		if !keepable(&OutboxEntry{Op: OpDeposit, PeerID: "c"}, typ) {
+			t.Errorf("%s not kept", typ)
+		}
+	}
+}
+
+// Not kept with rotation off, or toward a peer without relay_follow.
+func TestKeepNotApplied(t *testing.T) {
+	for _, how := range []string{"off", "no-follow"} {
+		fx, c := keepFx(t)
+		fx.gateShut = true
+		fx.do(func(m *Manager) {
+			if how == "off" {
+				m.opt.RelayKeyRotation = false
+			} else {
+				m.peer(c).PeerFeatures = nil
+			}
+		})
+		sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
+		if len(kept(fx, c)) != 0 {
+			t.Fatalf("%s: kept", how)
+		}
+	}
+}
+
+// A delivered or read receipt ends the keep of the message it names; any
+// other receipt does not.
+func TestKeepReceiptEnds(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-2"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.keepReceipt(p, []byte(`{"message_id":"m-1","receipt":"failed","at":"2026-11-30T00:00:00Z"}`))
+		if len(p.Keep.Entries) != 2 {
+			t.Fatal("a receipt other than delivered or read ended the keep")
+		}
+		m.keepReceipt(p, []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`))
+		m.keepReceipt(p, []byte(`{"message_id":"m-2","receipt":"read","at":"2026-11-30T00:00:00Z"}`))
+		if len(p.Keep.Entries) != 0 {
+			t.Fatal("delivered or read did not end the keep")
+		}
+	})
+}
+
+// The receipt through the dispatch of a connection's message.
+func TestKeepReceiptThroughDispatch(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		in := &envelope.Inner{Type: "message.receipt", Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
+		m.dispatch(context.Background(), p, in, nil, nil, nil, m.now())
+		if len(p.Keep.Entries) != 0 {
+			t.Fatal("a dispatched receipt did not end the keep")
+		}
+	})
+}
+
+// A local delete keeps the entry, marked deleted (audited only, never
+// told), through the Session the messaging feature calls.
+func TestKeepLocalDelete(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
+	fx.do(func(m *Manager) {
+		s := m.session(m.now())
+		s.KeptDeleted(c, "m-1")
+		k := m.peer(c).Keep.Entries
+		if len(k) != 1 || !k[0].Deleted || keepTold(&k[0]) {
+			t.Fatal("a local delete ended the keep, or left it told")
+		}
+	})
+}
+
+// fillKeep adds n kept entries of typ to c's keep, oldest first.
+func fillKeep(m *Manager, c string, n int, typ string, size int, at time.Time) {
+	p := m.peer(c)
+	if p.Keep == nil {
+		p.Keep = &RelayKeep{}
+	}
+	for i := 0; i < n; i++ {
+		p.Keep.Entries = append(p.Keep.Entries, KeptEntry{InnerID: fmt.Sprintf("%s-%04d", typ, i), MsgID: fmt.Sprintf("01J%04d", i),
+			At: at, First: at, Mailbox: p.Relay.Mailbox, Type: typ, Inner: make([]byte, size)})
+	}
+}
+
+// The cap: past 2,000 entries the oldest receipts go first, then the
+// oldest of the rest; a dropped member message is recorded per mailbox
+// (count, highest msg_id, the first's id), a receipt only audited.
+func TestKeepCapEntries(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		fillKeep(m, c, 1, "message.receipt", 10, m.now())
+		fillKeep(m, c, KeepEntries, "message.deliver", 10, m.now())
+		m.keepCap(p, m.now())
+		if len(p.Keep.Entries) != KeepEntries || p.Keep.Entries[0].Type != "message.deliver" || len(p.Keep.Dropped) != 0 {
+			t.Fatal("the receipt was not dropped first")
+		}
+		if !auditedIn(m, "keep_dropped") {
+			t.Fatal("the dropped receipt was not audited")
+		}
+		p.Keep.Entries = append(p.Keep.Entries, KeptEntry{InnerID: "newest", MsgID: "01J9999", Type: "message.deliver", Mailbox: p.Relay.Mailbox, First: m.now()})
+		m.keepCap(p, m.now())
+		r := p.Keep.Dropped
+		if len(r) != 1 || r[0].Count != 1 || r[0].Ref != "message.deliver-0000" || r[0].MaxMsgID != "01J0000" {
+			t.Fatalf("the drop record: %+v", r)
+		}
+	})
+}
+
+// The byte cap (8 MiB of kept inners) drops the oldest too; a deleted
+// message dropped is audited, not recorded.
+func TestKeepCapBytes(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		fillKeep(m, c, 9, "message.deliver", 1<<20, m.now())
+		p.Keep.Entries[0].Deleted = true
+		m.keepCap(p, m.now())
+		if len(p.Keep.Entries) != 8 || p.Keep.Entries[0].InnerID != "message.deliver-0001" || len(p.Keep.Dropped) != 0 || !auditedIn(m, "keep_dropped") {
+			t.Fatal("the byte cap did not drop the oldest, or recorded a deleted one")
+		}
+	})
+}
+
+// The window: not pinned, an entry leaves the keep 60 days (real time)
+// after its first 201, silently; its exp passing ends it sooner.
+func TestKeepWindowAndExp(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		t0 := m.now()
+		fillKeep(m, c, 2, "message.deliver", 10, t0)
+		p.Keep.Entries[1].Exp = t0.Add(time.Hour)
+		m.keepTick(p, t0.Add(time.Hour))
+		if len(p.Keep.Entries) != 1 || auditedIn(m, "held_expired") {
+			t.Fatal("an unpinned entry past its exp did not end silently")
+		}
+		m.opt.TimeScale = 24
+		m.keepTick(p, t0.Add(KeepWindow-time.Second))
+		m.opt.TimeScale = 0
+		if len(p.Keep.Entries) != 1 {
+			t.Fatal("the window ended early (scaled?)")
+		}
+		m.keepTick(p, t0.Add(KeepWindow))
+		if p.Keep != nil {
+			t.Fatal("the window did not end the keep")
+		}
+	})
+}
+
+// pinFollow moves c to a new mailbox and pins its passed mailbox.
+func pinFollow(m *Manager, c string) string {
+	p := m.peer(c)
+	old := p.Relay.Mailbox
+	p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+	m.keepPin(p, m.now())
+	return old
+}
+
+// At a follow the passed mailbox's entries are pinned: past their own
+// window they stay until 60 days after the follow, then each is told
+// message.delivery_unconfirmed (a member message) or audited (a receipt;
+// a deleted message), with the drop record told with its count (step 6).
+func TestKeepPinAndStep6(t *testing.T) {
+	fx, c := keepFx(t)
+	var follow time.Time
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		t0 := m.now()
+		fillKeep(m, c, 1, "message.deliver", 10, t0)
+		fillKeep(m, c, 1, "message.receipt", 10, t0)
+		p.Keep.Entries = append(p.Keep.Entries, KeptEntry{InnerID: "deleted", Type: "message.deliver", Mailbox: p.Relay.Mailbox, First: t0, Deleted: true})
+		p.Keep.Dropped = []KeepDropRecord{{Mailbox: p.Relay.Mailbox, Count: 3, MaxMsgID: "01J0003", Ref: "first-dropped", Until: t0.Add(KeepWindow)}}
+		follow = t0.Add(30 * 24 * time.Hour)
+		m.st.Relay.Recipients = nil
+		pinFollow(m, c)
+		p.Keep.Pins[p.Keep.Entries[0].Mailbox] = follow
+		m.keepTick(p, t0.Add(KeepWindow)) // past the entries' own window, the pin still runs
+		if len(p.Keep.Entries) != 2 || len(p.Keep.Dropped) != 1 {
+			t.Fatalf("pinned entries left at their own window (%d left), or a deleted one stayed", len(p.Keep.Entries))
+		}
+		m.keepTick(p, follow.Add(KeepWindow))
+		if p.Keep != nil {
+			t.Fatal("the pin's end did not end the keep")
+		}
+	})
+	n, fed := 0, 0
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			if a.Kind == NoticeUnconfirmed {
+				n++
+				if a.Feed {
+					fed++
+				}
+			}
+		}
+	})
+	if n != 4 {
+		t.Fatalf("%d told, want the member message and the record's 3", n)
+	}
+	fx.do(func(m *Manager) {
+		if !auditedIn(m, "keep_unconfirmed") {
+			t.Fatal("not audited")
+		}
+	})
+}
+
+// A pinned entry whose exp passes is audited drop.held_expired.
+func TestKeepPinnedExp(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		fillKeep(m, c, 1, "message.deliver", 10, m.now())
+		p.Keep.Entries[0].Exp = m.now().Add(time.Hour)
+		pinFollow(m, c)
+		m.keepTick(p, m.now().Add(time.Hour))
+		if !auditedIn(m, "held_expired") {
+			t.Fatal("a pinned entry's exp was not audited")
+		}
+	})
+}
+
+// A follow through a real rule U update pins the passed mailbox.
+func TestKeepPinThroughRuleU(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	p.PeerFeatures = append(p.PeerFeatures, capRelayFollow)
+	d.withLock(func(m *Manager) {
+		p.Keep = &RelayKeep{Entries: []KeptEntry{{InnerID: "x", Mailbox: p.Relay.Mailbox, Type: "message.deliver", First: m.now()}}}
+	})
+	old := p.Relay.Mailbox
+	k1 := rkKey(0x61)
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))))
+	if _, ok := p.Keep.Pins[old]; !ok {
+		t.Fatal("the follow did not pin the passed mailbox")
+	}
+}
+
+// A deposit retried keeps its first 201; the keep survives a restart.
+func TestKeepRetryAndRestart(t *testing.T) {
+	fx, c := keepFx(t)
+	var e OutboxEntry
+	fx.do(func(m *Manager) {
+		n := len(m.st.Outbox)
+		m.sendTo(m.peer(c), "message.deliver", []byte(`{"message_id":"m-1"}`), m.now())
+		e = *m.st.Outbox[n] // a copy, its payload kept for the retry below
+	})
+	fx.drain()
+	first := kept(fx, c)[0]
+	fx.setClk(fx.clk.Add(time.Hour))
+	fx.do(func(m *Manager) {
+		m.keepDeposit(m.peer(c), &e, "01JRETRY", m.now())
+		k := m.peer(c).Keep.Entries
+		if len(k) != 1 || k[0].MsgID != "01JRETRY" || !k[0].First.Equal(first.First) || !k[0].At.After(first.At) {
+			t.Fatalf("a retry: %+v", k)
+		}
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+	})
+	fx.restart()
+	ks := kept(fx, c)
+	if len(ks) != 1 || !ks[0].First.Equal(first.First) || ks[0].MsgID != "01JRETRY" {
+		t.Fatalf("the keep was lost at the restart: %+v", ks)
+	}
+}
+
+// Removing the connection deletes its keep, the kept inners wiped.
+func TestKeepEndsWithTheConnection(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		inner := p.Keep.Entries[0].Inner
+		m.removeConnection(p, "out", m.now())
+		if p.Keep != nil || strings.Trim(string(inner), "\x00") != "" {
+			t.Fatal("the keep outlived the removal, or its inner was not wiped")
+		}
+	})
+}
+
+// #21117 follow-ups to RK14's hold.
+
+// The hold's notes are internal: never in the member's log.
+func TestRK14NotesNotAudited(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("h"), Handshake: true}
+		m.queueDeposit(e, m.now())
+		m.muRefused(p, e, "", m.now())
+		for _, a := range fx.sink.got {
+			if strings.Contains(a.Kind, "held_mailbox_unknown") || strings.Contains(a.Kind, "handshake_mailbox_unknown") {
+				t.Fatalf("a note in the member's log: %s", a.Kind)
+			}
+		}
+		noted := false
+		for _, a := range m.st.Audit {
+			noted = noted || a.Event == "deposit_held_mailbox_unknown"
+		}
+		if !noted {
+			t.Fatal("setup: the hold was not noted")
+		}
+	})
+}
+
+// releaseHeld does not move a held entry on its own token.
+func TestRK14ReleaseKeepsOwnToken(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("x"), Type: "message", Token: "own", RelayHeld: true}
+		m.queueDeposit(e, m.now())
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		if m.releaseHeld(e, m.now()) || e.Mailbox != mb || !e.RelayHeld {
+			t.Fatal("an own-token entry was moved")
+		}
+	})
+}
+
+// The hold's limit is 60 days.
+func TestRK14LimitIsSixtyDays(t *testing.T) {
+	if HoldLimit != 60*24*time.Hour {
+		t.Fatalf("HoldLimit %v", HoldLimit)
+	}
+	if KeepWindow != 60*24*time.Hour {
+		t.Fatalf("KeepWindow %v", KeepWindow)
+	}
+}
+
+// Another peer's held entry on its own token is not ended by this peer's
+// follow.
+func TestRK14FollowLeavesOtherPeersOwnToken(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	fx.devFixture.asConnection(t, "c2", 0x80)
+	fx.do(func(m *Manager) {
+		p2 := m.peer("c2")
+		e := &OutboxEntry{Op: OpDeposit, PeerID: "c2", RelayURL: p2.Relay.URL, Mailbox: p2.Relay.Mailbox, Payload: []byte("x"), Type: "message", Token: "own", RelayHeld: true}
+		m.queueDeposit(e, m.now())
+		p := m.peer(c)
+		old := p.Relay
+		p.Relay = PeerRelay{URL: old.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		m.readdressQueued(p, old, m.now())
+		if e.Done || !e.RelayHeld {
+			t.Fatal("another peer's held own-token entry was ended by this follow")
+		}
+	})
+}
+
+var _ = handshake.PurposeRekey

@@ -370,6 +370,18 @@ func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Tim
 	}
 }
 
+// keepClear deletes p's keep (its removal or a block, §7.4), wiping the
+// kept inners.
+func (m *Manager) keepClear(p *Peer) {
+	if p.Keep == nil {
+		return
+	}
+	for _, e := range p.Keep.Entries {
+		wipeBytes(e.Inner)
+	}
+	p.Keep, m.dirty = nil, true
+}
+
 // keepTicks runs keepTick for every connection with a keep.
 func (m *Manager) keepTicks(now time.Time) {
 	for _, id := range sortedPeerIDs(m.st.Connections) {

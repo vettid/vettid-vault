@@ -571,3 +571,60 @@ func TestRK14ReaddressWhileDemoted(t *testing.T) {
 		}
 	})
 }
+
+// A handshake message on its carried token refused mailbox_unknown
+// discards that handshake's carried tokens, as a refused carried token
+// does.
+func TestRK14CarriedHandshakeDiscards(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		tok := fx.peerTok(m, c, curKey(m), 10*24*time.Hour, "carried-st").Token
+		p.Carried = append(p.Carried, CarriedTokens{Epoch: []byte("ep-carried"), Standing: HeldToken{Token: tok, Exp: m.now().Add(time.Hour)}})
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("r"), Handshake: true, CarriedTok: true, Token: tok}
+		m.queueDeposit(e, m.now())
+		if !m.muRefused(p, e, tok, m.now()) || !e.Done {
+			t.Fatal("not ended")
+		}
+		if c := p.carriedFor([]byte("ep-carried")); c == nil || !c.Discarded {
+			t.Fatal("its handshake's carried tokens were not discarded")
+		}
+	})
+}
+
+// A deposit refused at a passed mailbox, re-addressed at once, is treated
+// as not tried (a fresh ts).
+func TestRK14RefusedAfterAFollowNotTried(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		e.Tried = true
+		m.readdress(p, e, true, m.now())
+		if e.Tried {
+			t.Fatal("a re-addressed refused deposit kept Tried")
+		}
+	})
+}
+
+// The limit through housekeeping, once: connection.changed at the end of
+// relay_held, and not again at a later tick.
+func TestRK14LimitAtHousekeepingOnce(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	send(t, fx, c, "test.note")
+	fx.drain()
+	var at time.Time
+	fx.do(func(m *Manager) { at = m.peer(c).RelayHold.Since.Add(HoldLimit) })
+	if n := syncsDuring(fx, func() { fx.do(func(m *Manager) { m.housekeeping(at) }) }); n != 1 {
+		t.Fatalf("%d connection.changed at the limit, want 1", n)
+	}
+	fx.do(func(m *Manager) {
+		if m.peer(c).State != PeerStale {
+			t.Fatal("housekeeping did not run the limit")
+		}
+	})
+	if n := syncsDuring(fx, func() { fx.do(func(m *Manager) { m.housekeeping(at.Add(time.Hour)) }) }); n != 0 {
+		t.Fatalf("%d connection.changed at a later tick, want 0", n)
+	}
+}

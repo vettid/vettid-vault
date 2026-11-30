@@ -73,7 +73,7 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 		m.endHeld(e, now) // its own token was minted by the passed mailbox: it cannot go elsewhere
 	case e.Mailbox != p.Relay.Mailbox:
 		m.readdress(p, e, true, now)
-		m.sealReaddressed(p)
+		m.sealHeld(p) // not while the current epoch is demoted (sealFor: errDemoted)
 	case p.RelayHold != nil && p.RelayHold.Over:
 		m.addressUpdateRefused(e, tok) // past the limit, a refused update ends its resends (§3.4 (b))
 		m.endHeld(e, now)
@@ -129,7 +129,7 @@ func (m *Manager) endHeld(e *OutboxEntry, now time.Time) {
 // readdress moves deposit e to p's current mailbox. One refused
 // mailbox_unknown (fresh) was never stored by the relay: it is treated as
 // not tried and sealed again with the same inner id, a fresh ts and a new
-// seq (RK14 "Deposits sent again"; sealReaddressed seals it).
+// seq (RK14 "Deposits sent again"; sealHeld seals it).
 func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) {
 	e.Mailbox, e.RelayURL = p.Relay.Mailbox, p.Relay.URL
 	e.RelayHeld = false
@@ -181,17 +181,8 @@ func (m *Manager) releaseHeld(e *OutboxEntry, now time.Time) bool {
 		return false
 	}
 	m.readdress(p, e, true, now)
-	m.sealReaddressed(p)
+	m.sealHeld(p) // not while the current epoch is demoted (sealFor: errDemoted)
 	return true
-}
-
-// sealReaddressed seals p's re-addressed entries now, unless p's current
-// epoch is demoted: then they wait, held, for the next epoch as any held
-// message does.
-func (m *Manager) sealReaddressed(p *Peer) {
-	if !m.currentDemoted(p) {
-		m.sealHeld(p)
-	}
 }
 
 // rk14EndEpisode ends p's hold episode at a follow (rule U or RK8):

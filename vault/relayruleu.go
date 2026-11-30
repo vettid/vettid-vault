@@ -451,7 +451,7 @@ func (m *Manager) readdressQueued(p *Peer, old PeerRelay, now time.Time) {
 		m.markUnstored(e)
 	}
 	if fresh {
-		m.sealReaddressed(p)
+		m.sealHeld(p) // not while the current epoch is demoted
 	}
 	m.rk14EndEpisode(p, now)
 	m.dirty = true

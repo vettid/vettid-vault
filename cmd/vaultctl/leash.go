@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +19,10 @@ import (
 // V4 batch 3, LEASH (VAULT-MESSAGING §10.11).
 
 func init() {
-	commands["leash"] = command{"leash issue -agent ID -scope S [-approval ask|auto] [-connections a,b] [-per-hour N] [-per-day N] [-expires TS] [-status-ttl S] [-grant ID -version N] | revoke -id ID | list [-agent ID] | resume -agent ID   (issue needs the credential unlock window; an agent's items are share rules: vaultctl share set -agent)", cmdLeash}
+	commands["leash"] = command{"leash issue -agent ID -scope S [-approval ask|auto] [-connections a,b] [-per-hour N] [-per-day N] [-expires TS] [-status-ttl S] [-grant ID -version N] | revoke -id ID | list [-agent ID] | resume -agent ID | " +
+		"reveal -agent ID -item ID | item-set -agent ID -item ID -ways use[,reveal] [-version N] | item-list -agent ID [-item ID]   " +
+		"(issue, and a reveal or item-set that widens, need the credential unlock window; an agent's items are share rules: vaultctl share set -agent; " +
+		"reveal turns on \"May be shown to agents\" for an item without settings, item-set sets an item's ways, §10.11)", cmdLeash}
 	commands["agent"] = command{"agent request -op catalog|item.get|item.use [-item ID] [-fields F,F] [-field F] [-data TEXT] | grants | present -grant ID [-member-key B64]   (an agent: LEASH requests, its grants, a delegation with a fresh status statement, verified under iss)", cmdAgent}
 }
 
@@ -44,9 +48,20 @@ func cmdLeash(ctx context.Context, g *globals, args []string) error {
 	expires := fs.String("expires", "", "expiry (YYYY-MM-DDTHH:MM:SS.mmmZ)")
 	statusTTL := fs.Int("status-ttl", 0, "lifetime of the grant's status statements, 60-3600 s (default 900)")
 	grant := fs.String("grant", "", "grant id to replace")
-	version := fs.Int("version", 0, "version of the grant replaced")
+	version := fs.Int("version", 0, "issue: version of the grant replaced; item-set: the item settings' version (0: none yet)")
 	id := fs.String("id", "", "grant id")
+	item := fs.String("item", "", "reveal, item-set, item-list: item id")
+	ways := fs.String("ways", "", "item-set: the ways, comma-separated, no spaces: use, or use,reveal (run and proxy need settings this command does not send)")
 	_ = fs.Parse(rest)
+	switch op {
+	case "reveal", "item-set", "item-list":
+		if err := leashItemArgs(op, *agent, *item, *ways, *version); err != nil {
+			return err
+		}
+		return withDevice(ctx, g, func(d *client.Device) (any, error) {
+			return leashItemOp(ctx, d, op, *agent, *item, *ways, *version)
+		})
+	}
 	return withDevice(ctx, g, func(d *client.Device) (any, error) {
 		switch op {
 		case "issue":
@@ -84,6 +99,58 @@ func cmdLeash(ctx context.Context, g *globals, args []string) error {
 		}
 		return nil, errors.New(commands["leash"].usage)
 	})
+}
+
+// leashItems is the part of client.Device the item-ways commands use.
+type leashItems interface {
+	LeashReveal(ctx context.Context, agentID, itemID string) error
+	LeashItemSet(ctx context.Context, agentID, itemID string, version uint64, ways map[string]any) (strictjson.Object, error)
+	LeashItemList(ctx context.Context, agentID, itemID string) ([]json.RawMessage, error)
+}
+
+// leashItemArgs checks the flags of reveal, item-set and item-list before
+// anything is loaded or sent. item-set sends only ways, so its list holds
+// use and reveal only, each once (run and proxy need their settings, which
+// it does not send, §10.11); the vault judges the rest.
+func leashItemArgs(op, agent, item, ways string, version int) error {
+	usage := errors.New(commands["leash"].usage)
+	switch {
+	case agent == "":
+		return usage
+	case op != "item-list" && item == "":
+		return usage
+	case version < 0:
+		return errors.New("leash " + op + ": -version is 0 or more")
+	case op != "item-set" && (ways != "" || version != 0):
+		return errors.New("leash " + op + ": -ways and -version are item-set's")
+	}
+	if op == "item-set" {
+		l := splitList(ways)
+		if len(l) == 0 {
+			return errors.New("leash item-set: -ways is required")
+		}
+		for i, w := range l {
+			if w != "use" && w != "reveal" || slices.Contains(l[:i], w) {
+				return errors.New("leash item-set: -ways is use or use,reveal, each once")
+			}
+		}
+	}
+	return nil
+}
+
+// leashItemOp runs reveal, item-set or item-list (leash.item.set and
+// leash.item.list, §10.11, 0.42.0) through the client's calls.
+func leashItemOp(ctx context.Context, d leashItems, op, agent, item, ways string, version int) (any, error) {
+	switch op {
+	case "reveal":
+		return nil, d.LeashReveal(ctx, agent, item)
+	case "item-set":
+		return d.LeashItemSet(ctx, agent, item, uint64(version), map[string]any{"ways": splitList(ways)})
+	case "item-list":
+		items, err := d.LeashItemList(ctx, agent, item)
+		return map[string][]json.RawMessage{"items": items}, err
+	}
+	return nil, errors.New(commands["leash"].usage)
 }
 
 func cmdAgent(ctx context.Context, g *globals, args []string) error {

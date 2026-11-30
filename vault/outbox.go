@@ -636,6 +636,7 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 	blocked := map[string]bool{}
 	awaiting := map[string]bool{}
 	held := map[string]bool{}       // held for a pending reconnect (§6.3.1)
+	relayHeld := map[string]bool{}  // a mailbox with a deposit held by §3.4.2 RK14: its later non-handshake deposits wait
 	unanswered := map[string]bool{} // a deposit may have reached the relay, with no definite answer (S1)
 	var prev *OutboxEntry
 	for _, e := range m.st.Outbox {
@@ -665,10 +666,17 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 		if e.Op == OpDeposit && (blocked[key] || awaiting[key] && e.Token == "" && !e.QuotaRefresh || e.PeerID != "" && held[e.PeerID] && !e.Handshake) {
 			continue
 		}
+		if e.Op == OpDeposit && e.RelayHeld && m.releaseHeld(e, now) {
+			continue // moved to the mailbox the vault follows (sealed again, unstored), or released
+		}
 		if e.Op == OpDeposit && e.RelayHeld {
-			// §3.4.2 RK14: held for mailbox_unknown until a follow; what
-			// follows it to that mailbox waits behind it, in order.
-			blocked[key] = true
+			// §3.4.2 RK14: held for mailbox_unknown until a follow; the
+			// later deposits to that mailbox wait behind it, in order, but
+			// not handshake messages, which are never held.
+			relayHeld[key] = true
+			continue
+		}
+		if e.Op == OpDeposit && relayHeld[key] && !e.Handshake && !e.Confirm {
 			continue
 		}
 		if e.Op == OpDeposit && e.Held != nil && !e.HeldExp.IsZero() && !now.Before(e.HeldExp) {

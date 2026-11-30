@@ -378,3 +378,196 @@ func TestRK14OwnTokenEndsAtAFollow(t *testing.T) {
 		}
 	})
 }
+
+// Through the drain: behind a held entry the later deposits to that
+// mailbox wait, but handshake messages and an hs.confirm go (they are
+// never held).
+func TestRK14DrainBlocksOnlyNonHandshake(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	held := send(t, fx, c, "test.note")
+	fx.drain()
+	fx.w.mu.Lock()
+	fx.w.depositErr = nil // the relay would take them now: only the hold keeps them back
+	fx.w.mu.Unlock()
+	later := send(t, fx, c, "test.note")
+	var hs, conf *OutboxEntry
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		hs = &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("h"), Handshake: true}
+		conf = &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("k"), Confirm: true}
+		m.queueDeposit(hs, m.now())
+		m.queueDeposit(conf, m.now())
+	})
+	got := fx.depositedIDs(fx.drain)
+	if got[held.ID] || got[later.ID] {
+		t.Fatal("a held entry, or a later message behind it, was deposited")
+	}
+	if !got[hs.ID] || !got[conf.ID] {
+		t.Fatal("a handshake message or hs.confirm waited behind a held entry")
+	}
+}
+
+// An hs.confirm refused mailbox_unknown is not held and starts no episode.
+func TestRK14ConfirmNotHeld(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("k"), Confirm: true}
+		m.queueDeposit(e, m.now())
+		if !m.muRefused(p, e, "", m.now()) || !e.Done || e.RelayHeld || p.RelayHold != nil {
+			t.Fatal("an hs.confirm was held, or started an episode")
+		}
+	})
+}
+
+// Rotation turned off after a hold began: the held entries go as before,
+// and the episode ends.
+func TestRK14RotationOffReleases(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.drain()
+	fx.w.mu.Lock()
+	fx.w.depositErr = nil
+	fx.w.mu.Unlock()
+	fx.gateShut = true
+	fx.do(func(m *Manager) {
+		m.opt.RelayKeyRotation = false
+		m.rk14Ticks(m.now())
+		if m.peer(c).RelayHold != nil {
+			t.Fatal("the episode outlived rotation off")
+		}
+	})
+	if got := fx.depositedIDs(fx.drain); !got[e.ID] {
+		t.Fatal("a held entry stayed held with rotation off")
+	}
+}
+
+// A held entry whose peer the vault has followed by a path that did not
+// move it is re-addressed by the drain, fresh.
+func TestRK14DrainReaddressesAfterAFollow(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))} // followed; nothing moved
+	})
+	fx.drain()
+	fx.do(func(m *Manager) {
+		if e.RelayHeld || e.Mailbox != "newer-mailbox" {
+			t.Fatal("the drain did not re-address a held entry at a passed mailbox")
+		}
+	})
+}
+
+// Re-addressing an entry sealed under an epoch whose key is gone cannot
+// seal it fresh: a member's message is not delivered (unreadable).
+func TestRK14ReaddressUnreadable(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Type: "message",
+			Payload: []byte("not an envelope")}
+		m.queueDeposit(e, m.now())
+		m.readdress(p, e, true, m.now())
+		_ = e
+	})
+	// An envelope that parses but does not open: one sealed by another vault's epoch.
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		var sealed []byte
+		for _, o := range m.st.Outbox {
+			if o.PeerID == "dev1" && len(o.Payload) > 0 && !o.Done {
+				sealed = o.Payload // sealed for the app: c's epoch cannot open it
+				break
+			}
+		}
+		if sealed == nil {
+			m.sendTo(m.peer("dev1"), "test.note", []byte(`{}`), m.now())
+			sealed = m.st.Outbox[len(m.st.Outbox)-1].Payload
+		}
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Type: "message", Payload: append([]byte(nil), sealed...)}
+		m.queueDeposit(e, m.now())
+		m.readdress(p, e, true, m.now())
+		if !e.Done || !auditedIn(m, "undelivered_unreadable") {
+			t.Fatal("an entry that cannot be sealed again fresh was re-addressed with its old bytes")
+		}
+	})
+}
+
+// Past the limit, a refused update ends its resends (§3.4 (b)).
+func TestRK14OverUpdateEndsResends(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.quiet()
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.RelayHold = &RelayHold{Since: m.now().Add(-HoldLimit), Over: true}
+		var u *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && e.PeerID == c && e.Type == "relay.address.update" {
+				u = e
+			}
+		}
+		if u == nil {
+			t.Fatal("setup: no update queued")
+		}
+		if !m.muRefused(p, u, p.Standing.Token, m.now()) || !u.Done || !m.st.Relay.Recipients[c].Ended {
+			t.Fatal("past the limit, the refused update did not end its resends")
+		}
+	})
+}
+
+// A refusal clears Tried (mailbox_unknown proves the relay never stored
+// it), so the re-addressed copy takes a fresh ts.
+func TestRK14RefusalClearsTried(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.do(func(m *Manager) {
+		e.Tried = true
+		m.muRefused(m.peer(c), e, "", m.now())
+		if e.Tried || !e.RelayHeld || e.Mailbox != mb {
+			t.Fatal("the refusal did not clear Tried")
+		}
+	})
+}
+
+// A held entry at a mailbox older than the one just passed moves too.
+func TestRK14FollowMovesOlderHeld(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) { e.Mailbox = "an-older-mailbox" })
+	follow(fx, c)
+	fx.do(func(m *Manager) {
+		if e.RelayHeld || e.Mailbox != "newer-mailbox" {
+			t.Fatal("a held entry at an older mailbox was not moved at the follow")
+		}
+	})
+}
+
+// With the current epoch demoted, a re-addressed entry stays held for
+// sealing until the next epoch (not sealed under the demoted one).
+func TestRK14ReaddressWhileDemoted(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		id := m.sessions[c].Current().ID()
+		if em := p.epochMeta(id[:]); em != nil {
+			em.Demoted = true
+		} else {
+			p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), id[:]...), Demoted: true})
+		}
+	})
+	follow(fx, c)
+	fx.do(func(m *Manager) {
+		if e.Held == nil || len(e.Payload) != 0 || e.Mailbox != "newer-mailbox" {
+			t.Fatal("re-addressed under a demoted epoch: sealed, or not moved")
+		}
+	})
+}

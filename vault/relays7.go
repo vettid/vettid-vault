@@ -65,7 +65,7 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 	}
 	m.dirty = true
 	switch {
-	case e.Handshake:
+	case e.Handshake || e.Confirm:
 		m.muHandshake(p, e, tok, now)
 	case e.Ephemeral || e.CallHeld:
 		e.Done = true
@@ -75,6 +75,7 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 		m.readdress(p, e, true, now)
 		m.sealReaddressed(p)
 	case p.RelayHold != nil && p.RelayHold.Over:
+		m.addressUpdateRefused(e, tok) // past the limit, a refused update ends its resends (§3.4 (b))
 		m.endHeld(e, now)
 	default:
 		if p.RelayHold == nil {
@@ -151,9 +152,37 @@ func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) 
 	}
 	in, err := kr.Current().OpenSent(env)
 	if err != nil {
-		return // sealed under another epoch: the key change's re-seal handles it
+		// Sealed under an epoch whose send key is gone: it cannot be sealed
+		// again fresh, and its old ts and seq must not go (as reholdAt at a
+		// key change).
+		if memberDeposit(e) {
+			m.notDelivered(e, "undelivered_unreadable", now)
+		} else {
+			e.Done = true
+		}
+		return
 	}
 	m.reholdOpened(e, in, false, now)
+}
+
+// releaseHeld is the drain's check of a held entry e: with rotation off
+// (a release that turned it off after the hold began) it is released and
+// goes as before; if the vault has since followed its peer to another
+// mailbox by a path that did not move it (an RK8 follow skipped for a
+// suspended peer), it is re-addressed fresh now. It reports whether e is
+// no longer held.
+func (m *Manager) releaseHeld(e *OutboxEntry, now time.Time) bool {
+	p := m.peer(e.PeerID)
+	if !m.relayRotation() || p == nil {
+		e.RelayHeld, e.NotBefore, m.dirty = false, time.Time{}, true
+		return false // goes now, under the rules without rotation
+	}
+	if e.Token != "" || e.Mailbox == p.Relay.Mailbox {
+		return false
+	}
+	m.readdress(p, e, true, now)
+	m.sealReaddressed(p)
+	return true
 }
 
 // sealReaddressed seals p's re-addressed entries now, unless p's current
@@ -201,13 +230,18 @@ func (m *Manager) rk14Tick(p *Peer, now time.Time) {
 }
 
 // rk14Ticks runs rk14Tick for every connection with a hold.
+// With rotation off (turned off after a hold began) an episode ends: the
+// drain releases its entries (releaseHeld).
 func (m *Manager) rk14Ticks(now time.Time) {
-	if !m.relayRotation() {
-		return
-	}
 	for _, id := range sortedPeerIDs(m.st.Connections) {
-		if p := m.st.Connections[id]; p.RelayHold != nil {
-			m.rk14Tick(p, now)
+		p := m.st.Connections[id]
+		if p.RelayHold == nil {
+			continue
 		}
+		if !m.relayRotation() {
+			m.rk14EndEpisode(p, now)
+			continue
+		}
+		m.rk14Tick(p, now)
 	}
 }

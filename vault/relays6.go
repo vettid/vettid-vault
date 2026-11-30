@@ -34,13 +34,16 @@ type RelayRefusal struct {
 	Tok     string    `json:"tok,omitempty"`
 	Until   time.Time `json:"until,omitzero"`
 	Since   time.Time `json:"since"`
+	// Named is the epoch the refused try named: the next try names it
+	// again while it is still one to reconnect from.
+	Named []byte `json:"named,omitempty"`
 }
 
 // rk13Cap is RK13's cap for the vault's own S1 toward p (S1Cap after the
 // second write); ok is false when the vault is not in S1 toward p.
 func (m *Manager) rk13Cap(p *Peer) (time.Time, bool) {
-	if p == nil || !m.inS1(p.ID) {
-		return time.Time{}, false
+	if p == nil || !m.inS1(p.ID) || m.st.Relay.Recipients[p.ID].Stale {
+		return time.Time{}, false // a stale record's S1 is over: its cap no longer bounds a wait
 	}
 	return m.st.Relay.Recipients[p.ID].S1Since.Add(m.opt.scale(S1Cap)), true
 }
@@ -73,15 +76,31 @@ func (m *Manager) earlierOwnTok(tok string) bool {
 // follow), it does not judge "no reconnect token", until RK13's cap. It
 // waits for p's reconnect or p's relay.token.issued for its current key.
 func (m *Manager) rk9Wait(p *Peer, now time.Time) bool {
-	if p == nil || p.Kind != KindConnection || !m.inS1(p.ID) || !noReconnectToken(p, now) {
+	if p == nil || p.Kind != KindConnection || !m.inS1(p.ID) {
+		return false
+	}
+	if !noReconnectToken(p, now) {
+		m.rk9Held(p) // whatever adopted it
 		return false
 	}
 	rec := m.st.Relay.Recipients[p.ID]
-	if !rec.RCRevoked || rec.Stale {
+	if !rec.RCWait || rec.Stale {
 		return false
 	}
 	c, _ := m.rk13Cap(p)
 	return now.Before(c)
+}
+
+// rk9Held ends RK9's wait toward p once the vault holds a reconnect token
+// for it: a later lack of one is not "only because of" the revocation.
+// RCRevoked stays, for S9 at S1's end.
+func (m *Manager) rk9Held(p *Peer) {
+	if m.st.Relay.Recipients == nil {
+		return
+	}
+	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && rec.RCWait {
+		rec.RCWait, m.dirty = false, true
+	}
 }
 
 // rk11Wait is RK11: the vault has followed p's relay link and holds
@@ -184,7 +203,8 @@ func (m *Manager) rotationRefused(e *OutboxEntry, err error, now time.Time) bool
 	e.Done = true
 	m.dirty = true
 	if code == CodeTokenRevoked && inS1 && m.earlierOwnTok(e.Token) {
-		m.st.Relay.Recipients[p.ID].RCRevoked = true // RK9
+		rec := m.st.Relay.Recipients[p.ID]
+		rec.RCRevoked, rec.RCWait = true, true // RK9
 		return true
 	}
 	w := p.RelayRefused
@@ -192,7 +212,7 @@ func (m *Manager) rotationRefused(e *OutboxEntry, err error, now time.Time) bool
 		w = &RelayRefusal{Since: now.UTC()}
 		p.RelayRefused = w
 	}
-	w.Mailbox, w.Tok, w.Until = e.Mailbox, "", time.Time{}
+	w.Mailbox, w.Tok, w.Until, w.Named = e.Mailbox, "", time.Time{}, append([]byte(nil), named...)
 	if code == CodeMailboxUnknown && e.Mailbox == p.Relay.Mailbox {
 		return true // no newer mailbox known: not counted, waits for the links
 	}
@@ -203,7 +223,7 @@ func (m *Manager) rotationRefused(e *OutboxEntry, err error, now time.Time) bool
 	}
 	if e.Mailbox != p.Relay.Mailbox {
 		p.RelayRefused = nil // a newer mailbox is known: the next try now
-		m.startReconnect(p, now)
+		m.rk10Restart(p, named, now)
 		return true
 	}
 	w.Tok, w.Until = tokenTag(e.Token), og.Created.Add(HandshakeTTL)
@@ -240,17 +260,32 @@ func (m *Manager) rk10Tick(p *Peer, now time.Time) {
 	if w == nil {
 		return
 	}
+	if p.suspended() {
+		return // the member resolves it first (as S1's end, GC #20719)
+	}
+	named := w.Named
 	if !m.rk10Waits(p, now) {
-		if p.State == PeerActive && !p.suspended() {
-			m.startReconnect(p, now)
+		if p.State == PeerActive {
+			m.rk10Restart(p, named, now)
 		}
 		return
 	}
-	if w.Tok == "" && w.Until.IsZero() && !now.Before(m.relayWaitCap(p, w.Since)) {
+	if w.Tok == "" && !now.Before(m.relayWaitCap(p, w.Since)) { // only the wait for the links has no token
 		p.RelayRefused = nil
 		m.dirty = true
 		m.markStale(p, now)
 	}
+}
+
+// rk10Restart starts RK10's next try, naming the refused try's epoch
+// while it is still one to reconnect from (not demoted, destroyed or
+// abandoned, the current one not demoted), else as any reconnect does.
+func (m *Manager) rk10Restart(p *Peer, named []byte, now time.Time) {
+	if e := p.epochMeta(named); e != nil && !e.Demoted && !e.Destroyed && !e.Abandoned && !e.Pending && !m.currentDemoted(p) {
+		m.startReconnectCtx(p, named, now)
+		return
+	}
+	m.startReconnect(p, now)
 }
 
 // rk10Ticks runs rk10Tick for every connection RK10 holds back.
@@ -271,9 +306,10 @@ func (m *Manager) rk10Ticks(now time.Time) {
 // vault's next collect returning fewer than MaxBatch messages (s9Short),
 // and ends at p's token for the current key (S2). The token is dropped
 // (its jti recorded) and the entry waits for a valid one; the "no valid
-// standing token" path is not taken (S9's case, as before 0.88.2). A
-// reconnect token's revocation never starts it (RK9). It reports whether
-// it handled the answer.
+// standing token" path is not taken at once (S9's case, as before 0.88.2:
+// a reconnect would meet the same follow); housekeeping's reconnect for a
+// missing standing token still runs. A reconnect token's revocation never
+// starts it (RK9). It reports whether it handled the answer.
 func (m *Manager) s9Start(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
 	if !m.inS1(p.ID) {
 		return false

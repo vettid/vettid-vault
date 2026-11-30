@@ -634,3 +634,266 @@ func TestRK9RK10S9Persist(t *testing.T) {
 		}
 	})
 }
+
+// setEpoch gives c's record its current epoch (as a handshake records it).
+func setEpoch(m *Manager, c string) {
+	p := m.peer(c)
+	if len(p.LastEpochID) == 0 {
+		id := m.sessions[c].Current().ID()
+		p.LastEpochID = id[:]
+	}
+}
+
+// rk11Fx: in S1, the peer followed, a reconnect token from its current
+// mailbox for the vault's current key held, no standing token.
+func rk11Fx(t *testing.T) (*rotFx, string) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		setEpoch(m, c)
+		p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{Mailbox: "passed", PK: rkPub(rkKey(0x55))}}}
+		p.Reconnect = fx.peerTok(m, c, curKey(m), 5*24*time.Hour, "rc-newer")
+		p.Standing = HeldToken{}
+		for _, e := range m.st.Outbox {
+			e.Done = true
+		}
+	})
+	return fx, c
+}
+
+// Every "no valid standing token" site waits during RK11, and reconnects
+// without it (the same state with no follow).
+func TestRK11EverySiteWaits(t *testing.T) {
+	sites := map[string]func(m *Manager, p *Peer){
+		"noStandingToken":  func(m *Manager, p *Peer) { m.noStandingToken(p, m.now()) },
+		"refreshHeld":      func(m *Manager, p *Peer) { m.refreshHeld(m.now()) },
+		"reconnectExpired": func(m *Manager, p *Peer) { m.reconnectExpired(m.now()) },
+	}
+	for name, site := range sites {
+		for _, follow := range []bool{true, false} {
+			fx, c := rk11Fx(t)
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				if !follow {
+					p.EarlierRelays = nil
+				}
+				site(m, p)
+				opened := m.hasOutgoing(c, handshake.PurposeReconnect)
+				if name == "startReconnectCtx" {
+					return // it holds a reconnect token: "no reconnect token" is TestRK11NoReconnectTokenWaits's
+				}
+				if follow && opened {
+					t.Fatalf("%s: reconnected during RK11's wait", name)
+				}
+				if !follow && !opened {
+					t.Fatalf("%s: no reconnect without the wait (vacuous)", name)
+				}
+			})
+		}
+	}
+}
+
+// RK11 keeps a pending rekey that "no valid standing token" would abandon
+// (tickPending's no_token).
+func TestRK11PendingRekeyKept(t *testing.T) {
+	for _, follow := range []bool{true, false} {
+		fx, c := rk11Fx(t)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			if !follow {
+				p.EarlierRelays = nil
+			}
+			p.Pending = &PendingEpoch{Purpose: handshake.PurposeRekey}
+			m.tickPending(p, m.now())
+			if follow && p.Pending == nil {
+				t.Fatal("a pending rekey abandoned (no_token) during RK11")
+			}
+			if !follow && p.Pending != nil {
+				t.Fatal("not abandoned without the wait (vacuous)")
+			}
+		})
+	}
+}
+
+// RK9 and RK10 at a demotion: tickDemoted and reconnectNaming judge no
+// "no reconnect token" during RK9's wait, and do at its cap.
+func TestRK9AtADemotion(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, oldKey0)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.rotationRefused(e, relayErr(403, CodeTokenRevoked), m.now())
+		id := m.sessions[c].Current().ID()
+		if em := p.epochMeta(id[:]); em != nil {
+			em.Demoted = true
+		} else {
+			p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), id[:]...), Demoted: true})
+		}
+		if !m.currentDemoted(p) {
+			t.Fatal("setup: not demoted")
+		}
+		m.tickDemoted(p, m.now())
+		m.reconnectNaming(p, p.LastEpochID, "f1", m.now())
+		if p.State != PeerActive {
+			t.Fatal("judged during RK9's wait at a demotion")
+		}
+		c13, _ := m.rk13Cap(p)
+		m.tickDemoted(p, c13)
+		if p.State != PeerStale {
+			t.Fatal("tickDemoted did not judge at RK13's cap")
+		}
+	})
+}
+
+// reconnectNaming waits for RK10 too, and starts once the wait ends.
+func TestRK10ReconnectNamingWaits(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, curKey)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.rotationRefused(e, relayErr(403, "forbidden"), m.now())
+		p.Reconnect = fx.peerTok(m, c, curKey(m), 50*24*time.Hour, "rc-other") // a new token would end it: keep the refused one's tag
+		p.RelayRefused.Tok = tokenTag(p.Reconnect.Token)
+		m.reconnectNaming(p, p.LastEpochID, "f1", m.now())
+		if m.hasOutgoing(c, handshake.PurposeReconnect) {
+			t.Fatal("reconnectNaming started during RK10's wait")
+		}
+		p.RelayRefused = nil
+		m.reconnectNaming(p, p.LastEpochID, "f1", m.now())
+		if !m.hasOutgoing(c, handshake.PurposeReconnect) {
+			t.Fatal("no reconnect without the wait (vacuous)")
+		}
+	})
+}
+
+// S9 runs on S1's tick, and S9 first then S1's end gives one feed item.
+func TestS9ThroughTheTickThenS1End(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, oldKey0)
+	fx.do(func(m *Manager) {
+		m.rotationRefused(e, relayErr(403, CodeTokenRevoked), m.now())
+		rec := m.st.Relay.Recipients[c]
+		rec.S9At, rec.S9Short = m.now(), m.now()
+		m.s1Drained = true
+		m.s1Tick(m.now().Add(S9Wait))
+		if !rec.S9Done {
+			t.Fatal("S1's tick did not run S9")
+		}
+		m.s1Tick(rec.S1Since.Add(S1Cap))
+		if m.peer(c).State != PeerStale {
+			t.Fatal("setup: S1 did not end")
+		}
+	})
+	n, fed := fedKind(fx, "connection.fork_suspected", "relay_revoked")
+	_, staleFed := fedKind(fx, "connection.stale", "")
+	if n != 2 || fed != 1 || staleFed != 0 {
+		t.Fatalf("fork_suspected %d (%d fed), stale fed %d: want both audited, one feed item", n, fed, staleFed)
+	}
+}
+
+// RK6's owed restart is given up at RK13's cap in the vault's own S1.
+func TestRK6TickGivesUpAtRK13Cap(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		setEpoch(m, c)
+		m.st.Relay.Recipients[c].S1Since = m.now().Add(-50 * 24 * time.Hour)
+		p.Reconnect = HeldToken{}
+		p.RelayRestart = &RelayRestart{Named: append([]byte(nil), p.LastEpochID...), Since: m.now()}
+		c13, _ := m.rk13Cap(p)
+		m.rk6Tick(p, c13.Add(-time.Second))
+		if p.RelayRestart == nil {
+			t.Fatal("given up before RK13's cap")
+		}
+		m.rk6Tick(p, c13)
+		if p.RelayRestart != nil {
+			t.Fatal("not given up at RK13's cap")
+		}
+	})
+}
+
+// A covered refusal that is the third failed try ends stale with no wait.
+func TestRK10ThirdTryStale(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, curKey)
+	og := fx.ownReconnect(c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.RC = &ReconnectCount{Epoch: append([]byte(nil), og.Named...), Tries: ReconnectTries - 1}
+		m.rotationRefused(e, relayErr(403, "forbidden"), m.now())
+		if p.State != PeerStale || p.RelayRefused != nil {
+			t.Fatal("the third failed try is not stale with its wait cleared")
+		}
+	})
+}
+
+// RK10's limit never makes a suspended connection stale.
+func TestRK10NotWhileSuspended(t *testing.T) {
+	fx := outOfS1(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, nil)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.rotationRefused(e, relayErr(404, CodeMailboxUnknown), m.now())
+		p.Conflict = &RotationConflict{At: m.now()}
+		m.rk10Ticks(m.now().Add(RelayRestartWait))
+		if p.State != PeerActive || p.RelayRefused == nil {
+			t.Fatal("a suspended connection's wait acted")
+		}
+	})
+}
+
+// A stale record's S1 is over: its cap bounds no wait (60 days instead).
+func TestRK13CapNotForAStaleRecord(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.st.Relay.Recipients[c].Stale = true
+		if _, ok := m.rk13Cap(p); ok {
+			t.Fatal("a cap for a stale record")
+		}
+		if !m.relayWaitCap(p, m.now()).Equal(m.now().Add(RelayRestartWait)) {
+			t.Fatal("not 60 days")
+		}
+	})
+}
+
+// RK9's wait ends once a reconnect token is held, even if it later goes
+// (no longer "only because of" the revocation); S9 at S1's end stays.
+func TestRK9WaitClearedByAToken(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	e := rcInit(t, fx, c, oldKey0)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.rotationRefused(e, relayErr(403, CodeTokenRevoked), m.now())
+		p.Reconnect = fx.peerTok(m, c, curKey(m), time.Hour, "rc-brief")
+		m.rk9Wait(p, m.now())
+		later := m.now().Add(2 * time.Hour)
+		rec := m.st.Relay.Recipients[c]
+		if m.rk9Wait(p, later) || rec.RCWait || !rec.RCRevoked {
+			t.Fatal("RK9's wait outlived a held token, or S9's mark went")
+		}
+	})
+}
+
+// The issued reconnect token ends RK9's wait at its adoption.
+func TestRK9HeldAtAdoption(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients[c]
+		rec.RCRevoked, rec.RCWait = true, true
+		m.rk9Held(m.peer(c))
+		if rec.RCWait || !rec.RCRevoked {
+			t.Fatal("rk9Held")
+		}
+	})
+}

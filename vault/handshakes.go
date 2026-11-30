@@ -857,7 +857,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		// rekey block nor §6.6's holds the vault back from reconnecting.
 		m.audit(now, "rekey_undepositable", p.ID)
 		pi.Discard()
-		if p.Kind == KindConnection && !m.carriedWait(p, now) { // 0.88.2 §6.3.1
+		if p.Kind == KindConnection && !m.carriedWait(p, now) && !m.rk11Wait(p, now) { // 0.88.2 §6.3.1, §3.4.2 RK11
 			m.startReconnect(p, now)
 		}
 		return ackAfterFlush
@@ -2055,8 +2055,8 @@ func (m *Manager) reconnectExpired(now time.Time) {
 		if !sortedOK {
 			continue // removed earlier in this loop
 		}
-		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) && !m.carriedWait(p, now) {
-			m.startReconnect(p, now) // 0.88.2: not while carried tokens wait (§6.3.1)
+		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) && !m.carriedWait(p, now) && !m.rk11Wait(p, now) {
+			m.startReconnect(p, now) // 0.88.2: not while carried tokens wait (§6.3.1), nor during §3.4.2 RK11
 		}
 	}
 }

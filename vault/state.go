@@ -380,6 +380,9 @@ type RelayRecipient struct {
 	// recipient issued for an earlier key of the vault's was revoked: "no
 	// reconnect token" waits (rk9Wait), and S1's end shows S9's feed item.
 	RCRevoked bool `json:"rc_revoked,omitempty"`
+	// RCWait (RK9): the vault holds no reconnect token for the recipient
+	// only because of such a revocation; cleared once it holds one.
+	RCWait bool `json:"rc_wait,omitempty"`
 	// S9 (§3.4.1): S9At is the first token_revoked on a standing token
 	// issued for the vault's key for the recipient (an earlier key), S9Short
 	// the first collect returning fewer than MaxBatch messages after it, from

@@ -833,7 +833,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			case RelayCode(upErr) == CodeQuotaExceeded:
 				noUpload = true // the recipient's blob storage: no retry; it asks with missing
 			case RelayCode(upErr) == CodeTokenExpired:
-				if !m.carriedWait(p, now) { // 0.88.2 §6.3.1: not while carried tokens wait
+				if !m.carriedWait(p, now) && !m.rk11Wait(p, now) { // 0.88.2 §6.3.1, §3.4.2 RK11: not while they wait
 					m.startReconnect(p, m.now())
 				}
 				e.TokenAsked, e.TokenExp = now, p.Standing.Exp

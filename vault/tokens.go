@@ -266,6 +266,7 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 			}
 			p.Reconnect = ht
 			p.RelayAwaitRC = time.Time{} // §3.4.2 RK6: the token it waited for
+			m.rk9Held(p)                 // §3.4.2 RK9: no longer without one
 			if h := m.opt.Hooks.Adopt; h != nil {
 				h(p.ID, TokReconnect, ht.Token, "issued")
 			}

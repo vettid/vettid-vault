@@ -125,7 +125,7 @@ func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
 	}
 	n := m.ownKeyRank(cur)
 	rec.KeyFor, rec.Stale, m.dirty = cur, false, true
-	rec.RCRevoked, rec.S9At, rec.S9Short, rec.S9Done = false, time.Time{}, time.Time{}, false // RK9, S9: that S1 is over
+	rec.RCRevoked, rec.RCWait, rec.S9At, rec.S9Short, rec.S9Done = false, false, time.Time{}, time.Time{}, false // RK9, S9: that S1 is over
 	m.restartOldReconnects(p, n, now)
 	m.restartOldRekeys(p, n, now)
 	m.redepositKept(p, n)

@@ -434,3 +434,18 @@ func TestRedepositNoUploadWithoutAKeptBlob(t *testing.T) {
 		t.Fatalf("re-deposited %s", b)
 	}
 }
+
+// A delivered or read receipt for the message ends the upload owed for its
+// re-deposit: P has it.
+func TestRedepositUploadEndedByAReceipt(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.do(func(m *Manager) {
+		m.keepReceipt(m.peer(c), []byte(`{"message_id":"`+att9bMsg+`","receipt":"delivered"}`))
+		if a := m.st.Attach.Entries[att9bID]; a.Redeposit != "" || a.Owed {
+			t.Fatalf("still owed after the receipt: %+v", a)
+		}
+		if !auditedIn(m, "redeposit_receipt_ended") {
+			t.Fatal("not audited")
+		}
+	})
+}

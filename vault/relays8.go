@@ -357,6 +357,16 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
 		}
 	}
+	// (PR 9b) An upload owed for such a re-deposit is no longer owed.
+	if m.st.Attach != nil {
+		for _, a := range m.st.Attach.Entries {
+			if a.Conn == p.ID && a.Msg == id && a.Redeposit != "" {
+				m.auditRef(now, "redeposit_receipt_ended", p.ID, a.Redeposit)
+				a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
+				m.dirty = true
+			}
+		}
+	}
 }
 
 // keepRemove ends the keep of p's entries for which match holds, silently.

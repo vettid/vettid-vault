@@ -202,12 +202,7 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 		// kept already (a re-deposit's entry, waiting with no mailbox)
 		// gives its first 201, its delete and its cutoff, and is replaced.
 		if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
-			old := p.Keep.Entries[i]
-			k.First, k.Deleted = old.First, old.Deleted || k.Deleted
-			if !old.Cutoff.IsZero() {
-				k.Cutoff = old.Cutoff
-			}
-			wipeBytes(old.Inner)
+			k = keepReplacing(p.Keep.Entries[i], k)
 			p.Keep.Entries = slices.Delete(p.Keep.Entries, i, i+1)
 			m.dirty = true
 		}
@@ -237,18 +232,32 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 		m.pinMailbox(p, e.Mailbox, m.followedAt(p, e.Mailbox, now))
 	}
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
-		old := p.Keep.Entries[i]
-		k.First, k.Deleted = old.First, old.Deleted
-		if !old.Cutoff.IsZero() {
-			k.Cutoff = old.Cutoff // a re-deposit's 201: its first telling's cutoff stays
-		}
-		wipeBytes(old.Inner)
-		p.Keep.Entries[i] = k
+		p.Keep.Entries[i] = keepReplacing(p.Keep.Entries[i], k)
 	} else {
 		p.Keep.Entries = append(p.Keep.Entries, k)
 	}
 	m.dirty = true
 	m.keepCap(p, now)
+}
+
+// keepReplacing is new entry k for the same inner id as kept entry old (a
+// re-deposit's 201): it takes old's first 201, its delete and its cutoff
+// (its first telling's cutoff stays), and, when k's inner could not be
+// read back, old's readable inner and message_id, never a marker for a
+// readable entry (GC #21857 item 5). The inner not kept is wiped.
+func keepReplacing(old, k KeptEntry) KeptEntry {
+	k.First, k.Deleted = old.First, old.Deleted || k.Deleted
+	if !old.Cutoff.IsZero() {
+		k.Cutoff = old.Cutoff
+	}
+	if len(k.Inner) == 0 && len(old.Inner) > 0 {
+		k.Inner, old.Inner = old.Inner, nil
+		if k.MessageID == "" {
+			k.MessageID = old.MessageID
+		}
+	}
+	wipeBytes(old.Inner)
+	return k
 }
 
 // firstOf is the first 201 of the deposit e is: a re-deposit carries its
@@ -339,6 +348,14 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 		return
 	}
 	m.keepRemove(p, func(e *KeptEntry) bool { return keptDeliver(e.Type) && e.MessageID == id })
+	// (GC #21857 item 1) P has the message: a re-deposit of it still
+	// waiting ends too, silently (audited), never told at its cutoff.
+	now := m.now()
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == id {
+			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
+		}
+	}
 }
 
 // keepRemove ends the keep of p's entries for which match holds, silently.
@@ -388,13 +405,17 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 		}
 	}
 	if !found {
-		// Its kept entry has left the keep (its window, 60 days after its
-		// latest 201): a re-deposit still waiting goes too, so that a
-		// deleted message's content never outlives its bound (step 3 "A
-		// local delete").
+		// Its kept entry has left the keep: a re-deposit still waiting goes
+		// on until 60 days after its first 201 (KeepFirst), as its entry
+		// would have, and ends then (deletedRedepositTicks); one past that,
+		// or with no first 201 recorded, ends now, so that a deleted
+		// message's content never outlives its bound (step 3 "A local
+		// delete").
+		now := m.now()
 		for _, o := range m.st.Outbox {
-			if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == messageID {
-				m.endRedeposit(p, o.InnerID, m.now())
+			if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == messageID &&
+				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) || !m.holdApplies(p)) {
+				m.endRedeposit(p, o.InnerID, now)
 			}
 		}
 	}

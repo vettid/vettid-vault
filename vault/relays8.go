@@ -161,7 +161,8 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 			return
 		}
 		if e.Type != "" && keepable(e, e.Type) {
-			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: e.Type}, e, now)
+			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: e.Type,
+				MessageID: e.MessageID, Cutoff: e.Cutoff}, e, now)
 		}
 		return
 	}
@@ -176,7 +177,7 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	if err != nil {
 		return
 	}
-	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff}
+	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff}
 	if keptDeliver(in.Type) {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
 			k.MessageID, _ = o.String("message_id")
@@ -195,10 +196,21 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if _, ok := p.Keep.Deleted[k.MessageID]; ok && k.MessageID != "" {
 		k.Deleted = true // deleted locally before its 201
 	}
-	already := slices.ContainsFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" })
-	if t, told := p.Keep.Told[e.Mailbox]; told && e.Mailbox != p.Relay.Mailbox && !already {
+	if t, told := p.Keep.Told[e.Mailbox]; told && e.Mailbox != p.Relay.Mailbox {
 		// A 201 still to come at a mailbox P has already told (step 5):
-		// judged against its last_msg_id at once, never pinned again.
+		// judged against its last_msg_id at once, never pinned again. One
+		// kept already (a re-deposit's entry, waiting with no mailbox)
+		// gives its first 201, its delete and its cutoff, and is replaced.
+		if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
+			old := p.Keep.Entries[i]
+			k.First, k.Deleted = old.First, old.Deleted || k.Deleted
+			if !old.Cutoff.IsZero() {
+				k.Cutoff = old.Cutoff
+			}
+			wipeBytes(old.Inner)
+			p.Keep.Entries = slices.Delete(p.Keep.Entries, i, i+1)
+			m.dirty = true
+		}
 		if t.LastMsgID != "" && !msgIDBefore(t.LastMsgID, k.MsgID) {
 			wipeBytes(k.Inner) // P processed it
 			return
@@ -216,6 +228,7 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 			return
 		}
 		m.redeposit(p, last, now)
+		m.keepCap(p, now)
 		return
 	}
 	if e.Mailbox != p.Relay.Mailbox {
@@ -236,6 +249,16 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	}
 	m.dirty = true
 	m.keepCap(p, now)
+}
+
+// firstOf is the first 201 of the deposit e is: a re-deposit carries its
+// entry's (step 3 "A local delete": a re-deposit's 201 does not extend
+// the 60 days), any other deposit is its own first.
+func firstOf(e *OutboxEntry, now time.Time) time.Time {
+	if !e.KeepFirst.IsZero() {
+		return e.KeepFirst
+	}
+	return now.UTC()
 }
 
 func wipeBytes(b []byte) {

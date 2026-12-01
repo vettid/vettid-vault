@@ -1254,10 +1254,13 @@ type OutboxEntry struct {
 	// Cutoff (§3.4.2 RK14 step 5) is a re-deposit's cutoff: no attempt is
 	// made after it, and it ends then, told or audited (cutoffEnded).
 	Cutoff time.Time `json:"cutoff,omitzero"`
-	// MessageID is a re-deposited message.deliver's or
-	// message.attachment.deliver's message_id, for a local delete while it
-	// waits (§3.4.2 RK14 step 3).
+	// MessageID is a message.deliver's or message.attachment.deliver's
+	// message_id, recorded when it is queued: for a local delete of its
+	// kept entry or marker, and of its re-deposit (§3.4.2 RK14 step 3).
 	MessageID string `json:"message_id,omitempty"`
+	// KeepFirst (§3.4.2 RK14 step 3) is a re-deposit's entry's first 201:
+	// kept again at its own 201, the entry keeps it.
+	KeepFirst time.Time `json:"keep_first,omitzero"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

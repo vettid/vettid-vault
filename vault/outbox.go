@@ -94,7 +94,7 @@ func (m *Manager) sealAndQueueWake(p *Peer, in *envelope.Inner, wake string) str
 	}
 	te := m.registry[in.Type]
 	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Wake: wake, InnerID: in.ID,
-		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral}, m.now())
+		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral, MessageID: deliverMessageID(in)}, m.now())
 	return in.ID
 }
 

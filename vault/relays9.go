@@ -9,6 +9,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -125,7 +126,9 @@ func (m *Manager) queueTellings(now time.Time) {
 		if !o.Collect.TellingDue {
 			continue
 		}
-		body, err := (&peerwire.MailboxClosed{Mailbox: o.Mailbox, LastMsgID: o.Collect.LastMsgID}).Marshal()
+		// The relay's msg_id in one form, upper case, as Q compares it (GC #21801).
+		last := strings.ToUpper(o.Collect.LastMsgID)
+		body, err := (&peerwire.MailboxClosed{Mailbox: o.Mailbox, LastMsgID: last}).Marshal()
 		if err != nil {
 			// A mailbox or last_msg_id that does not read: nothing is sent
 			// (fail closed); the peers' pins end at step 6 instead.
@@ -136,7 +139,7 @@ func (m *Manager) queueTellings(now time.Time) {
 			if p == nil || p.Kind != KindConnection || err != nil {
 				continue
 			}
-			h := TellHold{Mailbox: o.Mailbox, LastMsgID: o.Collect.LastMsgID, IDs: aboveFor(&o.Collect, p.ID, m.st.SeenInner)}
+			h := TellHold{Mailbox: o.Mailbox, LastMsgID: last, IDs: aboveFor(&o.Collect, p.ID, m.st.SeenInner)}
 			if h.Telling = m.sendTo(p, peerwire.TypeRelayMailboxClosed, json.RawMessage(body), now); h.Telling == "" {
 				h.Owed = now.UTC()
 				m.note(now, "telling_owed", p.ID)
@@ -189,8 +192,10 @@ func (m *Manager) tellingAttempt(p *Peer, e *OutboxEntry, accepted, mayHaveStore
 }
 
 // tellTick (housekeeping) settles p's holds:
-//   - an owed telling is queued once it can be; one still owed KeepWindow
-//     after it was due ends (Q's pin has ended by then, step 6);
+//   - an owed telling is queued once it can be; one still owed
+//     TellDedupeWindow (76 days) after the stop that made it due ends: Q's
+//     pin runs from its own follow, which can come later than the stop
+//     (the lead's ruling GC #21801);
 //   - one whose telling has left the outbox without a 201 runs 76 days
 //     from its last attempt that may have reached the relay, or ends with
 //     it if there was none;
@@ -202,7 +207,7 @@ func (m *Manager) tellTick(p *Peer, now time.Time) {
 	keep := p.TellDedupe[:0]
 	for _, h := range p.TellDedupe {
 		if h.Telling == "" {
-			if !now.Before(h.Owed.Add(KeepWindow)) {
+			if !now.Before(h.Owed.Add(TellDedupeWindow)) {
 				m.auditRef(now, "telling_owed_ended", p.ID, h.Mailbox)
 				m.dirty = true
 				continue
@@ -267,7 +272,8 @@ func (m *Manager) tellTicks(now time.Time) {
 
 // hMailboxClosed is relay.mailbox.closed from a connection (step 4): with
 // the rotation switch off, or from anything but a connection, it is acked
-// and ignored, as a body that does not read (audited).
+// and ignored; a body that does not read is acked and audited
+// (telling_malformed).
 func (m *Manager) hMailboxClosed(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	p := s.peer
 	if !m.opt.RelayKeyRotation || p == nil || p.Kind != KindConnection {
@@ -383,6 +389,9 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	}
 	in.TS, in.Seq = now.UTC(), 0
 	id := ""
+	// Toward a suspended connection (a rotation conflict, fork evidence, a
+	// relay conflict) nothing is deposited: each entry is told or audited
+	// now, as it could not be deposited within its cutoff (GC #21801 F7).
 	if !p.suspended() && p.RelayConflict == nil {
 		id = m.sealAndQueueWake(p, in, m.wakeClass(p, in.Type, in.Body))
 	}
@@ -395,7 +404,7 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	}
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
-			o.Cutoff, o.Tried, o.MessageID = e.Cutoff, false, e.MessageID
+			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = e.Cutoff, false, e.MessageID, e.First
 		}
 	}
 	m.auditRef(now, "redeposit", p.ID, e.InnerID)
@@ -434,6 +443,7 @@ func withoutAttachmentBlob(body json.RawMessage) (json.RawMessage, bool) {
 	if err != nil {
 		return nil, false
 	}
+	wipeBytes(top["attachment"]) // the old view, with the blob's key
 	top["attachment"] = a
 	out, err := json.Marshal(top)
 	if err != nil {
@@ -504,4 +514,41 @@ func (m *Manager) endRedeposit(p *Peer, id string, now time.Time) {
 			m.dirty = true
 		}
 	}
+}
+
+// deliverMessageID is the message_id of a message.deliver or
+// message.attachment.deliver, recorded with its outbox entry; "" for any
+// other type or a body that does not read.
+func deliverMessageID(in *envelope.Inner) string {
+	if !keptDeliver(in.Type) {
+		return ""
+	}
+	o, err := strictjson.ParseObject(in.Body)
+	if err != nil {
+		return ""
+	}
+	id, _ := o.String("message_id")
+	return id
+}
+
+// deletedRedeposit reports whether e is a re-deposit (step 5) of a message
+// the member deleted locally: it stays out of the member's notice however
+// it ends (§3.4.2 RK14 step 3, §8.3 "A local delete").
+func (m *Manager) deletedRedeposit(p *Peer, e *OutboxEntry) bool {
+	if e.Cutoff.IsZero() || p == nil || p.Keep == nil {
+		return false
+	}
+	if _, ok := p.Keep.Deleted[e.MessageID]; ok && e.MessageID != "" {
+		return true
+	}
+	ref := e.InnerID
+	if ref == "" {
+		ref = heldID(e.Held)
+	}
+	for _, k := range p.Keep.Entries {
+		if k.InnerID == ref && k.Deleted {
+			return true
+		}
+	}
+	return false
 }

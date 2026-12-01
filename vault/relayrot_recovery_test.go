@@ -176,7 +176,7 @@ func TestRelayRotInheritedRegistrationRefusedAtTheOpen(t *testing.T) {
 	if rs.Pending != nil || rs.Mailbox == io.k || rs.Mailbox == io.p || !io.registered(rs.Mailbox) {
 		t.Fatalf("relay %+v", rs)
 	}
-	if len(rs.Old) != 1 || rs.Old[0].Mailbox != io.k || rs.Old[0].Collect.Stopped.IsZero() || rs.Old[0].Collect.TellingDue { // the telling queued in the step-2 write
+	if len(rs.Old) != 1 || rs.Old[0].Mailbox != io.k || rs.Old[0].Collect.Stopped.IsZero() || rs.Old[0].Collect.TellingDue || !rs.Old[0].Collect.Told { // the telling queued in the step-2 write
 		t.Fatalf("old %+v", rs.Old)
 	}
 	if owed != nil {

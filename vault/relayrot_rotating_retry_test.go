@@ -276,7 +276,7 @@ func TestRelayRotAfterTheGraceRegisters(t *testing.T) {
 		}
 		// RK14 step 1: the rotate's mailbox_unknown ended the old
 		// mailbox's collects, with its telling owed at the second write.
-		if o := fx.old(0); o.Collect.Stopped.IsZero() || o.Collect.TellingDue { // the telling queued with the stop
+		if o := fx.old(0); o.Collect.Stopped.IsZero() || o.Collect.TellingDue || !o.Collect.Told { // the telling queued with the stop
 			t.Fatalf("fresh %v: old %+v", fresh, o.Collect)
 		}
 		fx.do(func(m *Manager) {

@@ -136,14 +136,195 @@ func TestTellAboveRecorded(t *testing.T) {
 		if len(r.Above) != 0 {
 			t.Fatalf("§8.2 forgot it, still recorded: %v", r.Above)
 		}
+		// Stopped before its telling was queued (mailbox_unknown before the
+		// second write): still recorded, for the telling to come.
 		r.Stopped = m.now()
-		m.msgID, m.msgMailbox = ulidAt(t, m.now()), m.st.Relay.Mailbox
+		late := ulidAt(t, m.now())
+		m.st.SeenInner[c+"|late"] = m.now()
+		m.msgID, m.msgMailbox = late, m.st.Relay.Mailbox
 		m.noteAbove(c + "|late")
 		m.msgID, m.msgMailbox = "", ""
-		if len(r.Above) != 0 {
-			t.Fatal("recorded for a stopped mailbox")
+		if r.Above[late] != c+"|late" {
+			t.Fatalf("not recorded for a mailbox whose telling is still to come: %v", r.Above)
 		}
 	})
+}
+
+// (Review 1) A message processed after the telling was queued (a batch
+// already collected at the stop, or held back by the order of processing)
+// goes into the sending connection's hold, against the last_msg_id told;
+// one at or below it does not.
+func TestTellLateBatchJoinsTheHold(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		told := ulidAt(t, m.now().Add(-time.Hour))
+		mb := oldMailbox(m, told)
+		m.queueTellings(m.now())
+		p := m.peer(c)
+		if len(p.TellDedupe) != 1 || len(p.TellDedupe[0].IDs) != 0 || p.TellDedupe[0].LastMsgID != told {
+			t.Fatalf("a hold for every connection, even with no ids yet: %+v", p.TellDedupe)
+		}
+		for i, id := range []string{ulidAt(t, m.now().Add(-2*time.Hour)), ulidAt(t, m.now())} {
+			lastOld(m).Collect.LastMsgID = id // noteCollected moving it on: the told one counts
+			m.msgID, m.msgMailbox = id, mb
+			m.noteAbove(fmt.Sprintf("%s|late-%d", c, i))
+		}
+		m.msgID, m.msgMailbox = "", ""
+		if !slices.Equal(p.TellDedupe[0].IDs, []string{"late-1"}) {
+			t.Fatalf("the late batch's ids: %v", p.TellDedupe[0].IDs)
+		}
+		if !m.tellDeduped(p, "late-1", m.now()) {
+			t.Fatal("not deduped")
+		}
+	})
+}
+
+// (Review 2) A service connection is told too.
+func TestTellToAService(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		m.peer(c).PeerKind = "service"
+		oldMailbox(m, "")
+		m.queueTellings(m.now())
+		if len(sentTellings(t, m, c)) != 1 {
+			t.Fatal("a service connection was not told")
+		}
+	})
+}
+
+// (Review 3) A telling that cannot be queued now is owed, deduped
+// meanwhile, and queued once it can be; still owed 60 days after it was
+// due, it ends.
+func TestTellOwedUntilItCanGo(t *testing.T) {
+	for _, recovers := range []bool{true, false} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			oldMailbox(m, "")
+			lastOld(m).Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|mine"}
+			m.st.SeenInner[c+"|mine"] = m.now()
+			p.Fork = &ForkSuspension{} // suspended: nothing can be queued
+			m.queueTellings(m.now())
+			if len(sentTellings(t, m, c)) != 0 || len(p.TellDedupe) != 1 || p.TellDedupe[0].Telling != "" || p.TellDedupe[0].Owed.IsZero() {
+				t.Fatalf("not owed: %+v", p.TellDedupe)
+			}
+			if !m.tellDeduped(p, "mine", m.now()) {
+				t.Fatal("not deduped while owed")
+			}
+			if recovers {
+				p.Fork = nil
+				m.tellTick(p, m.now().Add(time.Hour))
+				if len(sentTellings(t, m, c)) != 1 || p.TellDedupe[0].Telling == "" {
+					t.Fatalf("the owed telling was not queued: %+v", p.TellDedupe)
+				}
+				return
+			}
+			m.tellTick(p, m.now().Add(KeepWindow))
+			if p.TellDedupe != nil || !auditedIn(m, "telling_owed_ended") {
+				t.Fatal("an owed telling outlived Q's pin")
+			}
+		})
+	}
+}
+
+// (Review 4) A message deleted after its kept entry left the keep is not
+// told at its re-deposit's cutoff; and (review 5) the delete itself ends
+// that re-deposit at once.
+func TestTellDeletedAfterTheKeepLeft(t *testing.T) {
+	for _, how := range []string{"cutoff", "delete"} {
+		fx, c := keepFx(t)
+		sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			old := p.Relay.Mailbox
+			k1 := rkKey(0x6a)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+			m.keepPin(p, []string{old}, m.now())
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+			var re *OutboxEntry
+			for _, e := range m.st.Outbox {
+				if !e.Done && !e.Cutoff.IsZero() {
+					re = e
+				}
+			}
+			if re == nil || re.MessageID != "m-1" {
+				t.Fatalf("the re-deposit: %+v", re)
+			}
+			p.Keep.Entries = nil // left the keep at its window
+			if how == "delete" {
+				m.keepDeleted(c, "m-1")
+				if !re.Done {
+					t.Fatal("the delete left its re-deposit waiting")
+				}
+				return
+			}
+			p.Keep.Deleted = map[string]time.Time{"m-1": m.now()}
+			m.cutoffEnded(re, re.Cutoff)
+		})
+		fx.do(func(m *Manager) {
+			for _, a := range fx.sink.got {
+				if a.Kind == NoticeUnconfirmed {
+					t.Fatalf("%s: a deleted message was told", how)
+				}
+			}
+		})
+	}
+}
+
+// (Review 5) A deleted entry dropped at the cap takes its re-deposit with it.
+func TestTellDeletedDroppedAtTheCap(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e := &OutboxEntry{ID: "re", Op: OpDeposit, PeerID: c, InnerID: "gone", Cutoff: m.now().Add(time.Hour), Payload: []byte("x")}
+		m.st.Outbox = append(m.st.Outbox, e)
+		p.Keep = &RelayKeep{}
+		m.keepDrop(p, &KeptEntry{InnerID: "gone", Type: "message.deliver", Deleted: true}, m.now())
+		if !e.Done {
+			t.Fatal("the re-deposit outlived its deleted entry")
+		}
+	})
+}
+
+// (Review 6) A 201 still to come at a mailbox P has told is judged against
+// its last_msg_id, never pinned again: above it, deposited again with the
+// telling's cutoff; at or below it, dropped.
+func TestTellLate201AtAToldMailbox(t *testing.T) {
+	for _, above := range []bool{true, false} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			old := p.Relay.Mailbox
+			k1 := rkKey(0x6b)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+			m.keepPin(p, []string{old}, m.now())
+			last := "01J0000000000000000000000M"
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old, LastMsgID: last}, m.now(), m.now())
+			msgID := "01J0000000000000000000000A"
+			if above {
+				msgID = "01J0000000000000000000000Z"
+			}
+			id := ulidAt(t, m.now())
+			in, err := marshalHeld(&envelope.Inner{ID: id, Type: "message.deliver", TS: m.now(), Body: []byte(`{"message_id":"m-9"}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.keepAdd(p, KeptEntry{InnerID: id, MsgID: msgID, Mailbox: old, Type: "message.deliver", Inner: in, At: m.now(), First: m.now()},
+				&OutboxEntry{Mailbox: old}, m.now())
+			if _, pinned := p.Keep.Pins[old]; pinned {
+				t.Fatal("pinned again after its telling")
+			}
+			n := 0
+			for _, e := range m.st.Outbox {
+				if !e.Done && !e.Cutoff.IsZero() && e.InnerID == id {
+					n++
+				}
+			}
+			if above && n != 1 || !above && n != 0 {
+				t.Fatalf("above %v: %d re-deposits", above, n)
+			}
+		})
+	}
 }
 
 // Each connection's ids above last_msg_id go to its dedupe with the

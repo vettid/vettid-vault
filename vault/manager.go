@@ -190,12 +190,17 @@ type Options struct {
 	RelayKeyRotation bool
 	// RelayKeyRotationUnfinished must be set with RelayKeyRotation, or no
 	// vault is made or opened (ErrRelayKeyRotationUnfinished): tests and
-	// the harness only, until relay.address.update and relay.mailbox.closed
-	// are sent. Without them a vault that rotated its relay key would lose
-	// everything deposited to its old mailbox after RK14's stop. Also owed
-	// before the switch: RK14 step 2's dedupe of inner ids (76 days), which
-	// a held deposit that an earlier try may have stored relies on, since
-	// its re-address takes a fresh ts (relays7.go).
+	// the harness only, until the rest of §3.4.2 is built. Both
+	// relay.address.update and relay.mailbox.closed are now sent, and RK14
+	// step 2's dedupe (76 days) is kept (relays9.go). Still owed before the
+	// switch-on:
+	//   - TODO(PR 9b, GC #21717): RK14 step 5's fresh upload first for a
+	//     re-deposited message.attachment.deliver whose blob was in the
+	//     ended mailbox (redeposit sends it without blob and expires_at,
+	//     the spec's "otherwise" path; P's missing is answered by
+	//     attMissing).
+	//   - the rest of the plan (#9441): the harness mode, the model, the
+	//     switch-on itself (relay_follow advertised).
 	RelayKeyRotationUnfinished bool
 }
 

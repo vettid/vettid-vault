@@ -38,6 +38,18 @@ type RelayKeep struct {
 	// with the time: one deleted before its deposit's 201 is kept as
 	// deleted when the 201 comes. Dropped after KeepWindow.
 	Deleted map[string]time.Time `json:"deleted,omitempty"`
+	// Told are the mailboxes P has told (relay.mailbox.closed, step 5),
+	// kept KeepWindow: a 201 still to come at one of them is judged
+	// against its last_msg_id, never pinned again.
+	Told map[string]ToldMailbox `json:"told,omitempty"`
+}
+
+// ToldMailbox is a mailbox P told: its last_msg_id, the cutoff its
+// telling set, and when it came.
+type ToldMailbox struct {
+	LastMsgID string    `json:"last_msg_id,omitempty"`
+	Cutoff    time.Time `json:"cutoff"`
+	At        time.Time `json:"at"`
 }
 
 // KeptEntry is one kept deposit: its inner message (sealed-mode JSON, no
@@ -183,6 +195,29 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if _, ok := p.Keep.Deleted[k.MessageID]; ok && k.MessageID != "" {
 		k.Deleted = true // deleted locally before its 201
 	}
+	already := slices.ContainsFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" })
+	if t, told := p.Keep.Told[e.Mailbox]; told && e.Mailbox != p.Relay.Mailbox && !already {
+		// A 201 still to come at a mailbox P has already told (step 5):
+		// judged against its last_msg_id at once, never pinned again.
+		if t.LastMsgID != "" && !msgIDBefore(t.LastMsgID, k.MsgID) {
+			wipeBytes(k.Inner) // P processed it
+			return
+		}
+		if k.Cutoff.IsZero() {
+			k.Cutoff = t.Cutoff
+		}
+		k.Mailbox = e.Mailbox
+		p.Keep.Entries = append(p.Keep.Entries, k)
+		m.dirty = true
+		last := &p.Keep.Entries[len(p.Keep.Entries)-1]
+		if len(last.Inner) == 0 {
+			m.keepUnconfirmed(p, last, now)
+			p.Keep.Entries = p.Keep.Entries[:len(p.Keep.Entries)-1]
+			return
+		}
+		m.redeposit(p, last, now)
+		return
+	}
 	if e.Mailbox != p.Relay.Mailbox {
 		// A 201 at a mailbox the vault has since followed the peer away
 		// from: pinned from that follow.
@@ -235,6 +270,15 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 
 // keepDrop records or audits a kept entry dropped at the cap.
 func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
+	if e.Deleted {
+		m.endRedeposit(p, e.InnerID, now) // a deleted message leaving the keep takes its re-deposit with it
+	}
+	if e.Mailbox == "" {
+		// Its re-deposit is on its way (step 5), with its cutoff: that
+		// carries it, so no record is made for it.
+		m.auditRef(now, "keep_dropped", p.ID, e.InnerID)
+		return
+	}
 	if !keepTold(e) {
 		m.auditRef(now, "keep_dropped", p.ID, e.InnerID)
 		return
@@ -311,9 +355,24 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 	if p.Keep == nil {
 		return // whatever the switch says now, kept entries are marked below
 	}
+	found := false
 	for i := range p.Keep.Entries {
-		if e := &p.Keep.Entries[i]; keptDeliver(e.Type) && e.MessageID == messageID && !e.Deleted {
-			e.Deleted, m.dirty = true, true
+		if e := &p.Keep.Entries[i]; keptDeliver(e.Type) && e.MessageID == messageID {
+			found = true
+			if !e.Deleted {
+				e.Deleted, m.dirty = true, true
+			}
+		}
+	}
+	if !found {
+		// Its kept entry has left the keep (its window, 60 days after its
+		// latest 201): a re-deposit still waiting goes too, so that a
+		// deleted message's content never outlives its bound (step 3 "A
+		// local delete").
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == messageID {
+				m.endRedeposit(p, o.InnerID, m.now())
+			}
 		}
 	}
 }
@@ -431,10 +490,16 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			m.dirty = true
 		}
 	}
+	for mb, t := range k.Told {
+		if !now.Before(t.At.Add(KeepWindow)) {
+			delete(k.Told, mb)
+			m.dirty = true
+		}
+	}
 	if len(k.Entries) != n || len(k.Dropped) != nd {
 		m.dirty = true
 	}
-	if len(k.Entries) == 0 && len(k.Dropped) == 0 && len(k.Pins) == 0 && len(k.Deleted) == 0 {
+	if len(k.Entries) == 0 && len(k.Dropped) == 0 && len(k.Pins) == 0 && len(k.Deleted) == 0 && len(k.Told) == 0 {
 		p.Keep, m.dirty = nil, true
 	}
 }

@@ -277,6 +277,9 @@ type MailboxCollect struct {
 	// §8.2 forgets the key, and handed to each connection's TellHold when
 	// the telling is queued.
 	Above map[string]string `json:"above,omitempty"`
+	// Told: the telling for the mailbox was queued, so what is still
+	// processed from it goes to the connections' holds (noteAbove).
+	Told bool `json:"told,omitempty"`
 }
 
 // PendingRelay is a relay key stored before the relay's rotate (§3.4 step
@@ -1251,6 +1254,10 @@ type OutboxEntry struct {
 	// Cutoff (§3.4.2 RK14 step 5) is a re-deposit's cutoff: no attempt is
 	// made after it, and it ends then, told or audited (cutoffEnded).
 	Cutoff time.Time `json:"cutoff,omitzero"`
+	// MessageID is a re-deposited message.deliver's or
+	// message.attachment.deliver's message_id, for a local delete while it
+	// waits (§3.4.2 RK14 step 3).
+	MessageID string `json:"message_id,omitempty"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

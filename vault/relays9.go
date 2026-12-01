@@ -24,34 +24,58 @@ import (
 // 76 days, real time, on P's own clock; not scaled).
 const TellDedupeWindow = 76 * 24 * time.Hour
 
-// TellHold is one connection's dedupe of the inner ids P processed from
-// one of its ended mailboxes above that mailbox's last_msg_id (step 2
-// "Dedupe after the telling"). Telling is the inner id of the
-// relay.mailbox.closed sent to the connection for that mailbox; Until is
-// when the dedupe ends (zero: the telling has had no 201 yet); TriedAt is
-// the last attempt of the telling that may have reached the relay (no
-// answer, or a 5xx), the base of Until if no attempt is ever accepted.
+// TellHold is one connection's telling for one of P's ended mailboxes and
+// the dedupe after it (step 2 "Dedupe after the telling"): the mailbox,
+// the last_msg_id it told (frozen when the telling is queued), the inner
+// ids P processed from that mailbox above it, the telling's inner id
+// (empty: owed, not yet queued, since Owed), Until (when the dedupe ends;
+// zero: the telling has had no 201 yet) and TriedAt (the last attempt that
+// may have reached the relay, the base of Until if none is accepted).
 type TellHold struct {
-	Mailbox string    `json:"mailbox"`
-	Telling string    `json:"telling,omitempty"`
-	IDs     []string  `json:"ids"`
-	Until   time.Time `json:"until,omitzero"`
-	TriedAt time.Time `json:"tried_at,omitzero"`
+	Mailbox   string    `json:"mailbox"`
+	LastMsgID string    `json:"last_msg_id,omitempty"`
+	Telling   string    `json:"telling,omitempty"`
+	Owed      time.Time `json:"owed,omitzero"`
+	IDs       []string  `json:"ids,omitempty"`
+	Until     time.Time `json:"until,omitzero"`
+	TriedAt   time.Time `json:"tried_at,omitzero"`
 }
 
 // noteAbove records, for the dedupe after the telling, the dedupe key of
 // the durable message being handled under the msg_id it was collected as,
-// in its mailbox's record, while that msg_id is above the mailbox's
-// last_msg_id (only those can be deposited again, step 2). The record is
-// pruned as last_msg_id passes it (advance) and when §8.2 forgets the key
-// (pruneAbove).
+// while that msg_id is above the mailbox's last_msg_id (only those can be
+// deposited again, step 2):
+//   - before the telling is queued, in the mailbox's record (pruned as
+//     last_msg_id passes it, advance, and when §8.2 forgets the key,
+//     pruneAbove);
+//   - after it (a batch already collected when the collects stopped, or
+//     held back by the order of processing, is processed as usual, step 1),
+//     straight into the sending connection's hold for that mailbox, against
+//     the last_msg_id that was told.
 func (m *Manager) noteAbove(key string) {
 	if !m.relayRotation() || m.st == nil || m.msgID == "" {
 		return
 	}
-	r := m.collectRec(m.collectedFrom())
-	if r == nil || !r.Stopped.IsZero() {
-		return // a mailbox no longer collected: nothing more is processed from it
+	mb := m.collectedFrom()
+	r := m.collectRec(mb)
+	if r == nil {
+		return
+	}
+	if r.Told {
+		peerID, inner, ok := strings.Cut(key, "|")
+		p := m.st.Connections[peerID]
+		if !ok || p == nil {
+			return
+		}
+		for i := range p.TellDedupe {
+			h := &p.TellDedupe[i]
+			if h.Mailbox == mb && (h.LastMsgID == "" || msgIDBefore(h.LastMsgID, m.msgID)) && !slices.Contains(h.IDs, inner) {
+				h.IDs = append(h.IDs, inner)
+				slices.Sort(h.IDs)
+				m.dirty = true
+			}
+		}
+		return
 	}
 	if r.LastMsgID != "" && !msgIDBefore(r.LastMsgID, m.msgID) {
 		return // at or below last_msg_id: never deposited again
@@ -83,12 +107,15 @@ func (m *Manager) pruneAbove() {
 // queueTellings is step 2 for every old mailbox whose telling is due: one
 // durable relay.mailbox.closed{mailbox, last_msg_id} to each connection,
 // under its then-current epoch (held like any durable message while there
-// is none; not on S1's list, so it waits for S2), and each connection's
-// dedupe of the ids processed from that mailbox above last_msg_id. The
-// telling is then no longer due, so the old key can go (§3.4 "When the old
-// key is deleted"). It is called in the run that records the stop, before
-// that run's write (step 1 "The telling is queued no earlier than the
-// second write": the callers are the second write and the stops after it).
+// is none; not on S1's list, so it waits for S2), service connections
+// included, and each connection's hold with its dedupe of the ids
+// processed from that mailbox above last_msg_id. A telling that cannot be
+// queued now (suspended, no session yet) is owed and queued by a later
+// tick (tellTick). The telling is then no longer due, so the old key can
+// go (§3.4 "When the old key is deleted"). It is called in the run that
+// records the stop, before that run's write (step 1 "The telling is queued
+// no earlier than the second write": the callers are the second write and
+// the stops after it).
 func (m *Manager) queueTellings(now time.Time) {
 	if !m.relayRotation() || m.st == nil {
 		return
@@ -106,26 +133,17 @@ func (m *Manager) queueTellings(now time.Time) {
 		}
 		for _, id := range sortedPeerIDs(m.st.Connections) {
 			p := m.st.Connections[id]
-			if p == nil || p.Kind != KindConnection {
+			if p == nil || p.Kind != KindConnection || err != nil {
 				continue
 			}
-			telling := ""
-			if err == nil {
-				telling = m.sendTo(p, peerwire.TypeRelayMailboxClosed, json.RawMessage(body), now)
+			h := TellHold{Mailbox: o.Mailbox, LastMsgID: o.Collect.LastMsgID, IDs: aboveFor(&o.Collect, p.ID, m.st.SeenInner)}
+			if h.Telling = m.sendTo(p, peerwire.TypeRelayMailboxClosed, json.RawMessage(body), now); h.Telling == "" {
+				h.Owed = now.UTC()
+				m.note(now, "telling_owed", p.ID)
 			}
-			if ids := aboveFor(&o.Collect, p.ID, m.st.SeenInner); len(ids) > 0 {
-				h := TellHold{Mailbox: o.Mailbox, Telling: telling, IDs: ids}
-				if telling == "" {
-					// Nothing queued (no epoch can be made, suspended): no
-					// attempt can reach the relay, so the dedupe ends with it
-					// at the next tick, as step 2 says for a telling that
-					// ends unsent.
-					h.Telling = "-"
-				}
-				p.TellDedupe = append(p.TellDedupe, h)
-			}
+			p.TellDedupe = append(p.TellDedupe, h)
 		}
-		o.Collect.TellingDue, o.Collect.Above = false, nil
+		o.Collect.TellingDue, o.Collect.Told, o.Collect.Above = false, err == nil, nil
 		m.dirty = true
 	}
 }
@@ -170,18 +188,34 @@ func (m *Manager) tellingAttempt(p *Peer, e *OutboxEntry, accepted, mayHaveStore
 	}
 }
 
-// tellTick (housekeeping) settles p's dedupe holds: one whose telling has
-// left the outbox without a 201 runs 76 days from its last attempt that
-// may have reached the relay, or ends with it if there was none; one past
-// Until ends.
+// tellTick (housekeeping) settles p's holds:
+//   - an owed telling is queued once it can be; one still owed KeepWindow
+//     after it was due ends (Q's pin has ended by then, step 6);
+//   - one whose telling has left the outbox without a 201 runs 76 days
+//     from its last attempt that may have reached the relay, or ends with
+//     it if there was none;
+//   - one past Until ends.
 func (m *Manager) tellTick(p *Peer, now time.Time) {
 	if len(p.TellDedupe) == 0 {
 		return
 	}
 	keep := p.TellDedupe[:0]
 	for _, h := range p.TellDedupe {
+		if h.Telling == "" {
+			if !now.Before(h.Owed.Add(KeepWindow)) {
+				m.auditRef(now, "telling_owed_ended", p.ID, h.Mailbox)
+				m.dirty = true
+				continue
+			}
+			if body, err := (&peerwire.MailboxClosed{Mailbox: h.Mailbox, LastMsgID: h.LastMsgID}).Marshal(); err == nil {
+				h.Telling = m.sendTo(p, peerwire.TypeRelayMailboxClosed, json.RawMessage(body), now)
+				m.dirty = m.dirty || h.Telling != ""
+			}
+			keep = append(keep, h) // owed: still deduped, as while it waits
+			continue
+		}
 		if h.Until.IsZero() {
-			if h.Telling != "-" && m.inOutbox(p.ID, h.Telling) {
+			if m.inOutbox(p.ID, h.Telling) {
 				keep = append(keep, h) // the telling still goes
 				continue
 			}
@@ -317,6 +351,10 @@ func (m *Manager) tellingReceived(p *Peer, c *peerwire.MailboxClosed, depositedA
 		return true
 	})
 	delete(k.Pins, c.Mailbox)
+	if k.Told == nil {
+		k.Told = map[string]ToldMailbox{}
+	}
+	k.Told[c.Mailbox] = ToldMailbox{LastMsgID: c.LastMsgID, Cutoff: cutoff, At: now.UTC()}
 	m.dirty = true
 }
 
@@ -338,10 +376,16 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	}
 	defer wipeInner(in)
 	if in.Type == TypeAttDeliver {
-		in.Body = withoutMembers(in.Body, "blob", "expires_at")
+		if out, ok := withoutMembers(in.Body, "blob", "expires_at"); ok {
+			wipeBytes(in.Body)
+			in.Body = out
+		}
 	}
 	in.TS, in.Seq = now.UTC(), 0
-	id := m.sealAndQueueWake(p, in, m.wakeClass(p, in.Type, in.Body))
+	id := ""
+	if !p.suspended() && p.RelayConflict == nil {
+		id = m.sealAndQueueWake(p, in, m.wakeClass(p, in.Type, in.Body))
+	}
 	e.Mailbox = ""
 	if id == "" {
 		// Nothing could be queued now (no epoch, suspended): told or
@@ -351,27 +395,32 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	}
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
-			o.Cutoff, o.Tried = e.Cutoff, false
+			o.Cutoff, o.Tried, o.MessageID = e.Cutoff, false, e.MessageID
 		}
 	}
 	m.auditRef(now, "redeposit", p.ID, e.InnerID)
 }
 
-// withoutMembers is JSON object body without the named members; a body
-// that is not an object is returned as it is.
-func withoutMembers(body json.RawMessage, names ...string) json.RawMessage {
+// withoutMembers is JSON object body without the named members, and true;
+// for a body that is not an object, nil and false. The copies it decoded
+// are wiped.
+func withoutMembers(body json.RawMessage, names ...string) (json.RawMessage, bool) {
 	var o map[string]json.RawMessage
 	if json.Unmarshal(body, &o) != nil {
-		return body
+		return nil, false
 	}
 	for _, n := range names {
+		wipeBytes(o[n])
 		delete(o, n)
 	}
 	out, err := json.Marshal(o)
-	if err != nil {
-		return body
+	for _, v := range o {
+		wipeBytes(v) // the copies json.Unmarshal made
 	}
-	return out
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 // cutoffEnded ends outbox entry e at its cutoff (step 5 "The cutoff binds
@@ -394,6 +443,9 @@ func (m *Manager) cutoffEnded(e *OutboxEntry, now time.Time) {
 			if k.InnerID == ref && k.Deleted {
 				deleted = true
 			}
+		}
+		if _, ok := p.Keep.Deleted[e.MessageID]; ok && e.MessageID != "" {
+			deleted = true // deleted after its kept entry left the keep
 		}
 	}
 	if p == nil {

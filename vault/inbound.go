@@ -657,7 +657,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// type (LEASH decides below): an agent's answer is never cached either.
 	volatile := te != nil && te.spec.Volatile && te.spec.Request && in.Re == "" && (te.allows(p.Kind) || p.Kind == KindAgent)
 	if !eph {
-		if _, dup := m.st.SeenInner[key]; dup {
+		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
 			// §8.2 layer 2: a retransmission. Re-send a cached response, in a
 			// new envelope; never re-execute. A volatile request is seen
 			// only while it is held for an approval.
@@ -668,6 +668,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 		if !volatile {
 			m.st.SeenInner[key] = now
+			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
 		}
 	}
 	m.s1Heard(p, now) // §3.4.2 RK13: past dedupe and the ts window, under an epoch

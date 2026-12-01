@@ -1,0 +1,708 @@
+package vault
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/peerwire"
+)
+
+// RK14 steps 2, 4, 5 and 6: the telling, both sides (VAULT-MESSAGING
+// §3.4.2 RK14 "The telling").
+
+func ulidAt(t testing.TB, at time.Time) string {
+	t.Helper()
+	id, err := envelope.NewULID(at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.ToUpper(id)
+}
+
+// oldMailbox adds an old relay key whose collects stopped, with
+// last_msg_id last (empty: none), its telling due (the last of Old: the
+// fixture has old keys of its own).
+func oldMailbox(m *Manager, last string) string {
+	mb := relayauth.MailboxID(rkPub(rkKey(0x71)))
+	m.st.Relay.Old = append(m.st.Relay.Old, OldRelayKey{Seed: make([]byte, 32), Mailbox: mb, MadeOld: m.now(),
+		Collect: MailboxCollect{LastMsgID: last, Stopped: m.now(), TellingDue: true}})
+	return mb
+}
+
+func lastOld(m *Manager) *OldRelayKey { return &m.st.Relay.Old[len(m.st.Relay.Old)-1] }
+
+// sentTellings reads back the relay.mailbox.closed entries queued to c.
+func sentTellings(t *testing.T, m *Manager, c string) []*peerwire.MailboxClosed {
+	t.Helper()
+	var out []*peerwire.MailboxClosed
+	kr := m.sessions[c]
+	for _, e := range m.st.Outbox {
+		if e.Done || e.PeerID != c || e.Type != peerwire.TypeRelayMailboxClosed {
+			continue
+		}
+		env, err := envelope.Parse(e.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in, err := kr.Current().OpenSent(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mc, err := peerwire.ParseMailboxClosed(in.Body)
+		if err != nil {
+			t.Fatalf("a telling that does not read: %v (%s)", err, in.Body)
+		}
+		out = append(out, mc)
+	}
+	return out
+}
+
+// --- P: step 2 ---
+
+// The telling goes to each connection, as a durable relay.mailbox.closed
+// {mailbox, last_msg_id} (null when none), in the run that records the
+// stop; it is then no longer due, so the old key may go.
+func TestTellQueuedToEachConnection(t *testing.T) {
+	for _, last := range []string{"", "x"} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			l := last
+			if l != "" {
+				l = ulidAt(t, m.now().Add(-time.Hour))
+			}
+			mb := oldMailbox(m, l)
+			m.stopOldCollects(m.now())
+			got := sentTellings(t, m, c)
+			if len(got) != 1 || got[0].Mailbox != mb || got[0].LastMsgID != l {
+				t.Fatalf("last %q: tellings %+v", l, got)
+			}
+			if lastOld(m).Collect.TellingDue {
+				t.Fatal("still due after it was queued")
+			}
+			m.queueTellings(m.now())
+			if n := len(sentTellings(t, m, c)); n != 1 {
+				t.Fatalf("queued %d times", n)
+			}
+		})
+	}
+}
+
+// With the switch off nothing is queued (and nothing is due).
+func TestTellNotWithTheSwitchOff(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		m.opt.RelayKeyRotation = false
+		oldMailbox(m, "")
+		m.queueTellings(m.now())
+		if len(sentTellings(t, m, c)) != 0 || !lastOld(m).Collect.TellingDue {
+			t.Fatal("queued with the switch off")
+		}
+	})
+}
+
+// The record of the ids processed above last_msg_id: kept per msg_id,
+// dropped when last_msg_id passes it, or when §8.2 forgets the key, and
+// never for a stopped mailbox.
+func TestTellAboveRecorded(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		r := &m.st.Relay.Collect
+		a, b := ulidAt(t, m.now().Add(-2*time.Minute)), ulidAt(t, m.now().Add(-time.Minute))
+		r.LastMsgID = ""
+		for _, id := range []string{a, b} {
+			key := c + "|inner-" + id
+			m.st.SeenInner[key] = m.now()
+			m.msgID, m.msgMailbox = id, m.st.Relay.Mailbox
+			m.noteAbove(key)
+		}
+		m.msgID, m.msgMailbox = "", ""
+		if len(r.Above) != 2 {
+			t.Fatalf("recorded %v", r.Above)
+		}
+		r.Done = []string{a}
+		r.advance()
+		if _, ok := r.Above[a]; ok || len(r.Above) != 1 {
+			t.Fatalf("last_msg_id passed it, still recorded: %v", r.Above)
+		}
+		delete(m.st.SeenInner, c+"|inner-"+b)
+		m.pruneAbove()
+		if len(r.Above) != 0 {
+			t.Fatalf("§8.2 forgot it, still recorded: %v", r.Above)
+		}
+		r.Stopped = m.now()
+		m.msgID, m.msgMailbox = ulidAt(t, m.now()), m.st.Relay.Mailbox
+		m.noteAbove(c + "|late")
+		m.msgID, m.msgMailbox = "", ""
+		if len(r.Above) != 0 {
+			t.Fatal("recorded for a stopped mailbox")
+		}
+	})
+}
+
+// Each connection's ids above last_msg_id go to its dedupe with the
+// telling; they are deduped while the telling waits, for 76 days after its
+// 201 (past §8.2's own 16), and no longer after.
+func TestTellDedupeRunsSeventySixDaysFromThe201(t *testing.T) {
+	fx, c := keepFx(t)
+	var t201 time.Time
+	fx.do(func(m *Manager) {
+		mb := oldMailbox(m, "")
+		r := &lastOld(m).Collect
+		r.Above = map[string]string{"01J0000000000000000000000A": c + "|mine", "01J0000000000000000000000B": "other-peer|theirs"}
+		m.st.SeenInner[c+"|mine"] = m.now()
+		m.st.SeenInner["other-peer|theirs"] = m.now()
+		m.queueTellings(m.now())
+		p := m.peer(c)
+		if len(p.TellDedupe) != 1 || p.TellDedupe[0].Mailbox != mb || !slices.Equal(p.TellDedupe[0].IDs, []string{"mine"}) || !p.TellDedupe[0].Until.IsZero() {
+			t.Fatalf("the hold: %+v", p.TellDedupe)
+		}
+		if !m.tellDeduped(p, "mine", m.now()) || m.tellDeduped(p, "theirs", m.now()) {
+			t.Fatal("not deduped while the telling waits, or another peer's id")
+		}
+		if r.Above != nil {
+			t.Fatal("the record stayed with the old key")
+		}
+	})
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		if len(p.TellDedupe) != 1 || p.TellDedupe[0].Until.IsZero() {
+			t.Fatalf("no 201 recorded: %+v", p.TellDedupe)
+		}
+		t201 = p.TellDedupe[0].Until.Add(-TellDedupeWindow)
+		if d := m.now().Sub(t201); d < 0 || d > time.Minute {
+			t.Fatalf("the 76 days run from %v, not the 201", t201)
+		}
+		delete(m.st.SeenInner, c+"|mine") // §8.2 forgot it at 16 days
+		if !m.tellDeduped(p, "mine", t201.Add(75*24*time.Hour)) {
+			t.Fatal("not deduped at 75 days")
+		}
+		m.tellTick(p, t201.Add(TellDedupeWindow))
+		if p.TellDedupe != nil || m.tellDeduped(p, "mine", t201.Add(TellDedupeWindow)) {
+			t.Fatal("still deduped at 76 days")
+		}
+	})
+}
+
+// A telling that ends with no attempt that may have reached the relay ends
+// its dedupe; one tried without an answer runs 76 days from that attempt.
+func TestTellDedupeWithoutA201(t *testing.T) {
+	for _, tried := range []bool{false, true} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			oldMailbox(m, "")
+			lastOld(m).Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|mine"}
+			m.st.SeenInner[c+"|mine"] = m.now()
+			m.queueTellings(m.now())
+			p := m.peer(c)
+			at := m.now().Add(time.Hour)
+			if tried {
+				for _, e := range m.st.Outbox {
+					if e.Type == peerwire.TypeRelayMailboxClosed {
+						m.tellingAttempt(p, e, false, true, at)
+					}
+				}
+			}
+			for _, e := range m.st.Outbox {
+				if e.Type == peerwire.TypeRelayMailboxClosed {
+					e.Done = true // ended unsent (removed from the outbox)
+				}
+			}
+			m.tellTick(p, m.now().Add(2*time.Hour))
+			switch {
+			case !tried && p.TellDedupe != nil:
+				t.Fatal("an untried telling's dedupe stayed")
+			case tried && (len(p.TellDedupe) != 1 || !p.TellDedupe[0].Until.Equal(at.UTC().Add(TellDedupeWindow))):
+				t.Fatalf("a tried telling's dedupe: %+v", p.TellDedupe)
+			}
+		})
+	}
+}
+
+// Through dispatch: a copy Q deposited again of a message P processed is
+// acked and dropped by the dedupe after the telling, after §8.2 forgot it.
+func TestTellDedupeThroughDispatch(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		calls := 0
+		old := m.registry["message.receipt"]
+		defer func() { m.registry["message.receipt"] = old }()
+		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { calls++; return nil, nil })}
+		p := m.peer(c)
+		id := "01JAAAAAAAAAAAAAAAAAAAAAAB"
+		p.TellDedupe = []TellHold{{Mailbox: "m", Telling: "-", IDs: []string{id}, Until: m.now().Add(time.Hour)}}
+		in := &envelope.Inner{ID: id, Type: "message.receipt", TS: m.now(), Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
+		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, m.now())
+		if calls != 0 {
+			t.Fatal("a re-deposit P had processed was handled again")
+		}
+		in.ID = "01JAAAAAAAAAAAAAAAAAAAAAAC"
+		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, m.now())
+		if calls != 1 {
+			t.Fatal("another id was dropped")
+		}
+	})
+}
+
+// --- Q: steps 4 to 6 ---
+
+// keepThree keeps three member messages to c's current mailbox and
+// follows c away from it, returning the passed mailbox and the kept
+// entries in msg_id order.
+func keepThree(t *testing.T, fx *rotFx, c string) (string, []KeptEntry) {
+	t.Helper()
+	for i := range 3 {
+		sendBody(t, fx, c, "message.deliver", fmt.Sprintf(`{"message_id":"m-%d","text":"hi"}`, i))
+	}
+	var old string
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old = p.Relay.Mailbox
+		k1 := rkKey(0x62)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, m.now())
+	})
+	ks := kept(fx, c)
+	slices.SortFunc(ks, func(a, b KeptEntry) int { return strings.Compare(a.MsgID, b.MsgID) })
+	if len(ks) != 3 {
+		t.Fatalf("%d kept", len(ks))
+	}
+	return old, ks
+}
+
+// Step 5: the entries above last_msg_id are deposited again to P's current
+// mailbox (same inner id, a fresh ts, the cutoff 60 days from the
+// telling's deposited_at), the rest dropped; the pin ends; at the
+// re-deposit's 201 each is kept again, keeping its first 201 and its
+// cutoff.
+func TestTellReDepositsAboveLastMsgID(t *testing.T) {
+	fx, c := keepFx(t)
+	old, ks := keepThree(t, fx, c)
+	var tell time.Time
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		tell = m.now().Add(-time.Hour)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old, LastMsgID: ks[0].MsgID}, tell, m.now())
+		if _, pinned := p.Keep.Pins[old]; pinned {
+			t.Fatal("the pin stayed")
+		}
+		var re []*OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && e.PeerID == c && !e.Cutoff.IsZero() {
+				re = append(re, e)
+			}
+		}
+		if len(re) != 2 || re[0].Mailbox != p.Relay.Mailbox || !re[0].Cutoff.Equal(tell.UTC().Add(KeepWindow)) {
+			t.Fatalf("re-deposits %+v", re)
+		}
+		got := []string{re[0].InnerID, re[1].InnerID}
+		slices.Sort(got)
+		want := []string{ks[1].InnerID, ks[2].InnerID}
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Fatalf("re-deposited %v, want %v", got, want)
+		}
+		if len(p.Keep.Entries) != 2 {
+			t.Fatalf("%d kept, the one P processed should be dropped", len(p.Keep.Entries))
+		}
+	})
+	fx.drain()
+	for _, k := range kept(fx, c) {
+		var first time.Time
+		for _, o := range ks {
+			if o.InnerID == k.InnerID {
+				first = o.First
+			}
+		}
+		if k.Mailbox == old || k.Mailbox == "" || !k.First.Equal(first) || !k.Cutoff.Equal(tell.UTC().Add(KeepWindow)) {
+			t.Fatalf("kept again: %+v", k)
+		}
+	}
+}
+
+// A null last_msg_id deposits every pinned entry again.
+func TestTellNullLastMsgIDReDepositsAll(t *testing.T) {
+	fx, c := keepFx(t)
+	old, _ := keepThree(t, fx, c)
+	fx.do(func(m *Manager) {
+		m.tellingReceived(m.peer(c), &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		n := 0
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				n++
+			}
+		}
+		if n != 3 {
+			t.Fatalf("%d re-deposited, want 3", n)
+		}
+	})
+}
+
+// Step 4: a telling for P's current mailbox, or for a mailbox Q has not
+// followed P away from, is acked and ignored (audited); so is one with the
+// switch off, and one that does not read.
+func TestTellIgnored(t *testing.T) {
+	fx, c := keepFx(t)
+	old, _ := keepThree(t, fx, c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		for _, mb := range []string{p.Relay.Mailbox, relayauth.MailboxID(rkPub(rkKey(0x63)))} {
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: mb}, m.now(), m.now())
+		}
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				t.Fatal("deposited again for a mailbox not pinned")
+			}
+		}
+		if _, ok := p.Keep.Pins[old]; !ok || !auditedIn(m, "telling_ignored") {
+			t.Fatal("the pin went, or the ignored telling was not audited")
+		}
+		s := &Session{m: m, peer: p, now: m.now()}
+		m.opt.RelayKeyRotation = false
+		in := &envelope.Inner{ID: "01JAAAAAAAAAAAAAAAAAAAAAAD", Type: peerwire.TypeRelayMailboxClosed, Body: []byte(`{"mailbox":"` + old + `","last_msg_id":null}`)}
+		_, _ = m.hMailboxClosed(context.Background(), s, in)
+		if _, ok := p.Keep.Pins[old]; !ok {
+			t.Fatal("acted on with the switch off")
+		}
+		m.opt.RelayKeyRotation = true
+		in.Body = []byte(`{"mailbox":"` + old + `"}`)
+		_, _ = m.hMailboxClosed(context.Background(), s, in)
+		if _, ok := p.Keep.Pins[old]; !ok || !auditedIn(m, "telling_malformed") {
+			t.Fatal("acted on a telling that does not read, or did not audit it")
+		}
+		in.Body = []byte(`{"mailbox":"` + old + `","last_msg_id":null}`)
+		_, _ = m.hMailboxClosed(context.Background(), s, in)
+		if _, ok := p.Keep.Pins[old]; ok {
+			t.Fatal("a good telling through the handler did not end the pin")
+		}
+	})
+}
+
+// (#21296 item 4) A marker (no inner) above last_msg_id is told, never
+// deposited; a deleted one is audited only.
+func TestTellMarkerToldNeverDeposited(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := p.Relay.Mailbox
+		t0 := m.now()
+		p.Keep = &RelayKeep{Entries: []KeptEntry{
+			{InnerID: "marker", MsgID: "01J0000000000000000000000Z", Mailbox: old, Type: "message.deliver", At: t0, First: t0},
+			{InnerID: "deleted-marker", MsgID: "01J0000000000000000000000Y", Mailbox: old, Type: "message.deliver", At: t0, First: t0, Deleted: true},
+		}}
+		k1 := rkKey(0x64)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, t0)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, t0, t0)
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				t.Fatal("a marker was deposited")
+			}
+		}
+	})
+	told := 0
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			if a.Kind == NoticeUnconfirmed {
+				told++
+				if a.Ref != "marker" {
+					t.Fatalf("told %q", a.Ref)
+				}
+			}
+		}
+	})
+	if told != 1 {
+		t.Fatalf("told %d, want the marker alone", told)
+	}
+}
+
+// Step 5's cutoff binds every attempt: at it a re-deposit still waiting
+// ends, told (a member message) or audited (a receipt; a deleted one), and
+// a deposit attempt after it is never made.
+func TestTellCutoffBindsEveryAttempt(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	sendBody(t, fx, c, "message.receipt", `{"message_id":"x","receipt":"read","at":"2026-11-30T00:00:00Z"}`)
+	var cutoff time.Time
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := p.Relay.Mailbox
+		k1 := rkKey(0x65)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, m.now())
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		cutoff = m.now().UTC().Add(KeepWindow)
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				e.AwaitToken, e.NotBefore = true, m.now().Add(365*24*time.Hour) // waiting for a token
+			}
+		}
+		m.cutoffTicks(cutoff.Add(-time.Second))
+		for _, e := range m.st.Outbox {
+			if !e.Cutoff.IsZero() && e.Done {
+				t.Fatal("ended before its cutoff")
+			}
+		}
+		m.cutoffTicks(cutoff)
+		for _, e := range m.st.Outbox {
+			if !e.Cutoff.IsZero() && !e.Done {
+				t.Fatal("still waiting past its cutoff")
+			}
+		}
+	})
+	told := 0
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			if a.Kind == NoticeUnconfirmed {
+				told++
+			}
+		}
+		if !auditedIn(m, "undelivered_cutoff") {
+			t.Fatal("not audited")
+		}
+	})
+	if told != 1 {
+		t.Fatalf("told %d, want the message alone (not the receipt)", told)
+	}
+	// An attempt at the cutoff itself is never made.
+	fx.do(func(m *Manager) {
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, Payload: []byte("x"), Cutoff: m.now()}
+		if err := m.depositPayload(context.Background(), e, e.Payload, m.now()); err != nil || !e.Done {
+			t.Fatalf("an attempt after the cutoff: %v %+v", err, e)
+		}
+	})
+}
+
+// The cutoff is the first telling's: a later telling covering the entry
+// again does not move it, and a relay's deposited_at later than the
+// vault's clock is taken as now.
+func TestTellCutoffNeverMoves(t *testing.T) {
+	fx, c := keepFx(t)
+	old, _ := keepThree(t, fx, c)
+	var first time.Time
+	fx.do(func(m *Manager) {
+		first = m.now().UTC().Add(KeepWindow)
+		m.tellingReceived(m.peer(c), &peerwire.MailboxClosed{Mailbox: old}, m.now().Add(400*24*time.Hour), m.now())
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() && !e.Cutoff.Equal(first) {
+				t.Fatalf("a far-future deposited_at moved the cutoff: %v", e.Cutoff)
+			}
+		}
+	})
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		mb := p.Relay.Mailbox
+		k2 := rkKey(0x66)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k2)), PK: rkPub(k2)}
+		m.keepPin(p, []string{mb}, m.now())
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: mb}, m.now().Add(10*24*time.Hour), m.now().Add(10*24*time.Hour))
+		n := 0
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				n++
+				if !e.Cutoff.Equal(first) {
+					t.Fatalf("a later telling moved the cutoff to %v", e.Cutoff)
+				}
+			}
+		}
+		if n != 3 {
+			t.Fatalf("%d re-deposited by the second telling", n)
+		}
+	})
+}
+
+// The drop record of the mailbox is told when last_msg_id is below its
+// highest msg_id, and not otherwise; either way it ends.
+func TestTellDropRecord(t *testing.T) {
+	for _, below := range []bool{true, false} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			old := p.Relay.Mailbox
+			p.Keep = &RelayKeep{Dropped: []KeepDropRecord{{Mailbox: old, Count: 2, MaxMsgID: "01J0000000000000000000000M", Ref: "r", Until: m.now().Add(KeepWindow)}}}
+			k1 := rkKey(0x67)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+			m.keepPin(p, []string{old}, m.now())
+			last := "01J0000000000000000000000Z"
+			if below {
+				last = "01J0000000000000000000000A"
+			}
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old, LastMsgID: last}, m.now(), m.now())
+			if p.Keep != nil && len(p.Keep.Dropped) != 0 {
+				t.Fatal("the record stayed")
+			}
+		})
+		told := 0
+		fx.do(func(m *Manager) {
+			for _, a := range fx.sink.got {
+				if a.Kind == NoticeUnconfirmed {
+					told++
+				}
+			}
+		})
+		if below && told != 2 || !below && told != 0 {
+			t.Fatalf("below %v: told %d", below, told)
+		}
+	}
+}
+
+// A message.attachment.deliver goes again without blob and expires_at (P's
+// missing is answered by attMissing; the fresh upload first is PR 9b).
+func TestTellAttachmentWithoutBlob(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"m-1","blob":"b-1","expires_at":"2026-12-30T00:00:00Z","attachments":[]}`)
+	var old string
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old = p.Relay.Mailbox
+		k1 := rkKey(0x68)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, m.now())
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+	})
+	fx.drain()
+	ks := kept(fx, c)
+	if len(ks) != 1 {
+		t.Fatalf("%d kept", len(ks))
+	}
+	in, err := envelope.ParseInner(ks[0].Inner, envelope.ModeSealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := string(in.Body); strings.Contains(b, "blob") || strings.Contains(b, "expires_at") || !strings.Contains(b, `"message_id":"m-1"`) {
+		t.Fatalf("re-deposited body %s", b)
+	}
+}
+
+// A deleted message leaving the keep (60 days after its first 201) takes
+// its re-deposit still waiting with it, audited only.
+func TestTellDeletedLeavingEndsTheReDeposit(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := p.Relay.Mailbox
+		k1 := rkKey(0x69)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, m.now())
+		m.keepDeleted(c, "m-1")
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		if re == nil {
+			t.Fatal("a deleted message is deposited again if needed")
+		}
+		m.keepTick(p, p.Keep.Entries[0].First.Add(KeepWindow))
+		if !re.Done || !auditedIn(m, "keep_deleted_ended") {
+			t.Fatal("the re-deposit stayed after the deleted message left the keep")
+		}
+	})
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			if a.Kind == NoticeUnconfirmed || a.Kind == NoticeNotDelivered {
+				t.Fatal("a deleted message was told")
+			}
+		}
+	})
+}
+
+// An entry whose exp passed is dropped at the telling, audited, never
+// deposited again.
+func TestTellExpiredDropped(t *testing.T) {
+	fx, c := keepFx(t)
+	old, _ := keepThree(t, fx, c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		for i := range p.Keep.Entries {
+			p.Keep.Entries[i].Exp = m.now().Add(-time.Second)
+		}
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				t.Fatal("an expired entry was deposited again")
+			}
+		}
+		if !auditedIn(m, "held_expired") {
+			t.Fatal("not audited")
+		}
+	})
+}
+
+// --- the carry list (#21296) ---
+
+// sendCFromAt is sendCFrom with the relay's deposited_at.
+func sendCFromAt(d *devFixture, td *tdev, k []byte, typ, body string, at time.Time) {
+	d.seq++
+	id, _ := envelope.NewULID(time.Now())
+	raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: time.Now(), Body: []byte(body)})
+	if err != nil {
+		panic(err)
+	}
+	msg := Message{MsgID: fmt.Sprintf("g%03d", d.seq), Sender: relayauth.EncodeKey(k), JTI: "standing-" + td.peer.ID, Payload: raw,
+		DepositedAt: at.UTC().Format(time.RFC3339Nano)}
+	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg})
+}
+
+// Item 1: a pin made by rule U takes the vault's clock, never the update's
+// relay time.
+func TestKeepPinThroughRuleUTakesTheVaultsClock(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	p.PeerFeatures = append(p.PeerFeatures, capRelayFollow)
+	old := p.Relay.Mailbox
+	k1 := rkKey(0x61)
+	relayAt := time.Now().Add(-20 * 24 * time.Hour)
+	sendCFromAt(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))), relayAt)
+	var now time.Time
+	d.withLock(func(m *Manager) { now = m.now() })
+	at, ok := p.Keep.Pins[old]
+	if !ok {
+		t.Fatal("not pinned")
+	}
+	if d := now.Sub(at); d < 0 || d > time.Minute {
+		t.Fatalf("the pin at %v, the vault's clock %v (the relay's %v)", at, now, relayAt)
+	}
+}
+
+// Item 2: a follow over two links pins both mailboxes it passed.
+func TestKeepTwoLinkFollowPinsBoth(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	p.PeerFeatures = append(p.PeerFeatures, capRelayFollow)
+	old := p.Relay.Mailbox
+	k1, k2 := rkKey(0x61), rkKey(0x62)
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k2, rkLink(t, k, k1), rkLink(t, k1, k2))))
+	if p.Relay.Mailbox != relayauth.MailboxID(rkPub(k2)) {
+		t.Fatalf("not followed over two links (mailbox %s)", p.Relay.Mailbox)
+	}
+	for _, mb := range []string{old, relayauth.MailboxID(rkPub(k1))} {
+		if p.Keep == nil {
+			t.Fatal("no pin made")
+		}
+		if _, ok := p.Keep.Pins[mb]; !ok {
+			t.Fatalf("mailbox %s not pinned", mb)
+		}
+	}
+}
+
+// Item 3: a follow toward a peer without relay_follow makes no keep.
+func TestKeepNoneTowardAPeerWithoutRelayFollow(t *testing.T) {
+	d, td, p, k := rkConnU(t)
+	p.PeerFeatures = slices.DeleteFunc(p.PeerFeatures, func(f string) bool { return f == capRelayFollow })
+	k1 := rkKey(0x61)
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))))
+	if p.Keep != nil {
+		t.Fatalf("a keep toward a peer without relay_follow: %+v", p.Keep)
+	}
+}

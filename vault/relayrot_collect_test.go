@@ -116,7 +116,7 @@ func TestRelayRotOldMailboxStopsThirteenDaysAfterItsAnchor(t *testing.T) {
 	if collects, _ := fx.worldLog(); strings.Contains(strings.Join(collects, ","), old) {
 		t.Fatalf("collected once the stop was due: %v", collects)
 	}
-	if o := fx.old(0); o.Collect.Stopped.IsZero() || !o.Collect.TellingDue || o.Collect.LastMsgID != "01A" {
+	if o := fx.old(0); o.Collect.Stopped.IsZero() || o.Collect.TellingDue || o.Collect.LastMsgID != "01A" {
 		t.Fatalf("at 13 days %+v", o.Collect)
 	}
 	fx.w.mu.Lock()
@@ -144,7 +144,7 @@ func TestRelayRotLateSecondWriteStopsAtOnce(t *testing.T) {
 	}
 	fx.setClk(fx.clk.Add(OldMailboxStop + time.Hour))
 	fx.restart()
-	if o := fx.old(0); o.Collect.Stopped.IsZero() || !o.Collect.TellingDue {
+	if o := fx.old(0); o.Collect.Stopped.IsZero() || o.Collect.TellingDue { // stopped, the telling queued in the same run
 		t.Fatalf("old %+v", o.Collect)
 	}
 }
@@ -157,7 +157,7 @@ func TestRelayRotOldMailboxUnknownStopsAtOnce(t *testing.T) {
 	fx.w.collectErr[old] = relayErr(404, CodeMailboxUnknown)
 	fx.w.mu.Unlock()
 	fx.step()
-	if o := fx.old(0); o.Collect.Stopped.IsZero() || !o.Collect.TellingDue {
+	if o := fx.old(0); o.Collect.Stopped.IsZero() || o.Collect.TellingDue { // stopped, the telling queued in the same run
 		t.Fatalf("old %+v", o.Collect)
 	}
 	fx.crash()
@@ -213,7 +213,7 @@ func TestRelayRotCurrentMailboxUnknownWhilePending(t *testing.T) {
 	if fx.pending() != nil {
 		t.Fatal("not completed")
 	}
-	if o := fx.old(0); o.Mailbox != cur || o.Collect.Stopped.IsZero() || !o.Collect.TellingDue {
+	if o := fx.old(0); o.Mailbox != cur || o.Collect.Stopped.IsZero() || o.Collect.TellingDue { // the telling queued at the second write
 		t.Fatalf("old %+v", o)
 	}
 }

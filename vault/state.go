@@ -261,7 +261,7 @@ type RelayWaiting struct {
 // mailbox later than two leases after an id was given, or the ceiling
 // set, without it shows the relay no longer has it: it is pruned. Stopped is when the
 // vault ended its collects of the mailbox (zero: not ended); TellingDue:
-// relay.mailbox.closed is owed for it (sent by a later change).
+// relay.mailbox.closed is owed for it (queueTellings sends it).
 type MailboxCollect struct {
 	LastMsgID   string               `json:"last_msg_id,omitempty"`
 	Unprocessed []string             `json:"unprocessed,omitempty"`
@@ -271,6 +271,12 @@ type MailboxCollect struct {
 	CeilingAt   time.Time            `json:"ceiling_at,omitzero"`
 	Stopped     time.Time            `json:"stopped,omitzero"`
 	TellingDue  bool                 `json:"telling_due,omitempty"`
+	// Above maps the msg_ids processed from the mailbox above LastMsgID to
+	// their §8.2 dedupe keys (peer|inner id), for the dedupe after the
+	// telling (§3.4.2 RK14 step 2): pruned as LastMsgID passes them and when
+	// §8.2 forgets the key, and handed to each connection's TellHold when
+	// the telling is queued.
+	Above map[string]string `json:"above,omitempty"`
 }
 
 // PendingRelay is a relay key stored before the relay's rotate (§3.4 step
@@ -622,6 +628,11 @@ type Peer struct {
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`
+	// TellDedupe (§3.4.2 RK14 step 2) are this vault's dedupes after its
+	// tellings to the peer: per ended mailbox, the peer's inner ids
+	// processed from it above its last_msg_id, kept 76 days after the
+	// telling's 201.
+	TellDedupe []TellHold `json:"tell_dedupe,omitempty"`
 	// RelayClosures are §3.4.2 RK7's records: per epoch, the latest relay
 	// key of the peer's that a message accepted under it came from, kept
 	// only while the peer has an earlier relay key and pruned to those no
@@ -1237,6 +1248,9 @@ type OutboxEntry struct {
 	// until the vault follows the peer to a newer mailbox, or the hold's
 	// limit; it is not deposited meanwhile.
 	RelayHeld bool `json:"relay_held,omitempty"`
+	// Cutoff (§3.4.2 RK14 step 5) is a re-deposit's cutoff: no attempt is
+	// made after it, and it ends then, told or audited (cutoffEnded).
+	Cutoff time.Time `json:"cutoff,omitzero"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

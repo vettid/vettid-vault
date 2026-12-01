@@ -14,7 +14,7 @@ import (
 // "The telling" step 3, step 6, §8.3 "A local delete"), only with
 // Options.RelayKeyRotation and only toward a peer that advertises
 // relay_follow (as the hold, holdApplies; the lead's reading, GC #20134
-// (C)). The telling itself (steps 4 and 5) comes with the next PR.
+// (C)). The telling itself (steps 2, 4 and 5) is relays9.go.
 
 const (
 	// KeepWindow is how long an accepted deposit is kept after its 201,
@@ -58,6 +58,9 @@ type KeptEntry struct {
 	Exp       time.Time `json:"exp,omitzero"`
 	MessageID string    `json:"message_id,omitempty"`
 	Deleted   bool      `json:"deleted,omitempty"`
+	// Cutoff is the cutoff of the first telling that covered the entry
+	// (step 5): a re-deposit keeps it, and a later telling does not move it.
+	Cutoff time.Time `json:"cutoff,omitzero"`
 }
 
 // KeepDropRecord is the record of a mailbox's member messages dropped at
@@ -161,7 +164,7 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	if err != nil {
 		return
 	}
-	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp}
+	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff}
 	if keptDeliver(in.Type) {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
 			k.MessageID, _ = o.String("message_id")
@@ -188,6 +191,9 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
 		old := p.Keep.Entries[i]
 		k.First, k.Deleted = old.First, old.Deleted
+		if !old.Cutoff.IsZero() {
+			k.Cutoff = old.Cutoff // a re-deposit's 201: its first telling's cutoff stays
+		}
 		wipeBytes(old.Inner)
 		p.Keep.Entries[i] = k
 	} else {
@@ -390,6 +396,11 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 		case !now.Before(keepBase(&e).Add(KeepWindow)) && (!pinned || e.Deleted):
 			if pinned {
 				m.auditRef(now, "keep_deleted_ended", p.ID, e.InnerID) // deleted, pinned: audited only
+			}
+			if e.Deleted {
+				// Leaving the keep also takes it out of a re-deposit still
+				// waiting (step 3 "A local delete"), audited only.
+				m.endRedeposit(p, e.InnerID, now)
 			}
 			gone = true
 		}

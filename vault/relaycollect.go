@@ -78,6 +78,7 @@ func (m *Manager) stopOldCollects(now time.Time) bool {
 		m.dirty = true
 		m.resetCollector()
 	}
+	m.queueTellings(now) // in the run that records the stop, before its write (step 1)
 	return changed
 }
 
@@ -101,6 +102,7 @@ func (m *Manager) mailboxGone(mailbox string, now time.Time) bool {
 	r.Stopped = now.UTC()
 	if mailbox != m.st.Relay.Mailbox {
 		r.TellingDue = true
+		m.queueTellings(now) // an old key's: after the second write, so queued with the stop
 	}
 	m.dirty = true
 	m.resetCollector()
@@ -240,6 +242,11 @@ func (r *MailboxCollect) advance() {
 	if n > 0 {
 		r.LastMsgID = r.Done[n-1]
 		r.Done = append([]string(nil), r.Done[n:]...)
+		for id := range r.Above {
+			if !msgIDBefore(r.LastMsgID, id) {
+				delete(r.Above, id) // at or below last_msg_id: never deposited again
+			}
+		}
 	}
 }
 

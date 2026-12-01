@@ -1202,7 +1202,10 @@ func (m *Manager) housekeeping(now time.Time) {
 		m.rk6Ticks(now)      // §3.4.2 RK6: owed restarts
 		m.rk10Ticks(now)     // §3.4.2 RK10: refused reconnects' next tries
 	}
-	m.rk14Ticks(now)   // §3.4.2 RK14: the hold's limit; with rotation off, an episode left from before ends
+	m.rk14Ticks(now) // §3.4.2 RK14: the hold's limit; with rotation off, an episode left from before ends
+	// §3.4.2 RK14 step 3: a deleted message's re-deposit ends 60 days after
+	// its first 201, before the keep's ticks let its delete record go.
+	m.deletedRedepositTicks(now)
 	m.keepTicks(now)   // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
 	m.tellTicks(now)   // §3.4.2 RK14 step 2: the dedupes after the tellings
 	m.cutoffTicks(now) // §3.4.2 RK14 step 5: a re-deposit still waiting at its cutoff ends

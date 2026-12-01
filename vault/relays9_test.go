@@ -201,7 +201,7 @@ func TestTellOwedUntilItCanGo(t *testing.T) {
 		fx, c := keepFx(t)
 		fx.do(func(m *Manager) {
 			p := m.peer(c)
-			oldMailbox(m, "")
+			oldMailbox(m, "01J00000000000000000000009")
 			lastOld(m).Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|mine"}
 			m.st.SeenInner[c+"|mine"] = m.now()
 			p.Fork = &ForkSuspension{} // suspended: nothing can be queued
@@ -214,9 +214,15 @@ func TestTellOwedUntilItCanGo(t *testing.T) {
 			}
 			if recovers {
 				p.Fork = nil
+				lastOld(m).Collect.LastMsgID = "01J0000000000000000000000Z" // later collects move nothing told
 				m.tellTick(p, m.now().Add(time.Hour))
-				if len(sentTellings(t, m, c)) != 1 || p.TellDedupe[0].Telling == "" {
+				got := sentTellings(t, m, c)
+				if len(got) != 1 || p.TellDedupe[0].Telling == "" {
 					t.Fatalf("the owed telling was not queued: %+v", p.TellDedupe)
+				}
+				// (GC #21857 item 4) The last_msg_id frozen at the stop, not null and not a later one.
+				if got[0].LastMsgID != "01J00000000000000000000009" {
+					t.Fatalf("the owed telling's last_msg_id %q", got[0].LastMsgID)
 				}
 				return
 			}
@@ -256,11 +262,21 @@ func TestTellDeletedAfterTheKeepLeft(t *testing.T) {
 			if re == nil || re.MessageID != "m-1" {
 				t.Fatalf("the re-deposit: %+v", re)
 			}
-			p.Keep.Entries = nil // left the keep at its window
+			p.Keep.Entries = nil // left the keep (the cap)
 			if how == "delete" {
+				// (GC #21857 item 5) It goes on until 60 days after its first 201, as its entry would have.
 				m.keepDeleted(c, "m-1")
-				if !re.Done {
-					t.Fatal("the delete left its re-deposit waiting")
+				if re.Done || re.KeepFirst.IsZero() {
+					t.Fatalf("the delete ended its re-deposit before its 60 days: %+v", re)
+				}
+				re.Cutoff = re.KeepFirst.Add(KeepWindow + time.Hour) // told later than its first 201
+				m.deletedRedepositTicks(re.KeepFirst.Add(KeepWindow - time.Second))
+				if re.Done {
+					t.Fatal("ended before its 60 days")
+				}
+				m.housekeeping(re.KeepFirst.Add(KeepWindow))
+				if !re.Done || !auditedIn(m, "keep_deleted_ended") {
+					t.Fatal("the deleted message's re-deposit outlived its 60 days")
 				}
 				return
 			}
@@ -458,7 +474,15 @@ func keepThree(t *testing.T, fx *rotFx, c string) (string, []KeptEntry) {
 		m.keepPin(p, []string{old}, m.now())
 	})
 	ks := kept(fx, c)
-	slices.SortFunc(ks, func(a, b KeptEntry) int { return strings.Compare(a.MsgID, b.MsgID) })
+	slices.SortFunc(ks, func(a, b KeptEntry) int { // relay order (GC #21857 item 3: m8 < m10)
+		switch {
+		case msgIDBefore(a.MsgID, b.MsgID):
+			return -1
+		case msgIDBefore(b.MsgID, a.MsgID):
+			return 1
+		}
+		return 0
+	})
 	if len(ks) != 3 {
 		t.Fatalf("%d kept", len(ks))
 	}
@@ -1260,6 +1284,268 @@ func TestTellLastMsgIDUpperCase(t *testing.T) {
 		got := sentTellings(t, m, c)
 		if len(got) != 1 || got[0].LastMsgID != id || !lastOld(m).Collect.Told {
 			t.Fatalf("tellings %+v", got)
+		}
+	})
+}
+
+// (GC #21857 item 5) A delete after the kept entry left, with no first 201
+// recorded or past its 60 days, ends the re-deposit at once.
+func TestTellDeletedAfterTheKeepLeftPastItsDays(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd0)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		p.Keep.Entries = nil
+		re.KeepFirst = m.now().Add(-KeepWindow)
+		m.keepDeleted(c, "m-1")
+		if !re.Done {
+			t.Fatal("past its 60 days, the delete left it waiting")
+		}
+	})
+	// With no first 201 recorded: ended at once too.
+	fx2, c2 := keepFx(t)
+	sendBody(t, fx2, c2, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx2.do(func(m *Manager) {
+		p := m.peer(c2)
+		old := followAgain(m, c2, 0xd4)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		p.Keep.Entries = nil
+		re.KeepFirst = time.Time{}
+		m.keepDeleted(c2, "m-1")
+		if !re.Done {
+			t.Fatal("with no first 201, the delete left it waiting")
+		}
+	})
+}
+
+// A re-deposit of a message not deleted is not ended at 60 days after its
+// first 201: only its cutoff ends it.
+func TestTellNotDeletedReDepositRunsToItsCutoff(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd5)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		re.Cutoff = re.KeepFirst.Add(KeepWindow + time.Hour)
+		m.deletedRedepositTicks(re.KeepFirst.Add(KeepWindow))
+		if re.Done {
+			t.Fatal("a message not deleted ended at its first 201's 60 days")
+		}
+	})
+}
+
+// (GC #21857 item 1) A delivered or read receipt ends the message's
+// re-deposit still waiting, silently: never told at its cutoff.
+func TestTellReceiptEndsTheReDeposit(t *testing.T) {
+	for _, kind := range []string{"delivered", "read"} {
+		fx, c := keepFx(t)
+		sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			old := followAgain(m, c, 0xd1)
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+			var re *OutboxEntry
+			for _, e := range m.st.Outbox {
+				if !e.Done && !e.Cutoff.IsZero() {
+					re = e
+				}
+			}
+			if re == nil {
+				t.Fatal("no re-deposit")
+			}
+			m.keepReceipt(p, []byte(`{"message_id":"m-2","receipt":"`+kind+`"}`))
+			if re.Done {
+				t.Fatal("another message's receipt ended it")
+			}
+			m.keepReceipt(p, []byte(`{"message_id":"m-1","receipt":"`+kind+`"}`))
+			if !re.Done || !auditedIn(m, "redeposit_receipt_ended") {
+				t.Fatalf("%s: the receipt left the re-deposit waiting", kind)
+			}
+			m.cutoffTicks(re.Cutoff)
+		})
+		fx.do(func(m *Manager) {
+			for _, a := range fx.sink.got {
+				if a.Kind == NoticeUnconfirmed || a.Kind == NoticeNotDelivered {
+					t.Fatalf("%s: a received message was told: %+v", kind, a)
+				}
+			}
+		})
+	}
+}
+
+// (GC #21857 item 2) Removing the connection: a deleted message's
+// re-deposit still waiting is not told as undelivered.
+func TestTellRemovalKeepsTheDeletedExceptionTold(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-2","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd2)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		for i := range p.Keep.Entries {
+			if p.Keep.Entries[i].MessageID == "m-1" {
+				p.Keep.Entries[i].Deleted = true
+			}
+		}
+		m.removePeerWith(p, "", nil, m.now())
+	})
+	fx.do(func(m *Manager) {
+		told := 0
+		for _, a := range fx.sink.got {
+			if a.Kind == NoticeNotDelivered {
+				told++
+			}
+		}
+		if told != 1 {
+			t.Fatalf("%d told undelivered; want the one not deleted", told)
+		}
+	})
+}
+
+// (GC #21857 item 4) A re-deposit's late 201 at a told mailbox above its
+// last_msg_id (or with none) goes again: with its first cutoff, the old
+// entry replaced, no duplicate, the cap applied.
+func TestTellReDepositLate201AboveGoesAgain(t *testing.T) {
+	for _, last := range []string{"m0", ""} { // the fixture's msg_ids are m1, m2, ...
+		fx, c := keepFx(t)
+		old, ks := keepThree(t, fx, c)
+		var cutoff time.Time
+		var second string
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+			cutoff = m.now().UTC().Add(KeepWindow)
+			second = followAgain(m, c, 0xd3)
+		})
+		fx.setClk(fx.clk.Add(time.Hour))
+		fx.do(func(m *Manager) {
+			m.tellingReceived(m.peer(c), &peerwire.MailboxClosed{Mailbox: second, LastMsgID: last}, m.now(), m.now())
+		})
+		fx.drain() // the re-deposits' 201s at second, told already: above, so they go again
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			if len(p.Keep.Entries) != len(ks) {
+				t.Fatalf("last %q: %d kept, want %d", last, len(p.Keep.Entries), len(ks))
+			}
+			seen := map[string]bool{}
+			for _, e := range p.Keep.Entries {
+				if seen[e.InnerID] {
+					t.Fatalf("a duplicate %s", e.InnerID)
+				}
+				seen[e.InnerID] = true
+				if !e.Cutoff.Equal(cutoff) || e.Mailbox == second {
+					t.Fatalf("last %q: kept %+v, want the first cutoff %v", last, e, cutoff)
+				}
+			}
+			n := 0
+			for _, o := range m.st.Outbox {
+				if !o.Done && o.PeerID == c && !o.Cutoff.IsZero() {
+					n++
+					if !o.Cutoff.Equal(cutoff) {
+						t.Fatalf("re-deposit %+v", o)
+					}
+				}
+			}
+			if n != len(ks) {
+				t.Fatalf("last %q: %d re-deposits, want %d", last, n, len(ks))
+			}
+		})
+	}
+}
+
+// (GC #21857 item 5) A re-deposit's 201 whose inner cannot be read back
+// keeps the readable kept entry's content: never a marker for it.
+func TestTellUnreadable201KeepsTheReadableEntry(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		k := p.Keep.Entries[0]
+		m.keepAdd(p, KeptEntry{InnerID: k.InnerID, MsgID: k.MsgID, Type: k.Type, Mailbox: k.Mailbox}, &OutboxEntry{Mailbox: k.Mailbox}, m.now())
+		got := p.Keep.Entries[0]
+		if len(p.Keep.Entries) != 1 || len(got.Inner) == 0 || got.MessageID != "m-1" {
+			t.Fatalf("a marker replaced a readable entry: %+v", got)
+		}
+	})
+}
+
+// (GC #21857 item 4) holdInner records the message_id of a member message.
+func TestTellHoldInnerRecordsTheMessageID(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		in := &envelope.Inner{ID: m.newID(m.now()), Type: "message.deliver", TS: m.now(), Body: []byte(`{"message_id":"m-9","text":"hi"}`)}
+		m.holdInner(m.peer(c), in, "")
+		for _, e := range m.st.Outbox {
+			if !e.Done && e.InnerID == in.ID {
+				if e.MessageID != "m-9" {
+					t.Fatalf("held entry %+v", e)
+				}
+				return
+			}
+		}
+		t.Fatal("not held")
+	})
+}
+
+// (GC #21857 item 4) deletedRedeposit, each way alone.
+func TestTellDeletedRedepositBranches(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		cut := m.now().Add(time.Hour)
+		in2 := m.newID(m.now())
+		p.Keep = &RelayKeep{Deleted: map[string]time.Time{"m-1": m.now(), "": m.now()}, Entries: []KeptEntry{
+			{InnerID: in2, Deleted: true}, {InnerID: "in-3"},
+		}}
+		held := func(id string) []byte {
+			j, _ := (&envelope.Inner{ID: id, Type: "message.deliver", TS: m.now(), Body: []byte(`{}`)}).Marshal(envelope.ModeSealed)
+			return j
+		}
+		cases := []struct {
+			name string
+			e    *OutboxEntry
+			want bool
+		}{
+			{"not a re-deposit", &OutboxEntry{MessageID: "m-1"}, false},
+			{"deleted by message_id", &OutboxEntry{Cutoff: cut, MessageID: "m-1"}, true},
+			{"no message_id", &OutboxEntry{Cutoff: cut, InnerID: "in-3"}, false},
+			{"its kept entry deleted", &OutboxEntry{Cutoff: cut, InnerID: in2}, true},
+			{"its held entry's kept entry deleted", &OutboxEntry{Cutoff: cut, Held: held(in2)}, true},
+			{"a kept entry not deleted", &OutboxEntry{Cutoff: cut, InnerID: "in-3", MessageID: "m-3"}, false},
+		}
+		for _, tc := range cases {
+			if got := m.deletedRedeposit(p, tc.e); got != tc.want {
+				t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+			}
+		}
+		if m.deletedRedeposit(nil, cases[1].e) {
+			t.Error("no peer")
+		}
+		p.Keep = nil
+		if m.deletedRedeposit(p, cases[1].e) {
+			t.Error("no keep")
 		}
 	})
 }

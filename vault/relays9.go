@@ -513,12 +513,35 @@ func (m *Manager) cutoffTicks(now time.Time) {
 // endRedeposit ends p's re-deposit of inner id id still waiting in the
 // outbox, audited only (a deleted message leaving the keep).
 func (m *Manager) endRedeposit(p *Peer, id string, now time.Time) {
+	m.endRedepositAs(p, id, "keep_deleted_ended", now)
+}
+
+// endRedepositAs is endRedeposit audited as event.
+func (m *Manager) endRedepositAs(p *Peer, id, event string, now time.Time) {
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && (o.InnerID == id || heldID(o.Held) == id) {
 			suite.Wipe(o.Held)
 			o.Done, o.Held, o.Payload = true, nil, nil
-			m.auditRef(now, "keep_deleted_ended", p.ID, id)
+			m.auditRef(now, event, p.ID, id)
 			m.dirty = true
+		}
+	}
+}
+
+// deletedRedepositTicks (housekeeping) ends a deleted message's re-deposit
+// still waiting 60 days after its first 201, its kept entry gone (step 3
+// "A local delete"), audited only.
+func (m *Manager) deletedRedepositTicks(now time.Time) {
+	for _, o := range m.st.Outbox {
+		if o.Done || o.Cutoff.IsZero() || o.KeepFirst.IsZero() || now.Before(o.KeepFirst.Add(KeepWindow)) {
+			continue
+		}
+		if p := m.peer(o.PeerID); p != nil && m.deletedRedeposit(p, o) {
+			id := o.InnerID
+			if id == "" {
+				id = heldID(o.Held)
+			}
+			m.endRedeposit(p, id, now)
 		}
 	}
 }

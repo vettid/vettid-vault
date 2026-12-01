@@ -737,6 +737,9 @@ func TestKeepFollowedAtClamped(t *testing.T) {
 		}
 		// Two earlier mailboxes: each its own follow's time.
 		p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{Mailbox: "a"}, CutAt: past}, {Relay: PeerRelay{Mailbox: "b"}, CutAt: past.Add(time.Hour)}}
+		if got := m.followedAt(p, "a", now); !got.Equal(past) {
+			t.Fatalf("a: %v", got)
+		}
 		if got := m.followedAt(p, "b", now); !got.Equal(past.Add(time.Hour)) {
 			t.Fatalf("b: %v", got)
 		}
@@ -801,8 +804,15 @@ func TestKeepDropRecordUntilFromTheRetry(t *testing.T) {
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		t0 := m.now()
-		p.Keep = &RelayKeep{}
-		m.keepDrop(p, &KeptEntry{InnerID: "a", MsgID: "01J0001", Type: "message.deliver", Mailbox: "mb", At: t0.Add(time.Hour), First: t0}, t0)
+		e := &OutboxEntry{Mailbox: p.Relay.Mailbox}
+		// The first 201, then the retry's an hour later, through keepAdd.
+		m.keepAdd(p, KeptEntry{InnerID: "a", MsgID: "01J0001", Type: "message.deliver", Mailbox: p.Relay.Mailbox, At: t0, First: t0}, e, t0)
+		m.keepAdd(p, KeptEntry{InnerID: "a", MsgID: "01J0002", Type: "message.deliver", Mailbox: p.Relay.Mailbox, At: t0.Add(time.Hour), First: t0.Add(time.Hour)}, e, t0.Add(time.Hour))
+		k := p.Keep.Entries[0]
+		if !k.First.Equal(t0) || !k.At.Equal(t0.Add(time.Hour)) {
+			t.Fatalf("the retry: first %v, at %v", k.First, k.At)
+		}
+		m.keepDrop(p, &k, t0.Add(time.Hour))
 		if r := p.Keep.Dropped[0]; !r.Until.Equal(t0.Add(time.Hour).Add(KeepWindow)) {
 			t.Fatalf("until %v", r.Until)
 		}

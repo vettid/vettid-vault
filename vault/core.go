@@ -75,7 +75,7 @@ func (m *Manager) registerCore() {
 	r(TypeRotationResolve, true, []string{KindApp}, m.hRotationResolve) // release R (§3.4)
 	r("relay.address.update", false, all, m.hAddressUpdate)
 	r(peerwire.TypeRelayMailboxClosed, false, conns, m.hMailboxClosed) // §3.4.2 RK14 step 4
-	r(TypeDeviceFeatures, false, devices, m.hDeviceFeatures) // 0.85.4, §10.2
+	r(TypeDeviceFeatures, false, devices, m.hDeviceFeatures)           // 0.85.4, §10.2
 	r("settings.get", true, owners, m.hSettingsGet)
 	r("settings.set", true, owners, m.hSettingsSet)
 	r("account.get", true, owners, m.hAccountGet)

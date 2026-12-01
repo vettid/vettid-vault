@@ -1263,4 +1263,3 @@ func TestTellLastMsgIDUpperCase(t *testing.T) {
 		}
 	})
 }
-

@@ -48,11 +48,14 @@ func TestUpdateVeryLateAnswerOtherSeq(t *testing.T) {
 }
 
 // The rate count is per call: a second call of the same vault is not capped
-// by the first's 10 offers.
+// by the first's 10 offers. A synthetic, defensive check: a vault has one
+// live call at a time (busyExcept), so the second call is a copy of the
+// first's record under another id, never in f.alive.
 func TestUpdateRatePerCall(t *testing.T) {
 	b, id := activeIn(t, "cA", false)
 	c2 := *b.f.calls[id]
 	c2.ID, c2.Upd = newCallID("upd-second"), nil
+	c2.PeerDeviceIK = append([]byte(nil), c2.PeerDeviceIK...)
 	b.f.calls[c2.ID] = &c2
 	at := t1
 	for seq := 1; seq <= 10; seq++ {
@@ -81,7 +84,7 @@ func TestUpdateTTLIs30s(t *testing.T) {
 	if !r.OK() {
 		t.Fatal(r.Code)
 	}
-	want := time.Date(2026, 10, 3, 12, 0, 40, 123e6, time.UTC)
+	want := t1.Add(30*time.Second + 123*time.Millisecond)
 	if o := r.Obj(t); mustStr(t, o, "exp") != envelope.FormatTS(want) || mustStr(t, o, "now") != envelope.FormatTS(now) {
 		t.Fatalf("reply %s", r.Body)
 	}
@@ -218,7 +221,7 @@ func TestUpdateExpiredPeerOfferNotCounted(t *testing.T) {
 // offer at that moment is accepted, not busy.
 func TestUpdateCappedPeerOfferNotOpen(t *testing.T) {
 	b, id := activeIn(t, "cA", false)
-	at := t1
+	at := t1 // every round at one instant, well inside the 10-minute window
 	for seq := 1; seq <= 10; seq++ {
 		b.peer(at, "cA", peerUpd{conn: "cA", id: id, seq: seq, role: UpdateOffer, media: "audio", exp: at.Add(30 * time.Second), p: inP("cA")}.body())
 		if r := featuretest.Call(b.f, b.h, at, "app", "call.update", devUpdate("dev-app", id, seq, UpdateAnswer, "audio", inP("cA"), "")); !r.OK() {

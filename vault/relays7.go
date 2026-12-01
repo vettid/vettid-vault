@@ -58,8 +58,9 @@ func relayHeldJSON(h *RelayHold) []byte {
 //   - An ephemeral message, or a call message held in memory, is not held
 //     either: it ends silently (§8.5, §10.10).
 //   - Refused at a mailbox the vault has since followed the peer away
-//     from: re-addressed at once to the current one, as at a follow; one
-//     on a token of its own (minted by the passed mailbox) ends.
+//     from: re-addressed by the drain's next pass to the current one, as
+//     at a follow; one on a token of its own (minted by the passed
+//     mailbox) ends.
 //   - Past the episode's limit: the entry ends at once.
 //   - Otherwise it is held: not ended, not a failed try, not a reason for
 //     stale. The episode's first refusal sets relay_held (since), with
@@ -84,8 +85,10 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 	case e.Mailbox != p.Relay.Mailbox && e.Token != "":
 		m.endHeld(e, now) // its own token was minted by the passed mailbox: it cannot go elsewhere
 	case e.Mailbox != p.Relay.Mailbox:
-		m.readdress(p, e, true, now)
-		m.sealHeld(p) // not while the current epoch is demoted (sealFor: errDemoted)
+		// Moved by the drain's next pass (releaseHeld), which also keeps
+		// the later deposits to the new mailbox behind it, in order; no
+		// episode starts for it.
+		e.RelayHeld, e.Tried = true, false
 	case p.RelayHold != nil && p.RelayHold.Over:
 		m.addressUpdateRefused(e, tok) // past the limit, a refused update ends its resends (§3.4 (b))
 		m.endHeld(e, now)

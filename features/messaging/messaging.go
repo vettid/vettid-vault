@@ -745,6 +745,9 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 				return nil, errNotFound // not there for an agent (§10.5.1 "Agents")
 			}
 			f.convs[conn] = append(ms[:i:i], ms[i+1:]...)
+			if s != nil && m.Dir == DirOut {
+				s.KeptDeleted(conn, id) // §8.3 "A local delete": a copy kept for a rotation's telling stays
+			}
 			if m.AttID != "" && s != nil {
 				// §10.5.1 "Deletion": its stored attachment is erased.
 				if ah := s.Attachments(); ah != nil {

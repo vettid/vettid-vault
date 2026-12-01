@@ -778,6 +778,14 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 		if err != nil && e.Done && e.QuotaRefresh {
 			m.quotaRefreshEnded(e) // refused: no answer can come
 		}
+		if err != nil && e.Op == OpDeposit && e.RelayHeld {
+			// §3.4.2 RK14: refused at a mailbox the vault has followed the peer
+			// away from, it waits for the next pass to be moved (releaseHeld):
+			// the later deposits to the peer's current mailbox wait behind it.
+			if p := m.peer(e.PeerID); p != nil && e.Mailbox != p.Relay.Mailbox {
+				blocked[p.Relay.URL+"|"+p.Relay.Mailbox] = true
+			}
+		}
 		if err == nil || e.BestEffort {
 			e.Done = true
 			continue
@@ -944,6 +952,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if err == nil {
 		m.recordDepositTime(e, msgID, now)
 		m.keepForS2(e, tok)
+		m.keepDeposit(p, e, msgID, now) // §3.4.2 RK14 step 3
 		return nil
 	}
 	if m.rotationRefused(e, err, now) {
@@ -1189,6 +1198,7 @@ func (m *Manager) housekeeping(now time.Time) {
 		m.rk10Ticks(now)     // §3.4.2 RK10: refused reconnects' next tries
 	}
 	m.rk14Ticks(now) // §3.4.2 RK14: the hold's limit; with rotation off, an episode left from before ends
+	m.keepTicks(now) // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {
 			delete(m.featureReqs, id)

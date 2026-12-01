@@ -387,6 +387,7 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 			sent = true
 		}
 	}
+	m.keepClear(p) // §3.4.2 RK14 step 3: a removal (or a block) deletes the kept and pinned entries
 	if p.Kind == KindConnection {
 		// §7.4: every token issued to the peer is denylisted by jti, so
 		// none of them works again, while a later invitation can still

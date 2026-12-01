@@ -568,6 +568,20 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	if m.beforeAccept(p, ep, in, now) {
 		return ackAfterFlush
 	}
+	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" && p.Keep != nil {
+		// §3.4.2 RK14 step 3: a delivered or read receipt ends the keep of
+		// the message it names, once the checks above have passed (the
+		// suspension and fork drops, Table A) and only if nothing refused it
+		// as a peer key. It runs before the ts window, the rate limit, the
+		// dedupe and the gate: an authenticated receipt from the peer proves
+		// the peer has the message, whatever happens to the receipt itself.
+		body, n := append([]byte(nil), in.Body...), m.peerKeyRefusals
+		defer func() {
+			if m.peerKeyRefusals == n {
+				m.keepReceipt(p, body)
+			}
+		}()
+	}
 	if ep != nil {
 		// §3.4.2 RK7: accepted under ep from sender, recorded once the
 		// handler is done and only if nothing refused the message.

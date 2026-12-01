@@ -25,7 +25,8 @@ const (
 
 // Tick implements vault.TickObserver: housekeeping (every collect, at least
 // every 25 s, §12.2, before the batch's messages) ends a ringing call at its
-// exp. After a gap in collecting it starts the watched calls' count again.
+// exp, and (0.98.0) clears an open call.update offer at its limit. After a
+// gap in collecting it starts the watched calls' count again.
 func (f *Feature) Tick(s *vault.Session) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -36,6 +37,7 @@ func (f *Feature) Tick(s *vault.Session) {
 	f.iceSrc.Prime(s, now) // the pool is refilled when it runs short and the limits allow
 	for _, id := range f.sorted() {
 		c := f.calls[id]
+		sweepUpdate(c, now) // (0.98.0) an open update offer past its time is cleared
 		switch {
 		case c.State == StateRinging && !now.Before(c.Exp):
 			f.ringTimeout(s, c)

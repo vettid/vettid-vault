@@ -45,6 +45,11 @@ type TypeSpec struct {
 	Type string
 	// Request types get a response with the same type (§8.1).
 	Request bool
+	// DeviceRequest types are requests from an owner device and plain
+	// messages from a connection, which are never answered (0.98.0:
+	// call.update is "D→V (req), V↔V", §10.10 "Changing a call"). Request
+	// is then false.
+	DeviceRequest bool
 	// Ephemeral types are acked after handling, deduped in memory for
 	// 10 minutes and require `exp` (§8.5). Everything else is durable.
 	Ephemeral bool
@@ -167,6 +172,13 @@ type typeEntry struct {
 }
 
 func (t *typeEntry) allows(kind string) bool { return t.spec.Allows(kind) }
+
+// request reports whether a message of this type from a sender of kind is
+// a request, answered with a response (§8.1): always for a Request type;
+// for a DeviceRequest type only from a device, never from a connection.
+func (t *typeEntry) request(kind string) bool {
+	return t.spec.Request || t.spec.DeviceRequest && kind != KindConnection
+}
 
 // Optional features the core refuses something without (0.26.0,
 // §11.10.8, "Not listed means not registered"): the feature packages'
@@ -461,8 +473,8 @@ type Host interface {
 	// Send sends a message to one principal (an active connection or owner
 	// device) with options (an `exp`, or memory-only delivery).
 	Send(to, typ string, body json.RawMessage, o SendOptions, now time.Time) error
-	// SendCallSignal sends a call's call.ice or call.end to its device,
-	// also to a desktop whose access session has expired or ended: the
+	// SendCallSignal sends a call's call.ice, (0.98.0) call.update or call.end to its
+	// device, also to a desktop whose access session has expired or ended: the
 	// call outlives the session (§6.8, 0.88.13). The hold's and a
 	// suspension's rules still apply.
 	SendCallSignal(to, typ string, body json.RawMessage, o SendOptions, now time.Time) error
@@ -672,8 +684,8 @@ func (s *Session) Send(to, typ string, body json.RawMessage, o SendOptions) erro
 	return s.host.Send(to, typ, body, o, s.now)
 }
 
-// SendCallSignal sends a call's call.ice or call.end to the call's device,
-// within its access session or not (§6.8, 0.88.13).
+// SendCallSignal sends a call's call.ice, (0.98.0) call.update or call.end to the
+// call's device, within its access session or not (§6.8, 0.88.13).
 func (s *Session) SendCallSignal(to, typ string, body json.RawMessage, o SendOptions) error {
 	return s.host.SendCallSignal(to, typ, body, o, s.now)
 }

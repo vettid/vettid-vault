@@ -258,6 +258,8 @@ func checkCallVectors(t *testing.T, dir string) {
 		}
 	}
 
+	checkUpdateVectors(t, d, dir, id, caller.dev, caller.vault, callee.dev, callee.vault)
+
 	// ICE configurations.
 	exp := int64(d.num("ice_exp"))
 	for name, want := range map[string]string{
@@ -317,5 +319,112 @@ func checkGlareVectors(t *testing.T, d doc) {
 	}
 	if wins == 0 || losses == 0 {
 		t.Error("glare: the cases don't show both outcomes")
+	}
+}
+
+// checkUpdateVectors re-derives calls.json's call.update signatures
+// (VAULT-MESSAGING 0.98.0 §10.10 "Changing a call", §16) by hand: mu from
+// its parts, Ed25519 over label_share || mu and label_vouch || device_ik ||
+// mu; then through callwire; and, for this release's calls.json, against
+// the values §16 prints, its negatives included. A frozen calls.json from
+// before 0.98.0 has none.
+func checkUpdateVectors(t *testing.T, d doc, dir, id string, callerDev, callerVault, calleeDev, calleeVault ed25519.PrivateKey) {
+	if _, ok := d.m["update"]; !ok {
+		if dir == Dir {
+			t.Fatal("calls.json has no call.update vectors")
+		}
+		return
+	}
+	u := d.sub("update")
+	pub := func(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
+	parties := append(append([]byte(nil), pub(callerVault)...), pub(calleeVault)...)
+	mu := func(role string, seq int, media string) []byte {
+		m := bytes.Join([][]byte{[]byte(role), []byte(id), []byte(strconv.Itoa(seq)), []byte(media), nil}, []byte{0})
+		return append(m, parties...)
+	}
+	check := func(name, role string, seq int, media string, dev, vault ed25519.PrivateKey) []byte {
+		v := u.sub(name)
+		if v.str("role") != role || v.str("media") != media || v.num("seq") != seq {
+			t.Errorf("update %s: role, media or seq", name)
+		}
+		m := mu(role, seq, media)
+		eq(t, "update "+name+" message", m, v.b64("message_b64"))
+		eq(t, "update "+name+" message (callwire)", callwire.UpdateMessage(role, id, seq, media,
+			callwire.Parties{Caller: pub(callerVault), Callee: pub(calleeVault)}), m)
+		ds := ed25519.Sign(dev, append([]byte("vettid/vms/2/call-share"), m...))
+		eq(t, "update "+name+" device_sig", ds, v.b64("device_sig_b64"))
+		vm := append(append([]byte(nil), pub(dev)...), m...)
+		eq(t, "update "+name+" vouch message", vm, v.b64("vouch_message_b64"))
+		vs := ed25519.Sign(vault, append([]byte("vettid/vms/2/call-vouch"), vm...))
+		eq(t, "update "+name+" vault_sig", vs, v.b64("vault_sig_b64"))
+		if !callwire.ValidShareMessage(m) || callwire.VerifyShare(pub(vault), pub(dev), m, ds, vs) != nil {
+			t.Errorf("update %s: doesn't verify through callwire", name)
+		}
+		return m
+	}
+	offer := check("offer", "update-offer", 1, "video", callerDev, callerVault)
+	check("answer", "update-answer", 1, "video", calleeDev, calleeVault)
+	offer2 := check("offer_seq2", "update-offer", 2, "video", callerDev, callerVault)
+	offer12 := check("offer_seq12_audio", "update-offer", 12, "audio", callerDev, callerVault)
+	if !bytes.Contains(offer12, []byte{0, '1', '2', 0}) {
+		t.Error("seq 12 is not the two bytes 0x31 0x32")
+	}
+	if dir == Dir {
+		// The values VAULT-MESSAGING 0.98.0 §16 prints (an independent
+		// computation).
+		for name, want := range map[string][3]string{
+			"offer": {"7570646174652d6f666665720030314a42325a3656394b334d344e355036513752385339543530003100766964656f00c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445af80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+				"98da08e87b394f47cb7306551652c1f3bd929e3088f4c3e7eb83c28b1e7de26a7e857ed79d04c269c650ff992b384fa01480f46f9eba90f35dc24fcc15a6400b",
+				"98d5bdebd3cf4c11b2d1a1b73579a525eddcef84b973c642868d91273080a8afe7356c1b99b27db890957b359f500b4ff4665b809172d82bc65f0a1a223efc08"},
+			"answer": {"7570646174652d616e737765720030314a42325a3656394b334d344e355036513752385339543530003100766964656f00c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445af80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+				"ba8774bf9eb48b9ae6654d9d49e01c6a31bb719cfacaab2d5a3710eb411cf7fadcc4bf843956516cb8e7527e42f08269962308898b3f604272e446241d72ab06",
+				"c51d6f14aa294d05253aae5c6bf8d9054cbfb0eddf2644b460ffec8be4e821e58828effb938396bb9ae4184922ec4cd0b46243d67eaa7ea538a657edd6d73706"},
+			"offer_seq2": {"7570646174652d6f666665720030314a42325a3656394b334d344e355036513752385339543530003200766964656f00c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445af80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+				"7660f0d5b4ff5c8b9628929352a4637f75209e6c7ee6269c449265bc4a583287db599e9dece9e575a9c4658667f24299ab8d83ecb81f78e8d9b71f1dd3dcda00",
+				"fddc2b26cf2bace41b755b70dbf1f1cc53c6d9b5499a965a669cd9fd02e45f5865d0ac21c9e539d87e041911f2bdd236d483b261e4814d11e66ad1afe4c80403"},
+			"offer_seq12_audio": {"7570646174652d6f666665720030314a42325a3656394b334d344e35503651375238533954353000313200617564696f00c050c5637a44fa8629fff3cccce2300cb362a63d99d95fc54145266f4332445af80cccdce4ae1c07ae208a2adf99a310ae4207e0306fa0236110b06827bbb8d0",
+				"bddb3aa06e35f08a4e722dd9f19d0223ca1fd8537641eb834bf3e4d33e1404fe23bb8ee37ecf50035739a681820c501c9b1728214ece4f2a3c70d4f13157020d",
+				"df733c7153dbc8d526ce901c638874b8d74d833741aeb984c6957c9a69e487a22afb0df956081b5a825f72a0559e9aec63ca1a965b3e210d5fe9b91d3b396a04"},
+		} {
+			v := u.sub(name)
+			eq(t, "update "+name+" mu (spec §16)", v.b64("message_b64"), mustHex(want[0]))
+			eq(t, "update "+name+" update_sig (spec §16)", v.b64("device_sig_b64"), mustHex(want[1]))
+			eq(t, "update "+name+" vault_sig (spec §16)", v.b64("vault_sig_b64"), mustHex(want[2]))
+		}
+	}
+	// The negatives: each listed signature pair is checked over the mu it
+	// lists, and none verifies, by hand or through callwire. The list covers
+	// §16's four cases.
+	var negs []struct {
+		Case      string `json:"case"`
+		Message   []byte `json:"message_b64"`
+		DeviceIK  []byte `json:"device_ik_b64"`
+		DeviceSig []byte `json:"device_sig_b64"`
+		VaultIK   []byte `json:"vault_ik_b64"`
+		VaultSig  []byte `json:"vault_sig_b64"`
+	}
+	if err := json.Unmarshal(u.m["must_not_verify"], &negs); err != nil {
+		t.Fatalf("must_not_verify: %v", err)
+	}
+	cover := map[string]bool{}
+	for _, n := range negs {
+		if ed25519.Verify(n.DeviceIK, append([]byte("vettid/vms/2/call-share"), n.Message...), n.DeviceSig) ||
+			ed25519.Verify(n.VaultIK, append([]byte("vettid/vms/2/call-vouch"), append(append([]byte(nil), n.DeviceIK...), n.Message...)...), n.VaultSig) ||
+			callwire.VerifyShare(n.VaultIK, n.DeviceIK, n.Message, n.DeviceSig, n.VaultSig) == nil {
+			t.Errorf("must_not_verify %q verifies", n.Case)
+		}
+		switch {
+		case bytes.Equal(n.Message, mu("update-answer", 1, "video")) && bytes.Equal(n.DeviceSig, u.sub("offer").b64("device_sig_b64")):
+			cover["offer as answer"] = true
+		case bytes.Equal(n.Message, offer) && bytes.Equal(n.DeviceSig, u.sub("answer").b64("device_sig_b64")):
+			cover["answer as offer"] = true
+		case bytes.Equal(n.Message, offer) && bytes.Equal(n.DeviceSig, u.sub("offer_seq2").b64("device_sig_b64")):
+			cover["seq 2 as 1"] = true
+		case bytes.Equal(n.Message, offer2) && bytes.Equal(n.DeviceSig, u.sub("offer").b64("device_sig_b64")):
+			cover["seq 1 as 2"] = true
+		}
+	}
+	if len(cover) != 4 {
+		t.Errorf("must_not_verify covers %v", cover)
 	}
 }

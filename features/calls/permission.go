@@ -35,7 +35,11 @@ type state struct {
 	Limited    map[string]bool        `json:"limited,omitempty"`
 }
 
-const stateVersion = 2
+// stateVersion 3 (0.98.0): a call's record keeps its form, the peer's device_ik
+// and its update record (update.go). An earlier release refuses it rather
+// than drop them, which would let an old update be replayed (chosen; not in
+// the spec). Versions 1 and 2 still load.
+const stateVersion = 3
 
 // loadState reads the state, also the earlier form (the calls map alone,
 // keyed by call_id, which never has a key "v").

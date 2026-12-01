@@ -204,7 +204,7 @@ func TestCallStateFormsAndRemoval(t *testing.T) {
 	missOne(t, b, t0)
 	featuretest.Call(b.f, b.h, t0, "app", "call.permission.set", `{"connection_id":"cA","allowed":false}`)
 	saved, err := b.f.Save()
-	if err != nil || !strings.Contains(string(saved), `"v":2`) {
+	if err != nil || !strings.Contains(string(saved), `"v":3`) {
 		t.Fatalf("%s %v", saved, err)
 	}
 	g := New(Options{})
@@ -579,7 +579,7 @@ func TestClearAnnouncesAndListLeavesOut(t *testing.T) {
 // A state from a later release is refused, never loaded without what it
 // doesn't know.
 func TestCallStateLaterVersion(t *testing.T) {
-	if err := New(Options{}).Load([]byte(`{"v":3,"calls":{}}`)); err == nil {
+	if err := New(Options{}).Load([]byte(`{"v":4,"calls":{}}`)); err == nil {
 		t.Fatal("a later state version loaded")
 	}
 }

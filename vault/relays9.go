@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vettid/vettid-vault/vms/attwire"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
@@ -381,6 +382,11 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 		return
 	}
 	defer wipeInner(in)
+	if in.Type == TypeAttDeliver && !p.suspended() && p.RelayConflict == nil && m.uploadFirst(p, e, now) {
+		e.Mailbox = ""
+		m.auditRef(now, "redeposit_upload", p.ID, e.InnerID)
+		return
+	}
 	if in.Type == TypeAttDeliver {
 		if out, ok := withoutAttachmentBlob(in.Body); ok {
 			wipeBytes(in.Body)
@@ -551,4 +557,147 @@ func (m *Manager) deletedRedeposit(p *Peer, e *OutboxEntry) bool {
 		}
 	}
 	return false
+}
+
+// uploadFirst is step 5's "Attachments" for kept message.attachment.deliver
+// e: when §10.5.1's conditions for answering a missing hold (the attachment
+// sending or failed unconfirmed, within missing_window, its blob stored,
+// attachment_reoffers and peer_reuploads allowing one more), a fresh upload
+// to P's current mailbox is owed first, and the message goes again with the
+// new blob and expires_at once it is made (redepositAttachment). It reports
+// whether it did so; otherwise the message goes without blob.
+func (m *Manager) uploadFirst(p *Peer, e *KeptEntry, now time.Time) bool {
+	if e.MessageID == "" || m.st.Attach == nil {
+		return false
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Dir != DirOut || a.Conn != p.ID || a.Msg != e.MessageID || a.Erasing {
+			continue
+		}
+		if a.Redeposit == e.InnerID {
+			return true // already owed
+		}
+		sending := a.State == AttSending || a.State == AttFailed && a.Reason == ReasonUnconfirmed
+		if !sending || !a.CW || now.Sub(a.SentAt) > attwire.MissingWindow || a.Reoffers >= m.attLim().Reoffers ||
+			!m.attReuploadBudget(a, now) || a.Redeposit != "" {
+			return false
+		}
+		if a.State == AttFailed {
+			m.attSet(a, AttSending, "", now)
+		}
+		a.Owed, a.Redeposit, a.RedepositCutoff = true, e.InnerID, e.Cutoff
+		a.NotBefore, a.Attempts, a.Stopped = time.Time{}, 0, false
+		m.dirty = true
+		m.attWake()
+		return true
+	}
+	return false
+}
+
+// redepositAttachment deposits again attachment a's kept message to p with
+// its attachment's view replaced by view (the fresh upload's blob and
+// expires_at, or none): the same inner id, a fresh ts, its cutoff, first
+// 201 and message_id (step 5, "Deposits sent again"). It returns the inner
+// id, or "" when the kept message is gone (left the keep, deleted) or its
+// cutoff has passed, audited.
+func (m *Manager) redepositAttachment(p *Peer, a *AttEntry, view []byte, now time.Time) string {
+	var k *KeptEntry
+	if p.Keep != nil {
+		for i := range p.Keep.Entries {
+			if p.Keep.Entries[i].InnerID == a.Redeposit && len(p.Keep.Entries[i].Inner) > 0 {
+				k = &p.Keep.Entries[i]
+			}
+		}
+	}
+	if k == nil {
+		m.auditRef(now, "redeposit_upload_gone", p.ID, a.Redeposit) // left the keep (its window, a delete)
+		return ""
+	}
+	if !a.RedepositCutoff.IsZero() && !now.Before(a.RedepositCutoff) || p.suspended() || p.RelayConflict != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be deposited within its cutoff
+		return ""
+	}
+	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+	if err != nil {
+		return ""
+	}
+	defer wipeInner(in)
+	var top map[string]json.RawMessage
+	if json.Unmarshal(in.Body, &top) != nil {
+		return ""
+	}
+	if view == nil {
+		// Without the upload: the kept view with its blob and expires_at taken out.
+		out, ok := withoutAttachmentBlob(in.Body)
+		var stripped map[string]json.RawMessage
+		if !ok || json.Unmarshal(out, &stripped) != nil {
+			wipeBytes(out)
+			return ""
+		}
+		wipeBytes(out)
+		view = stripped["attachment"]
+		for n, v := range stripped {
+			if n != "attachment" {
+				wipeBytes(v)
+			}
+		}
+	}
+	wipeBytes(top["attachment"]) // the old view, with the ended blob's key
+	top["attachment"] = view
+	body, err := json.Marshal(top)
+	for n, v := range top {
+		if n != "attachment" {
+			wipeBytes(v)
+		}
+	}
+	if err != nil {
+		return ""
+	}
+	wipeBytes(in.Body)
+	in.Body, in.TS, in.Seq = body, now.UTC(), 0
+	id := m.sealAndQueueWake(p, in, m.wakeClass(p, in.Type, in.Body))
+	if id == "" {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		return ""
+	}
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
+			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = k.Cutoff, false, k.MessageID, k.First
+		}
+	}
+	m.auditRef(now, "redeposit", p.ID, k.InnerID)
+	return id
+}
+
+// redepositWithoutUpload sends a's kept message again without blob and
+// expires_at, its owed upload ended without one (step 5's "otherwise").
+func (m *Manager) redepositWithoutUpload(a *AttEntry, now time.Time) {
+	if p := m.peer(a.Conn); p != nil {
+		m.redepositAttachment(p, a, nil, now)
+	}
+	a.Redeposit, a.RedepositCutoff = "", time.Time{}
+	m.dirty = true
+}
+
+// redepositUploadTicks (housekeeping) ends a re-deposit's owed upload
+// still waiting at its cutoff (the budget, a token, a lock): the kept
+// message is told (a member message) or audited, as at any cutoff.
+func (m *Manager) redepositUploadTicks(now time.Time) {
+	if m.st.Attach == nil {
+		return
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Redeposit == "" || a.RedepositCutoff.IsZero() || now.Before(a.RedepositCutoff) {
+			continue
+		}
+		if p := m.peer(a.Conn); p != nil {
+			deleted := false
+			if p.Keep != nil {
+				_, deleted = p.Keep.Deleted[a.Msg]
+			}
+			m.cutoffTold(p, a.Redeposit, TypeAttDeliver, deleted, now)
+		}
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
+		m.dirty = true
+	}
 }

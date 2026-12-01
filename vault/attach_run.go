@@ -823,6 +823,13 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 		e.LatePending = false // the one attempt after an unlock past the window (§10.5.1)
 		m.dirty = true
+		if upErr != nil && e.Redeposit != "" && !transient(upErr) && RelayCode(upErr) != CodeTokenExpired &&
+			RelayCode(upErr) != CodeQuotaExceeded {
+			// (§3.4.2 RK14 step 5) A re-deposit's upload refused for good: the
+			// message goes again without blob and expires_at, as when the
+			// conditions do not hold; P's missing is answered by attMissing.
+			upErr, noUpload = nil, true
+		}
 		if upErr != nil {
 			switch {
 			case RelayCode(upErr) == CodeQuotaExceeded && (RelayQuota(upErr) == "token" || RelayQuota(upErr) == "" && !e.TokenTried):
@@ -867,7 +874,19 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		} else {
 			view = attwire.PeerViewJSON(nil, time.Time{}, e.Kind, e.Size, e.Width, e.Height, thumb)
 		}
-		inner := m.sendTo(p, TypeAttDeliver, body.Raw("attachment", view).Bytes(), m.now())
+		var inner string
+		if e.Redeposit != "" {
+			// (§3.4.2 RK14 step 5, PR 9b) The kept message itself, deposited
+			// again with the fresh upload (or without a blob after a quota).
+			inner = m.redepositAttachment(p, e, view, now)
+			if inner == "" {
+				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, false
+				m.dirty = true
+				return
+			}
+		} else {
+			inner = m.sendTo(p, TypeAttDeliver, body.Raw("attachment", view).Bytes(), m.now())
+		}
 		if inner == "" {
 			attRetry(e, now, 0)
 			m.dirty = true
@@ -877,6 +896,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			e.DeliverAt = now
 		}
 		e.DeliverID = inner
+		e.Redeposit, e.RedepositCutoff = "", time.Time{}
 		e.Caption, e.HasCaption = "", false
 		e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried, e.LatePending = 0, time.Time{}, time.Time{}, false, false
 		e.Owed, e.Corrupt = false, 0 // its objects opened

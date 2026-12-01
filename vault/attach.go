@@ -183,6 +183,12 @@ type AttEntry struct {
 	// missing asked for, not made yet.
 	Reoffers int  `json:"reoffers,omitempty"`
 	Owed     bool `json:"owed,omitempty"`
+	// Redeposit (§3.4.2 RK14 step 5, PR 9b) is the inner id of the kept
+	// message.attachment.deliver this owed upload is for: once uploaded to
+	// the peer's current mailbox, that same message is deposited again with
+	// the new blob (redepositAttachment), within RedepositCutoff.
+	Redeposit       string    `json:"redeposit,omitempty"`
+	RedepositCutoff time.Time `json:"redeposit_cutoff,omitzero"`
 	// TokenAsked: a fresh standing token was asked for after a token
 	// quota (out), with the token's expiry at the time.
 	TokenAsked time.Time `json:"token_asked,omitempty"`
@@ -442,6 +448,11 @@ func (m *Manager) attSet(e *AttEntry, state, reason string, now time.Time) {
 	e.State, e.Reason = state, reason
 	if state == AttFailed || state == AttStored || state == AttDelivered {
 		e.Owed = false
+		if e.Redeposit != "" {
+			// (§3.4.2 RK14 step 5) The upload a re-deposit waited for can no
+			// longer be made: the message goes now without blob.
+			m.redepositWithoutUpload(e, now)
+		}
 		if state != AttFailed || !e.CW {
 			e.NotBefore = time.Time{}
 		}

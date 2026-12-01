@@ -887,3 +887,126 @@ func TestKeepNoneTowardAPeerWithoutRelayFollow(t *testing.T) {
 		t.Fatalf("a keep toward a peer without relay_follow: %+v", p.Keep)
 	}
 }
+
+// --- the mutants' gaps ---
+
+// A re-deposit takes a fresh ts ("Deposits sent again"): the kept inner's
+// old ts is not the one deposited again.
+func TestTellReDepositTakesAFreshTS(t *testing.T) {
+	fx, c := keepFx(t)
+	old, _ := keepThree(t, fx, c)
+	stale := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		for i := range p.Keep.Entries {
+			e := &p.Keep.Entries[i]
+			in, err := envelope.ParseInner(e.Inner, envelope.ModeSealed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.TS = stale
+			if e.Inner, err = marshalHeld(in); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+	})
+	fx.drain()
+	for _, k := range kept(fx, c) {
+		in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in.TS.Equal(stale) {
+			t.Fatal("deposited again with its old ts")
+		}
+	}
+}
+
+// Kept entries for a mailbox Q never followed P away from are not deposited
+// again by a telling for it.
+func TestTellUnpinnedEntriesStay(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		mb := p.Keep.Entries[0].Mailbox
+		k1 := rkKey(0x6c)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		delete(p.Keep.Pins, mb) // never followed away from it
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: mb}, m.now(), m.now())
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				t.Fatal("deposited again for a mailbox not followed away from")
+			}
+		}
+		if len(p.Keep.Entries) != 1 || p.Keep.Entries[0].Mailbox != mb {
+			t.Fatalf("the entry changed: %+v", p.Keep.Entries)
+		}
+	})
+}
+
+// A marker leaves the keep at the telling (told), it is not left waiting.
+func TestTellMarkerLeavesTheKeep(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := p.Relay.Mailbox
+		p.Keep = &RelayKeep{Entries: []KeptEntry{{InnerID: "marker", MsgID: "01J0000000000000000000000Z", Mailbox: old, Type: "message.deliver", At: m.now(), First: m.now()}}}
+		k1 := rkKey(0x6d)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, m.now())
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		if len(p.Keep.Entries) != 0 {
+			t.Fatalf("the marker stayed: %+v", p.Keep.Entries)
+		}
+	})
+}
+
+// Toward a suspended connection nothing is deposited again: told at once.
+func TestTellSuspendedToldAtOnce(t *testing.T) {
+	fx, c := keepFx(t)
+	old, _ := keepThree(t, fx, c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Fork = &ForkSuspension{}
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				t.Fatal("deposited again toward a suspended connection")
+			}
+		}
+		if !auditedIn(m, "undelivered_cutoff") {
+			t.Fatal("not told or audited")
+		}
+	})
+}
+
+// Housekeeping ends a re-deposit still waiting at its cutoff.
+func TestTellCutoffAtHousekeeping(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.gateShut = true
+	fx.do(func(m *Manager) {
+		e := &OutboxEntry{ID: "re", Op: OpDeposit, PeerID: c, InnerID: "x", Type: "message.deliver", Cutoff: m.now().Add(time.Hour),
+			AwaitToken: true, NotBefore: m.now().Add(48 * time.Hour), Payload: []byte("x")}
+		m.st.Outbox = append(m.st.Outbox, e)
+		m.housekeeping(m.now().Add(time.Hour))
+		if !e.Done {
+			t.Fatal("housekeeping left a re-deposit past its cutoff")
+		}
+	})
+}
+
+// An old mailbox's mailbox_unknown queues its telling with the stop.
+func TestTellQueuedAtAnOldMailboxUnknown(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		mb := oldMailbox(m, "")
+		o := lastOld(m)
+		o.Collect.Stopped, o.Collect.TellingDue = time.Time{}, false
+		m.mailboxGone(mb, m.now())
+		if len(sentTellings(t, m, c)) != 1 || o.Collect.TellingDue {
+			t.Fatal("not queued with the stop")
+		}
+	})
+}

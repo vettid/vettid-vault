@@ -29,9 +29,13 @@ const (
 // and returns the fixture after P's telling for the old mailbox.
 func att9bFx(t *testing.T, edit func(m *Manager, a *AttEntry)) (*rotFx, string) {
 	t.Helper()
+	return att9bFxView(t, attwire.PeerViewJSON(&attwire.Blob{ID: "b-old", Key: make([]byte, 32), Size: 10, Mime: attwire.MimeJPEG},
+		time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), "photo", 10, 4, 4, []byte{1}), edit)
+}
+
+func att9bFxView(t *testing.T, view []byte, edit func(m *Manager, a *AttEntry)) (*rotFx, string) {
+	t.Helper()
 	fx, c := keepFx(t)
-	view := attwire.PeerViewJSON(&attwire.Blob{ID: "b-old", Key: make([]byte, 32), Size: 10, Mime: attwire.MimeJPEG},
-		time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), "photo", 10, 4, 4, []byte{1})
 	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"`+att9bMsg+`","sent_at":"2026-12-01T00:00:00Z","attachment":`+string(view)+`}`)
 	fx.do(func(m *Manager) {
 		a := &AttEntry{ID: att9bID, Conn: c, Msg: att9bMsg, Dir: DirOut, State: AttSending, CW: true, Size: 10,
@@ -271,6 +275,9 @@ func TestRedepositUploadTooLate(t *testing.T) {
 	if !told9b(fx) {
 		t.Fatal("not told past its cutoff")
 	}
+	if a := att9b(fx); a.Reoffers != 1 {
+		t.Fatalf("the upload made was not counted: %+v", a)
+	}
 	fx2, c2 := att9bFx(t, nil)
 	fx2.do(func(m *Manager) { m.peer(c2).Keep.Entries = nil })
 	att9bRun(t, fx2, nil)
@@ -329,5 +336,101 @@ func TestRedepositUploadCutoffThroughHousekeeping(t *testing.T) {
 	fx.do(func(m *Manager) { m.housekeeping(cut) })
 	if a := att9b(fx); a.Redeposit != "" || !told9b(fx) {
 		t.Fatalf("housekeeping left it: %+v", a)
+	}
+}
+
+// queuedWithoutBlob reports whether the kept message's re-deposit is
+// queued, without blob and expires_at.
+func queuedWithoutBlob(t *testing.T, m *Manager, inner string) bool {
+	t.Helper()
+	for _, o := range m.st.Outbox {
+		if o.Done || o.InnerID != inner && heldID(o.Held) != inner {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// The kept message leaving the keep while its upload is owed (the cap, its
+// window) goes at once without blob: never left neither deposited nor told.
+func TestRedepositUploadKeptLeaving(t *testing.T) {
+	for _, how := range []string{"cap", "window"} {
+		t.Run(how, func(t *testing.T) {
+			fx, c := att9bFx(t, nil)
+			first, _ := keptBody(t, fx, c)
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				if how == "cap" {
+					m.keepDrop(p, &p.Keep.Entries[0], m.now())
+					if !queuedWithoutBlob(t, m, first) {
+						t.Fatal("not deposited as it left the keep")
+					}
+				} else {
+					// its window: at its cutoff too here (the clock stood still), so told
+					m.keepTick(p, keepBase(&p.Keep.Entries[0]).Add(KeepWindow))
+				}
+				if a := m.st.Attach.Entries[att9bID]; a.Redeposit != "" || a.Owed {
+					t.Fatalf("%+v", a)
+				}
+			})
+			if how == "window" {
+				if !told9b(fx) {
+					t.Fatal("not told as it left the keep at its cutoff")
+				}
+				return
+			}
+			fx.drain()
+			if _, b := keptBody(t, fx, c); strings.Contains(b, "blob") || !strings.Contains(b, att9bMsg) {
+				t.Fatalf("re-deposited %s", b)
+			}
+		})
+	}
+}
+
+// A deleted message leaving the keep takes its owed upload with it,
+// audited only.
+func TestRedepositUploadDeletedLeaving(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	first, _ := keptBody(t, fx, c)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep.Entries[0].Deleted = true
+		m.keepTick(p, keepBase(&p.Keep.Entries[0]).Add(KeepWindow))
+		if queuedWithoutBlob(t, m, first) || !auditedIn(m, "redeposit_upload_ended") {
+			t.Fatal("a deleted message's owed upload not ended, audited")
+		}
+		if a := m.st.Attach.Entries[att9bID]; a.Redeposit != "" {
+			t.Fatalf("%+v", a)
+		}
+	})
+}
+
+// The member deleting the message while its upload is owed: it is still
+// deposited again (without blob), as any re-deposit of a deleted message.
+func TestRedepositUploadMessageDeleted(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	first, _ := keptBody(t, fx, c)
+	fx.do(func(m *Manager) {
+		(managerHost{m}).AttachErase(nil, att9bID)
+		if !queuedWithoutBlob(t, m, first) {
+			t.Fatal("not deposited at the delete")
+		}
+		if a := m.st.Attach.Entries[att9bID]; a.Redeposit != "" || a.Owed {
+			t.Fatalf("%+v", a)
+		}
+	})
+}
+
+// A deliver first sent without a blob (after a quota) owes no upload: its
+// blob was never in the ended mailbox.
+func TestRedepositNoUploadWithoutAKeptBlob(t *testing.T) {
+	view := attwire.PeerViewJSON(nil, time.Time{}, "photo", 10, 4, 4, []byte{1})
+	fx, c := att9bFxView(t, view, nil)
+	if a := att9b(fx); a.Redeposit != "" || a.Owed {
+		t.Fatalf("upload owed for a deliver without blob: %+v", a)
+	}
+	if _, b := keptBody(t, fx, c); strings.Contains(b, "blob") || !strings.Contains(b, att9bMsg) {
+		t.Fatalf("re-deposited %s", b)
 	}
 }

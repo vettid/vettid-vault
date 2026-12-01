@@ -293,6 +293,7 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 
 // keepDrop records or audits a kept entry dropped at the cap.
 func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
+	m.keptLeaving(p, e, now) // an upload still owed for it ends: deposited now, or audited
 	if e.Deleted {
 		m.endRedeposit(p, e.InnerID, now) // a deleted message leaving the keep takes its re-deposit with it
 	}
@@ -487,6 +488,7 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			gone = true
 		}
 		if gone {
+			m.keptLeaving(p, &e, now)
 			wipeBytes(e.Inner)
 		}
 		return gone

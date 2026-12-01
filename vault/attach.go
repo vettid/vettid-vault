@@ -989,6 +989,12 @@ func (h managerHost) AttachErase(_ *Session, attID string) {
 	if e == nil || e.Erasing {
 		return
 	}
+	if e.Redeposit != "" {
+		// (§3.4.2 RK14 step 5) A deleted message is still deposited again,
+		// audited only at its end: it goes now without blob, and P's missing
+		// is answered withdrawn (deleted).
+		m.redepositWithoutUpload(e, m.now())
+	}
 	e.Erasing = true
 	e.Owed = false
 	m.dropBlob(e)

@@ -382,7 +382,8 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 		return
 	}
 	defer wipeInner(in)
-	if in.Type == TypeAttDeliver && !p.suspended() && p.RelayConflict == nil && m.uploadFirst(p, e, now) {
+	if in.Type == TypeAttDeliver && !p.suspended() && p.RelayConflict == nil && hasAttachmentBlob(in.Body) &&
+		m.uploadFirst(p, e, now) {
 		e.Mailbox = ""
 		m.auditRef(now, "redeposit_upload", p.ID, e.InnerID)
 		return
@@ -610,20 +611,52 @@ func (m *Manager) redepositAttachment(p *Peer, a *AttEntry, view []byte, now tim
 		}
 	}
 	if k == nil {
-		m.auditRef(now, "redeposit_upload_gone", p.ID, a.Redeposit) // left the keep (its window, a delete)
+		// Every path out of the keep ends the owed upload first
+		// (keptLeaving), so this is not expected.
+		m.auditRef(now, "redeposit_upload_gone", p.ID, a.Redeposit)
 		return ""
 	}
+	return m.redepositKeptAtt(p, a, k, view, now)
+}
+
+// keptLeaving ends the upload owed for kept entry e as it leaves the keep
+// (its window, the cap, its exp): an expired or deleted message is only
+// audited (step 5, step 3 "A local delete"); otherwise the message goes
+// now without blob and expires_at, while its inner is still kept, so it is
+// never left neither deposited nor told.
+func (m *Manager) keptLeaving(p *Peer, e *KeptEntry, now time.Time) {
+	if m.st.Attach == nil {
+		return
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Conn != p.ID || a.Redeposit != e.InnerID {
+			continue
+		}
+		if e.Deleted || !e.Exp.IsZero() && !now.Before(e.Exp) {
+			m.auditRef(now, "redeposit_upload_ended", p.ID, e.InnerID)
+		} else {
+			m.redepositKeptAtt(p, a, e, nil, now)
+		}
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
+		m.dirty = true
+	}
+}
+
+// redepositKeptAtt is redepositAttachment for kept entry k.
+func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []byte, now time.Time) string {
 	if !a.RedepositCutoff.IsZero() && !now.Before(a.RedepositCutoff) || p.suspended() || p.RelayConflict != nil {
 		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be deposited within its cutoff
 		return ""
 	}
 	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
 	if err != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be read back: as a marker
 		return ""
 	}
 	defer wipeInner(in)
 	var top map[string]json.RawMessage
 	if json.Unmarshal(in.Body, &top) != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
 		return ""
 	}
 	if view == nil {
@@ -700,4 +733,20 @@ func (m *Manager) redepositUploadTicks(now time.Time) {
 		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
 		m.dirty = true
 	}
+}
+
+// hasAttachmentBlob reports whether a message.attachment.deliver body's
+// attachment names a blob: step 5's upload is for one "whose blob was in
+// the ended mailbox", never for one first sent without (after a quota).
+func hasAttachmentBlob(body json.RawMessage) bool {
+	var top struct {
+		Attachment struct {
+			Blob json.RawMessage `json:"blob"`
+		} `json:"attachment"`
+	}
+	if json.Unmarshal(body, &top) != nil {
+		return false
+	}
+	defer wipeBytes(top.Attachment.Blob)
+	return len(top.Attachment.Blob) > 0 && string(top.Attachment.Blob) != "null"
 }

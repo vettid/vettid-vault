@@ -874,12 +874,19 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		} else {
 			view = attwire.PeerViewJSON(nil, time.Time{}, e.Kind, e.Size, e.Width, e.Height, thumb)
 		}
+		defer suite.Wipe(view) // the new blob's key (sealed by now)
 		var inner string
 		if e.Redeposit != "" {
 			// (§3.4.2 RK14 step 5, PR 9b) The kept message itself, deposited
 			// again with the fresh upload (or without a blob after a quota).
 			inner = m.redepositAttachment(p, e, view, now)
 			if inner == "" {
+				if blob != nil {
+					// The upload was made: counted, as any re-upload.
+					e.Reoffers++
+					a := m.st.attach()
+					a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
+				}
 				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, false
 				m.dirty = true
 				return

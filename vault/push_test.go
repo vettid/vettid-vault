@@ -993,4 +993,10 @@ func TestPushCallWake(t *testing.T) {
 	if c := d.m.wakeClass(desk.peer, "call.offer", json.RawMessage(`{"call_id":"c9"}`)); c != "" {
 		t.Fatalf("a desktop's class %q", c)
 	}
+	// (0.98.0, §14.2) call.update wakes nothing, as the other call signalling.
+	for _, typ := range []string{"call.update", "call.ice", "call.answer", "call.end"} {
+		if c := d.m.wakeClass(d.devPeer, typ, json.RawMessage(`{"call_id":"c9"}`)); c != "" {
+			t.Fatalf("%s wakes: %q", typ, c)
+		}
+	}
 }

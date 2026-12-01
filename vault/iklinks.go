@@ -674,11 +674,12 @@ const NoticeOwnRemoval = false
 
 // upkeepTypes are the vault's own messages to a connection, which recover
 // by themselves and are not the member's to be told about: profile and
-// identity upkeep, the held notice; with upkeepPrefixes, the relay's
+// identity upkeep, the held notice, (0.98.0) call.update (§8.3: kept for
+// re-deposit, audited, never told); with upkeepPrefixes, the relay's
 // tokens (relay.token.refresh, relay.token.issued, and the answers to the
 // peer's own, which carry the request's type) and attachment transfers.
 var (
-	upkeepTypes    = map[string]bool{"profile.update": true, "identity.rotate": true, "vault.held": true}
+	upkeepTypes    = map[string]bool{"profile.update": true, "identity.rotate": true, "vault.held": true, "call.update": true}
 	upkeepPrefixes = []string{"relay.", "att."}
 )
 

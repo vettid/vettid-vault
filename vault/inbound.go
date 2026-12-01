@@ -678,14 +678,17 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		m.respondError(p, in, rkey, "unsupported_type", "", now)
 		return disp(eph)
 	}
-	if te.spec.Request {
+	// req: the message is answered, a request of its type, or (0.98.0) a
+	// device's message of a type that is a request from devices only.
+	req := te.request(p.Kind)
+	if req {
 		// §3.5.4 "Using a UTK" (0.52.0): the UTK the request presents is
 		// spent before any other check, so every refusal below leaves it
 		// spent too. A body without a readable utk_id spends nothing.
 		m.spendPresented(p, in, now)
 		defer m.endPresented()
 	}
-	if te.spec.Shape != nil && te.spec.Request && te.allows(p.Kind) && !te.spec.Shape(in.Body) {
+	if te.spec.Shape != nil && req && te.allows(p.Kind) && !te.spec.Shape(in.Body) {
 		// A shape checked before the credential and the hold (§10.5.1
 		// "Compatibility": message.attachment.get{} is bad_request whether
 		// or not the vault is held).
@@ -703,7 +706,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}()
 	}
 	// After the blob cleanup above: the refusal deletes a named blob too.
-	if p.Kind != KindConnection && te.spec.Request && m.serviceDeviceRefused(in.Type, in.Body) {
+	if p.Kind != KindConnection && req && m.serviceDeviceRefused(in.Type, in.Body) {
 		// §6.4: a request naming a service connection for a type it never
 		// takes; nothing is sent.
 		m.respondError(p, in, rkey, "forbidden", "", now)
@@ -714,7 +717,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// §3.5.7: a vault without a credential is restricted; so is one
 		// with a credential but no holder (§3.5.9, 0.52.0), which says so
 		// in the body. Never during enrollment: no credential, no body.
-		if te.spec.Request {
+		if req {
 			var body json.RawMessage
 			if m.credentialExists() {
 				body = NoHolderBody
@@ -731,7 +734,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// with the hold on every owner device, may send only the hold's
 		// allow list. A recovering app keeps its own set (§11.11.5).
 		if st := m.ownerCheckState(now); st != OwnerCheckOK && !m.holdAllows(p, in.Type, in.Body, st) {
-			if te.spec.Request {
+			if req {
 				m.respondError(p, in, rkey, "owner_check_required", "", now)
 			} else {
 				m.audit(now, "owner_check", p.ID)
@@ -756,7 +759,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if af, ok := te.handler.(AppOnlyForms); ok && af.AppOnly(in.Type, in.Body) {
 			// A form only the app may send, whatever the sender's grants
 			// (message.send with an attachment, §10.5.1).
-			if te.spec.Request {
+			if req {
 				m.respondError(p, in, rkey, "forbidden", "", now)
 			} else {
 				m.audit(now, "forbidden_type", p.ID)
@@ -784,9 +787,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 	}
 	if !allowed {
-		if te.spec.Request && refusal != nil {
+		if req && refusal != nil {
 			m.respondErrorBody(p, in, rkey, refusal.Code, refusal.Message, refusal.Body, now)
-		} else if te.spec.Request {
+		} else if req {
 			m.respondError(p, in, rkey, "forbidden", "", now)
 		} else {
 			m.audit(now, "forbidden_type", p.ID)
@@ -797,7 +800,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// §6.8: a desktop or agent acts only within an access session;
 		// a desktop's active call continues until it ends, its own
 		// keep-alive, ice and end passing an expired session.
-		if te.spec.Request {
+		if req {
 			m.respondError(p, in, rkey, "session_required", "", now)
 		} else {
 			m.audit(now, "session_required", p.ID)
@@ -819,7 +822,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 	}
 	if ask {
-		if te.spec.Request && !eph {
+		if req && !eph {
 			m.hold(p, in, key, volatile, held, now)
 		} else {
 			m.audit(now, "approval_required", p.ID)
@@ -851,7 +854,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
 	m.afterHandle(now)
-	if te.spec.Request {
+	if req {
 		var he *HandlerError
 		switch {
 		case errors.Is(herr, ErrDeferred):

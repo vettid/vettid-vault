@@ -1310,6 +1310,49 @@ func TestTellDeletedAfterTheKeepLeftPastItsDays(t *testing.T) {
 			t.Fatal("past its 60 days, the delete left it waiting")
 		}
 	})
+	// With no first 201 recorded: ended at once too.
+	fx2, c2 := keepFx(t)
+	sendBody(t, fx2, c2, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx2.do(func(m *Manager) {
+		p := m.peer(c2)
+		old := followAgain(m, c2, 0xd4)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		p.Keep.Entries = nil
+		re.KeepFirst = time.Time{}
+		m.keepDeleted(c2, "m-1")
+		if !re.Done {
+			t.Fatal("with no first 201, the delete left it waiting")
+		}
+	})
+}
+
+// A re-deposit of a message not deleted is not ended at 60 days after its
+// first 201: only its cutoff ends it.
+func TestTellNotDeletedReDepositRunsToItsCutoff(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd5)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		re.Cutoff = re.KeepFirst.Add(KeepWindow + time.Hour)
+		m.deletedRedepositTicks(re.KeepFirst.Add(KeepWindow))
+		if re.Done {
+			t.Fatal("a message not deleted ended at its first 201's 60 days")
+		}
+	})
 }
 
 // (GC #21857 item 1) A delivered or read receipt ends the message's
@@ -1473,7 +1516,7 @@ func TestTellDeletedRedepositBranches(t *testing.T) {
 		p := m.peer(c)
 		cut := m.now().Add(time.Hour)
 		in2 := m.newID(m.now())
-		p.Keep = &RelayKeep{Deleted: map[string]time.Time{"m-1": m.now()}, Entries: []KeptEntry{
+		p.Keep = &RelayKeep{Deleted: map[string]time.Time{"m-1": m.now(), "": m.now()}, Entries: []KeptEntry{
 			{InnerID: in2, Deleted: true}, {InnerID: "in-3"},
 		}}
 		held := func(id string) []byte {

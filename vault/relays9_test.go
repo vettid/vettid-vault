@@ -963,13 +963,14 @@ func TestTellMarkerLeavesTheKeep(t *testing.T) {
 	})
 }
 
-// Toward a suspended connection nothing is deposited again: told at once.
+// Toward a connection suspended by a rotation conflict nothing is
+// deposited again: told at once.
 func TestTellSuspendedToldAtOnce(t *testing.T) {
 	fx, c := keepFx(t)
 	old, _ := keepThree(t, fx, c)
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
-		p.Fork = &ForkSuspension{}
+		p.Conflict = &RotationConflict{}
 		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
 		for _, e := range m.st.Outbox {
 			if !e.Done && !e.Cutoff.IsZero() {

@@ -53,7 +53,7 @@ func att9bFx(t *testing.T, edit func(m *Manager, a *AttEntry)) (*rotFx, string) 
 
 // att9bRun runs the attachment's one delivery as the runner would (a
 // runner without its loop), with the relay's upload answering err.
-func att9bRun(t *testing.T, fx *rotFx, err error) {
+func att9bRun(t *testing.T, fx *rotFx, err error, check ...func(m *Manager)) {
 	t.Helper()
 	var r *attRunner
 	fx.do(func(m *Manager) {
@@ -67,6 +67,9 @@ func att9bRun(t *testing.T, fx *rotFx, err error) {
 	fx.w.mu.Unlock()
 	fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), true, false)
 	fx.do(func(m *Manager) { m.att = nil })
+	for _, f := range check {
+		fx.do(f)
+	}
 	fx.drain()
 }
 
@@ -109,7 +112,22 @@ func TestRedepositUploadsFirst(t *testing.T) {
 			t.Fatalf("still in the ended mailbox: %q", k.Mailbox)
 		}
 	})
-	att9bRun(t, fx, nil)
+	att9bRun(t, fx, nil, func(m *Manager) {
+		// before its 201: the outbox entry carries the cutoff, first 201 and message_id
+		k := m.peer(c).Keep.Entries[0]
+		n := 0
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.InnerID == first {
+				n++
+				if !o.Cutoff.Equal(k.Cutoff) || !o.KeepFirst.Equal(k.First) || o.MessageID != att9bMsg || o.Tried {
+					t.Fatalf("re-deposit entry %+v", o)
+				}
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%d re-deposits queued", n)
+		}
+	})
 	id, b := keptBody(t, fx, c)
 	if id != first || !strings.Contains(b, newBlob) || strings.Contains(b, "b-old") || !strings.Contains(b, "expires_at") ||
 		!strings.Contains(b, `"message_id":"`+att9bMsg+`"`) || !strings.Contains(b, `"sent_at":"2026-12-01T00:00:00Z"`) {
@@ -240,9 +258,18 @@ func TestRedepositUploadAtItsCutoff(t *testing.T) {
 func TestRedepositUploadTooLate(t *testing.T) {
 	fx, c := att9bFx(t, nil)
 	fx.setClk(att9b(fx).RedepositCutoff)
-	att9bRun(t, fx, nil)
+	att9bRun(t, fx, nil, func(m *Manager) {
+		for _, o := range m.st.Outbox {
+			if !o.Done {
+				t.Fatalf("queued past its cutoff: %+v", o)
+			}
+		}
+	})
 	if _, b := keptBody(t, fx, c); !strings.Contains(b, "b-old") {
 		t.Fatalf("deposited past its cutoff: %s", b)
+	}
+	if !told9b(fx) {
+		t.Fatal("not told past its cutoff")
 	}
 	fx2, c2 := att9bFx(t, nil)
 	fx2.do(func(m *Manager) { m.peer(c2).Keep.Entries = nil })
@@ -272,4 +299,35 @@ func TestRedepositUploadOwedOnce(t *testing.T) {
 			t.Fatalf("%+v", n)
 		}
 	})
+}
+
+func told9b(fx *rotFx) (told bool) {
+	fx.do(func(m *Manager) {
+		for _, n := range fx.sink.got {
+			told = told || n.Kind == NoticeUnconfirmed
+		}
+	})
+	return told
+}
+
+// Toward a suspended connection no upload is owed: the message is told at
+// once, as any re-deposit there.
+func TestRedepositUploadNotOwedWhenSuspended(t *testing.T) {
+	fx, _ := att9bFx(t, func(m *Manager, a *AttEntry) { m.peer(a.Conn).Conflict = &RotationConflict{} })
+	if a := att9b(fx); a.Redeposit != "" || a.Owed {
+		t.Fatalf("upload owed toward a suspended connection: %+v", a)
+	}
+	if !told9b(fx) {
+		t.Fatal("not told at once")
+	}
+}
+
+// Housekeeping ends an upload still waiting at its cutoff.
+func TestRedepositUploadCutoffThroughHousekeeping(t *testing.T) {
+	fx, _ := att9bFx(t, nil)
+	cut := att9b(fx).RedepositCutoff
+	fx.do(func(m *Manager) { m.housekeeping(cut) })
+	if a := att9b(fx); a.Redeposit != "" || !told9b(fx) {
+		t.Fatalf("housekeeping left it: %+v", a)
+	}
 }

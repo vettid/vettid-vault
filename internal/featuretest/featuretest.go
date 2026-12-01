@@ -440,8 +440,12 @@ func (h *Host) VouchCallShare(deviceIK ed25519.PublicKey, m []byte) ([]byte, err
 	if len(deviceIK) != ed25519.PublicKeySize || !callwire.ValidShareMessage(m) {
 		return nil, vault.NewError("bad_request", "") // as the vault answers (vault/host.go)
 	}
-	if v := callwire.VouchingParty(m); v != nil && !v.Equal(h.Identity.Public().(ed25519.PublicKey)) {
+	own := h.Identity.Public().(ed25519.PublicKey)
+	if v := callwire.VouchingParty(m); v != nil && !v.Equal(own) {
 		return nil, vault.NewError("bad_request", "") // (0.88.16) form 2 names another vault on this side
+	}
+	if p, ok := callwire.UpdateParties(m); ok && !own.Equal(p.Caller) && !own.Equal(p.Callee) {
+		return nil, vault.NewError("bad_request", "") // (0.98.0) an update naming neither side as this vault
 	}
 	return suite.Sign(h.Identity, callwire.LabelVouch, callwire.VouchMessage(deviceIK, m))
 }

@@ -383,7 +383,8 @@ func VerifyShare(vaultIK, deviceIK ed25519.PublicKey, m, deviceSig, vaultSig []b
 // ValidShareMessage reports whether m is exactly a share's signed bytes,
 // form 1 (ShareMessage) or (C2) form 2 (OfferMessage2, AnswerMessage2):
 // a known role, a call_id, the role's media, in form 2 the canonical
-// lists, and a share of its size. It is what a vault agrees to vouch for.
+// lists, and a share of its size; or (0.98.0) an update's mu
+// (UpdateMessage). It is what a vault agrees to vouch for.
 func ValidShareMessage(m []byte) bool {
 	role, rest, ok := bytes.Cut(m, []byte{0})
 	if !ok {
@@ -391,6 +392,9 @@ func ValidShareMessage(m []byte) bool {
 	}
 	var n, size int
 	switch string(role) {
+	case RoleUpdateOffer, RoleUpdateAnswer:
+		_, ok := updateParties(m)
+		return ok
 	case RoleOffer, RoleAnswer:
 		n = 2
 	case RoleOffer2:

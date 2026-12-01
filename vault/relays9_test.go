@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/attwire"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 )
@@ -740,7 +741,9 @@ func TestTellDropRecord(t *testing.T) {
 // missing is answered by attMissing; the fresh upload first is PR 9b).
 func TestTellAttachmentWithoutBlob(t *testing.T) {
 	fx, c := keepFx(t)
-	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"m-1","blob":"b-1","expires_at":"2026-12-30T00:00:00Z","attachments":[]}`)
+	view := attwire.PeerViewJSON(&attwire.Blob{ID: "b-1", Key: make([]byte, 32), Size: 10, Mime: attwire.MimeJPEG},
+		time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), "photo", 10, 4, 4, []byte{1})
+	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"m-1","sent_at":"2026-12-01T00:00:00Z","attachment":`+string(view)+`}`)
 	var old string
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
@@ -759,7 +762,8 @@ func TestTellAttachmentWithoutBlob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b := string(in.Body); strings.Contains(b, "blob") || strings.Contains(b, "expires_at") || !strings.Contains(b, `"message_id":"m-1"`) {
+	if b := string(in.Body); strings.Contains(b, "blob") || strings.Contains(b, "expires_at") || !strings.Contains(b, `"message_id":"m-1"`) ||
+		!strings.Contains(b, `"kind":"photo"`) || !strings.Contains(b, `"sent_at"`) {
 		t.Fatalf("re-deposited body %s", b)
 	}
 }

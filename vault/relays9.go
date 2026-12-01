@@ -376,7 +376,7 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	}
 	defer wipeInner(in)
 	if in.Type == TypeAttDeliver {
-		if out, ok := withoutMembers(in.Body, "blob", "expires_at"); ok {
+		if out, ok := withoutAttachmentBlob(in.Body); ok {
 			wipeBytes(in.Body)
 			in.Body = out
 		}
@@ -401,22 +401,41 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	m.auditRef(now, "redeposit", p.ID, e.InnerID)
 }
 
-// withoutMembers is JSON object body without the named members, and true;
-// for a body that is not an object, nil and false. The copies it decoded
-// are wiped.
-func withoutMembers(body json.RawMessage, names ...string) (json.RawMessage, bool) {
-	var o map[string]json.RawMessage
-	if json.Unmarshal(body, &o) != nil {
+// withoutAttachmentBlob is a message.attachment.deliver's body with its
+// attachment's blob and expires_at taken out (the peer view of §10.5.1:
+// {message_id, text?, sent_at, attachment: {blob, kind, size, width,
+// height, thumb, expires_at}}), and true; for a body that does not read
+// so, nil and false. The copies it decoded are wiped (the blob carries the
+// blob's key).
+func withoutAttachmentBlob(body json.RawMessage) (json.RawMessage, bool) {
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
 		return nil, false
 	}
-	for _, n := range names {
-		wipeBytes(o[n])
-		delete(o, n)
+	defer func() {
+		for _, v := range top {
+			wipeBytes(v)
+		}
+	}()
+	var att map[string]json.RawMessage
+	if json.Unmarshal(top["attachment"], &att) != nil || att == nil {
+		return nil, false
 	}
-	out, err := json.Marshal(o)
-	for _, v := range o {
-		wipeBytes(v) // the copies json.Unmarshal made
+	defer func() {
+		for _, v := range att {
+			wipeBytes(v)
+		}
+	}()
+	for _, n := range []string{"blob", "expires_at"} {
+		wipeBytes(att[n])
+		delete(att, n)
 	}
+	a, err := json.Marshal(att)
+	if err != nil {
+		return nil, false
+	}
+	top["attachment"] = a
+	out, err := json.Marshal(top)
 	if err != nil {
 		return nil, false
 	}

@@ -1129,6 +1129,7 @@ func TestTellReDepositKeptAgainKeepsFirstAndCutoff(t *testing.T) {
 		cutoff = m.now().UTC().Add(KeepWindow)
 		p.Keep.Entries = nil // left the keep before the re-deposits' 201s
 	})
+	fx.setClk(fx.clk.Add(time.Hour)) // the re-deposits' 201s come later than the first ones
 	fx.drain()
 	got := kept(fx, c)
 	if len(got) != 3 {
@@ -1248,3 +1249,18 @@ func TestTellToldLivesSixtyDays(t *testing.T) {
 		}
 	})
 }
+
+// (GC #21801) P sends last_msg_id upper case, as Q compares it, whatever form it was recorded in.
+func TestTellLastMsgIDUpperCase(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		id := ulidAt(t, m.now().Add(-time.Hour))
+		oldMailbox(m, strings.ToLower(id))
+		m.queueTellings(m.now())
+		got := sentTellings(t, m, c)
+		if len(got) != 1 || got[0].LastMsgID != id || !lastOld(m).Collect.Told {
+			t.Fatalf("tellings %+v", got)
+		}
+	})
+}
+

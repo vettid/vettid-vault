@@ -2,6 +2,7 @@ package handshake
 
 import (
 	"crypto/ed25519"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"sync"
@@ -80,6 +81,14 @@ type Initiator struct {
 	// verifyOnly: restored without an identity key (RestoreInitiatorVerifyOnly);
 	// an hs.resp is verified and nothing is signed: no hs.fin.
 	verifyOnly bool
+}
+
+// SignsWith reports whether the handshake signs (its hs.fin) with k: a
+// rotated identity key is wiped only once no handshake does.
+func (i *Initiator) SignsWith(k ed25519.PrivateKey) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return len(k) == ed25519.PrivateKeySize && !i.verifyOnly && subtle.ConstantTimeCompare(i.cfg.Identity, k) == 1
 }
 
 func innerMeta(id string, now time.Time) (string, time.Time, error) {

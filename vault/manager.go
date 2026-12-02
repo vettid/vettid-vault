@@ -587,6 +587,11 @@ type keyset struct {
 	// keys of RelayState.Old, in order (§3.4).
 	pendingRelay ed25519.PrivateKey
 	oldRelay     []ed25519.PrivateKey
+	// oldIK are identity keys an identity rotation replaced, and oldIKSeed
+	// their seeds: kept until the rotation's write is stored, and an old key
+	// also until no handshake signs with it (wipeOldIdentity).
+	oldIK     []ed25519.PrivateKey
+	oldIKSeed [][]byte
 }
 
 func (k *keyset) destroy() {
@@ -599,6 +604,12 @@ func (k *keyset) destroy() {
 		suite.Wipe(o)
 	}
 	suite.Wipe(k.ik)
+	for _, o := range k.oldIK {
+		suite.Wipe(o)
+	}
+	for _, s := range k.oldIKSeed {
+		suite.Wipe(s)
+	}
 	if k.kem != nil {
 		k.kem.Destroy()
 	}
@@ -1163,8 +1174,46 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 	}
 	if m.stateWritten {
 		m.stateBehind = false
+		m.wipeOldIdentity()
 	}
 	return err
+}
+
+// wipeOldIdentity wipes what an identity rotation replaced, once a state
+// write has stored the new keys: the old seeds, and each old identity key
+// no handshake still signs with (a connection or reconnect handshake begun
+// before the rotation signs its hs.fin with the ik its hs.init named); such
+// a key waits for a write after that handshake ends. Nothing else keeps
+// them: the host's signers read keys.ik at each call, under m.mu, and a
+// responder keeps no key.
+func (m *Manager) wipeOldIdentity() {
+	k := m.keys
+	if k == nil {
+		return
+	}
+	for _, s := range k.oldIKSeed {
+		suite.Wipe(s)
+	}
+	k.oldIKSeed = nil
+	var keep []ed25519.PrivateKey
+	for _, o := range k.oldIK {
+		if m.signsWith(o) {
+			keep = append(keep, o)
+			continue
+		}
+		suite.Wipe(o)
+	}
+	k.oldIK = keep
+}
+
+// signsWith reports whether a handshake in memory signs with ik.
+func (m *Manager) signsWith(ik ed25519.PrivateKey) bool {
+	for _, i := range m.outgoing {
+		if i.SignsWith(ik) {
+			return true
+		}
+	}
+	return false
 }
 
 // dropVolatile discards the memory-only answers sealed since the last

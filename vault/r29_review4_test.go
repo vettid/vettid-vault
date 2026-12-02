@@ -446,7 +446,7 @@ func TestR29ReconnectNamingPendingBeforeTokenCheck(t *testing.T) {
 func TestR29IdentityRotateAncestorFirstUnexpected(t *testing.T) {
 	f := newR29Fx(t)
 	f.longTokens()
-	oldIK := f.m(1).keys.ik
+	oldIK := append(ed25519.PrivateKey(nil), f.m(1).keys.ik...) // a copy: the rotation wipes the old key once stored
 	f.rotate(1)
 	f.settle() // side 0 follows a→b
 	newIK := f.m(1).keys.ik

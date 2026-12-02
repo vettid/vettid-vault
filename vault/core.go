@@ -829,6 +829,10 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 	m.st.Rotations = append(m.st.Rotations, rot.Marshal())
 	m.st.RetiredKEMs = append(m.st.RetiredKEMs, RetiredKEM{Seed: m.st.KEMSeed, RetiredAt: now})
 	m.keys.retired = append(m.keys.retired, m.keys.kem)
+	// The old ik and its seed are wiped once this write is stored and no
+	// handshake signs with the key (wipeOldIdentity).
+	m.keys.oldIK = append(m.keys.oldIK, m.keys.ik)
+	m.keys.oldIKSeed = append(m.keys.oldIKSeed, m.st.IdentitySeed)
 	m.st.IdentitySeed, m.st.KEMSeed = ikSeed, kemSeed
 	m.keys.ik, m.keys.kem = newIK, newKEM
 	m.st.RotatedAt = now

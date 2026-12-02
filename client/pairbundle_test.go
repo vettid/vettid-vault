@@ -94,7 +94,8 @@ func linkPath(t *testing.T, raw []byte, qkind invite.Kind, relay string, exp tim
 // is set.
 func TestPairBundleRefusesWhatTheLinkRefuses(t *testing.T) {
 	ctx := shortCtx(t)
-	now := time.Now()
+	// Whole seconds, as exp is: "exp now" is then exp equal to now.
+	now := time.Now().Truncate(time.Second)
 	clock := func() time.Time { return now }
 	exp := now.Add(10 * time.Minute)
 	for _, role := range []string{"agent", "desktop"} {
@@ -164,7 +165,14 @@ func TestPairBundleRefusals(t *testing.T) {
 	exp := time.Now().Add(10 * time.Minute)
 	r, v, d := bundleDevice(t, "agent", nil)
 	good := marshalBundle(t, testBundle(t, v, "agent", exp))
-	for _, relay := range []string{"", testRelay + "/", "https://relay.example", testRelay + ":8443", "https://EXAMPLE.com"} {
+	// A relay argument not in canonical form is the caller's error.
+	for _, relay := range []string{"", testRelay + "/", "https://EXAMPLE.com", testRelay + ":443", "example.com", "http://example.com"} {
+		if _, err := d.PairBundle(ctx, good, relay); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("relay %q: %v", relay, err)
+		}
+	}
+	// A canonical relay that is not the vault's.
+	for _, relay := range []string{"https://relay.example", testRelay + ":8443"} {
 		if _, err := d.PairBundle(ctx, good, relay); !errors.Is(err, invite.ErrBundle) {
 			t.Fatalf("relay %q: %v", relay, err)
 		}
@@ -275,8 +283,9 @@ func TestPairBundle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", role, err)
 		}
-		if got := pi.Init(); got.Purpose != handshake.Purpose(role) || got.Ctx != b.InviteID || got.Token == "" {
-			t.Fatalf("%s: hs.init purpose %q ctx %q", role, got.Purpose, got.Ctx)
+		if got := pi.Init(); got.Purpose != handshake.Purpose(role) || got.Ctx != b.InviteID || got.Token == "" ||
+			string(got.Profile) != `{"name":"laptop"}` {
+			t.Fatalf("%s: hs.init purpose %q ctx %q profile %s", role, got.Purpose, got.Ctx, got.Profile)
 		}
 		resp, env, err := pi.Respond(handshake.ResponderConfig{Identity: v.ik, Policy: handshake.PolicyVaultToDevice,
 			CollectSender: v.dev.PK, Token: v.token(time.Hour), Now: now})

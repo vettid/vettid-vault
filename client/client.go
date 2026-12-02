@@ -813,15 +813,18 @@ func (d *Device) startPairing(ctx context.Context, link string, att Attester) er
 }
 
 // PairBundle starts pairing from a pairing code's claim bundle (§6.7.2):
-// the bundle JSON the caller opened after redeeming the code on relay,
-// the relay's canonical URL. It is for a desktop or an agent, the roles a
-// code pairs. It checks what the link path checks once a bundle is
-// opened: the bundle parses strictly, its kind is the device's role,
-// remote is false and exp has not passed. It also requires the vault's
-// relay URL in the bundle, in canonical form (§6.7.2), to be relay
-// (chosen; not in the spec). Then it
-// runs the handshake as Pair does and returns the SAS; call AwaitPaired
-// next. The caller keeps bundle and wipes it.
+// the bundle JSON the caller opened after redeeming the code on relay.
+// relay must already be in canonical form (the code's r, §6.7.2); one
+// that is not is the caller's error (ErrProtocol), refused before
+// anything else and never made canonical here. It is for a desktop or an
+// agent, the roles a code pairs. It checks what the link path checks once
+// a bundle is opened: the bundle parses strictly, its kind is the
+// device's role, remote is false and exp has not passed. It also requires
+// the vault's relay URL in the bundle, in canonical form, to be relay
+// (chosen; not in the spec). Then it runs the handshake as Pair does and
+// returns the SAS; call AwaitPaired next. One call per bundle: a second
+// call with the same bundle replaces the earlier handshake, so the caller
+// drops the bundle (and wipes it) after one call.
 func (d *Device) PairBundle(ctx context.Context, bundle []byte, relay string) (string, error) {
 	if d.isClosed() {
 		return "", ErrClosed
@@ -838,15 +841,18 @@ func (d *Device) startPairingBundle(ctx context.Context, bundle []byte, relay st
 	if d.closed {
 		return ErrClosed
 	}
-	if err := ctx.Err(); err != nil {
-		// As the link path's claim fetch: a cancelled caller spends no
-		// open token.
-		return err
+	if cr, err := paircode.CanonicalRelay(relay); err != nil || cr != relay {
+		return ErrProtocol // the caller passes the code's canonical r
 	}
 	if d.refused != nil {
 		// As in startPairing: the vault record, and the mailbox it names,
 		// stay as they are. A re-pairing uses a new Device.
 		return d.refused
+	}
+	if err := ctx.Err(); err != nil {
+		// As the link path's claim fetch: a cancelled caller spends no
+		// open token.
+		return err
 	}
 	want := map[string]string{"desktop": "desktop", "agent": "agent"}[d.st.Role]
 	if want == "" {

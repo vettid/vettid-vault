@@ -748,3 +748,198 @@ func TestRedepositFreshTS(t *testing.T) {
 		}
 	})
 }
+
+// --- (GC #22011) ---
+
+// att9bKept keeps an attachment's deliver to c (its blob "b-old") with
+// its outgoing entry sending and owed for P's missing, and no telling yet.
+func att9bKept(t *testing.T) (*rotFx, string) {
+	t.Helper()
+	fx, c := keepFx(t)
+	view := attwire.PeerViewJSON(&attwire.Blob{ID: "b-old", Key: make([]byte, 32), Size: 10, Mime: attwire.MimeJPEG},
+		time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), "photo", 10, 4, 4, []byte{1})
+	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"`+att9bMsg+`","sent_at":"2026-12-01T00:00:00Z","attachment":`+string(view)+`}`)
+	fx.do(func(m *Manager) {
+		a := &AttEntry{ID: att9bID, Conn: c, Msg: att9bMsg, Dir: DirOut, State: AttSending, CW: true, Size: 10,
+			Kind: "photo", Width: 4, Height: 4, SentAt: m.now().Add(-time.Hour)}
+		m.st.attach().Entries[att9bID] = a
+		m.attMissing(c, att9bMsg, a, m.now()) // P asks: owed for its missing
+	})
+	return fx, c
+}
+
+// tellWhileUploading has P move to a new mailbox and tell the old one
+// while the attachment's upload is in flight.
+func tellWhileUploading(fx *rotFx, c string, seed byte) {
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			old := p.Relay.Mailbox
+			k := rkKey(seed)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+			m.keepPin(p, []string{old}, m.now())
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		})
+	}
+	fx.w.mu.Unlock()
+}
+
+// (Item 1) A missing upload in flight to the old mailbox when P moves and
+// tells it: the re-deposit's upload is made again, never named in X.
+func TestRedepositBegunDuringAMissingUpload(t *testing.T) {
+	fx, c := att9bKept(t)
+	tellWhileUploading(fx, c, 0xe3)
+	att9bRun(t, fx, nil)
+	a := att9b(fx)
+	if a.Redeposit == "" || !a.Owed || a.Reoffers != 1 {
+		t.Fatalf("not made again: %+v", a)
+	}
+	if _, b := keptBody(t, fx, c); !strings.Contains(b, "b-old") {
+		t.Fatalf("deposited naming the blob in the old mailbox: %s", b)
+	}
+}
+
+// (Item 3) Made again only within attachment_reoffers: past it, the
+// message goes without blob.
+func TestRedepositMailboxRetryWithinTheReoffers(t *testing.T) {
+	fx, c := att9bKept(t)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].Reoffers = m.attLim().Reoffers - 1 })
+	tellWhileUploading(fx, c, 0xe4)
+	att9bRun(t, fx, nil)
+	if a := att9b(fx); a.Redeposit != "" {
+		t.Fatalf("retried past attachment_reoffers: %+v", a)
+	}
+	if _, b := keptBody(t, fx, c); strings.Contains(b, "blob") {
+		t.Fatalf("not without blob: %s", b)
+	}
+}
+
+// (Item 2) A receipt ending the re-deposit in flight, P's missing owed and
+// the mailbox the same: the upload answers the missing (an ordinary deliver).
+func TestRedepositEndedInFlightAnswersTheMissing(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.do(func(m *Manager) { m.attMissing(c, att9bMsg, m.st.Attach.Entries[att9bID], m.now()) })
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			m.keepReceipt(m.peer(c), []byte(`{"message_id":"`+att9bMsg+`","receipt":"delivered"}`))
+		})
+	}
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, nil, func(m *Manager) {
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.Type == TypeAttDeliver && o.Cutoff.IsZero() && o.PeerID == c {
+				return
+			}
+		}
+		t.Fatal("the upload made did not answer P's missing")
+	})
+	if a := att9b(fx); a.Reoffers != 1 || a.Owed {
+		t.Fatalf("%+v", a)
+	}
+}
+
+// (Item 4) An upload made is counted when the entry was erased meanwhile.
+func TestRedepositUploadCountedWhenErased(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { (managerHost{m}).AttachErase(nil, att9bID) }) }
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, nil)
+	fx.do(func(m *Manager) {
+		if n := len(m.st.attach().Reuploads[c]); n != 1 {
+			t.Fatalf("%d re-uploads counted", n)
+		}
+	})
+}
+
+// (Item 6) Every ending of an owed upload: a re-deposit's leaves P's
+// missing owed; a final one clears both.
+func TestRedepositOwedMissingEndings(t *testing.T) {
+	endings := map[string]struct {
+		end      func(t *testing.T, fx *rotFx, m *Manager, c string, a *AttEntry)
+		stillFor bool // still owed for P's missing
+	}{
+		"keptLeaving": {func(_ *testing.T, _ *rotFx, m *Manager, c string, _ *AttEntry) {
+			p := m.peer(c)
+			m.keptLeaving(p, &p.Keep.Entries[0], m.now())
+		}, true},
+		"keepReceipt": {func(_ *testing.T, _ *rotFx, m *Manager, c string, _ *AttEntry) {
+			m.keepReceipt(m.peer(c), []byte(`{"message_id":"`+att9bMsg+`","receipt":"read"}`))
+		}, true},
+		"redepositWithoutUpload": {func(_ *testing.T, _ *rotFx, m *Manager, _ string, a *AttEntry) {
+			m.redepositWithoutUpload(a, m.now())
+		}, true},
+		"attSet delivered": {func(_ *testing.T, _ *rotFx, m *Manager, _ string, a *AttEntry) {
+			m.attSet(a, AttDelivered, "", m.now())
+		}, false},
+		"erase": {func(_ *testing.T, _ *rotFx, m *Manager, _ string, _ *AttEntry) {
+			(managerHost{m}).AttachErase(nil, att9bID)
+		}, false},
+	}
+	for name, tc := range endings {
+		t.Run(name, func(t *testing.T) {
+			fx, c := att9bFx(t, nil)
+			fx.do(func(m *Manager) {
+				a := m.st.Attach.Entries[att9bID]
+				m.attMissing(c, att9bMsg, a, m.now())
+				tc.end(t, fx, m, c, a)
+				if a.Redeposit != "" || a.Owed != tc.stillFor || a.OwedMissing != tc.stillFor {
+					t.Fatalf("owed %v / missing %v, want %v", a.Owed, a.OwedMissing, tc.stillFor)
+				}
+			})
+		})
+	}
+	// The late end and success, through the delivery itself.
+	for _, late := range []bool{true, false} {
+		fx, c := att9bFx(t, nil)
+		fx.do(func(m *Manager) { m.attMissing(c, att9bMsg, m.st.Attach.Entries[att9bID], m.now()) })
+		if late {
+			fx.setClk(att9b(fx).RedepositCutoff)
+		}
+		att9bRun(t, fx, nil)
+		a := att9b(fx)
+		if a.Redeposit != "" || a.Owed != late || a.OwedMissing != late {
+			t.Fatalf("late=%v: owed %v / missing %v", late, a.Owed, a.OwedMissing)
+		}
+	}
+}
+
+// (Item 6) The budget by bytes, and per connection.
+func TestRedepositBudgetBytesAndScope(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		a.Redeposit = "" // as before the telling
+		lim := DefaultAttachLimits
+		lim.PeerReuploadBytes = 15 // room for one of 10 bytes
+		m.opt.AttachLimits = &lim
+		other := &AttEntry{ID: att9bID2, Conn: c, Msg: att9bMsg2, Dir: DirOut, State: AttSending, CW: true, Size: 10, Owed: true}
+		m.st.attach().Entries[att9bID2] = other
+		if m.redepositBudget(a, m.now()) {
+			t.Fatal("the bytes of an owed upload not counted")
+		}
+		other.Conn = "someone-else"
+		if !m.redepositBudget(a, m.now()) {
+			t.Fatal("another connection's owed upload counted")
+		}
+	})
+}
+
+// (Item 6) A re-deposit's upload with budget left is scheduled.
+func TestRedepositSchedulerWithBudgetRuns(t *testing.T) {
+	fx, _ := att9bFx(t, nil)
+	fx.do(func(m *Manager) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		m.att = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+		defer func() { m.att = nil }()
+		if jobs := m.attSchedule(m.now()); len(jobs) != 1 {
+			t.Fatalf("%d jobs, want the upload", len(jobs))
+		}
+		if a := m.st.Attach.Entries[att9bID]; a.Redeposit == "" {
+			t.Fatal("not still owed while it runs")
+		}
+	})
+}

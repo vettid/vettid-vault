@@ -876,7 +876,15 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 		p := m.attPeerReady(e.Conn)
 		if p == nil {
-			return // not offered: the next try makes it again
+			// Not offered: the next try makes it again. (GC #22215 item 3) After
+			// an upload made or tried, that next try is backed off (at most
+			// 30 s), so a peer flapping in and out of a hold is not uploaded to
+			// on every pass.
+			if !uploadSkipped {
+				e.NotBefore = now.Add(attBackoff(e))
+				m.dirty = true
+			}
+			return
 		}
 		e.LatePending = false // the one attempt after an unlock past the window (§10.5.1)
 		m.dirty = true

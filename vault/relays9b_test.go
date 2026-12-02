@@ -12,6 +12,7 @@ import (
 	"github.com/vettid/vettid-vault/vault/store"
 	"github.com/vettid/vettid-vault/vms/attwire"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
@@ -1543,12 +1544,10 @@ func (s *moveOnGet) Get(ctx context.Context, key string) ([]byte, store.Version,
 	return s.Store.Get(ctx, key)
 }
 
-// (GC #22136 item 3) A deliver without an upload (the token tried) whose
-// peer moves meanwhile (during the thumbnail's read): nothing of the old
-// mailbox was made, so it goes to the new one, without blob.
-func TestUploadSkippedMovedPeer(t *testing.T) {
-	fx, c := firstDeliveryFx(t)
-	var newMailbox string
+// onThumbRead gives the attachment a stored thumbnail and runs hook (under
+// the manager's lock) once, while the vault reads it.
+func onThumbRead(t *testing.T, fx *rotFx, hook func(m *Manager)) {
+	t.Helper()
 	fx.do(func(m *Manager) {
 		a := m.st.Attach.Entries[att9bID]
 		a.Key = make([]byte, 32)
@@ -1560,16 +1559,22 @@ func TestUploadSkippedMovedPeer(t *testing.T) {
 			t.Fatal(err)
 		}
 		a.TW = true
-		k := rkKey(0xb1)
-		newMailbox = relayauth.MailboxID(rkPub(k))
 		w := &moveOnGet{Store: m.opt.Store}
-		w.move = func() {
-			fx.do(func(m *Manager) {
-				p := m.peer(c)
-				p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: newMailbox, PK: rkPub(k)}
-			})
-		}
+		w.move = func() { fx.do(hook) }
 		m.opt.Store = w
+	})
+}
+
+// (GC #22136 item 3) A deliver without an upload (the token tried) whose
+// peer moves meanwhile (during the thumbnail's read): nothing of the old
+// mailbox was made, so it goes to the new one, without blob.
+func TestUploadSkippedMovedPeer(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	k := rkKey(0xb1)
+	newMailbox := relayauth.MailboxID(rkPub(k))
+	onThumbRead(t, fx, func(m *Manager) {
+		p := m.peer(c)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: newMailbox, PK: rkPub(k)}
 	})
 	deliverOnce(t, fx, testAttRunner(t), nil, true)
 	fx.drain()
@@ -1585,4 +1590,91 @@ func TestUploadSkippedMovedPeer(t *testing.T) {
 		}
 	}
 	t.Fatal("no deliver to the new mailbox")
+}
+
+// (GC #22215 item 1) sendTo sends nothing (no session) for an upload made at
+// the limit minus one: not counted, still owed, no withdrawn{limit}; the next
+// upload, offered, reaches the limit and goes.
+func TestSendToEmptyAtLimitMinusOne(t *testing.T) {
+	fx, c := att9bKept(t)
+	var kr *handshake.Keyring
+	fx.do(func(m *Manager) {
+		m.st.Attach.Entries[att9bID].Reoffers = m.attLim().Reoffers - 1
+		kr = m.sessions[c]
+	})
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { delete(m.sessions, c) }) }
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, nil)
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		if a.Reoffers != m.attLim().Reoffers-1 || !a.Owed || a.State != AttSending || a.DeliverID != "01JB2Z6V9K3M4N5P6Q7R8S9TF1" {
+			t.Fatalf("not offered (no session), yet counted or ended: %+v", a)
+		}
+	})
+	if withdrawnLimitSent(t, fx, c) {
+		t.Fatal("withdrawn{limit} for an upload not offered")
+	}
+	fx.do(func(m *Manager) { m.sessions[c] = kr })
+	fx.w.mu.Lock()
+	fx.w.onBlob = nil
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, nil)
+	fx.do(func(m *Manager) {
+		if a := m.st.Attach.Entries[att9bID]; a.Reoffers != m.attLim().Reoffers || a.Owed {
+			t.Fatalf("offered: %+v", a)
+		}
+	})
+	if withdrawnLimitSent(t, fx, c) {
+		t.Fatal("withdrawn{limit} for an offered upload")
+	}
+}
+
+// (GC #22215 item 2) Past the first hour, a peer's move is still retried
+// after the backoff (at most 30 s), not the hour's 10 minutes.
+func TestMovedPastTheHour(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].SentAt = m.now().Add(-2 * time.Hour) })
+	moveDuringUpload(fx, c)
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	fx.do(func(m *Manager) {
+		if a := m.st.Attach.Entries[att9bID]; a.NotBefore.After(m.now().Add(outboxMaxBackoff)) || a.Attempts != 1 {
+			t.Fatalf("not the backoff: %+v", a)
+		}
+	})
+}
+
+// (GC #22215 item 3) A peer held during each upload (flapping in and out of
+// a hold): each upload made is backed off, its attempts counted; a deliver
+// without an upload is not.
+func TestFlappingHoldIsBackedOff(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	r := testAttRunner(t)
+	for i := 1; i <= 5; i++ {
+		fx.do(func(m *Manager) { m.peer(c).RelayConflict = nil }) // the hold lifts
+		var before time.Time
+		fx.do(func(m *Manager) { before = m.now() })
+		deliverOnce(t, fx, r, []byte("0123456789"), false)
+		fx.do(func(m *Manager) {
+			a := m.st.Attach.Entries[att9bID]
+			if a.Attempts != i || !a.NotBefore.After(before) || a.NotBefore.After(m.now().Add(outboxMaxBackoff)) || a.DeliverID != "" {
+				t.Fatalf("try %d not backed off: %+v", i, a)
+			}
+		})
+	}
+	if n := uploads(fx); n != 5 {
+		t.Fatalf("%d uploads", n)
+	}
+
+	// No upload tried (the token tried), the peer held during the thumbnail's
+	// read: nothing to back off.
+	fx2, c2 := firstDeliveryFx(t)
+	onThumbRead(t, fx2, func(m *Manager) { m.peer(c2).RelayConflict = &RelayConflict{} })
+	deliverOnce(t, fx2, testAttRunner(t), nil, true)
+	if a := att9b(fx2); a.Attempts != 0 || !a.NotBefore.IsZero() {
+		t.Fatalf("backed off without an upload: %+v", a)
+	}
 }

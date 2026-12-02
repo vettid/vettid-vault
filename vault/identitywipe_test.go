@@ -207,3 +207,107 @@ func TestZeroizeWipesTheOldIdentity(t *testing.T) {
 		t.Fatal("the old ik or seed not wiped by the zeroize")
 	}
 }
+
+// A rotation that fails after drawing leaves nothing of what it drew.
+func TestRotationFailedWipesItsDraws(t *testing.T) {
+	d := newDevFixture(t)
+	var drawn [][]byte
+	d.m.opt.KeyRand = func(n int) ([]byte, error) {
+		if len(drawn) == 1 {
+			return nil, errors.New("no randomness")
+		}
+		b, err := suite.RandomBytes(n)
+		drawn = append(drawn, b)
+		return b, err
+	}
+	if err := rotateLocked(t, d.m); err == nil {
+		t.Fatal("the rotation did not fail")
+	}
+	if len(drawn) != 1 || !zero(drawn[0]) {
+		t.Fatal("the drawn ik seed was not wiped")
+	}
+}
+
+// Two rotations before one write: the write wipes both old keys and seeds.
+func TestTwoRotationsBeforeOneWrite(t *testing.T) {
+	d := newDevFixture(t)
+	ik0, seed0 := d.m.keys.ik, d.m.st.IdentitySeed
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	ik1, seed1 := d.m.keys.ik, d.m.st.IdentitySeed
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if zero(ik0) || zero(ik1) || zero(seed0) || zero(seed1) {
+		t.Fatal("wiped before the write")
+	}
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	if !zero(ik0) || !zero(ik1) || !zero(seed0) || !zero(seed1) {
+		t.Fatal("not every old key and seed wiped")
+	}
+}
+
+// A second rotation while the first's old key is kept for a handshake:
+// the second's old key goes at its write, the first's when its handshake
+// ends.
+func TestRotationWhileAnOldKeyIsKept(t *testing.T) {
+	d := newDevFixture(t)
+	d.asConnection(t, "c1", 0x70)
+	d.m.mu.Lock()
+	p := d.m.st.Connections["c1"]
+	p.Reconnect = HeldToken{Token: "v4.public.VEVTVA", Exp: d.m.now().Add(24 * time.Hour)}
+	p.LastEpochID = bytes.Repeat([]byte{0xe1}, 16)
+	og := reconnectOf(t, d.m, p)
+	p.State = PeerStale
+	ik0 := d.m.keys.ik
+	d.m.mu.Unlock()
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	ik1 := d.m.keys.ik
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	if zero(ik0) || !zero(ik1) {
+		t.Fatalf("kept ik wiped %v (want false), second old ik wiped %v (want true)", zero(ik0), zero(ik1))
+	}
+	if n := len(d.m.keys.oldIK); n != 1 {
+		t.Fatalf("%d old keys held, want the one kept", n)
+	}
+	d.m.mu.Lock()
+	d.m.dropOutgoing(og.ID)
+	d.m.dirty = true
+	d.m.mu.Unlock()
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	if !zero(ik0) || len(d.m.keys.oldIK) != 0 {
+		t.Fatal("the kept key not wiped after its handshake ended")
+	}
+}
+
+// The state stored and its header write failing: the state holds the new
+// keys (it may lead the header by one write), so the old ones are wiped.
+func TestRotationWipedWhenOnlyTheHeaderWriteFails(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.opt.Store = &faultStore{Store: d.m.opt.Store, failHeader: 1}
+	oldIK, oldSeed := d.m.keys.ik, d.m.st.IdentitySeed
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err == nil {
+		t.Fatal("the header write did not fail")
+	}
+	if !zero(oldIK) || !zero(oldSeed) {
+		t.Fatal("not wiped although the state was stored")
+	}
+}

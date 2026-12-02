@@ -802,30 +802,46 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 	if m.opt.KeyRand != nil {
 		draw = m.opt.KeyRand
 	}
-	ikSeed, err := draw(32)
-	if err != nil {
+	// A rotation that fails before it changes anything leaves nothing of
+	// what it drew (the old keys stay in use).
+	var ikSeed, kemSeed, relaySeed []byte
+	var newIK ed25519.PrivateKey
+	var newKEM *suite.PrivateKey
+	made := false
+	defer func() {
+		if made {
+			return
+		}
+		suite.Wipe(ikSeed)
+		suite.Wipe(kemSeed)
+		suite.Wipe(relaySeed)
+		suite.Wipe(newIK)
+		if newKEM != nil {
+			newKEM.Destroy()
+		}
+	}()
+	var err error
+	if ikSeed, err = draw(32); err != nil {
 		return err
 	}
-	kemSeed, err := draw(32)
-	if err != nil {
+	if kemSeed, err = draw(32); err != nil {
 		return err
 	}
-	var relaySeed []byte
 	relayMet := m.relayRotation() && m.relayMetAtOpen()
 	if m.relayRotation() && !relayMet && m.relaySeedNeeded(byCredential) {
 		if relaySeed, err = draw(32); err != nil {
 			return err
 		}
 	}
-	newIK := ed25519.NewKeyFromSeed(ikSeed)
-	newKEM, err := suite.NewPrivateKey(kemSeed)
-	if err != nil {
+	newIK = ed25519.NewKeyFromSeed(ikSeed)
+	if newKEM, err = suite.NewPrivateKey(kemSeed); err != nil {
 		return err
 	}
 	rot, err := handshake.NewRotation(m.keys.ik, newIK, newKEM.Public())
 	if err != nil {
 		return err
 	}
+	made = true
 	m.st.Rotations = append(m.st.Rotations, rot.Marshal())
 	m.st.RetiredKEMs = append(m.st.RetiredKEMs, RetiredKEM{Seed: m.st.KEMSeed, RetiredAt: now})
 	m.keys.retired = append(m.keys.retired, m.keys.kem)

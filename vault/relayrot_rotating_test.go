@@ -44,6 +44,7 @@ type rotWorld struct {
 	claimDels   []string         // "mailbox:claim|code:id" per claim deletion (relayrot_claims_test.go)
 	claimErr    map[string]error // a mailbox's answer to claim deletions (nil: deleted)
 	blobErr     error            // every blob upload's answer (nil: stored; relays6_test.go)
+	onBlob      func()           // runs during each blob upload, outside the lock (relays9b_test.go)
 	deleteErr   map[string]error // a mailbox's answer to its deletion (nil: deleted, then in deleted)
 	deletedOnce []string         // the mailboxes asked to be deleted with one attempt (withOneAttempt)
 	deleteStall map[string]bool  // mailboxes whose deletion never answers (until its context ends)
@@ -245,7 +246,11 @@ func (r *rotRelay) PutBlob(ctx context.Context, url, mailbox, token string, data
 	r.w.mu.Lock()
 	r.w.blobSigners = append(r.w.blobSigners, mailboxOf(r.key))
 	err := r.w.blobErr
+	hook := r.w.onBlob
 	r.w.mu.Unlock()
+	if hook != nil {
+		hook() // outside the world's lock: a test acts while the upload is in flight
+	}
 	if err != nil {
 		return "", time.Time{}, err
 	}

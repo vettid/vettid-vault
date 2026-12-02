@@ -837,17 +837,27 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		if e == nil {
 			return
 		}
-		// (GC #22011 item 4) An upload made is counted, whatever comes of it
-		// below (an entry erased or ended meanwhile included).
-		if reupload && blob != nil {
-			m.countReupload(e, now)
+		// (GC #22011 item 4) An upload made is stamped against peer_reuploads,
+		// whatever comes of it below. (GC #22057 item 3) It counts as a
+		// re-offer only once it is offered, or spent (an ending, a move): an
+		// upload whose deliver could not go now never brings the limit early.
+		made := reupload && blob != nil
+		if made {
+			m.stampReupload(e, now)
+		}
+		reoffered := func() {
+			if made {
+				e.Reoffers++
+				made = false
+			}
 		}
 		if e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
+			reoffered() // ended meanwhile: spent
 			return
 		}
 		p := m.attPeerReady(e.Conn)
 		if p == nil {
-			return
+			return // not offered: the next try makes it again
 		}
 		e.LatePending = false // the one attempt after an unlock past the window (§10.5.1)
 		m.dirty = true
@@ -856,18 +866,27 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			// flight: nothing is queued for it. (GC #22011 item 2) With P's
 			// missing owed and the mailbox the same, the upload answers it.
 			if !(blob != nil && e.OwedMissing && p.Relay.Mailbox == mailbox) {
+				reoffered() // spent
 				return
 			}
 		}
-		if !uploadSkipped && p.Relay.Mailbox != mailbox && (e.Redeposit != "" || e.Owed || blob != nil || upErr != nil) {
+		if !uploadSkipped && p.Relay.Mailbox != mailbox {
 			// (GC #21960 item 6, #22011 item 1, #22034 item 1) The peer's
-			// mailbox changed while an upload was in flight: whatever it made
-			// (or a refusal such as mailbox_unknown) is of the old mailbox, so
-			// it is made again to the new one, within attachment_reoffers.
-			if e.Reoffers >= m.attLim().Reoffers {
+			// mailbox changed while an upload was in flight (uploadSkipped is
+			// false, so it made a blob or got a refusal): whatever it got is of
+			// the old mailbox, so it is made again to the new one, within
+			// attachment_reoffers.
+			reoffered() // spent on the old mailbox
+			switch {
+			case e.Reoffers >= m.attLim().Reoffers:
 				m.attReofferLimit(e, now)
-			} else {
-				attRetry(e, now, 0)
+			case upErr != nil && transient(upErr):
+				attRetry(e, now, relayRetryAfter(upErr))
+			default:
+				// (GC #22057 item 2) The new mailbox never failed: tried again
+				// at once (attMinGap keeps it from looping).
+				e.NotBefore = time.Time{}
+				m.dirty = true
 			}
 			return
 		}
@@ -929,6 +948,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			// again with the fresh upload (or without a blob after a quota).
 			inner = m.redepositAttachment(p, e, view, now)
 			if inner == "" {
+				reoffered() // the re-deposit ended (its cutoff, its kept message gone): spent
 				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, e.OwedMissing
 				// As success does (GC #21960 item 7): its attempts are over.
 				e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried = 0, time.Time{}, time.Time{}, false
@@ -939,10 +959,11 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			inner = m.sendTo(p, TypeAttDeliver, body.Raw("attachment", view).Bytes(), m.now())
 		}
 		if inner == "" {
-			attRetry(e, now, 0)
+			attRetry(e, now, 0) // not offered: the next try makes it again
 			m.dirty = true
 			return
 		}
+		reoffered() // offered
 		if e.DeliverAt.IsZero() {
 			e.DeliverAt = now
 		}
@@ -974,10 +995,9 @@ func (m *Manager) attReofferLimit(e *AttEntry, now time.Time) {
 	m.dirty = true
 }
 
-// countReupload counts an upload made for e: a re-offer and a re-upload
-// stamp (§10.5.1's attachment_reoffers and peer_reuploads).
-func (m *Manager) countReupload(e *AttEntry, now time.Time) {
-	e.Reoffers++
+// stampReupload stamps an upload made for e against §10.5.1's
+// peer_reuploads (its attachment_reoffers count is the caller's).
+func (m *Manager) stampReupload(e *AttEntry, now time.Time) {
 	a := m.st.attach()
 	a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
 	m.dirty = true

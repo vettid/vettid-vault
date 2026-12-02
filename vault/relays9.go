@@ -632,7 +632,9 @@ func (m *Manager) redepositBudget(a *AttEntry, now time.Time) bool {
 	var b int64
 	at.Reuploads[a.Conn], n, b = pruneStamps(at.Reuploads[a.Conn], now)
 	for _, o := range at.Entries {
-		if o.Conn == a.Conn && o.Redeposit != "" && o != a {
+		// (GC #22011 item 4) Every upload still to be made for the peer: a
+		// re-deposit's, and one owed for its missing (running ones included).
+		if o.Conn == a.Conn && (o.Redeposit != "" || o.Owed) && o != a {
 			n++
 			b += int64(o.Size)
 		}
@@ -710,8 +712,11 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 		out, ok := withoutAttachmentBlob(in.Body)
 		var stripped map[string]json.RawMessage
 		if !ok || json.Unmarshal(out, &stripped) != nil {
+			// No silent failure (GC #21960 item 7). Not reached by a test: a
+			// kept inner that reads but whose attachment view does not; the
+			// vault never keeps one (it made the body), so only corruption.
 			wipeBytes(out)
-			m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // no silent failure (GC #21960 item 7)
+			m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
 			return ""
 		}
 		wipeBytes(out)
@@ -731,6 +736,8 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 		}
 	}
 	if err != nil {
+		// Not reached by a test: marshalling a map of raw JSON the vault just
+		// read cannot fail short of memory; told all the same.
 		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
 		return ""
 	}
@@ -775,6 +782,10 @@ func (m *Manager) redepositUploadTicks(now time.Time) {
 			deleted := false
 			if p.Keep != nil {
 				_, deleted = p.Keep.Deleted[a.Msg]
+				// (GC #22011 item 5) Or the kept entry's own mark.
+				for _, k := range p.Keep.Entries {
+					deleted = deleted || k.InnerID == a.Redeposit && k.Deleted
+				}
 			}
 			m.cutoffTold(p, a.Redeposit, TypeAttDeliver, deleted, now)
 		}

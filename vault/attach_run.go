@@ -829,7 +829,15 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 	}
 	m.attApply(r, id, func(e *AttEntry, now time.Time) {
-		if e == nil || e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
+		if e == nil {
+			return
+		}
+		// (GC #22011 item 4) An upload made is counted, whatever comes of it
+		// below (an entry erased or ended meanwhile included).
+		if reupload && blob != nil {
+			m.countReupload(e, now)
+		}
+		if e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
 			return
 		}
 		p := m.attPeerReady(e.Conn)
@@ -840,19 +848,22 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		m.dirty = true
 		if redeposit != "" && e.Redeposit != redeposit {
 			// (GC #21960 item 2) The re-deposit ended while the upload was in
-			// flight: the upload made is counted, nothing is queued.
-			if blob != nil {
-				m.countReupload(e, now)
+			// flight: nothing is queued for it. (GC #22011 item 2) With P's
+			// missing owed and the mailbox the same, the upload answers it.
+			if !(blob != nil && e.OwedMissing && p.Relay.Mailbox == mailbox) {
+				return
 			}
-			return
 		}
-		if redeposit != "" && p.Relay.Mailbox != mailbox {
-			// (GC #21960 item 6) The peer's mailbox changed meanwhile: the
-			// upload went to the old one; it is made again.
-			if blob != nil {
-				m.countReupload(e, now)
+		if e.Redeposit != "" && p.Relay.Mailbox != mailbox {
+			// (GC #21960 item 6, #22011 item 1) A re-deposit now, and the
+			// peer's mailbox changed while the upload was in flight (one for
+			// P's missing to the old mailbox included): it is made again,
+			// within attachment_reoffers, or the message goes without blob.
+			if e.Reoffers >= m.attLim().Reoffers {
+				m.redepositWithoutUpload(e, now)
+			} else {
+				attRetry(e, now, 0)
 			}
-			attRetry(e, now, 0)
 			return
 		}
 		if upErr != nil && e.Redeposit != "" && !transient(upErr) && RelayCode(upErr) != CodeTokenExpired &&
@@ -913,9 +924,6 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			// again with the fresh upload (or without a blob after a quota).
 			inner = m.redepositAttachment(p, e, view, now)
 			if inner == "" {
-				if blob != nil {
-					m.countReupload(e, now) // the upload was made: counted, as any re-upload
-				}
 				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, e.OwedMissing
 				// As success does (GC #21960 item 7): its attempts are over.
 				e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried = 0, time.Time{}, time.Time{}, false
@@ -938,11 +946,6 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		e.Caption, e.HasCaption = "", false
 		e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried, e.LatePending = 0, time.Time{}, time.Time{}, false, false
 		e.Owed, e.OwedMissing, e.Corrupt = false, false, 0 // its objects opened
-		if reupload && blob != nil {
-			e.Reoffers++
-			a := m.st.attach()
-			a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
-		}
 		m.dirty = true
 	})
 	suite.Wipe(thumb)

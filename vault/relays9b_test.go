@@ -1335,7 +1335,8 @@ func uploads(fx *rotFx) int {
 }
 
 // (GC #22136 item 1) Toward a connection that is sent nothing (suspended
-// on a rotation conflict or fork evidence, two relay successors), an owed
+// on a rotation conflict or fork evidence, two relay successors) or no
+// deliver (a service), an owed
 // upload is never made, from the scheduler or the runner, for P's missing
 // or a first delivery: it stays owed, and goes on once the hold lifts.
 func TestNoUploadTowardAHeldPeer(t *testing.T) {
@@ -1356,6 +1357,12 @@ func TestNoUploadTowardAHeldPeer(t *testing.T) {
 			p.RelayConflict = nil
 			if on {
 				p.RelayConflict = &RelayConflict{}
+			}
+		},
+		"service": func(p *Peer, on bool) { // sent no deliver (§6.4)
+			p.PeerKind = ""
+			if on {
+				p.PeerKind = "service"
 			}
 		},
 	}

@@ -379,14 +379,6 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 			return
 		}
 	}
-	// §3.4.1 Table B, the Rejected row: from.ik a key the member rejected
-	// (rejected_ik), or links that pass through one (ik_rollback), is
-	// refused before anything is answered, taken or issued.
-	if reason := p.rejectedLinks(body.From.IK, p.reachedLinks(body.Rotations)); reason != "" {
-		m.refusePeerKey(p, reason, now)
-		pi.Discard()
-		return
-	}
 	if rk8 {
 		// Step 3 for the relay links (rule C), then rule U's checks of the
 		// chain: a refused chain is relay_unlinked, and the message passes
@@ -421,6 +413,15 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// can apply them (the answer at hs.fin, or §6.6 "The links of a refused
 	// reconnect" below).
 	if ok, reason := m.idLinksAllowed(p, sender, body.Rotations); !ok {
+		m.refusePeerKey(p, reason, now)
+		pi.Discard()
+		return
+	}
+	// §3.4.1 Table B (step 5, after the evidence and Table A above), the
+	// Rejected row: from.ik a key the member rejected (rejected_ik), or links
+	// that pass through one (ik_rollback), is refused before anything is
+	// answered, taken or issued.
+	if reason := p.rejectedLinks(body.From.IK, p.reachedLinks(body.Rotations)); reason != "" {
 		m.refusePeerKey(p, reason, now)
 		pi.Discard()
 		return

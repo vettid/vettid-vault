@@ -326,7 +326,7 @@ func TestAnHsFinWhoseLinksPassAKeyRejectedSinceIsRefused(t *testing.T) {
 			cfg := handshake.InitiatorConfig{
 				Purpose: purpose, Identity: f.k1.ik, StaticKEM: f.k1.kem.Public(), Relay: f.n.addr, Rotations: links,
 				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
-				Policy: policyFor(KindConnection), Now: f.now(),
+				Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_fin"},
 			}
 			jti := f.stJTI
 			if purpose == handshake.PurposeReconnect {
@@ -363,8 +363,14 @@ func TestAnHsFinWhoseLinksPassAKeyRejectedSinceIsRefused(t *testing.T) {
 				issued = append(issued, a.Issued...)
 			}
 			f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: kx.ik.Public().(ed25519.PublicKey)})
+			// The hs.init's features were taken when it was answered: forgotten, so
+			// that only the hs.fin's (the same list) could bring them back.
+			f.p.PeerFeatures = nil
 			f.d.m.mu.Unlock()
 			f.deliver(res.Fin, jti)
+			if f.hasFeature("zz_fin") {
+				t.Fatal("features were taken from the refused hs.fin")
+			}
 			if f.awaiting() != 0 {
 				t.Fatal("the refused answer was kept")
 			}

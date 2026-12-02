@@ -1092,16 +1092,12 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 		}
 		return nil
 	}
-	final, _, n, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
+	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
 	if err != nil || !bytes.Equal(final, body.From.IK) {
 		return handshake.ErrIdentity
 	}
-	// §3.4.1 Table B: links that lead to a rejected key or pass through
-	// one are refused (rejected_ik) before anything is answered.
-	if reason := p.rejectedLinks(final, body.Rotations[n:]); reason != "" {
-		m.refusePeerKey(p, reason, now)
-		return errPeerKeyRefused
-	}
+	// Links that lead to a rejected key or pass through one were refused
+	// above (every carried link is judged there).
 	return nil
 }
 

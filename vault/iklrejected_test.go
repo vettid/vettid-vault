@@ -200,6 +200,10 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 		{"to ks, its link only", func(f *ikl, kr rcKeys) []*handshake.Rotation {
 			return []*handshake.Rotation{rcLink(f.t, kr, rcKey(f.t, 0x50))}
 		}},
+		// Not a chain to ks at all: a link whose new_ik is the rejected key.
+		{"to ks, a link to it from ik1", func(f *ikl, kr rcKeys) []*handshake.Rotation {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, kr)}
+		}},
 		{"to ks, the copy's chain", func(f *ikl, kr rcKeys) []*handshake.Rotation {
 			return []*handshake.Rotation{rcLink(f.t, f.k0, kr), rcLink(f.t, kr, rcKey(f.t, 0x50))}
 		}},
@@ -216,7 +220,7 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 				Purpose: handshake.PurposeRekey, Identity: from.ik, StaticKEM: from.kem.Public(), Relay: f.n.addr,
 				Rotations:   c.links(f, kr),
 				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
-				Policy: policyFor(KindConnection), Now: f.now(),
+				Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_rejected"},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -237,6 +241,100 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 				if e.Event == "rekey_rejected" {
 					t.Fatal("also audited rekey_rejected")
 				}
+			}
+			if f.hasFeature("zz_rejected") {
+				t.Fatal("features were taken from the refused rekey hs.init")
+			}
+		})
+	}
+}
+
+// The kept successor's ordinary answer, carrying the link already
+// followed (ik0 -> ik1), is taken with its features (the feature gate
+// refuses nothing the refusal does not).
+func TestAnAnswerFromTheKeptKeyKeepsItsFeatures(t *testing.T) {
+	f := newIKL(t, "")
+	f.rotate(f.cur)
+	if !bytes.Equal(f.p.IK, f.ik1()) {
+		t.Fatal("setup: ik1 not current")
+	}
+	f.respFeatures = []string{"zz_kept"}
+	og, env := f.ownReconnect()
+	f.answer(og, env, f.k1, []*handshake.Rotation{f.r1})
+	if !f.hasFeature("zz_kept") {
+		t.Fatal("the kept key's answer lost its features")
+	}
+}
+
+// An answer from the current key is taken, features and all, whatever its
+// fresh links (they are not followed): the feature gate is the refusal's own
+// condition, which judges links only for an answer from another key.
+func TestAnAnswerFromTheCurrentKeyWithCyclicLinksKeepsItsFeatures(t *testing.T) {
+	f := newIKL(t, "")
+	f.rotate(f.cur)
+	ka := rcKey(t, 0x45)
+	f.respFeatures = []string{"zz_current"}
+	og, env := f.ownReconnect()
+	f.answer(og, env, f.k1, []*handshake.Rotation{f.r1, rcLink(t, f.k1, ka), rcLink(t, ka, f.k1)})
+	if !f.hasFeature("zz_current") {
+		t.Fatal("the current key's answer lost its features")
+	}
+}
+
+// An hs.fin whose answered hs.init carried links coming back to a key left
+// (ik0 -> ks -> ik0 -> ks): the backstop refuses it (ik_rollback), and its
+// features are not taken.
+func TestAnHsFinWhoseLinksComeBackToAKeyLeftIsRefused(t *testing.T) {
+	for _, purpose := range []handshake.Purpose{handshake.PurposeReconnect, handshake.PurposeRekey} {
+		t.Run(string(purpose), func(t *testing.T) {
+			f := newIKL(t, "")
+			ks := rcKey(t, 0x40)
+			links := []*handshake.Rotation{rcLink(t, f.k0, ks), rcLink(t, ks, f.k0), rcLink(t, f.k0, ks)}
+			cfg := handshake.InitiatorConfig{
+				Purpose: purpose, Identity: ks.ik, StaticKEM: ks.kem.Public(), Relay: f.n.addr, Rotations: links,
+				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
+				Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_fin"},
+			}
+			jti := f.stJTI
+			if purpose == handshake.PurposeReconnect {
+				id, _ := envelope.NewULID(f.now())
+				cfg.Ctx, cfg.ID = handshake.EpochCtx(epochIDOf(f.p.LastEpochID)), id
+				cfg.Token, cfg.ReconnectToken = f.mint(), f.mintReconnect()
+				cfg.ResponderEK = f.d.m.keys.kem.Public()
+				jti = ""
+			} else {
+				cfg.Current = f.cur
+			}
+			ini, err := handshake.NewInitiator(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.deliver(ini.Envelope(), jti)
+			resp := f.takeFor(func(env *envelope.Envelope) bool {
+				return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+			})
+			if resp == nil {
+				t.Fatal("setup: not answered (the backstop is reached only through an answered hs.init)")
+			}
+			res, err := ini.HandleResp(resp, f.vaultPK(), f.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Resp.Token != "" {
+				jti = f.jtiOf(res.Resp.Token, f.vaultPK())
+			}
+			f.d.m.mu.Lock()
+			f.p.PeerFeatures = nil // the hs.init's, taken when it was answered
+			f.d.m.mu.Unlock()
+			f.deliver(res.Fin, jti)
+			if !bytes.Equal(f.p.IK, f.ik0()) || len(f.p.Chain) != 0 {
+				t.Fatal("the links were followed")
+			}
+			if !f.refusedWith("ik_rollback") {
+				t.Fatal("not refused ik_rollback")
+			}
+			if f.hasFeature("zz_fin") {
+				t.Fatal("features were taken from the refused hs.fin")
 			}
 		})
 	}

@@ -446,7 +446,7 @@ func TestR29ReconnectNamingPendingBeforeTokenCheck(t *testing.T) {
 func TestR29IdentityRotateAncestorFirstUnexpected(t *testing.T) {
 	f := newR29Fx(t)
 	f.longTokens()
-	oldIK := f.m(1).keys.ik
+	oldIK := append(ed25519.PrivateKey(nil), f.m(1).keys.ik...) // a copy: the rotation wipes the old key once stored
 	f.rotate(1)
 	f.settle() // side 0 follows a→b
 	newIK := f.m(1).keys.ik
@@ -694,8 +694,8 @@ func TestR29RefusedReconnectLinksAllOrNothing(t *testing.T) {
 	if pe == nil {
 		t.Fatal("setup: not pending")
 	}
-	aIK, aKEM := f.m(1).keys.ik, f.m(1).keys.kem
-	f.rotate(1) // a→b
+	aIK, aKEM := append(ed25519.PrivateKey(nil), f.m(1).keys.ik...), f.m(1).keys.kem // a copy: the rotation wipes the old key once stored
+	f.rotate(1)                                                                      // a→b
 	f.lose(1, 0, kAny)
 	bIK := f.m(1).keys.ik
 	r1 := parseRotations(f.m(1).st.Rotations)[0]

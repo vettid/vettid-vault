@@ -259,7 +259,7 @@ func TestRK5RotsOutcomeReasonsMatchApplyIDLinks(t *testing.T) {
 // the reason is Table B's (ik_rollback), judged first, and nothing moves.
 func TestRK5RollbackReasonBeforeIKRequirement(t *testing.T) {
 	f := rkPair(t)
-	ik0 := f.m(1).keys.ik
+	ik0 := append(ed25519.PrivateKey(nil), f.m(1).keys.ik...) // a copy: the rotation wipes the old key once stored
 	f.rotate(1)
 	f.lose(1, 0, kHSInit)
 	f.deliver(1, 0, kRotate)

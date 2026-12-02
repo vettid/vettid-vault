@@ -22,11 +22,6 @@ import (
 type HandlerFunc func(ctx context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error)
 
 // Handle implements Handler.
-
-// rotationCleanedForTest, set by tests only, is handed what a failed
-// rotation made (its new identity key and KEM key) once it has wiped them.
-var rotationCleanedForTest func(newIK ed25519.PrivateKey, newKEM *suite.PrivateKey)
-
 func (f HandlerFunc) Handle(ctx context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	return f(ctx, s, in)
 }
@@ -824,8 +819,8 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 		if newKEM != nil {
 			newKEM.Destroy()
 		}
-		if rotationCleanedForTest != nil {
-			rotationCleanedForTest(newIK, newKEM)
+		if testRotationCleanedHook != nil {
+			testRotationCleanedHook(newIK, newKEM)
 		}
 	}()
 	var err error
@@ -973,3 +968,7 @@ func (m *Manager) pruneRetiredKEMs(now time.Time) {
 	}
 	m.st.RetiredKEMs, m.keys.retired = keep, keys
 }
+
+// testRotationCleanedHook, set by tests only, is handed what a failed
+// rotation made (its new identity key and KEM key) once it has wiped them.
+var testRotationCleanedHook func(newIK ed25519.PrivateKey, newKEM *suite.PrivateKey)

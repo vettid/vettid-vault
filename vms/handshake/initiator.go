@@ -256,6 +256,10 @@ func (i *Initiator) Abort() {
 
 func (i *Initiator) abortLocked() {
 	i.done = true
+	// The identity key is the caller's (it shares its array): dropped, so
+	// an ended handshake keeps nothing of it reachable (Go's ed25519 keeps
+	// its expanded key while the array is).
+	i.cfg.Identity = nil
 	if i.eph != nil {
 		i.eph.Destroy()
 		i.eph = nil

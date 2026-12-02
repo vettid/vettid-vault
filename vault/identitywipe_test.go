@@ -360,6 +360,64 @@ func TestReplacedRekeyKeepsNoOldIdentity(t *testing.T) {
 	}
 }
 
+// A replaced rekey whose verify-only copy cannot be made: the live
+// initiator is aborted all the same, signs nothing and holds no key, the
+// record stays (fork evidence), and after the rotation's write the old ik
+// is zero and nothing reaches it. A late answer to it is dropped, the
+// record kept.
+func TestReplacedRekeyWhoseCopyFails(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	var dev *Peer
+	for _, p := range d.m.st.Devices {
+		dev = p
+	}
+	d.m.dropRekey(dev.ID)
+	d.m.startRekey(dev, d.m.now())
+	var ogID string
+	for id, o := range d.m.st.Outgoing {
+		if o.PeerID == dev.ID && o.Purpose == handshake.PurposeRekey {
+			ogID = id
+		}
+	}
+	if ogID == "" {
+		d.m.mu.Unlock()
+		t.Fatal("setup: no rekey")
+	}
+	d.m.st.Outgoing[ogID].Init.Th1 = nil // the verify-only copy cannot be made
+	live := d.m.outgoing[ogID]
+	d.m.markRekeysReplaced(dev)
+	if !live.Done() || live.SignsWith(d.m.keys.ik) || d.m.outgoing[ogID] != live || !d.m.st.Outgoing[ogID].Replaced {
+		d.m.mu.Unlock()
+		t.Fatal("the live initiator not aborted, or the record not kept replaced")
+	}
+	// A late answer (here one that does not open) is dropped; the record stays.
+	d.m.handleResp(context.Background(), ogID, []byte("late"), live.ResponderRelayKey(), d.m.now())
+	kept := d.m.st.Outgoing[ogID] != nil
+	live = nil
+	ws, spans := oldIdentityRefs(d.m)
+	d.m.mu.Unlock()
+	if !kept || !d.audited("hs_resp_dropped") {
+		t.Fatal("a late answer deleted the replaced rekey's record")
+	}
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	d.m.mu.Lock()
+	if got := keyRefs(d.m, spans[:1]); len(got) > 0 {
+		d.m.mu.Unlock()
+		t.Fatalf("the old ik still reachable: %v", got)
+	}
+	d.m.mu.Unlock()
+	if !collected(ws) {
+		t.Fatal("not collected")
+	}
+	runtime.KeepAlive(d)
+}
+
 // failedDraws fails the rotation's draw number [failAt] (1-based) as [fail]
 // says, and returns the draws it made.
 func failedDraws(d *devFixture, failAt int, fail func(n int, drawn [][]byte) ([]byte, error)) *[][]byte {
@@ -425,15 +483,18 @@ func TestRotationFailedLaterWipesEveryDraw(t *testing.T) {
 			var madeIK ed25519.PrivateKey
 			var madeKEM *suite.PrivateKey
 			cleaned := false
-			rotationCleanedForTest = func(ik ed25519.PrivateKey, kem *suite.PrivateKey) {
+			testRotationCleanedHook = func(ik ed25519.PrivateKey, kem *suite.PrivateKey) {
 				madeIK, madeKEM, cleaned = ik, kem, true
 			}
-			defer func() { rotationCleanedForTest = nil }()
+			defer func() { testRotationCleanedHook = nil }()
 			if err := rotateLocked(t, d.m); err == nil {
 				t.Fatal("the rotation did not fail")
 			}
 			if !cleaned || madeIK != nil && !zero(madeIK) {
 				t.Fatal("the new identity key not wiped")
+			}
+			if name == "relay" && madeIK != nil || name == "kem" && madeIK == nil {
+				t.Fatal("the new identity key made, or not, at the wrong step")
 			}
 			if strings.HasPrefix(name, "statement") {
 				// The new KEM key was made before the statement failed: destroyed.

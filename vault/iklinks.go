@@ -68,6 +68,47 @@ func (p *Peer) signedByLinks(signer []byte, links []*handshake.Rotation) bool {
 	return false
 }
 
+// linksRefused is §3.4.1 Table B for the links p has not followed that an
+// hs.init, hs.resp or hs.fin carries, from p.IK to final (the key they lead
+// to): rejected_ik when final is a key the member rejected, ik_rollback
+// when a link passes through one (an old_ik or a new_ik rejected), reaches
+// an ancestor, or comes back to a key the chain has left; "" otherwise.
+// (An ancestor final is refused by the callers' own ancestor_ik row.)
+func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
+	if p.rejected(final) {
+		return "rejected_ik"
+	}
+	before := [][]byte{p.IK} // the iks these links leave behind
+	for _, r := range links {
+		if p.ancestor(r.NewIK) || p.rejected(r.NewIK) || p.rejected(r.OldIK) {
+			return "ik_rollback"
+		}
+		for _, b := range before {
+			if bytes.Equal(b, r.NewIK) {
+				return "ik_rollback"
+			}
+		}
+		before = append(before, r.NewIK)
+	}
+	return ""
+}
+
+// rejectedLinks is linksRefused's Rejected row alone, for an hs.init (whose
+// ancestor and backward links are judged at its hs.fin, or by §6.6 "The
+// links of a refused reconnect"): rejected_ik when final is a key the
+// member rejected, ik_rollback when a link passes through one; "" else.
+func (p *Peer) rejectedLinks(final []byte, links []*handshake.Rotation) string {
+	if p.rejected(final) {
+		return "rejected_ik"
+	}
+	for _, r := range links {
+		if p.rejected(r.NewIK) || p.rejected(r.OldIK) {
+			return "ik_rollback"
+		}
+	}
+	return ""
+}
+
 // rejected reports whether ik was dropped at connection.rotation.resolve.
 func (p *Peer) rejected(ik []byte) bool {
 	for _, x := range p.Rejected {
@@ -1036,8 +1077,15 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 		}
 		return nil
 	}
-	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
+	final, _, n, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
 	if err != nil || !bytes.Equal(final, body.From.IK) {
+		return handshake.ErrIdentity
+	}
+	// §3.4.1 Table B: links that lead to a rejected key (rejected_ik) or
+	// pass through one (ik_rollback) are refused before anything is
+	// answered.
+	if reason := p.rejectedLinks(final, body.Rotations[n:]); reason != "" {
+		m.refusePeerKey(p, reason, now)
 		return handshake.ErrIdentity
 	}
 	return nil

@@ -10,52 +10,88 @@ import (
 	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
-// refusedRejected reports whether a message was refused as made from a key
-// the member rejected (§3.4.1 Table B, drop.peer_key rejected_ik).
-func (f *ikl) refusedRejected() bool {
+// refusedWith reports whether a message was refused for reason (§3.4.1
+// Table B, drop.peer_key).
+func (f *ikl) refusedWith(reason string) bool {
 	for _, a := range f.d.audits("drop.peer_key") {
-		if a.Ref == "rejected_ik" {
+		if a.Ref == reason {
 			return true
 		}
 	}
 	return false
 }
 
-// rejectSuccessor records k as a successor of ik0 the member dropped at
-// connection.rotation.resolve (p.Rejected).
-func (f *ikl) rejectSuccessor(k rcKeys) {
-	f.d.m.mu.Lock()
-	defer f.d.m.mu.Unlock()
-	f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: k.ik.Public().(ed25519.PublicKey)})
+// resolvedTo1 is a rejected successor as it really comes about: the peer
+// rotates ik0 to ik1 (followed), a second successor ik0 to kr shows a
+// conflict (rule C), and the member keeps ik1 at
+// connection.rotation.resolve, so kr is rejected (p.Rejected). Every
+// handshake of before is abandoned with the conflict.
+func (f *ikl) resolvedTo1(kr rcKeys) {
+	f.t.Helper()
+	f.rotate(f.cur)
+	m := f.d.m
+	m.mu.Lock()
+	if !m.rotationConflict(f.p, rcLink(f.t, f.k0, kr), f.now()) || f.p.Conflict == nil {
+		m.mu.Unlock()
+		f.t.Fatal("setup: no conflict")
+	}
+	s := m.session(f.now())
+	s.from = PeerInfo{ID: "app1", Kind: KindApp}
+	_, err := m.hRotationResolve(context.Background(), s, testInner(`{"connection_id":"`+f.p.ID+`","new_ik":"`+b64(f.ik1())+`"}`))
+	m.mu.Unlock()
+	if err != nil || f.p.Conflict != nil || !f.p.rejected(kr.ik.Public().(ed25519.PublicKey)) {
+		f.t.Fatalf("setup: resolve: %v", err)
+	}
 }
 
 // An answer whose links lead to a key the member rejected (§3.4.1 Table B,
-// the Rejected row of the hs.resp column) is refused: rejected_ik, nothing
-// taken, no epoch, no follow, no hs.fin. The handshake, pinned to the
-// current key, is not started again.
+// the Rejected row of the hs.resp column) is refused rejected_ik; one whose
+// links pass through it to another key is refused ik_rollback. Nothing is
+// followed or taken (no features), no epoch, no hs.fin, the tokens the
+// hs.init carried are revoked, and the handshake, pinned to the current
+// key, is not started again.
 func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
-	t.Run("reconnect", func(t *testing.T) {
+	for _, c := range []struct {
+		name, reason string
+		links        func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys)
+	}{
+		{"to the rejected key", "rejected_ik", func(f *ikl, kr, _ rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, kr)}, kr
+		}},
+		{"through the rejected key", "ik_rollback", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, ks)}, ks
+		}},
+	} {
+		t.Run("reconnect, "+c.name, func(t *testing.T) {
+			f := newIKL(t, "")
+			kr, ks := rcKey(t, 0x30), rcKey(t, 0x50)
+			f.resolvedTo1(kr)
+			og, env := f.ownReconnect()
+			issued := og.Issued
+			last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+			links, signer := c.links(f, kr, ks)
+			r := f.answer(og, env, signer, links)
+			if !bytes.Equal(f.p.IK, f.ik1()) || len(f.p.Chain) != 1 || !bytes.Equal(f.p.LastEpochID, last) ||
+				f.p.Pending != nil || len(f.p.Epochs) != epochs || f.finOf(r) != nil {
+				t.Fatal("the answer was followed or opened an epoch")
+			}
+			if !f.refusedWith(c.reason) {
+				t.Fatalf("not refused %s", c.reason)
+			}
+			for _, tk := range issued {
+				if !f.revoked(tk.JTI) {
+					t.Fatal("a token the hs.init carried was not revoked")
+				}
+			}
+			if n := len(f.outgoingFor(handshake.PurposeReconnect)); n != 0 {
+				t.Fatalf("%d reconnects after the refusal: one pinned to the current key was started again", n)
+			}
+		})
+	}
+	t.Run("rekey, to the rejected key", func(t *testing.T) {
 		f := newIKL(t, "")
-		k2 := rcKey(t, 0x30)
-		f.rejectSuccessor(k2)
-		og, env := f.ownReconnect()
-		last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
-		r := f.answer(og, env, k2, []*handshake.Rotation{rcLink(t, f.k0, k2)})
-		if !bytes.Equal(f.p.IK, f.ik0()) || len(f.p.Chain) != 0 || !bytes.Equal(f.p.LastEpochID, last) ||
-			f.p.Pending != nil || len(f.p.Epochs) != epochs || f.finOf(r) != nil {
-			t.Fatal("the answer linking to a rejected key was followed or opened an epoch")
-		}
-		if !f.refusedRejected() {
-			t.Fatal("not refused rejected_ik")
-		}
-		if n := len(f.outgoingFor(handshake.PurposeReconnect)); n != 0 {
-			t.Fatalf("%d reconnects after the refusal: one pinned to the current key was started again", n)
-		}
-	})
-	t.Run("rekey", func(t *testing.T) {
-		f := newIKL(t, "")
-		k2 := rcKey(t, 0x30)
-		f.rejectSuccessor(k2)
+		kr := rcKey(t, 0x30)
+		f.resolvedTo1(kr)
 		m := f.d.m
 		m.mu.Lock()
 		m.dropRekey(f.p.ID)
@@ -78,18 +114,18 @@ func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, renv, err := pi.Respond(handshake.ResponderConfig{Identity: k2.ik, Policy: policyFor(KindConnection),
+		_, renv, err := pi.Respond(handshake.ResponderConfig{Identity: kr.ik, Policy: policyFor(KindConnection),
 			CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(), KnownInitiatorIK: m.keys.ik.Public().(ed25519.PublicKey),
-			Rotations: []*handshake.Rotation{rcLink(t, f.k0, k2)}, Now: f.now(), Features: []string{"zz_rejected"}})
+			Rotations: []*handshake.Rotation{rcLink(t, f.k1, kr)}, Now: f.now(), Features: []string{"zz_rejected"}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		f.deliver(renv, f.stJTI)
-		if !bytes.Equal(f.p.IK, f.ik0()) || len(f.p.Chain) != 0 || !bytes.Equal(f.p.LastEpochID, last) ||
+		if !bytes.Equal(f.p.IK, f.ik1()) || len(f.p.Chain) != 1 || !bytes.Equal(f.p.LastEpochID, last) ||
 			f.p.Pending != nil || len(f.p.Epochs) != epochs {
-			t.Fatal("the rekey answer linking to a rejected key was followed or opened an epoch")
+			t.Fatal("the rekey answer was followed or opened an epoch")
 		}
-		if !f.refusedRejected() || len(f.outgoingFor(handshake.PurposeRekey)) != 0 {
+		if !f.refusedWith("rejected_ik") || len(f.outgoingFor(handshake.PurposeRekey)) != 0 {
 			t.Fatal("not refused rejected_ik, or the rekey started again")
 		}
 		if f.hasFeature("zz_rejected") {
@@ -98,9 +134,67 @@ func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
 	})
 }
 
+// An hs.init from a key the member rejected (§3.4.1 Table B, the Rejected
+// row of the hs.init column), or with links that pass through one, is
+// refused before anything is answered or issued.
+func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
+	for _, c := range []struct {
+		name, reason string
+		links        func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys)
+	}{
+		{"from the rejected key", "rejected_ik", func(f *ikl, kr, _ rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, kr)}, kr
+		}},
+		{"through the rejected key", "ik_rollback", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, ks)}, ks
+		}},
+	} {
+		t.Run("reconnect, "+c.name, func(t *testing.T) {
+			f := newIKL(t, "")
+			kr, ks := rcKey(t, 0x30), rcKey(t, 0x50)
+			f.resolvedTo1(kr)
+			links, signer := c.links(f, kr, ks)
+			f.n.ik, f.n.kem = signer.ik, signer.kem
+			ini := f.initiate(f.p.LastEpochID, f.now(), links)
+			f.deliver(ini.Envelope(), "")
+			if f.respOf(ini) != nil || f.awaiting() != 0 {
+				t.Fatal("the hs.init was answered")
+			}
+			if !bytes.Equal(f.p.IK, f.ik1()) || len(f.p.Chain) != 1 || !f.refusedWith(c.reason) {
+				t.Fatalf("not refused %s, or followed", c.reason)
+			}
+		})
+	}
+	t.Run("rekey, from the rejected key", func(t *testing.T) {
+		f := newIKL(t, "")
+		kr := rcKey(t, 0x30)
+		f.resolvedTo1(kr)
+		ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+			Purpose: handshake.PurposeRekey, Identity: kr.ik, StaticKEM: kr.kem.Public(), Relay: f.n.addr,
+			Rotations:   []*handshake.Rotation{rcLink(t, f.k1, kr)},
+			ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
+			Policy: policyFor(KindConnection), Now: f.now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.deliver(ini.Envelope(), f.stJTI)
+		if f.takeFor(func(env *envelope.Envelope) bool {
+			return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+		}) != nil || f.awaiting() != 0 {
+			t.Fatal("the rekey hs.init was answered")
+		}
+		if !bytes.Equal(f.p.IK, f.ik1()) || !f.refusedWith("rejected_ik") {
+			t.Fatal("not refused rejected_ik, or followed")
+		}
+	})
+}
+
 // An hs.fin to an answer the vault made from a key the member has since
 // rejected (§3.4.1 Table B, the Rejected row of the hs.fin column) is
-// refused: rejected_ik, no epoch, the answer's tokens revoked.
+// refused: rejected_ik, no epoch, the answer's tokens revoked. A backstop:
+// a resolve abandons every answer, and an hs.init from a rejected key is
+// refused, so the state is put in by hand.
 func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
 	f := newIKL(t, "")
 	ini := f.initiate(f.p.LastEpochID, f.now(), nil)
@@ -124,7 +218,7 @@ func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
 	if !bytes.Equal(f.p.LastEpochID, last) || f.awaiting() != 0 {
 		t.Fatal("the hs.fin to a rejected key opened an epoch or kept the answer")
 	}
-	if !f.refusedRejected() {
+	if !f.refusedWith("rejected_ik") {
 		t.Fatal("not refused rejected_ik")
 	}
 	for _, tk := range issued {

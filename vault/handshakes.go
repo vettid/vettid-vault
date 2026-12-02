@@ -379,6 +379,14 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 			return
 		}
 	}
+	// §3.4.1 Table B, the Rejected row: from.ik a key the member rejected
+	// (rejected_ik), or links that pass through one (ik_rollback), is
+	// refused before anything is answered, taken or issued.
+	if reason := p.rejectedLinks(body.From.IK, p.reachedLinks(body.Rotations)); reason != "" {
+		m.refusePeerKey(p, reason, now)
+		pi.Discard()
+		return
+	}
 	if rk8 {
 		// Step 3 for the relay links (rule C), then rule U's checks of the
 		// chain: a refused chain is relay_unlinked, and the message passes
@@ -627,19 +635,11 @@ func (m *Manager) refusedReconnectLinks(p *Peer, body *handshake.Init, now time.
 		return
 	}
 	links := body.Rotations[n:]
-	before := [][]byte{p.IK} // the iks these links leave behind
-	for _, r := range links {
-		rollback := p.ancestor(r.NewIK) || p.rejected(r.NewIK) || p.rejected(r.OldIK)
-		for _, b := range before {
-			rollback = rollback || suite.EqualPublic(b, r.NewIK)
-		}
-		if rollback {
-			// Table B would refuse it (ik_rollback, rejected_ik): none of
-			// the links is followed (all or nothing).
-			m.note(now, "refused_reconnect_links_none", p.ID)
-			return
-		}
-		before = append(before, r.NewIK)
+	if p.linksRefused(final, links) != "" {
+		// Table B would refuse it (ik_rollback, rejected_ik): none of the
+		// links is followed (all or nothing).
+		m.note(now, "refused_reconnect_links_none", p.ID)
+		return
 	}
 	// Its ctx would otherwise be accepted, and is not fork evidence:
 	// judged as if the vault's own reconnect were not pending (the
@@ -1114,6 +1114,15 @@ func (m *Manager) responderEstablish(p *Peer, aw *AwaitingHS, fr *handshake.FinR
 		// under E holding the link. This hs.fin's own epoch is not yet
 		// recorded and is not judged. A record without InitEpoch (written
 		// before it) runs none, as before.
+		if reason := p.linksRefused(final, all[n:]); reason != "" {
+			// Table B (backstop; the hs.init was judged so too).
+			fr.Epoch.Destroy()
+			for _, t := range aw.Issued {
+				m.revokeIssued(t, p.ID, now)
+			}
+			m.refusePeerKey(p, reason, now)
+			return
+		}
 		prev := m.noLinkRestart
 		m.noLinkRestart = true
 		m.followLinksF1(p, all[n:], nil, aw.InitEpoch, now)
@@ -1223,6 +1232,14 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 			m.refusePeerKey(p, reason, now)
 			return
 		}
+	}
+	if reason := p.linksRefused(aw.Signer, fresh); len(fresh) > 0 && reason != "" {
+		// Table B (backstop; the hs.init was judged so too): links that
+		// pass through a rejected key are not followed.
+		fr.Epoch.Destroy()
+		denyIssued()
+		m.refusePeerKey(p, reason, now)
+		return
 	}
 	if pend.Older {
 		m.setWatch(p, pend.Named, pend.TS, now)
@@ -1713,8 +1730,17 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	}
 	if !suite.EqualPublic(res.ResponderIK, p.IK) {
 		known := parseRotations(p.Chain)
+		fresh := res.Resp.Rotations[handshake.KnownPrefix(known, res.Resp.Rotations):]
+		if reason := p.linksRefused(res.ResponderIK, fresh); reason != "" {
+			// Table B: links that pass through a rejected key, or come
+			// back to a key left, are not followed (ik_rollback).
+			res.Epoch.Destroy()
+			revokeOwn()
+			m.refusePeerKey(p, reason, now)
+			return ackAfterFlush
+		}
 		m.noLinkRestart = true // no restart beside this handshake's own epoch (review RR2-5)
-		m.followLinks(p, res.Resp.Rotations[handshake.KnownPrefix(known, res.Resp.Rotations):], nil, now)
+		m.followLinks(p, fresh, nil, now)
 		m.noLinkRestart = false
 		if p.suspended() {
 			res.Epoch.Destroy()

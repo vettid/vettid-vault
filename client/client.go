@@ -808,6 +808,67 @@ func (d *Device) startPairing(ctx context.Context, link string, att Attester) er
 	if err != nil {
 		return err
 	}
+	return d.pairFromBundleLocked(b, att)
+}
+
+// PairBundle starts pairing from a pairing code's claim bundle (§6.7.2):
+// the bundle JSON the caller opened after redeeming the code on relay,
+// the relay's canonical URL. It is for a desktop or an agent, the roles a
+// code pairs. It checks what the link path checks once a bundle is
+// opened: the bundle parses strictly, its kind is the device's role,
+// remote is false and exp has not passed. It also requires the vault's
+// relay URL in the bundle to be relay (chosen; not in the spec). Then it
+// runs the handshake as Pair does and returns the SAS; call AwaitPaired
+// next. The caller keeps bundle and wipes it.
+func (d *Device) PairBundle(ctx context.Context, bundle []byte, relay string) (string, error) {
+	if d.isClosed() {
+		return "", ErrClosed
+	}
+	if err := d.startPairingBundle(bundle, relay); err != nil {
+		return "", err
+	}
+	return d.awaitHandshake(ctx)
+}
+
+func (d *Device) startPairingBundle(bundle []byte, relay string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
+	}
+	if d.refused != nil {
+		// As in startPairing: the vault record, and the mailbox it names,
+		// stay as they are. A re-pairing uses a new Device.
+		return d.refused
+	}
+	want := map[string]string{"desktop": "desktop", "agent": "agent"}[d.st.Role]
+	if want == "" {
+		return ErrProtocol // an app never pairs by code (§6.7.2)
+	}
+	b, err := invite.ParseBundle(bundle)
+	if err != nil {
+		return err
+	}
+	if b.Kind != want {
+		return invite.ErrKind
+	}
+	if b.Remote {
+		return invite.ErrBundle // ParseBundle refuses it too
+	}
+	if !d.cfg.Now().Before(b.Exp) {
+		return invite.ErrExpired
+	}
+	if b.Vault.Relay.URL != relay {
+		return invite.ErrBundle
+	}
+	return d.pairFromBundleLocked(b, nil)
+}
+
+// pairFromBundleLocked pairs from an opened bundle: it takes the vault
+// from the bundle and deposits hs.init on the bundle's open token. d.mu
+// is held.
+func (d *Device) pairFromBundleLocked(b *invite.Bundle, att Attester) error {
+	var err error
 	d.setVaultFromPrincipal(b.Vault)
 	profile := strictjson.NewBuilder().String("name", d.st.Name).Bytes()
 	var da *altchan.DeviceAttest

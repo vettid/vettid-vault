@@ -39,7 +39,8 @@ func att9bFxView(t *testing.T, view []byte, edit func(m *Manager, a *AttEntry)) 
 	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"`+att9bMsg+`","sent_at":"2026-12-01T00:00:00Z","attachment":`+string(view)+`}`)
 	fx.do(func(m *Manager) {
 		a := &AttEntry{ID: att9bID, Conn: c, Msg: att9bMsg, Dir: DirOut, State: AttSending, CW: true, Size: 10,
-			Kind: "photo", Width: 4, Height: 4, SentAt: m.now().Add(-time.Hour)}
+			Kind: "photo", Width: 4, Height: 4, SentAt: m.now().Add(-time.Hour),
+			DeliverID: "01JB2Z6V9K3M4N5P6Q7R8S9TF0"} // delivered before, to the ended mailbox
 		m.st.attach().Entries[att9bID] = a
 		if edit != nil {
 			edit(m, a)
@@ -1085,4 +1086,26 @@ func TestCutoffAnotherKeptEntryDeletedDoesNotCount(t *testing.T) {
 	if !told9b(fx) {
 		t.Fatal("another entry's delete mark kept this one untold")
 	}
+}
+
+// (Item 2) The scheduler at attachment_reoffers: no upload; the re-deposit
+// goes without blob, and P's missing is withdrawn{limit}.
+func TestSchedulerAtTheReofferLimit(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	first, _ := keptBody(t, fx, c)
+	fx.do(func(m *Manager) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		m.att = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+		defer func() { m.att = nil }()
+		a := m.st.Attach.Entries[att9bID]
+		m.attMissing(c, att9bMsg, a, m.now())
+		a.Reoffers = m.attLim().Reoffers
+		if jobs := m.attSchedule(m.now()); len(jobs) != 0 {
+			t.Fatalf("%d uploads at the limit", len(jobs))
+		}
+		if a.Redeposit != "" || a.Owed || a.State != AttFailed || a.Reason != ReasonMissing || !queuedWithoutBlob(t, m, first) {
+			t.Fatalf("at the limit: %+v", a)
+		}
+	})
 }

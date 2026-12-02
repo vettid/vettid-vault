@@ -943,3 +943,19 @@ func TestRedepositSchedulerWithBudgetRuns(t *testing.T) {
 		}
 	})
 }
+
+// (Item 5) The kept entry's own delete mark at the cutoff tick: not told.
+func TestRedepositCutoffKeptEntryDeleted(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	cut := att9b(fx).RedepositCutoff
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep.Entries[0].Deleted = true
+		p.Keep.Deleted = nil
+		m.redepositUploadTicks(cut)
+	})
+	if told9b(fx) {
+		t.Fatal("a deleted message was told at the cutoff")
+	}
+}
+

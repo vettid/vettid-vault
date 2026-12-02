@@ -78,8 +78,9 @@ type Initiator struct {
 	ks   []byte
 	nI   []byte // the SAS nonce n_I, committed in hs.init (0.10.3)
 	done bool
-	// verifyOnly: restored without an identity key (RestoreInitiatorVerifyOnly);
-	// an hs.resp is verified and nothing is signed: no hs.fin.
+	// verifyOnly: restored without an identity key (RestoreInitiatorVerifyOnly),
+	// or made so in place (DropIdentity); an hs.resp is verified and nothing
+	// is signed: no hs.fin.
 	verifyOnly bool
 }
 
@@ -244,6 +245,8 @@ var testNewInitiatorFailHook func(*Initiator)
 // deposited with (InitiatorConfig.ResponderRelayKey): the responder's relay
 // key on record when the handshake began.
 func (i *Initiator) ResponderRelayKey() ed25519.PublicKey {
+	i.mu.Lock() // DropIdentity rewrites cfg
+	defer i.mu.Unlock()
 	return append(ed25519.PublicKey(nil), i.cfg.ResponderRelayKey...)
 }
 
@@ -446,7 +449,7 @@ func (i *Initiator) completeResp(env *envelope.Envelope, padded []byte, exp suit
 	}
 	epoch := newEpoch(sched, RoleInitiator, uint8(resp.Suite), i.cfg.Policy, now)
 	if i.verifyOnly {
-		// Evidence only (RestoreInitiatorVerifyOnly): sig_R verified, no
+		// Evidence only (RestoreInitiatorVerifyOnly, or DropIdentity): sig_R verified, no
 		// sig_I and no hs.fin. The caller activates nothing.
 		handed = true
 		return &Result{Epoch: epoch, Resp: resp, ResponderIK: verifyIK, ResponderKEM: newKEM, Inner: in, SAS: sas}, nil

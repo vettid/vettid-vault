@@ -17,9 +17,15 @@ func TestDropIdentityIsTheVerifyOnlyRestore(t *testing.T) {
 			cfg := initCfg(i, r, PurposeConnection)
 			if purpose == PurposeRekey {
 				ei, _ := runHandshake(t, i, r, PurposeConnection)
+				// As the vault's rekeys are: a pinned suite and the responder's chain known.
+				r2 := newParty(t, 0x30)
+				link, err := NewRotation(r.ik, r2.ik, r2.kem.Public())
+				if err != nil {
+					t.Fatal(err)
+				}
 				cfg = InitiatorConfig{Purpose: PurposeRekey, Identity: i.ik, StaticKEM: i.kem.Public(), Relay: i.addr,
 					ResponderIK: r.pub(), ResponderRelayKey: r.relayPK(), Current: ei, Policy: PolicyVaultToVault, Now: t0,
-					Features: []string{"hs_confirm"}}
+					Features: []string{"hs_confirm"}, PinnedSuite: ei.Suite(), KnownResponderChain: []*Rotation{link}}
 			}
 			live, err := NewInitiator(cfg)
 			if err != nil {
@@ -69,5 +75,28 @@ func TestDropIdentityIsTheVerifyOnlyRestore(t *testing.T) {
 				t.Fatal("a dropped identity signed an hs.fin")
 			}
 		})
+	}
+}
+
+// The getters read cfg under the lock DropIdentity writes it under: run
+// with -race (the vault's CI does), an unlocked read is reported.
+func TestDropIdentityAndTheGettersDoNotRace(t *testing.T) {
+	i, r := newParty(t, 0x10), newParty(t, 0x20)
+	live, err := NewInitiator(initCfg(i, r, PurposeConnection))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for n := 0; n < 100; n++ {
+			_ = live.Purpose()
+			_ = live.ResponderRelayKey()
+		}
+	}()
+	live.DropIdentity()
+	<-done
+	if live.Purpose() != PurposeConnection || !bytes.Equal(live.ResponderRelayKey(), r.relayPK()) {
+		t.Fatal("the kept fields changed")
 	}
 }

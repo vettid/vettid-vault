@@ -807,12 +807,37 @@ func TestRedepositMailboxRetryWithinTheReoffers(t *testing.T) {
 	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].Reoffers = m.attLim().Reoffers - 1 })
 	tellWhileUploading(fx, c, 0xe4)
 	att9bRun(t, fx, nil)
-	if a := att9b(fx); a.Redeposit != "" {
-		t.Fatalf("retried past attachment_reoffers: %+v", a)
-	}
-	if _, b := keptBody(t, fx, c); strings.Contains(b, "blob") {
+	// (GC #22034 item 2) At the limit: the re-deposit without blob, P's
+	// missing answered withdrawn{limit}, nothing owed, no re-offer past it.
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		if a.Redeposit != "" || a.Owed || a.OwedMissing || a.Reoffers != m.attLim().Reoffers {
+			t.Fatalf("at the limit: %+v", a)
+		}
+	})
+	if b := keptDeliverBody(t, fx, c); strings.Contains(b, "blob") {
 		t.Fatalf("not without blob: %s", b)
 	}
+}
+
+// keptDeliverBody is the body of the one kept message.attachment.deliver to c.
+func keptDeliverBody(t *testing.T, fx *rotFx, c string) string {
+	t.Helper()
+	var out []string
+	for _, k := range kept(fx, c) {
+		if k.Type != TypeAttDeliver {
+			continue
+		}
+		in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, string(in.Body))
+	}
+	if len(out) != 1 {
+		t.Fatalf("%d kept delivers", len(out))
+	}
+	return out[0]
 }
 
 // (Item 2) A receipt ending the re-deposit in flight, P's missing owed and

@@ -340,6 +340,10 @@ func (m *Manager) attSchedule(now time.Time) []attJob {
 			continue
 		}
 		noUpload := m.attNoUpload(e)
+		if !noUpload && e.Reoffers >= m.attLim().Reoffers {
+			m.attReofferLimit(e, now) // never past attachment_reoffers (GC #22034 item 2)
+			continue
+		}
 		if !noUpload && !m.attReuploadBudget(e, now) {
 			if e.Redeposit != "" {
 				// (§3.4.2 RK14 step 5, GC #21960) No budget: the message goes now
@@ -766,7 +770,8 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 	var thumbKey []byte
 	var tw bool
 	vid := ""
-	redeposit := "" // (GC #21960 item 2) the re-deposit this upload is for, as it starts
+	redeposit := ""           // (GC #21960 item 2) the re-deposit this upload is for, as it starts
+	uploadSkipped := noUpload // (GC #22034) no upload tried: nothing of an old mailbox to make again
 	ok := m.attApply(r, id, func(e *AttEntry, now time.Time) {
 		if e == nil || e.Erasing {
 			return
@@ -854,13 +859,13 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 				return
 			}
 		}
-		if e.Redeposit != "" && p.Relay.Mailbox != mailbox {
-			// (GC #21960 item 6, #22011 item 1) A re-deposit now, and the
-			// peer's mailbox changed while the upload was in flight (one for
-			// P's missing to the old mailbox included): it is made again,
-			// within attachment_reoffers, or the message goes without blob.
+		if !uploadSkipped && p.Relay.Mailbox != mailbox && (e.Redeposit != "" || e.Owed || blob != nil || upErr != nil) {
+			// (GC #21960 item 6, #22011 item 1, #22034 item 1) The peer's
+			// mailbox changed while an upload was in flight: whatever it made
+			// (or a refusal such as mailbox_unknown) is of the old mailbox, so
+			// it is made again to the new one, within attachment_reoffers.
 			if e.Reoffers >= m.attLim().Reoffers {
-				m.redepositWithoutUpload(e, now)
+				m.attReofferLimit(e, now)
 			} else {
 				attRetry(e, now, 0)
 			}
@@ -952,6 +957,21 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 	if blob != nil {
 		suite.Wipe(blob.Key) // sealed into the deliver by now
 	}
+}
+
+// attReofferLimit ends e's owed re-uploads at attachment_reoffers (GC
+// #22034 item 2): a re-deposit's message goes without blob, and P's
+// missing is answered withdrawn{limit}, the attachment failed (missing),
+// as attMissing does at the limit.
+func (m *Manager) attReofferLimit(e *AttEntry, now time.Time) {
+	if e.Redeposit != "" {
+		m.redepositWithoutUpload(e, now)
+	}
+	if e.Owed && e.OwedMissing {
+		m.attSendStatus(e.Conn, strictjson.NewBuilder().String("message_id", e.Msg).String("status", StatusWithdrawn).String("reason", "limit"), now)
+		m.attFail(e, ReasonMissing, now)
+	}
+	m.dirty = true
 }
 
 // countReupload counts an upload made for e: a re-offer and a re-upload

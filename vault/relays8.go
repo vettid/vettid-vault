@@ -255,6 +255,12 @@ func keepReplacing(old, k KeptEntry) KeptEntry {
 		if k.MessageID == "" {
 			k.MessageID = old.MessageID
 		}
+		if k.Exp.IsZero() {
+			k.Exp = old.Exp // the readable entry's exp still bounds it (GC #21924 item 1)
+		}
+		if k.Type == "" {
+			k.Type = old.Type
+		}
 	}
 	wipeBytes(old.Inner)
 	return k

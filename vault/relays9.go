@@ -511,6 +511,9 @@ func (m *Manager) endRedeposit(p *Peer, id string, now time.Time) {
 
 // endRedepositAs is endRedeposit audited as event.
 func (m *Manager) endRedepositAs(p *Peer, id, event string, now time.Time) {
+	if id == "" {
+		return // (GC #21924 item 3) never every re-deposit of the peer
+	}
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && (o.InnerID == id || heldID(o.Held) == id) {
 			suite.Wipe(o.Held)

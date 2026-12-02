@@ -88,7 +88,7 @@ type Initiator struct {
 func (i *Initiator) SignsWith(k ed25519.PrivateKey) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return len(k) == ed25519.PrivateKeySize && !i.verifyOnly && subtle.ConstantTimeCompare(i.cfg.Identity, k) == 1
+	return len(k) == ed25519.PrivateKeySize && !i.verifyOnly && !i.done && subtle.ConstantTimeCompare(i.cfg.Identity, k) == 1
 }
 
 func innerMeta(id string, now time.Time) (string, time.Time, error) {

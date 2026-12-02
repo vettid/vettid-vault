@@ -10,6 +10,8 @@ import (
 	"time"
 	"weak"
 
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -309,5 +311,241 @@ func TestRotationWipedWhenOnlyTheHeaderWriteFails(t *testing.T) {
 	}
 	if !zero(oldIK) || !zero(oldSeed) {
 		t.Fatal("not wiped although the state was stored")
+	}
+}
+
+// A rekey marked replaced (its hs.fin never sent) keeps no ik: the old one
+// is wiped at the rotation's write, and the rekey still verifies as
+// evidence (verify-only).
+func TestReplacedRekeyKeepsNoOldIdentity(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	var dev *Peer
+	for _, p := range d.m.st.Devices {
+		dev = p
+	}
+	d.m.dropRekey(dev.ID)
+	d.m.startRekey(dev, d.m.now())
+	var ogID string
+	for id, o := range d.m.st.Outgoing {
+		if o.PeerID == dev.ID && o.Purpose == handshake.PurposeRekey {
+			ogID = id
+		}
+	}
+	oldIK := d.m.keys.ik
+	if ogID == "" || !d.m.outgoing[ogID].SignsWith(oldIK) {
+		d.m.mu.Unlock()
+		t.Fatal("no rekey signing with ik")
+	}
+	d.m.markRekeysReplaced(dev)
+	if d.m.outgoing[ogID] == nil || d.m.outgoing[ogID].SignsWith(oldIK) {
+		d.m.mu.Unlock()
+		t.Fatal("the replaced rekey still signs, or is gone")
+	}
+	d.m.mu.Unlock()
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	if !zero(oldIK) {
+		t.Fatal("a replaced rekey kept the old ik")
+	}
+}
+
+// failedDraws fails the rotation's draw number [failAt] (1-based) as [fail]
+// says, and returns the draws it made.
+func failedDraws(d *devFixture, failAt int, fail func(n int, drawn [][]byte) ([]byte, error)) *[][]byte {
+	drawn := &[][]byte{}
+	calls := 0
+	d.m.opt.KeyRand = func(n int) ([]byte, error) {
+		calls++
+		if calls == failAt {
+			b, err := fail(n, *drawn)
+			if b != nil {
+				*drawn = append(*drawn, b)
+			}
+			return b, err
+		}
+		b, err := suite.RandomBytes(n)
+		*drawn = append(*drawn, b)
+		return b, err
+	}
+	return drawn
+}
+
+// A rotation that fails at any later step (the new KEM, the relay draw,
+// the rotation statement) leaves nothing of what it drew and keeps
+// signing with the old ik.
+func TestRotationFailedLaterWipesEveryDraw(t *testing.T) {
+	cases := map[string]struct {
+		failAt int
+		relay  bool
+		fail   func(d *devFixture) func(int, [][]byte) ([]byte, error)
+	}{
+		// A 31-byte KEM seed: the new KEM cannot be made.
+		"kem": {2, false, func(*devFixture) func(int, [][]byte) ([]byte, error) {
+			return func(int, [][]byte) ([]byte, error) { return bytes.Repeat([]byte{7}, 31), nil }
+		}},
+		// The relay seed cannot be drawn (rotation of the relay key on).
+		"relay": {3, true, func(*devFixture) func(int, [][]byte) ([]byte, error) {
+			return func(int, [][]byte) ([]byte, error) { return nil, errors.New("no randomness") }
+		}},
+		// The new ik equals the old: the rotation statement is refused.
+		"statement": {1, false, func(d *devFixture) func(int, [][]byte) ([]byte, error) {
+			seed := append([]byte(nil), d.m.st.IdentitySeed...)
+			return func(int, [][]byte) ([]byte, error) { return seed, nil }
+		}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			d := newDevFixture(t)
+			d.m.opt.RelayKeyRotation = c.relay
+			if c.relay {
+				// A fresh relay key may start: the current mailbox's collects ended
+				// (the gate never holds one back then).
+				d.m.st.Relay.Collect.Stopped = d.m.now()
+			}
+			drawn := failedDraws(d, c.failAt, c.fail(d))
+			d.m.mu.Lock()
+			pub := d.m.keys.ik.Public().(ed25519.PublicKey)
+			d.m.mu.Unlock()
+			if err := rotateLocked(t, d.m); err == nil {
+				t.Fatal("the rotation did not fail")
+			}
+			if len(*drawn) == 0 {
+				t.Fatal("nothing drawn")
+			}
+			for i, b := range *drawn {
+				if !zero(b) {
+					t.Fatalf("draw %d not wiped", i+1)
+				}
+			}
+			d.m.mu.Lock()
+			defer d.m.mu.Unlock()
+			if !ed25519.Verify(pub, []byte("m"), ed25519.Sign(d.m.keys.ik, []byte("m"))) {
+				t.Fatal("not signing with the old ik")
+			}
+			if len(d.m.keys.oldIK) != 0 {
+				t.Fatal("an old key held after a failed rotation")
+			}
+		})
+	}
+}
+
+// The key kept for a handshake is unreachable once that handshake ended and
+// a write stored the state.
+func TestKeptKeyCollectedAfterItsHandshakeEnds(t *testing.T) {
+	d := newDevFixture(t)
+	d.asConnection(t, "c1", 0x70)
+	d.m.mu.Lock()
+	p := d.m.st.Connections["c1"]
+	p.Reconnect = HeldToken{Token: "v4.public.VEVTVA", Exp: d.m.now().Add(24 * time.Hour)}
+	p.LastEpochID = bytes.Repeat([]byte{0xe1}, 16)
+	ogID := reconnectOf(t, d.m, p).ID
+	p.State = PeerStale
+	ws, spans := oldIdentityRefs(d.m)
+	d.m.mu.Unlock()
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	d.m.mu.Lock()
+	d.m.dropOutgoing(ogID)
+	d.m.dirty = true
+	d.m.mu.Unlock()
+	if err := persistLocked(d.m); err != nil {
+		t.Fatal(err)
+	}
+	d.m.mu.Lock()
+	if got := keyRefs(d.m, spans[:1]); len(got) > 0 {
+		t.Errorf("the old ik still reachable: %v", got)
+	}
+	d.m.mu.Unlock()
+	if !collected(ws) {
+		t.Fatal("not collected")
+	}
+	runtime.KeepAlive(d)
+}
+
+// A rotation whose write failed, then a crash: the zeroize leaves nothing
+// of the old ik or seed reachable.
+func TestFailedWriteThenCrashCollects(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.opt.Store = &faultStore{Store: d.m.opt.Store, failState: 1}
+	d.m.mu.Lock()
+	ws, _ := oldIdentityRefs(d.m)
+	d.m.mu.Unlock()
+	if err := rotateLocked(t, d.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(d.m); err == nil {
+		t.Fatal("the write did not fail")
+	}
+	d.m.Crash()
+	if !collected(ws) {
+		t.Fatal("not collected after the crash")
+	}
+	runtime.KeepAlive(d)
+}
+
+// End to end: a connection request begun before a rotation finishes after
+// it: its hs.fin is signed with the old ik (the one its hs.init named) and
+// the inviter verifies it; the write after it ends wipes the old ik.
+func TestRotationDuringAConnectionRequest(t *testing.T) {
+	a, b := newVaultPair(t)
+	_, link := a.linkFor(t, time.Hour)
+	if r, _ := b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`); r.Status != envelope.StatusOK {
+		t.Fatalf("accept: %+v", r)
+	}
+	pump(t, b, a) // hs.init, under the old ik
+	b.m.mu.Lock()
+	oldIK := b.m.keys.ik
+	b.m.mu.Unlock()
+	if err := rotateLocked(t, b.m); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistLocked(b.m); err != nil {
+		t.Fatal(err)
+	}
+	if zero(oldIK) {
+		t.Fatal("wiped while the request signs with it")
+	}
+	pump(t, a, b) // hs.resp: B's hs.fin, signed with the old ik
+	pump(t, b, a) // hs.fin: verified by A under the ik the hs.init named
+	if event(a.appInbox(), "connection.request.pending") == nil {
+		t.Fatal("the inviter did not verify the hs.fin")
+	}
+	b.m.mu.Lock()
+	b.m.dirty = true
+	b.m.mu.Unlock()
+	if err := persistLocked(b.m); err != nil {
+		t.Fatal(err)
+	}
+	if !zero(oldIK) {
+		t.Fatal("the old ik not wiped after the request's handshake ended")
+	}
+}
+
+// A handshake that ended (aborted or done) signs nothing more: it holds no
+// old ik back.
+func TestAnEndedHandshakeSignsNothing(t *testing.T) {
+	d := newDevFixture(t)
+	d.asConnection(t, "c1", 0x70)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections["c1"]
+	p.Reconnect = HeldToken{Token: "v4.public.VEVTVA", Exp: d.m.now().Add(24 * time.Hour)}
+	p.LastEpochID = bytes.Repeat([]byte{0xe1}, 16)
+	i := d.m.outgoing[reconnectOf(t, d.m, p).ID]
+	if !i.SignsWith(d.m.keys.ik) {
+		t.Fatal("a live reconnect does not sign with ik")
+	}
+	i.Abort()
+	if i.SignsWith(d.m.keys.ik) {
+		t.Fatal("an aborted handshake still holds ik")
 	}
 }

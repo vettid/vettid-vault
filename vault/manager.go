@@ -1183,8 +1183,9 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 // write has stored the new keys: the old seeds, and each old identity key
 // no handshake still signs with (a connection or reconnect handshake begun
 // before the rotation signs its hs.fin with the ik its hs.init named); such
-// a key waits for a write after that handshake ends. Nothing else keeps
-// them: the host's signers read keys.ik at each call, under m.mu, and a
+// a key waits for a write after that handshake ends: at most a request's 8
+// days, a reconnect's 16, or the next lock (a replaced rekey keeps no key).
+// Nothing else keeps them: the host's signers read keys.ik at each call, under m.mu, and a
 // responder keeps no key.
 func (m *Manager) wipeOldIdentity() {
 	k := m.keys

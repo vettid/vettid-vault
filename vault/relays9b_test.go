@@ -983,3 +983,106 @@ func TestRedepositCutoffKeptEntryDeleted(t *testing.T) {
 		t.Fatal("a deleted message was told at the cutoff")
 	}
 }
+
+// --- (GC #22034) ---
+
+// (Item 1) A missing upload to X when P tells X and no re-deposit begins
+// (no budget): the upload is made again to Y, never a deliver naming X.
+func TestMissingUploadToAMovedPeerWithoutARedeposit(t *testing.T) {
+	fx, c := att9bKept(t)
+	fx.do(func(m *Manager) {
+		for i := 0; i < m.attLim().PeerReuploads-1; i++ { // the upload in flight takes the last of the budget
+			m.st.attach().Reuploads[c] = append(m.st.attach().Reuploads[c], AttStamp{At: m.now(), Bytes: 1})
+		}
+	})
+	tellWhileUploading(fx, c, 0xe5)
+	att9bRun(t, fx, nil, func(m *Manager) {
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.Type == TypeAttDeliver && o.Cutoff.IsZero() {
+				t.Fatalf("a deliver naming the old mailbox's blob: %+v", o)
+			}
+		}
+	})
+	if a := att9b(fx); !a.Owed || a.Stopped {
+		t.Fatalf("not made again: %+v", a)
+	}
+}
+
+// (Item 1, Fable N2) A mailbox_unknown from X after P moved: retried to Y,
+// never stopped.
+func TestMailboxUnknownFromAMovedPeerIsRetried(t *testing.T) {
+	fx, c := att9bKept(t)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			k := rkKey(0xe6)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+		})
+	}
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, relayErr(404, CodeMailboxUnknown))
+	if a := att9b(fx); a.Stopped || !a.Owed {
+		t.Fatalf("stopped without trying the new mailbox: %+v", a)
+	}
+}
+
+// (Item 3) Ended in flight and the mailbox changed: nothing names X.
+func TestEndedInFlightAndMovedNamesNothing(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.do(func(m *Manager) { m.attMissing(c, att9bMsg, m.st.Attach.Entries[att9bID], m.now()) })
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			m.keepReceipt(p, []byte(`{"message_id":"`+att9bMsg+`","receipt":"delivered"}`))
+			k := rkKey(0xe7)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+		})
+	}
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, nil, func(m *Manager) {
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.Type == TypeAttDeliver {
+				t.Fatalf("a deliver naming the old mailbox's blob: %+v", o)
+			}
+		}
+	})
+}
+
+// (Item 3) A first delivery (step 7, not a re-upload) is no re-offer.
+func TestFirstDeliveryIsNotAReoffer(t *testing.T) {
+	fx, c := att9bFx(t, func(_ *Manager, a *AttEntry) { a.State = AttDelivered }) // no upload owed
+	var r *attRunner
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		a.State, a.Owed, a.DeliverID = AttSending, false, ""
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		r = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+		m.att = r
+	})
+	fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), false, false)
+	fx.do(func(m *Manager) {
+		m.att = nil
+		a := m.st.Attach.Entries[att9bID]
+		if a.Reoffers != 0 || len(m.st.attach().Reuploads[c]) != 0 {
+			t.Fatalf("a first delivery counted: %+v", a)
+		}
+	})
+}
+
+// (Item 3) At the cutoff tick, another kept entry's delete mark does not
+// count: the re-deposit's own message is told.
+func TestCutoffAnotherKeptEntryDeletedDoesNotCount(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	cut := att9b(fx).RedepositCutoff
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep.Entries = append(p.Keep.Entries, KeptEntry{InnerID: "01JB2Z6V9K3M4N5P6Q7R8S9TE0", Deleted: true})
+		m.redepositUploadTicks(cut)
+	})
+	if !told9b(fx) {
+		t.Fatal("another entry's delete mark kept this one untold")
+	}
+}

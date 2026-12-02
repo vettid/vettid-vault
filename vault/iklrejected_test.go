@@ -302,6 +302,80 @@ func TestAnAnswerFromTheCurrentKeyWithCyclicLinksKeepsItsFeatures(t *testing.T) 
 	}
 }
 
+// (GC #22629) The links already followed are not judged by the feature
+// gates: an answer from a new key k2 carrying [k0->k1, k1->k2], with k0->k1
+// followed, is taken and keeps its features.
+func TestAnAnswerCarryingFollowedLinksKeepsItsFeatures(t *testing.T) {
+	f := newIKL(t, "")
+	f.rotate(f.cur)
+	k2 := rcKey(t, 0x46)
+	f.respFeatures = []string{"zz_prefix"}
+	og, env := f.ownReconnect()
+	f.answer(og, env, k2, []*handshake.Rotation{f.r1, rcLink(t, f.k1, k2)})
+	if !bytes.Equal(f.p.IK, k2.ik.Public().(ed25519.PublicKey)) {
+		t.Fatal("setup: the answer's fresh link was not followed")
+	}
+	if !f.hasFeature("zz_prefix") {
+		t.Fatal("the answer lost its features")
+	}
+}
+
+// The same at an hs.fin: an hs.init from k2 carrying [k0->k1, k1->k2], with
+// k0->k1 followed, is answered and its hs.fin taken with its features.
+func TestAnHsFinCarryingFollowedLinksKeepsItsFeatures(t *testing.T) {
+	for _, purpose := range []handshake.Purpose{handshake.PurposeReconnect, handshake.PurposeRekey} {
+		t.Run(string(purpose), func(t *testing.T) {
+			f := newIKL(t, "")
+			f.rotate(f.cur)
+			k2 := rcKey(t, 0x47)
+			cfg := handshake.InitiatorConfig{
+				Purpose: purpose, Identity: k2.ik, StaticKEM: k2.kem.Public(), Relay: f.n.addr,
+				Rotations:   []*handshake.Rotation{f.r1, rcLink(t, f.k1, k2)},
+				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
+				Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_fin"},
+			}
+			jti := f.stJTI
+			if purpose == handshake.PurposeReconnect {
+				id, _ := envelope.NewULID(f.now())
+				cfg.Ctx, cfg.ID = handshake.EpochCtx(epochIDOf(f.p.LastEpochID)), id
+				cfg.Token, cfg.ReconnectToken = f.mint(), f.mintReconnect()
+				cfg.ResponderEK = f.d.m.keys.kem.Public()
+				jti = ""
+			} else {
+				cfg.Current = f.cur
+			}
+			ini, err := handshake.NewInitiator(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.deliver(ini.Envelope(), jti)
+			resp := f.takeFor(func(env *envelope.Envelope) bool {
+				return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+			})
+			if resp == nil {
+				t.Fatal("setup: not answered")
+			}
+			res, err := ini.HandleResp(resp, f.vaultPK(), f.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Resp.Token != "" {
+				jti = f.jtiOf(res.Resp.Token, f.vaultPK())
+			}
+			f.d.m.mu.Lock()
+			f.p.PeerFeatures = nil // the hs.init's, taken when it was answered
+			f.d.m.mu.Unlock()
+			f.deliver(res.Fin, jti)
+			if !bytes.Equal(f.p.IK, k2.ik.Public().(ed25519.PublicKey)) {
+				t.Fatal("setup: the hs.fin was not taken")
+			}
+			if !f.hasFeature("zz_fin") {
+				t.Fatal("the hs.fin lost its features")
+			}
+		})
+	}
+}
+
 // An hs.fin whose answered hs.init carried links coming back to a key left
 // (ik0 -> ks -> ik0 -> ks): the backstop refuses it (ik_rollback), and its
 // features are not taken.

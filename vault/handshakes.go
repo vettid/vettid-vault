@@ -806,17 +806,22 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	}
 	epID := ep.ID()
 	namedConf := false
-	if err := m.rekeyPrecheck(p, in, ep, sender, now); err != nil {
+	precheck := m.rekeyPrecheck(p, in, ep, sender, now)
+	// §10.8: a connection's rekey hs.init gives its features (left here by
+	// inbound) unless Table B refused it (rejected_ik); a device's were
+	// taken in inbound.
+	if p.Kind == KindConnection && !errors.Is(precheck, errPeerKeyRefused) {
+		m.noteFeatures(p, in.Features)
+	}
+	if err := precheck; err != nil {
 		// Refused before anything changes: a malformed or forged hs.init
-		// (no opening under ep alone vouches for its body) moves nothing,
-		// and gives no features (§10.8; inbound leaves an hs.init's here).
+		// (no opening under ep alone vouches for its body) moves nothing.
 		// One refused by Table B is audited once, as drop.peer_key.
 		if !errors.Is(err, errPeerKeyRefused) {
 			m.audit(now, "rekey_rejected", p.ID)
 		}
 		return ackAfterFlush
 	}
-	m.noteFeatures(p, in.Features) // §10.8: an hs.init's, once rekeyPrecheck passed
 	if b, err := handshake.ParseInit(in.Body); err == nil {
 		for _, r := range b.Rotations {
 			m.rotationConflict(p, r, now) // recorded as seen now that it passed (rule C)

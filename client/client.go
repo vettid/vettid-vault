@@ -33,6 +33,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/invite"
 	"github.com/vettid/vettid-vault/vms/nitro"
+	"github.com/vettid/vettid-vault/vms/paircode"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
@@ -817,24 +818,30 @@ func (d *Device) startPairing(ctx context.Context, link string, att Attester) er
 // code pairs. It checks what the link path checks once a bundle is
 // opened: the bundle parses strictly, its kind is the device's role,
 // remote is false and exp has not passed. It also requires the vault's
-// relay URL in the bundle to be relay (chosen; not in the spec). Then it
+// relay URL in the bundle, in canonical form (§6.7.2), to be relay
+// (chosen; not in the spec). Then it
 // runs the handshake as Pair does and returns the SAS; call AwaitPaired
 // next. The caller keeps bundle and wipes it.
 func (d *Device) PairBundle(ctx context.Context, bundle []byte, relay string) (string, error) {
 	if d.isClosed() {
 		return "", ErrClosed
 	}
-	if err := d.startPairingBundle(bundle, relay); err != nil {
+	if err := d.startPairingBundle(ctx, bundle, relay); err != nil {
 		return "", err
 	}
 	return d.awaitHandshake(ctx)
 }
 
-func (d *Device) startPairingBundle(bundle []byte, relay string) error {
+func (d *Device) startPairingBundle(ctx context.Context, bundle []byte, relay string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.closed {
 		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		// As the link path's claim fetch: a cancelled caller spends no
+		// open token.
+		return err
 	}
 	if d.refused != nil {
 		// As in startPairing: the vault record, and the mailbox it names,
@@ -858,7 +865,9 @@ func (d *Device) startPairingBundle(bundle []byte, relay string) error {
 	if !d.cfg.Now().Before(b.Exp) {
 		return invite.ErrExpired
 	}
-	if b.Vault.Relay.URL != relay {
+	// The vault keeps its relay URL as provisioned and makes the code's r
+	// canonical, so the two are compared in canonical form.
+	if cr, err := paircode.CanonicalRelay(b.Vault.Relay.URL); err != nil || cr != relay {
 		return invite.ErrBundle
 	}
 	return d.pairFromBundleLocked(b, nil)

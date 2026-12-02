@@ -341,6 +341,11 @@ func (m *Manager) attSchedule(now time.Time) []attJob {
 		}
 		noUpload := m.attNoUpload(e)
 		if !noUpload && !m.attReuploadBudget(e, now) {
+			if e.Redeposit != "" {
+				// (§3.4.2 RK14 step 5, GC #21960) No budget: the message goes now
+				// without blob, never withheld for the budget.
+				m.redepositWithoutUpload(e, now)
+			}
 			continue // kept, served when the rolling budget allows (§10.5.1)
 		}
 		r.slots++
@@ -551,7 +556,7 @@ func (m *Manager) attCorruptApply(r *attRunner, id string) {
 		e.Corrupt++
 		m.dirty = true
 		if e.Corrupt >= attCorruptMax {
-			e.Owed = false
+			e.Owed, e.OwedMissing = false, false
 			m.attFail(e, ReasonBad, now)
 			return
 		}
@@ -761,9 +766,19 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 	var thumbKey []byte
 	var tw bool
 	vid := ""
-	ok := m.attApply(r, id, func(e *AttEntry, _ time.Time) {
+	redeposit := "" // (GC #21960 item 2) the re-deposit this upload is for, as it starts
+	ok := m.attApply(r, id, func(e *AttEntry, now time.Time) {
 		if e == nil || e.Erasing {
 			return
+		}
+		if e.Redeposit != "" {
+			// (GC #21960 item 4) Toward a connection suspended since: the
+			// re-deposit ends (told or audited), nothing is uploaded.
+			if pp := m.peer(e.Conn); pp != nil && (pp.suspended() || pp.RelayConflict != nil) {
+				m.redepositWithoutUpload(e, now)
+				return
+			}
+			redeposit = e.Redeposit
 		}
 		p := m.attPeerReady(e.Conn)
 		if p == nil {
@@ -823,6 +838,23 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 		e.LatePending = false // the one attempt after an unlock past the window (§10.5.1)
 		m.dirty = true
+		if redeposit != "" && e.Redeposit != redeposit {
+			// (GC #21960 item 2) The re-deposit ended while the upload was in
+			// flight: the upload made is counted, nothing is queued.
+			if blob != nil {
+				m.countReupload(e, now)
+			}
+			return
+		}
+		if redeposit != "" && p.Relay.Mailbox != mailbox {
+			// (GC #21960 item 6) The peer's mailbox changed meanwhile: the
+			// upload went to the old one; it is made again.
+			if blob != nil {
+				m.countReupload(e, now)
+			}
+			attRetry(e, now, 0)
+			return
+		}
 		if upErr != nil && e.Redeposit != "" && !transient(upErr) && RelayCode(upErr) != CodeTokenExpired &&
 			RelayCode(upErr) != CodeQuotaExceeded {
 			// (§3.4.2 RK14 step 5) A re-deposit's upload refused for good: the
@@ -882,12 +914,11 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			inner = m.redepositAttachment(p, e, view, now)
 			if inner == "" {
 				if blob != nil {
-					// The upload was made: counted, as any re-upload.
-					e.Reoffers++
-					a := m.st.attach()
-					a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
+					m.countReupload(e, now) // the upload was made: counted, as any re-upload
 				}
-				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, false
+				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, e.OwedMissing
+				// As success does (GC #21960 item 7): its attempts are over.
+				e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried = 0, time.Time{}, time.Time{}, false
 				m.dirty = true
 				return
 			}
@@ -906,7 +937,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		e.Redeposit, e.RedepositCutoff = "", time.Time{}
 		e.Caption, e.HasCaption = "", false
 		e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried, e.LatePending = 0, time.Time{}, time.Time{}, false, false
-		e.Owed, e.Corrupt = false, 0 // its objects opened
+		e.Owed, e.OwedMissing, e.Corrupt = false, false, 0 // its objects opened
 		if reupload && blob != nil {
 			e.Reoffers++
 			a := m.st.attach()
@@ -918,6 +949,15 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 	if blob != nil {
 		suite.Wipe(blob.Key) // sealed into the deliver by now
 	}
+}
+
+// countReupload counts an upload made for e: a re-offer and a re-upload
+// stamp (§10.5.1's attachment_reoffers and peer_reuploads).
+func (m *Manager) countReupload(e *AttEntry, now time.Time) {
+	e.Reoffers++
+	a := m.st.attach()
+	a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
+	m.dirty = true
 }
 
 // attAskToken asks the peer for a fresh standing token after a token

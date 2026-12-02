@@ -189,6 +189,9 @@ type AttEntry struct {
 	// the new blob (redepositAttachment), within RedepositCutoff.
 	Redeposit       string    `json:"redeposit,omitempty"`
 	RedepositCutoff time.Time `json:"redeposit_cutoff,omitzero"`
+	// OwedMissing (PR 9b, GC #21960 item 3): Owed is (also) for the peer's
+	// missing; a re-deposit's upload ending leaves that owed.
+	OwedMissing bool `json:"owed_missing,omitempty"`
 	// TokenAsked: a fresh standing token was asked for after a token
 	// quota (out), with the token's expiry at the time.
 	TokenAsked time.Time `json:"token_asked,omitempty"`
@@ -447,7 +450,7 @@ func (m *Manager) attSet(e *AttEntry, state, reason string, now time.Time) {
 	}
 	e.State, e.Reason = state, reason
 	if state == AttFailed || state == AttStored || state == AttDelivered {
-		e.Owed = false
+		e.Owed, e.OwedMissing = false, false
 		if e.Redeposit != "" {
 			// (§3.4.2 RK14 step 5) The upload a re-deposit waited for can no
 			// longer be made: the message goes now without blob.
@@ -890,6 +893,7 @@ func (m *Manager) attMissing(conn, msgID string, e *AttEntry, now time.Time) {
 	if e.State == AttFailed {
 		m.attSet(e, AttSending, "", now)
 	}
+	e.OwedMissing = true // its own, whatever a re-deposit's upload does
 	if !e.Owed {
 		e.Owed = true
 		e.NotBefore, e.Attempts, e.Stopped = time.Time{}, 0, false
@@ -996,7 +1000,7 @@ func (h managerHost) AttachErase(_ *Session, attID string) {
 		m.redepositWithoutUpload(e, m.now())
 	}
 	e.Erasing = true
-	e.Owed = false
+	e.Owed, e.OwedMissing = false, false
 	m.dropBlob(e)
 	if e.Dir == DirOut && e.State != AttDelivered && !(e.State == AttFailed && e.Reason != ReasonUnconfirmed) {
 		a := m.st.attach()
@@ -1024,7 +1028,7 @@ func (m *Manager) attConnectionRemoved(conn string, now time.Time) {
 		if e.State == AttPreparing || e.State == AttSending || e.State == AttFetching {
 			m.attFail(e, ReasonRemoved, now)
 		}
-		e.Owed = false
+		e.Owed, e.OwedMissing = false, false
 	}
 	delete(a.Accepted, conn)
 	delete(a.Reuploads, conn)
@@ -1059,7 +1063,7 @@ func (m *Manager) attHousekeeping(now time.Time) {
 		case e.Dir == DirOut && e.State == AttSending && e.Owed && (e.Stopped || now.Sub(e.SentAt) > attwire.MissingWindow):
 			// A fresh upload owed to a peer whose mailbox refused for good,
 			// or past missing_window: it can never be made.
-			e.Owed = false
+			e.Owed, e.OwedMissing = false, false
 			m.attFail(e, ReasonUnconfirmed, now)
 		case e.Dir == DirOut && e.State == AttSending && now.Sub(e.SentAt) >= attwire.Window && !e.Owed &&
 			(!e.LatePending || m.attPeerReady(e.Conn) == nil):

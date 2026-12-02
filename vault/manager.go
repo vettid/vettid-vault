@@ -194,11 +194,8 @@ type Options struct {
 	// relay.address.update and relay.mailbox.closed are now sent, and RK14
 	// step 2's dedupe (76 days) is kept (relays9.go). Still owed before the
 	// switch-on:
-	//   - TODO(PR 9b, GC #21717): RK14 step 5's fresh upload first for a
-	//     re-deposited message.attachment.deliver whose blob was in the
-	//     ended mailbox (redeposit sends it without blob and expires_at,
-	//     the spec's "otherwise" path; P's missing is answered by
-	//     attMissing).
+	//   - the spec-gap erratum (GC #21857): a re-deposit burst over P's
+	//     per-peer limit, and Q's kept msg_id against P's.
 	//   - the rest of the plan (#9441): the harness mode, the model, the
 	//     switch-on itself (relay_follow advertised).
 	RelayKeyRotationUnfinished bool

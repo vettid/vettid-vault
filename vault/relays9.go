@@ -368,10 +368,11 @@ func (m *Manager) tellingReceived(p *Peer, c *peerwire.MailboxClosed, depositedA
 // redeposit queues kept entry e to p's current mailbox (step 5, "Deposits
 // sent again"): sealed again under the current epoch, with the same inner
 // id, a fresh ts and a new seq (its msg_id is above last_msg_id), within
-// e.Cutoff. A message.attachment.deliver goes without blob and expires_at
-// (the blob was in the ended mailbox; P's missing is then answered by
-// attMissing, §10.5.1; the fresh upload first is PR 9b, before the
-// switch-on, GC #21717). Until its 201 the kept entry has no mailbox, so
+// e.Cutoff. A message.attachment.deliver whose attachment still qualifies
+// under §10.5.1 owes a fresh upload to p's current mailbox first, and goes
+// with the new blob once it is made (uploadFirst); otherwise it goes
+// without blob and expires_at, and P's missing is answered by attMissing.
+// Until its 201 the kept entry has no mailbox, so
 // no pin takes it; the 201 keeps it again (keepAdd), with its first 201
 // and its cutoff.
 func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
@@ -606,7 +607,7 @@ func (m *Manager) uploadFirst(p *Peer, e *KeptEntry, now time.Time) bool {
 		}
 		sending := a.State == AttSending || a.State == AttFailed && a.Reason == ReasonUnconfirmed
 		if !sending || !a.CW || now.Sub(a.SentAt) > attwire.MissingWindow || a.Reoffers >= m.attLim().Reoffers ||
-			!m.attReuploadBudget(a, now) || a.Redeposit != "" {
+			!m.redepositBudget(a, now) || a.Redeposit != "" {
 			return false
 		}
 		if a.State == AttFailed {
@@ -619,6 +620,25 @@ func (m *Manager) uploadFirst(p *Peer, e *KeptEntry, now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+// redepositBudget is attReuploadBudget with the uploads already owed for
+// re-deposits to a's peer counted as made (GC #21960 item 1): one telling
+// owes no more uploads than peer_reuploads allows; the rest go without
+// blob at once.
+func (m *Manager) redepositBudget(a *AttEntry, now time.Time) bool {
+	at := m.st.attach()
+	var n int
+	var b int64
+	at.Reuploads[a.Conn], n, b = pruneStamps(at.Reuploads[a.Conn], now)
+	for _, o := range at.Entries {
+		if o.Conn == a.Conn && o.Redeposit != "" && o != a {
+			n++
+			b += int64(o.Size)
+		}
+	}
+	lim := m.attLim()
+	return n < lim.PeerReuploads && b+int64(a.Size) <= lim.PeerReuploadBytes
 }
 
 // redepositAttachment deposits again attachment a's kept message to p with
@@ -651,7 +671,7 @@ func (m *Manager) redepositAttachment(p *Peer, a *AttEntry, view []byte, now tim
 // now without blob and expires_at, while its inner is still kept, so it is
 // never left neither deposited nor told.
 func (m *Manager) keptLeaving(p *Peer, e *KeptEntry, now time.Time) {
-	if m.st.Attach == nil {
+	if m.st.Attach == nil || e.InnerID == "" {
 		return
 	}
 	for _, a := range m.st.Attach.Entries {
@@ -663,7 +683,7 @@ func (m *Manager) keptLeaving(p *Peer, e *KeptEntry, now time.Time) {
 		} else {
 			m.redepositKeptAtt(p, a, e, nil, now)
 		}
-		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
 		m.dirty = true
 	}
 }
@@ -691,6 +711,7 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 		var stripped map[string]json.RawMessage
 		if !ok || json.Unmarshal(out, &stripped) != nil {
 			wipeBytes(out)
+			m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // no silent failure (GC #21960 item 7)
 			return ""
 		}
 		wipeBytes(out)
@@ -710,6 +731,7 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 		}
 	}
 	if err != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
 		return ""
 	}
 	wipeBytes(in.Body)
@@ -734,7 +756,7 @@ func (m *Manager) redepositWithoutUpload(a *AttEntry, now time.Time) {
 	if p := m.peer(a.Conn); p != nil {
 		m.redepositAttachment(p, a, nil, now)
 	}
-	a.Redeposit, a.RedepositCutoff = "", time.Time{}
+	a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
 	m.dirty = true
 }
 
@@ -756,7 +778,7 @@ func (m *Manager) redepositUploadTicks(now time.Time) {
 			}
 			m.cutoffTold(p, a.Redeposit, TypeAttDeliver, deleted, now)
 		}
-		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
 		m.dirty = true
 	}
 }

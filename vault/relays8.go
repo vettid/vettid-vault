@@ -368,7 +368,7 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 		for _, a := range m.st.Attach.Entries {
 			if a.Conn == p.ID && a.Msg == id && a.Redeposit != "" {
 				m.auditRef(now, "redeposit_receipt_ended", p.ID, a.Redeposit)
-				a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, false
+				a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
 				m.dirty = true
 			}
 		}

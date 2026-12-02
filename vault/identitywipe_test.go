@@ -397,6 +397,11 @@ func TestRotationFailedLaterWipesEveryDraw(t *testing.T) {
 			seed := append([]byte(nil), d.m.st.IdentitySeed...)
 			return func(int, [][]byte) ([]byte, error) { return seed, nil }
 		}},
+		// The same after the relay seed was drawn: it is wiped too.
+		"statement after the relay draw": {1, true, func(d *devFixture) func(int, [][]byte) ([]byte, error) {
+			seed := append([]byte(nil), d.m.st.IdentitySeed...)
+			return func(int, [][]byte) ([]byte, error) { return seed, nil }
+		}},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -414,8 +419,8 @@ func TestRotationFailedLaterWipesEveryDraw(t *testing.T) {
 			if err := rotateLocked(t, d.m); err == nil {
 				t.Fatal("the rotation did not fail")
 			}
-			if len(*drawn) == 0 {
-				t.Fatal("nothing drawn")
+			if len(*drawn) == 0 || name == "statement after the relay draw" && len(*drawn) != 3 {
+				t.Fatalf("%d drawn", len(*drawn))
 			}
 			for i, b := range *drawn {
 				if !zero(b) {

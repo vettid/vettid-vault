@@ -1109,3 +1109,24 @@ func TestSchedulerAtTheReofferLimit(t *testing.T) {
 		}
 	})
 }
+
+// (Item 2) The scheduler at attachment_reoffers with only the re-deposit
+// owed (no missing): its message goes without blob at once.
+func TestSchedulerAtTheReofferLimitRedepositOnly(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	first, _ := keptBody(t, fx, c)
+	fx.do(func(m *Manager) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		m.att = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+		defer func() { m.att = nil }()
+		a := m.st.Attach.Entries[att9bID]
+		a.Reoffers = m.attLim().Reoffers
+		if jobs := m.attSchedule(m.now()); len(jobs) != 0 {
+			t.Fatalf("%d uploads at the limit", len(jobs))
+		}
+		if a.Redeposit != "" || a.Owed || !queuedWithoutBlob(t, m, first) {
+			t.Fatalf("at the limit: %+v", a)
+		}
+	})
+}

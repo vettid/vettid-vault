@@ -227,3 +227,60 @@ func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// The hs.fin paths' backstop: links of an answered hs.init that pass
+// through a key rejected since (put in by hand: a resolve abandons every
+// answer) are not followed at the hs.fin (ik_rollback), and no epoch opens.
+func TestAnHsFinWhoseLinksPassAKeyRejectedSinceIsRefused(t *testing.T) {
+	for _, purpose := range []handshake.Purpose{handshake.PurposeReconnect, handshake.PurposeRekey} {
+		t.Run(string(purpose), func(t *testing.T) {
+			f := newIKL(t, "")
+			kx := rcKey(t, 0x40)
+			links := []*handshake.Rotation{rcLink(t, f.k0, kx), rcLink(t, kx, f.k1)}
+			cfg := handshake.InitiatorConfig{
+				Purpose: purpose, Identity: f.k1.ik, StaticKEM: f.k1.kem.Public(), Relay: f.n.addr, Rotations: links,
+				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
+				Policy: policyFor(KindConnection), Now: f.now(),
+			}
+			jti := f.stJTI
+			if purpose == handshake.PurposeReconnect {
+				id, _ := envelope.NewULID(f.now())
+				cfg.Ctx, cfg.ID = handshake.EpochCtx(epochIDOf(f.p.LastEpochID)), id
+				cfg.Token, cfg.ReconnectToken = f.mint(), f.mintReconnect()
+				cfg.ResponderEK = f.d.m.keys.kem.Public()
+				jti = ""
+			} else {
+				cfg.Current = f.cur
+			}
+			ini, err := handshake.NewInitiator(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.deliver(ini.Envelope(), jti)
+			resp := f.takeFor(func(env *envelope.Envelope) bool {
+				return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+			})
+			if resp == nil {
+				t.Fatal("setup: not answered")
+			}
+			res, err := ini.HandleResp(resp, f.vaultPK(), f.now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Resp.Token != "" {
+				jti = f.jtiOf(res.Resp.Token, f.vaultPK())
+			}
+			last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+			f.d.m.mu.Lock()
+			f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: kx.ik.Public().(ed25519.PublicKey)})
+			f.d.m.mu.Unlock()
+			f.deliver(res.Fin, jti)
+			if !bytes.Equal(f.p.IK, f.ik0()) || len(f.p.Chain) != 0 || !bytes.Equal(f.p.LastEpochID, last) || len(f.p.Epochs) != epochs {
+				t.Fatal("the links were followed or an epoch opened")
+			}
+			if !f.refusedWith("ik_rollback") {
+				t.Fatal("not refused ik_rollback")
+			}
+		})
+	}
+}

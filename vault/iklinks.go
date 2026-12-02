@@ -1077,12 +1077,13 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 	if !bytes.Equal(sender, m.recordRelayKey(p, sender)) || !bytes.Equal(sender, body.From.Relay.PK) {
 		return handshake.ErrSender
 	}
-	// §3.4.1 Table B, the Rejected row: from a key the member rejected,
-	// whatever its links (none, or ones that do not resolve from p.IK, as
-	// the rejected copy's own rekeys carry), before the identity checks
-	// below would refuse it unnamed.
-	if p.rejected(body.From.IK) {
-		m.refusePeerKey(p, "rejected_ik", now)
+	// §3.4.1 Table B, the Rejected row: from a key the member rejected, or
+	// one its carried links reach only through a rejected key, whatever
+	// those links (none, or ones that do not resolve from p.IK, as the
+	// rejected copy's own rekeys carry), before the identity checks below
+	// would refuse it unnamed.
+	if reason := p.rejectedLinks(body.From.IK, body.Rotations); reason != "" {
+		m.refusePeerKey(p, reason, now)
 		return errPeerKeyRefused
 	}
 	if len(body.Rotations) == 0 {

@@ -69,6 +69,55 @@ func TestRejectedInitTakesNoFeaturesAndMintsNothing(t *testing.T) {
 	}
 }
 
+// A reconnect from ks, a key reached only through the rejected one (§3.4.1
+// Terms), whose links do not resolve from the stored ik (the rejected
+// copy's own): refused rejected_ik, with no features taken and no token
+// minted.
+func TestAReconnectFromAKeyReachedThroughARejectedOneIsRefused(t *testing.T) {
+	for name, links := range map[string]func(f *ikl, kr, ks rcKeys) []*handshake.Rotation{
+		"its link only": func(f *ikl, kr, ks rcKeys) []*handshake.Rotation { return []*handshake.Rotation{rcLink(f.t, kr, ks)} },
+		"the copy's chain": func(f *ikl, kr, ks rcKeys) []*handshake.Rotation {
+			return []*handshake.Rotation{rcLink(f.t, f.k0, kr), rcLink(f.t, kr, ks)}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newIKL(t, "")
+			kr, ks := rcKey(t, 0x30), rcKey(t, 0x50)
+			f.resolvedTo1(kr)
+			m := f.d.m
+			ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+				Purpose: handshake.PurposeReconnect, Ctx: handshake.EpochCtx(epochIDOf(f.p.LastEpochID)),
+				Identity: ks.ik, StaticKEM: ks.kem.Public(), Relay: f.n.addr, Token: f.mint(), ReconnectToken: f.mintReconnect(),
+				Rotations:   links(f, kr, ks),
+				ResponderIK: m.keys.ik.Public().(ed25519.PublicKey), ResponderEK: m.keys.kem.Public(), ResponderRelayKey: f.vaultPK(),
+				Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_rejected"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := f.mints()
+			f.deliver(ini.Envelope(), "")
+			if f.respOf(ini) != nil || f.awaiting() != 0 || !bytes.Equal(f.p.IK, f.ik1()) {
+				t.Fatal("answered, or followed")
+			}
+			if f.hasFeature("zz_rejected") || f.mints() != before {
+				t.Fatal("features taken or tokens minted")
+			}
+			// The copy's chain carries its dropped statement (ik0 -> kr): §6.6
+			// "Replay" refuses it first (rotation_rejected), by rule C.
+			if name == "the copy's chain" {
+				if !f.d.audited("rotation_rejected") {
+					t.Fatal("not refused as a replay of the dropped statement")
+				}
+				return
+			}
+			if !f.refusedWith("rejected_ik") {
+				t.Fatal("not refused rejected_ik")
+			}
+		})
+	}
+}
+
 // RK8: a reconnect from a rejected key whose relay link is a second
 // successor of a relay key already seen still suspends the connection (a
 // relay fork), as rule C's evidence comes first.

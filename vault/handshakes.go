@@ -423,7 +423,10 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// taken or issued. It comes before rule T's token check below (RK8):
 	// a rejected key is refused by its key whatever its tokens, as
 	// handleResp judges sig_R's key before the tokens the answer carries.
-	if reason := p.rejectedLinks(body.From.IK, p.reachedLinks(body.Rotations)); reason != "" {
+	// Every carried link is judged, followed or not: a key reached only
+	// through a rejected one is Rejected (§3.4.1 Terms) also when its
+	// links do not resolve from the stored ik (the rejected copy's own).
+	if reason := p.rejectedLinks(body.From.IK, body.Rotations); reason != "" {
 		m.refusePeerKey(p, reason, now)
 		pi.Discard()
 		return
@@ -1048,7 +1051,13 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		return ackAfterFlush
 	}
 	finRefused := oldOrRejected(p, aw.Resp.VerifyIK)
-	if !p.suspended() && finRefused == "" {
+	finLinks := parseRotations(aw.Links)
+	if aw.Reconnect != nil {
+		finLinks = parseRotations(aw.Reconnect.Rotations)
+	}
+	// Nor from an answer whose links pass through a key rejected since
+	// (refused by the backstops below).
+	if !p.suspended() && finRefused == "" && p.rejectedLinks(aw.Resp.VerifyIK, finLinks) == "" {
 		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8; not an old copy's (refused below, ancestor_ik, rejected_ik)
 	}
 	fid := fr.Epoch.ID()
@@ -1633,10 +1642,12 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		res.Epoch.Destroy()
 		return ackAfterFlush
 	}
-	if oldOrRejected(p, res.ResponderIK) == "" {
+	freshLinks := res.Resp.Rotations[handshake.KnownPrefix(parseRotations(p.Chain), res.Resp.Rotations):]
+	if oldOrRejected(p, res.ResponderIK) == "" && p.linksRefused(res.ResponderIK, freshLinks) == "" {
 		// 0.86.0, §10.8: even from a handshake then dropped, but not from an
-		// old copy's answer, nor one from a rejected key (refused below,
-		// ancestor_ik, rejected_ik).
+		// old copy's answer, nor one from a rejected key, nor one whose fresh
+		// links Table B refuses (refused below: ancestor_ik, rejected_ik,
+		// ik_rollback).
 		m.noteFeatures(p, res.Inner.Features)
 	}
 	if og.Replaced {

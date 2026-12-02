@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"strings"
 	"testing"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -62,11 +63,20 @@ func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
 		{"through the rejected key", "rejected_ik", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
 			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, ks)}, ks
 		}},
+		// Fresh links that come back to a key left, or reach an ancestor:
+		// not followed (ik_rollback).
+		{"back to a key left", "ik_rollback", func(f *ikl, _, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, ks), rcLink(f.t, ks, f.k1), rcLink(f.t, f.k1, ks)}, ks
+		}},
+		{"through an ancestor", "ik_rollback", func(f *ikl, _, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, ks), rcLink(f.t, ks, f.k0), rcLink(f.t, f.k0, f.k1), rcLink(f.t, f.k1, ks)}, ks
+		}},
 	} {
 		t.Run("reconnect, "+c.name, func(t *testing.T) {
 			f := newIKL(t, "")
 			kr, ks := rcKey(t, 0x30), rcKey(t, 0x50)
 			f.resolvedTo1(kr)
+			f.respFeatures = []string{"zz_refused"}
 			og, env := f.ownReconnect()
 			issued := og.Issued
 			last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
@@ -86,6 +96,9 @@ func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
 			}
 			if n := len(f.outgoingFor(handshake.PurposeReconnect)); n != 0 {
 				t.Fatalf("%d reconnects after the refusal: one pinned to the current key was started again", n)
+			}
+			if f.hasFeature("zz_refused") {
+				t.Fatal("features were taken from the refused hs.resp")
 			}
 		})
 	}
@@ -149,6 +162,9 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 		{"through the rejected key", "rejected_ik", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
 			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, ks)}, ks
 		}},
+		{"from the rejected key, no links", "rejected_ik", func(_ *ikl, kr, _ rcKeys) ([]*handshake.Rotation, rcKeys) {
+			return nil, kr
+		}},
 	} {
 		t.Run("reconnect, "+c.name, func(t *testing.T) {
 			f := newIKL(t, "")
@@ -177,13 +193,27 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 		{"its own link", func(f *ikl, kr rcKeys) []*handshake.Rotation { return []*handshake.Rotation{rcLink(f.t, f.k0, kr)} }},
 		{"no links", func(*ikl, rcKeys) []*handshake.Rotation { return nil }},
 		{"a link from ik1", func(f *ikl, kr rcKeys) []*handshake.Rotation { return []*handshake.Rotation{rcLink(f.t, f.k1, kr)} }},
+		// From ks, a key reached only through the rejected one (§3.4.1 Terms).
+		{"to ks through it from ik1", func(f *ikl, kr rcKeys) []*handshake.Rotation {
+			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, rcKey(f.t, 0x50))}
+		}},
+		{"to ks, its link only", func(f *ikl, kr rcKeys) []*handshake.Rotation {
+			return []*handshake.Rotation{rcLink(f.t, kr, rcKey(f.t, 0x50))}
+		}},
+		{"to ks, the copy's chain", func(f *ikl, kr rcKeys) []*handshake.Rotation {
+			return []*handshake.Rotation{rcLink(f.t, f.k0, kr), rcLink(f.t, kr, rcKey(f.t, 0x50))}
+		}},
 	} {
 		t.Run("rekey from the rejected key, "+c.name, func(t *testing.T) {
 			f := newIKL(t, "")
 			kr := rcKey(t, 0x30)
 			f.resolvedTo1(kr)
+			from := kr
+			if strings.HasPrefix(c.name, "to ks") {
+				from = rcKey(t, 0x50)
+			}
 			ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
-				Purpose: handshake.PurposeRekey, Identity: kr.ik, StaticKEM: kr.kem.Public(), Relay: f.n.addr,
+				Purpose: handshake.PurposeRekey, Identity: from.ik, StaticKEM: from.kem.Public(), Relay: f.n.addr,
 				Rotations:   c.links(f, kr),
 				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
 				Policy: policyFor(KindConnection), Now: f.now(),

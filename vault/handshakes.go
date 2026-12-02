@@ -418,9 +418,11 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		return
 	}
 	// §3.4.1 Table B (step 5, after the evidence and Table A above), the
-	// Rejected row: from.ik a key the member rejected (rejected_ik), or links
-	// that pass through one (ik_rollback), is refused before anything is
-	// answered, taken or issued.
+	// Rejected row: from.ik a key the member rejected, or links that pass
+	// through one, is refused (rejected_ik) before anything is answered,
+	// taken or issued. It comes before rule T's token check below (RK8):
+	// a rejected key is refused by its key whatever its tokens, as
+	// handleResp judges sig_R's key before the tokens the answer carries.
 	if reason := p.rejectedLinks(body.From.IK, p.reachedLinks(body.Rotations)); reason != "" {
 		m.refusePeerKey(p, reason, now)
 		pi.Discard()
@@ -801,7 +803,10 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	if err := m.rekeyPrecheck(p, in, ep, sender, now); err != nil {
 		// Refused before anything changes: a malformed or forged hs.init
 		// (no opening under ep alone vouches for its body) moves nothing.
-		m.audit(now, "rekey_rejected", p.ID)
+		// One refused by Table B is audited once, as drop.peer_key.
+		if !errors.Is(err, errPeerKeyRefused) {
+			m.audit(now, "rekey_rejected", p.ID)
+		}
 		return ackAfterFlush
 	}
 	if b, err := handshake.ParseInit(in.Body); err == nil {
@@ -1047,14 +1052,19 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8; not an old copy's (refused below, ancestor_ik, rejected_ik)
 	}
 	fid := fr.Epoch.ID()
-	if aw.New == nil && !aw.Replaced && !(aw.Reconnect != nil && aw.Reconnect.Fork) && finRefused != "" {
+	exempt := finRefused == "ancestor_ik" && (aw.Replaced || (aw.Reconnect != nil && aw.Reconnect.Fork))
+	if aw.New == nil && !exempt && finRefused != "" {
 		// §3.4.1 Table B: an hs.fin to an answer made from a key the
 		// connection has since rotated away from is refused (ancestor_ik),
 		// whatever path the rotation came by: an old copy that still holds
 		// that key would otherwise get the epoch; so is one to an answer
 		// made from a key the member has since rejected (rejected_ik).
 		// Judged after sig_I verifies. An answer of the replaced line, or
-		// one kept as fork evidence, goes on to its own handling below.
+		// one kept as fork evidence, from an ancestor goes on to its own
+		// handling below (the Ancestor row's fork-evidence case); the
+		// Rejected row has no such case, so one from a rejected key is
+		// refused here too (a resolve abandons every answer, so only a
+		// state put in by hand reaches it today).
 		fr.Epoch.Destroy()
 		for _, t := range aw.Issued {
 			m.revokeIssued(t, p.ID, now)
@@ -1733,8 +1743,9 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		known := parseRotations(p.Chain)
 		fresh := res.Resp.Rotations[handshake.KnownPrefix(known, res.Resp.Rotations):]
 		if reason := p.linksRefused(res.ResponderIK, fresh); reason != "" {
-			// Table B: links that pass through a rejected key, or come
-			// back to a key left, are not followed (ik_rollback).
+			// Table B: links that pass through a rejected key
+			// (rejected_ik), or reach an ancestor or come back to a key
+			// left (ik_rollback), are not followed.
 			res.Epoch.Destroy()
 			revokeOwn()
 			m.refusePeerKey(p, reason, now)

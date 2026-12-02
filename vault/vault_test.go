@@ -54,6 +54,8 @@ type stubRelay struct {
 	// mailboxDeleted counts DeleteMailbox calls; deleteErr fails them.
 	mailboxDeleted int
 	deleteErr      error
+	// minted counts MintToken calls.
+	minted int
 	// claims holds claims put through this relay; two fixtures may share
 	// it (a connection between two vaults in process).
 	claims *map[string][]byte
@@ -185,6 +187,7 @@ func (r *stubRelay) client() *relayclient.Client {
 }
 func (r *stubRelay) MintToken(sub ed25519.PublicKey, ttl time.Duration, jti string, q *relayauth.Quota, ownerDevice bool) (string, error) {
 	r.mu.Lock()
+	r.minted++
 	if r.stretch != nil {
 		ttl = r.stretch(ttl, q)
 	}

@@ -46,7 +46,8 @@ func (f *ikl) resolvedTo1(kr rcKeys) {
 
 // An answer whose links lead to a key the member rejected (§3.4.1 Table B,
 // the Rejected row of the hs.resp column) is refused rejected_ik; one whose
-// links pass through it to another key is refused ik_rollback. Nothing is
+// links pass through it to another key is refused rejected_ik too (§3.4.1
+// Terms: a key reached only through a rejected one is Rejected). Nothing is
 // followed or taken (no features), no epoch, no hs.fin, the tokens the
 // hs.init carried are revoked, and the handshake, pinned to the current
 // key, is not started again.
@@ -58,7 +59,7 @@ func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
 		{"to the rejected key", "rejected_ik", func(f *ikl, kr, _ rcKeys) ([]*handshake.Rotation, rcKeys) {
 			return []*handshake.Rotation{rcLink(f.t, f.k1, kr)}, kr
 		}},
-		{"through the rejected key", "ik_rollback", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
+		{"through the rejected key", "rejected_ik", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
 			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, ks)}, ks
 		}},
 	} {
@@ -145,7 +146,7 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 		{"from the rejected key", "rejected_ik", func(f *ikl, kr, _ rcKeys) ([]*handshake.Rotation, rcKeys) {
 			return []*handshake.Rotation{rcLink(f.t, f.k1, kr)}, kr
 		}},
-		{"through the rejected key", "ik_rollback", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
+		{"through the rejected key", "rejected_ik", func(f *ikl, kr, ks rcKeys) ([]*handshake.Rotation, rcKeys) {
 			return []*handshake.Rotation{rcLink(f.t, f.k1, kr), rcLink(f.t, kr, ks)}, ks
 		}},
 	} {
@@ -165,29 +166,50 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 			}
 		})
 	}
-	t.Run("rekey, from the rejected key", func(t *testing.T) {
-		f := newIKL(t, "")
-		kr := rcKey(t, 0x30)
-		f.resolvedTo1(kr)
-		ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
-			Purpose: handshake.PurposeRekey, Identity: kr.ik, StaticKEM: kr.kem.Public(), Relay: f.n.addr,
-			Rotations:   []*handshake.Rotation{rcLink(t, f.k1, kr)},
-			ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
-			Policy: policyFor(KindConnection), Now: f.now(),
+	// The rejected copy's own rekeys (its dropped statement ik0 to kr, or no
+	// links: neither resolves from ik1) are refused rejected_ik too, ahead of
+	// the identity checks, and audited once (drop.peer_key, not also
+	// rekey_rejected).
+	for _, c := range []struct {
+		name  string
+		links func(f *ikl, kr rcKeys) []*handshake.Rotation
+	}{
+		{"its own link", func(f *ikl, kr rcKeys) []*handshake.Rotation { return []*handshake.Rotation{rcLink(f.t, f.k0, kr)} }},
+		{"no links", func(*ikl, rcKeys) []*handshake.Rotation { return nil }},
+		{"a link from ik1", func(f *ikl, kr rcKeys) []*handshake.Rotation { return []*handshake.Rotation{rcLink(f.t, f.k1, kr)} }},
+	} {
+		t.Run("rekey from the rejected key, "+c.name, func(t *testing.T) {
+			f := newIKL(t, "")
+			kr := rcKey(t, 0x30)
+			f.resolvedTo1(kr)
+			ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+				Purpose: handshake.PurposeRekey, Identity: kr.ik, StaticKEM: kr.kem.Public(), Relay: f.n.addr,
+				Rotations:   c.links(f, kr),
+				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
+				Policy: policyFor(KindConnection), Now: f.now(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.deliver(ini.Envelope(), f.stJTI)
+			if f.takeFor(func(env *envelope.Envelope) bool {
+				return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+			}) != nil || f.awaiting() != 0 {
+				t.Fatal("the rekey hs.init was answered")
+			}
+			if !bytes.Equal(f.p.IK, f.ik1()) || !f.refusedWith("rejected_ik") {
+				t.Fatal("not refused rejected_ik, or followed")
+			}
+			if n := len(f.d.audits("drop.peer_key")); n != 1 {
+				t.Fatalf("drop.peer_key audited %d times", n)
+			}
+			for _, e := range f.d.m.st.Audit {
+				if e.Event == "rekey_rejected" {
+					t.Fatal("also audited rekey_rejected")
+				}
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.deliver(ini.Envelope(), f.stJTI)
-		if f.takeFor(func(env *envelope.Envelope) bool {
-			return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
-		}) != nil || f.awaiting() != 0 {
-			t.Fatal("the rekey hs.init was answered")
-		}
-		if !bytes.Equal(f.p.IK, f.ik1()) || !f.refusedWith("rejected_ik") {
-			t.Fatal("not refused rejected_ik, or followed")
-		}
-	})
+	}
 }
 
 // An hs.fin to an answer the vault made from a key the member has since
@@ -196,8 +218,33 @@ func TestAnInitFromARejectedIKIsRefused(t *testing.T) {
 // a resolve abandons every answer, and an hs.init from a rejected key is
 // refused, so the state is put in by hand.
 func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
+	// The Ancestor row's exemptions (an answer of the replaced line, one
+	// kept as fork evidence) are not the Rejected row's.
+	for _, c := range []struct {
+		name string
+		mark func(aw *AwaitingHS)
+	}{
+		{"an answer", func(*AwaitingHS) {}},
+		{"an answer kept as fork evidence", func(aw *AwaitingHS) { aw.Reconnect.Fork = true }},
+		{"an answer of the replaced line", func(aw *AwaitingHS) { aw.Replaced = true }},
+	} {
+		t.Run(c.name, func(t *testing.T) { hsFinToRejected(t, c.mark) })
+	}
+}
+
+func hsFinToRejected(t *testing.T, mark func(aw *AwaitingHS)) {
 	f := newIKL(t, "")
-	ini := f.initiate(f.p.LastEpochID, f.now(), nil)
+	m := f.d.m
+	id, _ := envelope.NewULID(f.now())
+	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+		Purpose: handshake.PurposeReconnect, Ctx: handshake.EpochCtx(epochIDOf(f.p.LastEpochID)),
+		Identity: f.n.ik, StaticKEM: f.n.kem.Public(), Relay: f.n.addr, Token: f.mint(), ReconnectToken: f.mintReconnect(),
+		ResponderIK: m.keys.ik.Public().(ed25519.PublicKey), ResponderEK: m.keys.kem.Public(), ResponderRelayKey: f.vaultPK(),
+		Policy: policyFor(KindConnection), Now: f.now(), ID: id, Features: []string{"zz_fin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.deliver(ini.Envelope(), "")
 	cur, stJTI := f.cur, f.stJTI
 	res := f.respOf(ini)
@@ -210,9 +257,15 @@ func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
 		issued = a.Issued
 	}
 	last := append([]byte(nil), f.p.LastEpochID...)
-	// The answer's key (ik0) is now one the member rejected.
+	// The answer's key (ik0) is now one the member rejected. The hs.init's
+	// features were taken when it was answered: forgotten, so that only the
+	// hs.fin's (the same list) could bring them back.
 	f.d.m.mu.Lock()
 	f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: bytes.Repeat([]byte{0x77}, ed25519.PublicKeySize), NewIK: f.ik0()})
+	f.p.PeerFeatures = nil
+	for _, aw := range f.d.m.st.Awaiting {
+		mark(aw)
+	}
 	f.d.m.mu.Unlock()
 	f.deliver(res.Fin, f.stJTI)
 	if !bytes.Equal(f.p.LastEpochID, last) || f.awaiting() != 0 {
@@ -220,6 +273,9 @@ func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
 	}
 	if !f.refusedWith("rejected_ik") {
 		t.Fatal("not refused rejected_ik")
+	}
+	if f.hasFeature("zz_fin") {
+		t.Fatal("features were taken from the refused hs.fin")
 	}
 	for _, tk := range issued {
 		if !f.revoked(tk.JTI) {
@@ -230,7 +286,7 @@ func TestAnHsFinToARejectedIKIsRefused(t *testing.T) {
 
 // The hs.fin paths' backstop: links of an answered hs.init that pass
 // through a key rejected since (put in by hand: a resolve abandons every
-// answer) are not followed at the hs.fin (ik_rollback), and no epoch opens.
+// answer) are not followed at the hs.fin (rejected_ik), and no epoch opens.
 func TestAnHsFinWhoseLinksPassAKeyRejectedSinceIsRefused(t *testing.T) {
 	for _, purpose := range []handshake.Purpose{handshake.PurposeReconnect, handshake.PurposeRekey} {
 		t.Run(string(purpose), func(t *testing.T) {
@@ -272,14 +328,26 @@ func TestAnHsFinWhoseLinksPassAKeyRejectedSinceIsRefused(t *testing.T) {
 			}
 			last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
 			f.d.m.mu.Lock()
+			var issued []IssuedToken
+			for _, a := range f.d.m.st.Awaiting {
+				issued = append(issued, a.Issued...)
+			}
 			f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: kx.ik.Public().(ed25519.PublicKey)})
 			f.d.m.mu.Unlock()
 			f.deliver(res.Fin, jti)
+			if f.awaiting() != 0 {
+				t.Fatal("the refused answer was kept")
+			}
+			for _, tk := range issued {
+				if !f.revoked(tk.JTI) {
+					t.Fatal("a token of the refused answer was not revoked")
+				}
+			}
 			if !bytes.Equal(f.p.IK, f.ik0()) || len(f.p.Chain) != 0 || !bytes.Equal(f.p.LastEpochID, last) || len(f.p.Epochs) != epochs {
 				t.Fatal("the links were followed or an epoch opened")
 			}
-			if !f.refusedWith("ik_rollback") {
-				t.Fatal("not refused ik_rollback")
+			if !f.refusedWith("rejected_ik") {
+				t.Fatal("not refused rejected_ik")
 			}
 		})
 	}

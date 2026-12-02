@@ -262,6 +262,7 @@ func TestRedepositUploadAtItsCutoff(t *testing.T) {
 func TestRedepositUploadTooLate(t *testing.T) {
 	fx, c := att9bFx(t, nil)
 	fx.setClk(att9b(fx).RedepositCutoff)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].Attempts = 2 }) // tried before
 	att9bRun(t, fx, nil, func(m *Manager) {
 		for _, o := range m.st.Outbox {
 			if !o.Done {
@@ -616,12 +617,15 @@ func TestRedepositSuspendedBeforeTheUpload(t *testing.T) {
 func TestRedepositKeptLeavingNeedsAnID(t *testing.T) {
 	fx, c := att9bFx(t, func(_ *Manager, a *AttEntry) { a.State = AttDelivered }) // no upload owed
 	fx.do(func(m *Manager) {
-		n := len(m.st.Outbox)
+		n, audits := len(m.st.Outbox), len(m.st.Audit)
 		m.keptLeaving(m.peer(c), &KeptEntry{}, m.now())
-		if len(m.st.Outbox) != n {
-			t.Fatal("an empty inner id queued something")
+		if len(m.st.Outbox) != n || len(m.st.Audit) != audits {
+			t.Fatal("an empty inner id queued, told or audited something")
 		}
 	})
+	if told9b(fx) {
+		t.Fatal("an empty inner id told something")
+	}
 }
 
 // (Item 8) A second kept deliver for the same attachment does not take

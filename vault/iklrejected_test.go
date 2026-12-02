@@ -266,6 +266,27 @@ func TestAnAnswerFromTheKeptKeyKeepsItsFeatures(t *testing.T) {
 	}
 }
 
+// An ordinary rekey hs.init (from the current key) is answered and its
+// features are taken, once its precheck passed.
+func TestARekeyFromTheCurrentKeyGivesItsFeatures(t *testing.T) {
+	f := newIKL(t, "")
+	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+		Purpose: handshake.PurposeRekey, Identity: f.k0.ik, StaticKEM: f.k0.kem.Public(), Relay: f.n.addr,
+		ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
+		Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_rekey"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deliver(ini.Envelope(), f.stJTI)
+	if f.awaiting() != 1 {
+		t.Fatal("setup: the rekey hs.init was not answered")
+	}
+	if !f.hasFeature("zz_rekey") {
+		t.Fatal("an answered rekey hs.init's features were not taken")
+	}
+}
+
 // An answer from the current key is taken, features and all, whatever its
 // fresh links (they are not followed): the feature gate is the refusal's own
 // condition, which judges links only for an answer from another key.

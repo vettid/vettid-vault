@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/vettid/vettid-vault/vms/attwire"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
@@ -367,10 +368,11 @@ func (m *Manager) tellingReceived(p *Peer, c *peerwire.MailboxClosed, depositedA
 // redeposit queues kept entry e to p's current mailbox (step 5, "Deposits
 // sent again"): sealed again under the current epoch, with the same inner
 // id, a fresh ts and a new seq (its msg_id is above last_msg_id), within
-// e.Cutoff. A message.attachment.deliver goes without blob and expires_at
-// (the blob was in the ended mailbox; P's missing is then answered by
-// attMissing, §10.5.1; the fresh upload first is PR 9b, before the
-// switch-on, GC #21717). Until its 201 the kept entry has no mailbox, so
+// e.Cutoff. A message.attachment.deliver whose attachment still qualifies
+// under §10.5.1 owes a fresh upload to p's current mailbox first, and goes
+// with the new blob once it is made (uploadFirst); otherwise it goes
+// without blob and expires_at, and P's missing is answered by attMissing.
+// Until its 201 the kept entry has no mailbox, so
 // no pin takes it; the 201 keeps it again (keepAdd), with its first 201
 // and its cutoff.
 func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
@@ -381,6 +383,12 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 		return
 	}
 	defer wipeInner(in)
+	if in.Type == TypeAttDeliver && !p.suspended() && p.RelayConflict == nil && hasAttachmentBlob(in.Body) &&
+		m.uploadFirst(p, e, now) {
+		e.Mailbox = ""
+		m.auditRef(now, "redeposit_upload", p.ID, e.InnerID)
+		return
+	}
 	if in.Type == TypeAttDeliver {
 		if out, ok := withoutAttachmentBlob(in.Body); ok {
 			wipeBytes(in.Body)
@@ -577,4 +585,227 @@ func (m *Manager) deletedRedeposit(p *Peer, e *OutboxEntry) bool {
 		}
 	}
 	return false
+}
+
+// uploadFirst is step 5's "Attachments" for kept message.attachment.deliver
+// e: when §10.5.1's conditions for answering a missing hold (the attachment
+// sending or failed unconfirmed, within missing_window, its blob stored,
+// attachment_reoffers and peer_reuploads allowing one more), a fresh upload
+// to P's current mailbox is owed first, and the message goes again with the
+// new blob and expires_at once it is made (redepositAttachment). It reports
+// whether it did so; otherwise the message goes without blob.
+func (m *Manager) uploadFirst(p *Peer, e *KeptEntry, now time.Time) bool {
+	if e.MessageID == "" || m.st.Attach == nil {
+		return false
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Dir != DirOut || a.Conn != p.ID || a.Msg != e.MessageID || a.Erasing {
+			continue
+		}
+		if a.Redeposit == e.InnerID {
+			return true // already owed
+		}
+		sending := a.State == AttSending || a.State == AttFailed && a.Reason == ReasonUnconfirmed
+		if !sending || !a.CW || now.Sub(a.SentAt) > attwire.MissingWindow || a.Reoffers >= m.attLim().Reoffers ||
+			!m.redepositBudget(a, now) || a.Redeposit != "" {
+			return false
+		}
+		if a.State == AttFailed {
+			m.attSet(a, AttSending, "", now)
+		}
+		a.Owed, a.Redeposit, a.RedepositCutoff = true, e.InnerID, e.Cutoff
+		a.NotBefore, a.Attempts, a.Stopped = time.Time{}, 0, false
+		m.dirty = true
+		m.attWake()
+		return true
+	}
+	return false
+}
+
+// redepositBudget is attReuploadBudget with the uploads already owed for
+// re-deposits to a's peer counted as made (GC #21960 item 1): one telling
+// owes no more uploads than peer_reuploads allows; the rest go without
+// blob at once.
+func (m *Manager) redepositBudget(a *AttEntry, now time.Time) bool {
+	at := m.st.attach()
+	var n int
+	var b int64
+	at.Reuploads[a.Conn], n, b = pruneStamps(at.Reuploads[a.Conn], now)
+	for _, o := range at.Entries {
+		// (GC #22011 item 4) Every upload still to be made for the peer: a
+		// re-deposit's, and one owed for its missing (running ones included).
+		if o.Conn == a.Conn && (o.Redeposit != "" || o.Owed) && o != a {
+			n++
+			b += int64(o.Size)
+		}
+	}
+	lim := m.attLim()
+	return n < lim.PeerReuploads && b+int64(a.Size) <= lim.PeerReuploadBytes
+}
+
+// redepositAttachment deposits again attachment a's kept message to p with
+// its attachment's view replaced by view (the fresh upload's blob and
+// expires_at, or none): the same inner id, a fresh ts, its cutoff, first
+// 201 and message_id (step 5, "Deposits sent again"). It returns the inner
+// id, or "" when the kept message is gone (left the keep, deleted) or its
+// cutoff has passed, audited.
+func (m *Manager) redepositAttachment(p *Peer, a *AttEntry, view []byte, now time.Time) string {
+	var k *KeptEntry
+	if p.Keep != nil {
+		for i := range p.Keep.Entries {
+			if p.Keep.Entries[i].InnerID == a.Redeposit && len(p.Keep.Entries[i].Inner) > 0 {
+				k = &p.Keep.Entries[i]
+			}
+		}
+	}
+	if k == nil {
+		// Every path out of the keep ends the owed upload first
+		// (keptLeaving), so this is not expected.
+		m.auditRef(now, "redeposit_upload_gone", p.ID, a.Redeposit)
+		return ""
+	}
+	return m.redepositKeptAtt(p, a, k, view, now)
+}
+
+// keptLeaving ends the upload owed for kept entry e as it leaves the keep
+// (its window, the cap, its exp): an expired or deleted message is only
+// audited (step 5, step 3 "A local delete"); otherwise the message goes
+// now without blob and expires_at, while its inner is still kept, so it is
+// never left neither deposited nor told.
+func (m *Manager) keptLeaving(p *Peer, e *KeptEntry, now time.Time) {
+	if m.st.Attach == nil || e.InnerID == "" {
+		return
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Conn != p.ID || a.Redeposit != e.InnerID {
+			continue
+		}
+		if e.Deleted || !e.Exp.IsZero() && !now.Before(e.Exp) {
+			m.auditRef(now, "redeposit_upload_ended", p.ID, e.InnerID)
+		} else {
+			m.redepositKeptAtt(p, a, e, nil, now)
+		}
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+		m.dirty = true
+	}
+}
+
+// redepositKeptAtt is redepositAttachment for kept entry k.
+func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []byte, now time.Time) string {
+	if !a.RedepositCutoff.IsZero() && !now.Before(a.RedepositCutoff) || p.suspended() || p.RelayConflict != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be deposited within its cutoff
+		return ""
+	}
+	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+	if err != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be read back: as a marker
+		return ""
+	}
+	defer wipeInner(in)
+	var top map[string]json.RawMessage
+	if json.Unmarshal(in.Body, &top) != nil {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		return ""
+	}
+	if view == nil {
+		// Without the upload: the kept view with its blob and expires_at taken out.
+		out, ok := withoutAttachmentBlob(in.Body)
+		var stripped map[string]json.RawMessage
+		if !ok || json.Unmarshal(out, &stripped) != nil {
+			// No silent failure (GC #21960 item 7). Not reached by a test: a
+			// kept inner that reads but whose attachment view does not; the
+			// vault never keeps one (it made the body), so only corruption.
+			wipeBytes(out)
+			m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+			return ""
+		}
+		wipeBytes(out)
+		view = stripped["attachment"]
+		for n, v := range stripped {
+			if n != "attachment" {
+				wipeBytes(v)
+			}
+		}
+	}
+	wipeBytes(top["attachment"]) // the old view, with the ended blob's key
+	top["attachment"] = view
+	body, err := json.Marshal(top)
+	for n, v := range top {
+		if n != "attachment" {
+			wipeBytes(v)
+		}
+	}
+	if err != nil {
+		// Not reached by a test: marshalling a map of raw JSON the vault just
+		// read cannot fail short of memory; told all the same.
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		return ""
+	}
+	wipeBytes(in.Body)
+	in.Body, in.TS, in.Seq = body, now.UTC(), 0
+	id := m.sealAndQueueWake(p, in, m.wakeClass(p, in.Type, in.Body))
+	if id == "" {
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		return ""
+	}
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
+			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = k.Cutoff, false, k.MessageID, k.First
+		}
+	}
+	m.auditRef(now, "redeposit", p.ID, k.InnerID)
+	return id
+}
+
+// redepositWithoutUpload sends a's kept message again without blob and
+// expires_at, its owed upload ended without one (step 5's "otherwise").
+func (m *Manager) redepositWithoutUpload(a *AttEntry, now time.Time) {
+	if p := m.peer(a.Conn); p != nil {
+		m.redepositAttachment(p, a, nil, now)
+	}
+	a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+	m.dirty = true
+}
+
+// redepositUploadTicks (housekeeping) ends a re-deposit's owed upload
+// still waiting at its cutoff (the budget, a token, a lock): the kept
+// message is told (a member message) or audited, as at any cutoff.
+func (m *Manager) redepositUploadTicks(now time.Time) {
+	if m.st.Attach == nil {
+		return
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Redeposit == "" || a.RedepositCutoff.IsZero() || now.Before(a.RedepositCutoff) {
+			continue
+		}
+		if p := m.peer(a.Conn); p != nil {
+			deleted := false
+			if p.Keep != nil {
+				_, deleted = p.Keep.Deleted[a.Msg]
+				// (GC #22011 item 5) Or the kept entry's own mark.
+				for _, k := range p.Keep.Entries {
+					deleted = deleted || k.InnerID == a.Redeposit && k.Deleted
+				}
+			}
+			m.cutoffTold(p, a.Redeposit, TypeAttDeliver, deleted, now)
+		}
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+		m.dirty = true
+	}
+}
+
+// hasAttachmentBlob reports whether a message.attachment.deliver body's
+// attachment names a blob: step 5's upload is for one "whose blob was in
+// the ended mailbox", never for one first sent without (after a quota).
+func hasAttachmentBlob(body json.RawMessage) bool {
+	var top struct {
+		Attachment struct {
+			Blob json.RawMessage `json:"blob"`
+		} `json:"attachment"`
+	}
+	if json.Unmarshal(body, &top) != nil {
+		return false
+	}
+	defer wipeBytes(top.Attachment.Blob)
+	return len(top.Attachment.Blob) > 0 && string(top.Attachment.Blob) != "null"
 }

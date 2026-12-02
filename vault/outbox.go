@@ -1209,6 +1209,7 @@ func (m *Manager) housekeeping(now time.Time) {
 	m.keepTicks(now)   // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
 	m.tellTicks(now)   // §3.4.2 RK14 step 2: the dedupes after the tellings
 	m.cutoffTicks(now) // §3.4.2 RK14 step 5: a re-deposit still waiting at its cutoff ends
+	m.redepositUploadTicks(now)
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {
 			delete(m.featureReqs, id)

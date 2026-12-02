@@ -308,6 +308,7 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 
 // keepDrop records or audits a kept entry dropped at the cap.
 func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
+	m.keptLeaving(p, e, now) // an upload still owed for it ends: deposited now, or audited
 	if e.Deleted {
 		m.endRedeposit(p, e.InnerID, now) // a deleted message leaving the keep takes its re-deposit with it
 	}
@@ -360,6 +361,16 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == id {
 			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
+		}
+	}
+	// (PR 9b) An upload owed for such a re-deposit is no longer owed.
+	if m.st.Attach != nil {
+		for _, a := range m.st.Attach.Entries {
+			if a.Conn == p.ID && a.Msg == id && a.Redeposit != "" {
+				m.auditRef(now, "redeposit_receipt_ended", p.ID, a.Redeposit)
+				a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+				m.dirty = true
+			}
 		}
 	}
 }
@@ -514,6 +525,7 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			gone = true
 		}
 		if gone {
+			m.keptLeaving(p, &e, now)
 			wipeBytes(e.Inner)
 		}
 		return gone

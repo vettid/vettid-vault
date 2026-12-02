@@ -340,7 +340,16 @@ func (m *Manager) attSchedule(now time.Time) []attJob {
 			continue
 		}
 		noUpload := m.attNoUpload(e)
+		if !noUpload && e.Reoffers >= m.attLim().Reoffers {
+			m.attReofferLimit(e, now) // never past attachment_reoffers (GC #22034 item 2)
+			continue
+		}
 		if !noUpload && !m.attReuploadBudget(e, now) {
+			if e.Redeposit != "" {
+				// (§3.4.2 RK14 step 5, GC #21960) No budget: the message goes now
+				// without blob, never withheld for the budget.
+				m.redepositWithoutUpload(e, now)
+			}
 			continue // kept, served when the rolling budget allows (§10.5.1)
 		}
 		r.slots++
@@ -551,7 +560,7 @@ func (m *Manager) attCorruptApply(r *attRunner, id string) {
 		e.Corrupt++
 		m.dirty = true
 		if e.Corrupt >= attCorruptMax {
-			e.Owed = false
+			e.Owed, e.OwedMissing = false, false
 			m.attFail(e, ReasonBad, now)
 			return
 		}
@@ -761,9 +770,20 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 	var thumbKey []byte
 	var tw bool
 	vid := ""
-	ok := m.attApply(r, id, func(e *AttEntry, _ time.Time) {
+	redeposit := ""           // (GC #21960 item 2) the re-deposit this upload is for, as it starts
+	uploadSkipped := noUpload // (GC #22034) no upload tried: nothing of an old mailbox to make again
+	ok := m.attApply(r, id, func(e *AttEntry, now time.Time) {
 		if e == nil || e.Erasing {
 			return
+		}
+		if e.Redeposit != "" {
+			// (GC #21960 item 4) Toward a connection suspended since: the
+			// re-deposit ends (told or audited), nothing is uploaded.
+			if pp := m.peer(e.Conn); pp != nil && (pp.suspended() || pp.RelayConflict != nil) {
+				m.redepositWithoutUpload(e, now)
+				return
+			}
+			redeposit = e.Redeposit
 		}
 		p := m.attPeerReady(e.Conn)
 		if p == nil {
@@ -814,7 +834,15 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 	}
 	m.attApply(r, id, func(e *AttEntry, now time.Time) {
-		if e == nil || e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
+		if e == nil {
+			return
+		}
+		// (GC #22011 item 4) An upload made is counted, whatever comes of it
+		// below (an entry erased or ended meanwhile included).
+		if reupload && blob != nil {
+			m.countReupload(e, now)
+		}
+		if e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
 			return
 		}
 		p := m.attPeerReady(e.Conn)
@@ -823,6 +851,33 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 		e.LatePending = false // the one attempt after an unlock past the window (§10.5.1)
 		m.dirty = true
+		if redeposit != "" && e.Redeposit != redeposit {
+			// (GC #21960 item 2) The re-deposit ended while the upload was in
+			// flight: nothing is queued for it. (GC #22011 item 2) With P's
+			// missing owed and the mailbox the same, the upload answers it.
+			if !(blob != nil && e.OwedMissing && p.Relay.Mailbox == mailbox) {
+				return
+			}
+		}
+		if !uploadSkipped && p.Relay.Mailbox != mailbox && (e.Redeposit != "" || e.Owed || blob != nil || upErr != nil) {
+			// (GC #21960 item 6, #22011 item 1, #22034 item 1) The peer's
+			// mailbox changed while an upload was in flight: whatever it made
+			// (or a refusal such as mailbox_unknown) is of the old mailbox, so
+			// it is made again to the new one, within attachment_reoffers.
+			if e.Reoffers >= m.attLim().Reoffers {
+				m.attReofferLimit(e, now)
+			} else {
+				attRetry(e, now, 0)
+			}
+			return
+		}
+		if upErr != nil && e.Redeposit != "" && !transient(upErr) && RelayCode(upErr) != CodeTokenExpired &&
+			RelayCode(upErr) != CodeQuotaExceeded {
+			// (§3.4.2 RK14 step 5) A re-deposit's upload refused for good: the
+			// message goes again without blob and expires_at, as when the
+			// conditions do not hold; P's missing is answered by attMissing.
+			upErr, noUpload = nil, true
+		}
 		if upErr != nil {
 			switch {
 			case RelayCode(upErr) == CodeQuotaExceeded && (RelayQuota(upErr) == "token" || RelayQuota(upErr) == "" && !e.TokenTried):
@@ -867,7 +922,22 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		} else {
 			view = attwire.PeerViewJSON(nil, time.Time{}, e.Kind, e.Size, e.Width, e.Height, thumb)
 		}
-		inner := m.sendTo(p, TypeAttDeliver, body.Raw("attachment", view).Bytes(), m.now())
+		defer suite.Wipe(view) // the new blob's key (sealed by now)
+		var inner string
+		if e.Redeposit != "" {
+			// (§3.4.2 RK14 step 5, PR 9b) The kept message itself, deposited
+			// again with the fresh upload (or without a blob after a quota).
+			inner = m.redepositAttachment(p, e, view, now)
+			if inner == "" {
+				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, e.OwedMissing
+				// As success does (GC #21960 item 7): its attempts are over.
+				e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried = 0, time.Time{}, time.Time{}, false
+				m.dirty = true
+				return
+			}
+		} else {
+			inner = m.sendTo(p, TypeAttDeliver, body.Raw("attachment", view).Bytes(), m.now())
+		}
 		if inner == "" {
 			attRetry(e, now, 0)
 			m.dirty = true
@@ -877,20 +947,40 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			e.DeliverAt = now
 		}
 		e.DeliverID = inner
+		e.Redeposit, e.RedepositCutoff = "", time.Time{}
 		e.Caption, e.HasCaption = "", false
 		e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried, e.LatePending = 0, time.Time{}, time.Time{}, false, false
-		e.Owed, e.Corrupt = false, 0 // its objects opened
-		if reupload && blob != nil {
-			e.Reoffers++
-			a := m.st.attach()
-			a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
-		}
+		e.Owed, e.OwedMissing, e.Corrupt = false, false, 0 // its objects opened
 		m.dirty = true
 	})
 	suite.Wipe(thumb)
 	if blob != nil {
 		suite.Wipe(blob.Key) // sealed into the deliver by now
 	}
+}
+
+// attReofferLimit ends e's owed re-uploads at attachment_reoffers (GC
+// #22034 item 2): a re-deposit's message goes without blob, and P's
+// missing is answered withdrawn{limit}, the attachment failed (missing),
+// as attMissing does at the limit.
+func (m *Manager) attReofferLimit(e *AttEntry, now time.Time) {
+	if e.Redeposit != "" {
+		m.redepositWithoutUpload(e, now)
+	}
+	if e.Owed && e.OwedMissing {
+		m.attSendStatus(e.Conn, strictjson.NewBuilder().String("message_id", e.Msg).String("status", StatusWithdrawn).String("reason", "limit"), now)
+		m.attFail(e, ReasonMissing, now)
+	}
+	m.dirty = true
+}
+
+// countReupload counts an upload made for e: a re-offer and a re-upload
+// stamp (§10.5.1's attachment_reoffers and peer_reuploads).
+func (m *Manager) countReupload(e *AttEntry, now time.Time) {
+	e.Reoffers++
+	a := m.st.attach()
+	a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
+	m.dirty = true
 }
 
 // attAskToken asks the peer for a fresh standing token after a token

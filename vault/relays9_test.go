@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1482,11 +1483,17 @@ func TestTellUnreadable201KeepsTheReadableEntry(t *testing.T) {
 	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
+		p.Keep.Entries[0].Exp = m.now().Add(time.Hour)
 		k := p.Keep.Entries[0]
-		m.keepAdd(p, KeptEntry{InnerID: k.InnerID, MsgID: k.MsgID, Type: k.Type, Mailbox: k.Mailbox}, &OutboxEntry{Mailbox: k.Mailbox}, m.now())
+		want := append([]byte(nil), k.Inner...)
+		m.keepAdd(p, KeptEntry{InnerID: k.InnerID, MsgID: k.MsgID, Mailbox: k.Mailbox}, &OutboxEntry{Mailbox: k.Mailbox}, m.now())
 		got := p.Keep.Entries[0]
-		if len(p.Keep.Entries) != 1 || len(got.Inner) == 0 || got.MessageID != "m-1" {
+		if len(p.Keep.Entries) != 1 || !bytes.Equal(got.Inner, want) || got.MessageID != "m-1" {
 			t.Fatalf("a marker replaced a readable entry: %+v", got)
+		}
+		// (GC #21924 item 1) Its exp and type stay with it.
+		if !got.Exp.Equal(k.Exp) || got.Type != k.Type {
+			t.Fatalf("exp %v type %q, want %v %q", got.Exp, got.Type, k.Exp, k.Type)
 		}
 	})
 }
@@ -1546,6 +1553,72 @@ func TestTellDeletedRedepositBranches(t *testing.T) {
 		p.Keep = nil
 		if m.deletedRedeposit(p, cases[1].e) {
 			t.Error("no keep")
+		}
+	})
+}
+
+// (GC #21924 item 2) A delete with the hold not applying (no relay_follow,
+// or the switch off) ends a waiting re-deposit at once, its keep gone.
+func TestTellDeletedWithoutTheHold(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd6)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		if re == nil {
+			t.Fatal("no re-deposit")
+		}
+		p.Keep.Entries = nil
+		m.opt.RelayKeyRotation = false // the hold no longer applies
+		m.keepDeleted(c, "m-1")
+		if !re.Done {
+			t.Fatal("without the hold, the delete left its re-deposit waiting")
+		}
+	})
+}
+
+// (GC #21924 item 2) A receipt from another connection ends nothing.
+func TestTellReceiptFromAnotherConnection(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd7)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var re *OutboxEntry
+		for _, e := range m.st.Outbox {
+			if !e.Done && !e.Cutoff.IsZero() {
+				re = e
+			}
+		}
+		other := &Peer{ID: "someone-else", Keep: &RelayKeep{}}
+		m.keepReceipt(other, []byte(`{"message_id":"m-1","receipt":"delivered"}`))
+		if re == nil || re.Done {
+			t.Fatal("another connection's receipt ended the re-deposit")
+		}
+	})
+}
+
+// (GC #21924 item 3) An empty inner id ends no re-deposit.
+func TestTellEndRedepositNeedsAnID(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1","text":"hi"}`)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		old := followAgain(m, c, 0xd8)
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		m.endRedeposit(p, "", m.now())
+		for _, e := range m.st.Outbox {
+			if !e.Cutoff.IsZero() && e.Done {
+				t.Fatal("an empty id ended a re-deposit")
+			}
 		}
 	})
 }

@@ -33,6 +33,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/invite"
 	"github.com/vettid/vettid-vault/vms/nitro"
+	"github.com/vettid/vettid-vault/vms/paircode"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
@@ -808,6 +809,81 @@ func (d *Device) startPairing(ctx context.Context, link string, att Attester) er
 	if err != nil {
 		return err
 	}
+	return d.pairFromBundleLocked(b, att)
+}
+
+// PairBundle starts pairing from a pairing code's claim bundle (§6.7.2):
+// the bundle JSON the caller opened after redeeming the code on relay.
+// relay must already be in canonical form (the code's r, §6.7.2); one
+// that is not is the caller's error (ErrProtocol), refused before
+// anything else and never made canonical here. It is for a desktop or an
+// agent, the roles a code pairs. It checks what the link path checks once
+// a bundle is opened: the bundle parses strictly, its kind is the
+// device's role, remote is false and exp has not passed. It also requires
+// the vault's relay URL in the bundle, in canonical form, to be relay
+// (chosen; not in the spec). Then it runs the handshake as Pair does and
+// returns the SAS; call AwaitPaired next. One call per bundle: a second
+// call with the same bundle replaces the earlier handshake, so the caller
+// drops the bundle (and wipes it) after one call.
+func (d *Device) PairBundle(ctx context.Context, bundle []byte, relay string) (string, error) {
+	if d.isClosed() {
+		return "", ErrClosed
+	}
+	if err := d.startPairingBundle(ctx, bundle, relay); err != nil {
+		return "", err
+	}
+	return d.awaitHandshake(ctx)
+}
+
+func (d *Device) startPairingBundle(ctx context.Context, bundle []byte, relay string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return ErrClosed
+	}
+	if cr, err := paircode.CanonicalRelay(relay); err != nil || cr != relay {
+		return ErrProtocol // the caller passes the code's canonical r
+	}
+	if d.refused != nil {
+		// As in startPairing: the vault record, and the mailbox it names,
+		// stay as they are. A re-pairing uses a new Device.
+		return d.refused
+	}
+	if err := ctx.Err(); err != nil {
+		// As the link path's claim fetch: a cancelled caller spends no
+		// open token.
+		return err
+	}
+	want := map[string]string{"desktop": "desktop", "agent": "agent"}[d.st.Role]
+	if want == "" {
+		return ErrProtocol // an app never pairs by code (§6.7.2)
+	}
+	b, err := invite.ParseBundle(bundle)
+	if err != nil {
+		return err
+	}
+	if b.Kind != want {
+		return invite.ErrKind
+	}
+	if b.Remote {
+		return invite.ErrBundle // ParseBundle refuses it too
+	}
+	if !d.cfg.Now().Before(b.Exp) {
+		return invite.ErrExpired
+	}
+	// The vault keeps its relay URL as provisioned and makes the code's r
+	// canonical, so the two are compared in canonical form.
+	if cr, err := paircode.CanonicalRelay(b.Vault.Relay.URL); err != nil || cr != relay {
+		return invite.ErrBundle
+	}
+	return d.pairFromBundleLocked(b, nil)
+}
+
+// pairFromBundleLocked pairs from an opened bundle: it takes the vault
+// from the bundle and deposits hs.init on the bundle's open token. d.mu
+// is held.
+func (d *Device) pairFromBundleLocked(b *invite.Bundle, att Attester) error {
+	var err error
 	d.setVaultFromPrincipal(b.Vault)
 	profile := strictjson.NewBuilder().String("name", d.st.Name).Bytes()
 	var da *altchan.DeviceAttest

@@ -78,8 +78,9 @@ type Initiator struct {
 	ks   []byte
 	nI   []byte // the SAS nonce n_I, committed in hs.init (0.10.3)
 	done bool
-	// verifyOnly: restored without an identity key (RestoreInitiatorVerifyOnly);
-	// an hs.resp is verified and nothing is signed: no hs.fin.
+	// verifyOnly: restored without an identity key (RestoreInitiatorVerifyOnly),
+	// or made so in place (DropIdentity); an hs.resp is verified and nothing
+	// is signed: no hs.fin.
 	verifyOnly bool
 }
 
@@ -244,7 +245,26 @@ var testNewInitiatorFailHook func(*Initiator)
 // deposited with (InitiatorConfig.ResponderRelayKey): the responder's relay
 // key on record when the handshake began.
 func (i *Initiator) ResponderRelayKey() ed25519.PublicKey {
+	i.mu.Lock() // DropIdentity rewrites cfg
+	defer i.mu.Unlock()
 	return append(ed25519.PublicKey(nil), i.cfg.ResponderRelayKey...)
+}
+
+// DropIdentity makes a live handshake evidence only, as
+// RestoreInitiatorVerifyOnly makes a restored one: it keeps its ephemeral
+// key, th1 and hs.init, so HandleResp still opens and verifies an hs.resp
+// (sig_R) and returns its epoch, but it signs nothing and makes no hs.fin.
+// It holds no identity key: its configuration becomes exactly the fields a
+// restore keeps (the identity, the relay, the tokens, the rotations and the
+// rest of the hs.init's own settings dropped). It cannot fail.
+func (i *Initiator) DropIdentity() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.verifyOnly = true
+	c := i.cfg
+	i.cfg = InitiatorConfig{Purpose: c.Purpose, Suites: c.Suites, PinnedSuite: c.PinnedSuite, Policy: c.Policy,
+		ResponderIK: c.ResponderIK, ResponderRelayKey: c.ResponderRelayKey, KnownResponderChain: c.KnownResponderChain,
+		Features: c.Features}
 }
 
 // Abort destroys the handshake state. Any later HandleResp fails.
@@ -256,6 +276,10 @@ func (i *Initiator) Abort() {
 
 func (i *Initiator) abortLocked() {
 	i.done = true
+	// The identity key is the caller's (it shares its array): dropped, so
+	// an ended handshake keeps nothing of it reachable (Go's ed25519 keeps
+	// its expanded key while the array is).
+	i.cfg.Identity = nil
 	if i.eph != nil {
 		i.eph.Destroy()
 		i.eph = nil
@@ -425,7 +449,7 @@ func (i *Initiator) completeResp(env *envelope.Envelope, padded []byte, exp suit
 	}
 	epoch := newEpoch(sched, RoleInitiator, uint8(resp.Suite), i.cfg.Policy, now)
 	if i.verifyOnly {
-		// Evidence only (RestoreInitiatorVerifyOnly): sig_R verified, no
+		// Evidence only (RestoreInitiatorVerifyOnly, or DropIdentity): sig_R verified, no
 		// sig_I and no hs.fin. The caller activates nothing.
 		handed = true
 		return &Result{Epoch: epoch, Resp: resp, ResponderIK: verifyIK, ResponderKEM: newKEM, Inner: in, SAS: sas}, nil

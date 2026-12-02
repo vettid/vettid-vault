@@ -819,6 +819,9 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 		if newKEM != nil {
 			newKEM.Destroy()
 		}
+		if testRotationCleanedHook != nil {
+			testRotationCleanedHook(newIK, newKEM)
+		}
 	}()
 	var err error
 	if ikSeed, err = draw(32); err != nil {
@@ -965,3 +968,7 @@ func (m *Manager) pruneRetiredKEMs(now time.Time) {
 	}
 	m.st.RetiredKEMs, m.keys.retired = keep, keys
 }
+
+// testRotationCleanedHook, set by tests only, is handed what a failed
+// rotation made (its new identity key and KEM key) once it has wiped them.
+var testRotationCleanedHook func(newIK ed25519.PrivateKey, newKEM *suite.PrivateKey)

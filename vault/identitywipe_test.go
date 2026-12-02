@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 	"weak"
@@ -314,9 +315,10 @@ func TestRotationWipedWhenOnlyTheHeaderWriteFails(t *testing.T) {
 	}
 }
 
-// A rekey marked replaced (its hs.fin never sent) keeps no ik: the old one
-// is wiped at the rotation's write, and the rekey still verifies as
-// evidence (verify-only).
+// A rekey marked replaced (its hs.fin never sent) keeps no ik: its live
+// initiator becomes evidence only (DropIdentity, as a restore after a lock
+// makes it: TestOpenRekeysAtRestore), the same object, not ended; after the
+// rotation's write the old ik is zero, unreachable and collected.
 func TestReplacedRekeyKeepsNoOldIdentity(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
@@ -337,11 +339,14 @@ func TestReplacedRekeyKeepsNoOldIdentity(t *testing.T) {
 		d.m.mu.Unlock()
 		t.Fatal("no rekey signing with ik")
 	}
+	live := d.m.outgoing[ogID]
 	d.m.markRekeysReplaced(dev)
-	if d.m.outgoing[ogID] == nil || d.m.outgoing[ogID].SignsWith(oldIK) {
+	if d.m.outgoing[ogID] != live || live.Done() || live.SignsWith(oldIK) || !d.m.st.Outgoing[ogID].Replaced {
 		d.m.mu.Unlock()
-		t.Fatal("the replaced rekey still signs, or is gone")
+		t.Fatal("the replaced rekey still signs, was ended or replaced, or is not marked")
 	}
+	live = nil
+	ws, spans := oldIdentityRefs(d.m)
 	d.m.mu.Unlock()
 	if err := rotateLocked(t, d.m); err != nil {
 		t.Fatal(err)
@@ -352,6 +357,17 @@ func TestReplacedRekeyKeepsNoOldIdentity(t *testing.T) {
 	if !zero(oldIK) {
 		t.Fatal("a replaced rekey kept the old ik")
 	}
+	oldIK = nil
+	d.m.mu.Lock()
+	if got := keyRefs(d.m, spans[:1]); len(got) > 0 {
+		d.m.mu.Unlock()
+		t.Fatalf("the old ik still reachable: %v", got)
+	}
+	d.m.mu.Unlock()
+	if !collected(ws) {
+		t.Fatal("not collected")
+	}
+	runtime.KeepAlive(d)
 }
 
 // failedDraws fails the rotation's draw number [failAt] (1-based) as [fail]
@@ -416,8 +432,30 @@ func TestRotationFailedLaterWipesEveryDraw(t *testing.T) {
 			d.m.mu.Lock()
 			pub := d.m.keys.ik.Public().(ed25519.PublicKey)
 			d.m.mu.Unlock()
+			var madeIK ed25519.PrivateKey
+			var madeKEM *suite.PrivateKey
+			cleaned := false
+			testRotationCleanedHook = func(ik ed25519.PrivateKey, kem *suite.PrivateKey) {
+				madeIK, madeKEM, cleaned = ik, kem, true
+			}
+			defer func() { testRotationCleanedHook = nil }()
 			if err := rotateLocked(t, d.m); err == nil {
 				t.Fatal("the rotation did not fail")
+			}
+			if !cleaned || madeIK != nil && !zero(madeIK) {
+				t.Fatal("the new identity key not wiped")
+			}
+			if name == "relay" && madeIK != nil || name == "kem" && madeIK == nil {
+				t.Fatal("the new identity key made, or not, at the wrong step")
+			}
+			if strings.HasPrefix(name, "statement") {
+				// The new KEM key was made before the statement failed: destroyed.
+				if madeIK == nil || madeKEM == nil {
+					t.Fatal("the statement case made no new keys")
+				}
+				if _, err := madeKEM.Seed(); !errors.Is(err, suite.ErrDestroyed) {
+					t.Fatal("the new KEM key not destroyed")
+				}
 			}
 			if len(*drawn) == 0 || name == "statement after the relay draw" && len(*drawn) != 3 {
 				t.Fatalf("%d drawn", len(*drawn))

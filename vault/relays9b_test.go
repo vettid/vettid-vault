@@ -762,7 +762,8 @@ func att9bKept(t *testing.T) (*rotFx, string) {
 	sendBody(t, fx, c, TypeAttDeliver, `{"message_id":"`+att9bMsg+`","sent_at":"2026-12-01T00:00:00Z","attachment":`+string(view)+`}`)
 	fx.do(func(m *Manager) {
 		a := &AttEntry{ID: att9bID, Conn: c, Msg: att9bMsg, Dir: DirOut, State: AttSending, CW: true, Size: 10,
-			Kind: "photo", Width: 4, Height: 4, SentAt: m.now().Add(-time.Hour)}
+			Kind: "photo", Width: 4, Height: 4, SentAt: m.now().Add(-time.Hour),
+			DeliverID: "01JB2Z6V9K3M4N5P6Q7R8S9TF1"} // delivered before (GC #22057)
 		m.st.attach().Entries[att9bID] = a
 		m.attMissing(c, att9bMsg, a, m.now()) // P asks: owed for its missing
 	})
@@ -991,12 +992,25 @@ func TestRedepositCutoffKeptEntryDeleted(t *testing.T) {
 // (no budget): the upload is made again to Y, never a deliver naming X.
 func TestMissingUploadToAMovedPeerWithoutARedeposit(t *testing.T) {
 	fx, c := att9bKept(t)
-	fx.do(func(m *Manager) {
-		for i := 0; i < m.attLim().PeerReuploads-1; i++ { // the upload in flight takes the last of the budget
-			m.st.attach().Reuploads[c] = append(m.st.attach().Reuploads[c], AttStamp{At: m.now(), Bytes: 1})
-		}
-	})
-	tellWhileUploading(fx, c, 0xe5)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			// (GC #22057) The budget spent before the telling: no re-deposit begins.
+			for i := 0; i < m.attLim().PeerReuploads; i++ {
+				m.st.attach().Reuploads[c] = append(m.st.attach().Reuploads[c], AttStamp{At: m.now(), Bytes: 1})
+			}
+			p := m.peer(c)
+			old := p.Relay.Mailbox
+			k := rkKey(0xe5)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+			m.keepPin(p, []string{old}, m.now())
+			m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+			if a := m.st.Attach.Entries[att9bID]; a.Redeposit != "" {
+				t.Errorf("a re-deposit began: %+v", a)
+			}
+		})
+	}
+	fx.w.mu.Unlock()
 	att9bRun(t, fx, nil, func(m *Manager) {
 		for _, o := range m.st.Outbox {
 			if !o.Done && o.Type == TypeAttDeliver && o.Cutoff.IsZero() {
@@ -1127,6 +1141,137 @@ func TestSchedulerAtTheReofferLimitRedepositOnly(t *testing.T) {
 		}
 		if a.Redeposit != "" || a.Owed || !queuedWithoutBlob(t, m, first) {
 			t.Fatalf("at the limit: %+v", a)
+		}
+	})
+}
+
+// --- (GC #22057) ---
+
+// withdrawnLimitSent reports whether message.attachment.status
+// withdrawn{limit} was sent to c for the attachment.
+func withdrawnLimitSent(t *testing.T, fx *rotFx, c string) bool {
+	t.Helper()
+	for _, k := range kept(fx, c) {
+		if k.Type != TypeAttStatus {
+			continue
+		}
+		in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := string(in.Body)
+		if strings.Contains(b, `"withdrawn"`) && strings.Contains(b, `"limit"`) && strings.Contains(b, att9bMsg) {
+			return true
+		}
+	}
+	return false
+}
+
+// (Item 1) withdrawn{limit} is sent at the limit: after a move, and from
+// the scheduler.
+func TestWithdrawnLimitSentAtTheLimit(t *testing.T) {
+	fx, c := att9bKept(t)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].Reoffers = m.attLim().Reoffers - 1 })
+	tellWhileUploading(fx, c, 0xe8)
+	att9bRun(t, fx, nil)
+	fx.drain()
+	if !withdrawnLimitSent(t, fx, c) {
+		t.Fatal("no withdrawn{limit} after the move at the limit")
+	}
+	fx2, c2 := att9bFx(t, nil)
+	fx2.do(func(m *Manager) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		m.att = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+		defer func() { m.att = nil }()
+		a := m.st.Attach.Entries[att9bID]
+		m.attMissing(c2, att9bMsg, a, m.now())
+		a.Reoffers = m.attLim().Reoffers
+		m.attSchedule(m.now())
+	})
+	fx2.drain()
+	if !withdrawnLimitSent(t, fx2, c2) {
+		t.Fatal("no withdrawn{limit} from the scheduler at the limit")
+	}
+}
+
+// (Item 1) A first delivery (step 7) whose peer moved during its upload:
+// made again to the new mailbox, at once, whatever the old one answered.
+func TestFirstDeliveryToAMovedPeer(t *testing.T) {
+	for name, err := range map[string]error{"stored": nil, "mailbox_unknown": relayErr(404, CodeMailboxUnknown)} {
+		t.Run(name, func(t *testing.T) {
+			fx, c := att9bFx(t, func(_ *Manager, a *AttEntry) { a.State = AttDelivered })
+			var r *attRunner
+			fx.do(func(m *Manager) {
+				a := m.st.Attach.Entries[att9bID]
+				a.State, a.Owed, a.DeliverID = AttSending, false, ""
+				ctx, cancel := context.WithCancel(context.Background())
+				t.Cleanup(cancel)
+				r = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+				m.att = r
+			})
+			fx.w.mu.Lock()
+			fx.w.blobErr = err
+			fx.w.onBlob = func() {
+				fx.do(func(m *Manager) {
+					p := m.peer(c)
+					k := rkKey(0xe9)
+					p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+				})
+			}
+			fx.w.mu.Unlock()
+			fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), false, false)
+			fx.do(func(m *Manager) {
+				m.att = nil
+				a := m.st.Attach.Entries[att9bID]
+				if a.DeliverID != "" || a.Stopped || !a.NotBefore.IsZero() {
+					t.Fatalf("not made again at once: %+v", a)
+				}
+				for _, o := range m.st.Outbox {
+					if !o.Done && o.Type == TypeAttDeliver {
+						t.Fatalf("a deliver naming the old mailbox: %+v", o)
+					}
+				}
+			})
+		})
+	}
+}
+
+// (Item 3) An upload made whose deliver could not go is no re-offer: the
+// limit is not brought early.
+func TestUnofferedUploadIsNoReoffer(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) { m.peer(c).Standing.Token = "" }) // the peer not ready when the upload is back
+	}
+	fx.w.mu.Unlock()
+	att9bRun(t, fx, nil)
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		if a.Reoffers != 0 {
+			t.Fatalf("an upload not offered counted as a re-offer: %+v", a)
+		}
+		if n := len(m.st.attach().Reuploads[c]); n != 1 {
+			t.Fatalf("%d re-uploads stamped, want the one made", n)
+		}
+	})
+}
+
+// (Item 1) The scheduler's limit is for an upload: a deliver without one
+// (the token tried) still goes at the limit.
+func TestSchedulerLimitIsForUploadsOnly(t *testing.T) {
+	fx, _ := att9bFx(t, nil)
+	fx.do(func(m *Manager) {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		m.att = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+		defer func() { m.att = nil }()
+		a := m.st.Attach.Entries[att9bID]
+		a.Reoffers = m.attLim().Reoffers
+		a.TokenTried = true // no token came: delivered without blob (attNoUpload)
+		if jobs := m.attSchedule(m.now()); len(jobs) != 1 {
+			t.Fatalf("%d jobs: a deliver without upload is not held by the limit", len(jobs))
 		}
 	})
 }

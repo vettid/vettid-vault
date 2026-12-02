@@ -1041,22 +1041,24 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		fr.Epoch.Destroy()
 		return ackAfterFlush
 	}
-	if !p.suspended() && !p.ancestor(aw.Resp.VerifyIK) {
-		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8; not an old copy's (refused below, ancestor_ik)
+	finRefused := oldOrRejected(p, aw.Resp.VerifyIK)
+	if !p.suspended() && finRefused == "" {
+		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8; not an old copy's (refused below, ancestor_ik, rejected_ik)
 	}
 	fid := fr.Epoch.ID()
-	if aw.New == nil && !aw.Replaced && !(aw.Reconnect != nil && aw.Reconnect.Fork) && p.ancestor(aw.Resp.VerifyIK) {
+	if aw.New == nil && !aw.Replaced && !(aw.Reconnect != nil && aw.Reconnect.Fork) && finRefused != "" {
 		// §3.4.1 Table B: an hs.fin to an answer made from a key the
 		// connection has since rotated away from is refused (ancestor_ik),
 		// whatever path the rotation came by: an old copy that still holds
-		// that key would otherwise get the epoch. Judged after sig_I
-		// verifies. An answer of the replaced line, or one kept as fork
-		// evidence, goes on to its own handling below.
+		// that key would otherwise get the epoch; so is one to an answer
+		// made from a key the member has since rejected (rejected_ik).
+		// Judged after sig_I verifies. An answer of the replaced line, or
+		// one kept as fork evidence, goes on to its own handling below.
 		fr.Epoch.Destroy()
 		for _, t := range aw.Issued {
 			m.revokeIssued(t, p.ID, now)
 		}
-		m.refusePeerKey(p, "ancestor_ik", now)
+		m.refusePeerKey(p, finRefused, now)
 		return ackAfterFlush
 	}
 	if aw.Reconnect != nil {
@@ -1603,9 +1605,10 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		res.Epoch.Destroy()
 		return ackAfterFlush
 	}
-	if !p.ancestor(res.ResponderIK) {
+	if oldOrRejected(p, res.ResponderIK) == "" {
 		// 0.86.0, §10.8: even from a handshake then dropped, but not from an
-		// old copy's answer (refused below, ancestor_ik).
+		// old copy's answer, nor one from a rejected key (refused below,
+		// ancestor_ik, rejected_ik).
 		m.noteFeatures(p, res.Inner.Features)
 	}
 	if og.Replaced {
@@ -1682,20 +1685,22 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 			return ackAfterFlush
 		}
 	}
-	if p.ancestor(res.ResponderIK) {
+	if reason := oldOrRejected(p, res.ResponderIK); reason != "" {
 		// §3.4.1 Table B: sig_R verified under a key the connection has
 		// since rotated away from (our hs.init was pinned to it before the
 		// rotation, or its links lead back to one): an old copy of the
-		// peer. Its links have had rule C (above); nothing else of it is
+		// peer; or under a key the member rejected at
+		// connection.rotation.resolve (its links lead to it): the Rejected
+		// row. Its links have had rule C (above); nothing else of it is
 		// taken (not its features either), no hs.fin is made, and the
-		// tokens our hs.init carried are revoked (ancestor_ik). A handshake
+		// tokens our hs.init carried are revoked (ancestor_ik, rejected_ik). A handshake
 		// pinned to a superseded key is started again under the current
 		// one, as H5 does; one pinned to the current key is not (H5: at
 		// most once per change of the current ik), so the same answer
 		// cannot make it start over and over.
 		res.Epoch.Destroy()
 		revokeOwn()
-		m.refusePeerKey(p, "ancestor_ik", now)
+		m.refusePeerKey(p, reason, now)
 		if !m.noLinkRestart && !suite.EqualPublic(og.Init.ResponderIK, p.IK) {
 			switch og.Purpose {
 			case handshake.PurposeReconnect:

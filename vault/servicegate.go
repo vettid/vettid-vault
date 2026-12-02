@@ -123,17 +123,18 @@ func (m *Manager) serviceDeviceRefused(typ string, body []byte) bool {
 // serviceOut are the types the vault sends a service connection (§6.4):
 // upkeep, the reduced profile, the member-authentication answers and, with
 // the vote feature, vote.cast and vote.status. Anything else is not sent,
-// whatever triggers it. relay.address.update is one the vault sends (its
-// own relay-key rotation, §3.4); an incoming one is refused (hAddressUpdate).
+// whatever triggers it. relay.address.update and relay.mailbox.closed are
+// ones the vault sends (its own relay-key rotation, §3.4, §3.4.2 RK14).
 var serviceOut = map[string]bool{
 	"hs.init": true, "hs.resp": true, "hs.fin": true,
 	connectionApprovedType: true, peerwire.TypeConnectionDeclined: true, peerwire.TypeConnectionRemoved: true,
 	tokenIssuedType: true, tokenRefreshType: true, "relay.address.update": true, "identity.rotate": true,
-	"profile.update":              true,
-	peerwire.TypeConnAuthResponse: true,
-	peerwire.TypeConnAuthRotated:  true,
-	"vote.cast":                   true,
-	"vote.status":                 true,
+	peerwire.TypeRelayMailboxClosed: true, // §3.4.2 RK14 step 2: the telling, upkeep like the update
+	"profile.update":                true,
+	peerwire.TypeConnAuthResponse:   true,
+	peerwire.TypeConnAuthRotated:    true,
+	"vote.cast":                     true,
+	"vote.status":                   true,
 }
 
 // serviceMayReceive reports whether the vault may send typ to p.

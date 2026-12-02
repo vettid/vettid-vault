@@ -94,7 +94,7 @@ func (m *Manager) sealAndQueueWake(p *Peer, in *envelope.Inner, wake string) str
 	}
 	te := m.registry[in.Type]
 	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Wake: wake, InnerID: in.ID,
-		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral}, m.now())
+		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral, MessageID: deliverMessageID(in)}, m.now())
 	return in.ID
 }
 
@@ -893,6 +893,10 @@ func (m *Manager) deposit(ctx context.Context, e *OutboxEntry, now time.Time) er
 // depositPayload is deposit with the sealed bytes given apart from e (a held
 // call message's, sealed from memory: never on its marker, 0.97.0 §10.10).
 func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []byte, now time.Time) error {
+	if !e.Cutoff.IsZero() && !now.Before(e.Cutoff) {
+		m.cutoffEnded(e, now) // §3.4.2 RK14 step 5: no attempt after the cutoff
+		return nil
+	}
 	tok := e.Token
 	p := m.peer(e.PeerID)
 	if tok == "" {
@@ -949,6 +953,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if mayHaveStored(err) {
 		e.Tried = true // 0.88.7 §8.3: it may have reached the relay
 	}
+	m.tellingAttempt(p, e, err == nil, mayHaveStored(err), now) // §3.4.2 RK14 step 2: the dedupe's 76 days
 	if err == nil {
 		m.recordDepositTime(e, msgID, now)
 		m.keepForS2(e, tok)
@@ -1198,7 +1203,12 @@ func (m *Manager) housekeeping(now time.Time) {
 		m.rk10Ticks(now)     // §3.4.2 RK10: refused reconnects' next tries
 	}
 	m.rk14Ticks(now) // §3.4.2 RK14: the hold's limit; with rotation off, an episode left from before ends
-	m.keepTicks(now) // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
+	// §3.4.2 RK14 step 3: a deleted message's re-deposit ends 60 days after
+	// its first 201, before the keep's ticks let its delete record go.
+	m.deletedRedepositTicks(now)
+	m.keepTicks(now)   // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
+	m.tellTicks(now)   // §3.4.2 RK14 step 2: the dedupes after the tellings
+	m.cutoffTicks(now) // §3.4.2 RK14 step 5: a re-deposit still waiting at its cutoff ends
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {
 			delete(m.featureReqs, id)

@@ -74,7 +74,8 @@ func (m *Manager) registerCore() {
 	r("identity.rotate", false, conns, m.hIdentityRotate)
 	r(TypeRotationResolve, true, []string{KindApp}, m.hRotationResolve) // release R (§3.4)
 	r("relay.address.update", false, all, m.hAddressUpdate)
-	r(TypeDeviceFeatures, false, devices, m.hDeviceFeatures) // 0.85.4, §10.2
+	r(peerwire.TypeRelayMailboxClosed, false, conns, m.hMailboxClosed) // §3.4.2 RK14 step 4
+	r(TypeDeviceFeatures, false, devices, m.hDeviceFeatures)           // 0.85.4, §10.2
 	r("settings.get", true, owners, m.hSettingsGet)
 	r("settings.set", true, owners, m.hSettingsSet)
 	r("account.get", true, owners, m.hAccountGet)
@@ -387,7 +388,6 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 			sent = true
 		}
 	}
-	m.keepClear(p) // §3.4.2 RK14 step 3: a removal (or a block) deletes the kept and pinned entries
 	if p.Kind == KindConnection {
 		// §7.4: every token issued to the peer is denylisted by jti, so
 		// none of them works again, while a later invitation can still
@@ -405,6 +405,10 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 			e.Done = true
 		}
 	}
+	// §3.4.2 RK14 step 3: a removal (or a block) deletes the kept and pinned
+	// entries; after the outbox's notices, which read them for a deleted
+	// message's re-deposit (GC #21857 item 2).
+	m.keepClear(p)
 	if kr := m.sessions[p.ID]; kr != nil {
 		kr.Destroy()
 	}

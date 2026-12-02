@@ -475,7 +475,8 @@ func (m *Manager) holdInner(p *Peer, in *envelope.Inner, wake string) {
 		return
 	}
 	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Held: j, HeldExp: in.Exp, Wake: wake, InnerID: in.ID,
-		Type: in.Type}, m.now())
+		MessageID: deliverMessageID(in),
+		Type:      in.Type}, m.now())
 }
 
 // rehold turns p's outbox entries sealed under the epoch ep (the current
@@ -783,6 +784,9 @@ func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
 	p := m.peer(e.PeerID)
 	if (p != nil && p.Kind != KindConnection) || !memberMessage(e, typ) {
 		return
+	}
+	if m.deletedRedeposit(p, e) {
+		return // §3.4.2 RK14 step 3, §8.3: a deleted message's re-deposit stays out of the notice, however it ends
 	}
 	// The connection's name as the vault has it now (its display name, else
 	// its first and last name: noticeName), so that the app can name a

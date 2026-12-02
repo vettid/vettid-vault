@@ -14,7 +14,7 @@ import (
 // "The telling" step 3, step 6, §8.3 "A local delete"), only with
 // Options.RelayKeyRotation and only toward a peer that advertises
 // relay_follow (as the hold, holdApplies; the lead's reading, GC #20134
-// (C)). The telling itself (steps 4 and 5) comes with the next PR.
+// (C)). The telling itself (steps 2, 4 and 5) is relays9.go.
 
 const (
 	// KeepWindow is how long an accepted deposit is kept after its 201,
@@ -38,6 +38,18 @@ type RelayKeep struct {
 	// with the time: one deleted before its deposit's 201 is kept as
 	// deleted when the 201 comes. Dropped after KeepWindow.
 	Deleted map[string]time.Time `json:"deleted,omitempty"`
+	// Told are the mailboxes P has told (relay.mailbox.closed, step 5),
+	// kept KeepWindow: a 201 still to come at one of them is judged
+	// against its last_msg_id, never pinned again.
+	Told map[string]ToldMailbox `json:"told,omitempty"`
+}
+
+// ToldMailbox is a mailbox P told: its last_msg_id, the cutoff its
+// telling set, and when it came.
+type ToldMailbox struct {
+	LastMsgID string    `json:"last_msg_id,omitempty"`
+	Cutoff    time.Time `json:"cutoff"`
+	At        time.Time `json:"at"`
 }
 
 // KeptEntry is one kept deposit: its inner message (sealed-mode JSON, no
@@ -58,6 +70,9 @@ type KeptEntry struct {
 	Exp       time.Time `json:"exp,omitzero"`
 	MessageID string    `json:"message_id,omitempty"`
 	Deleted   bool      `json:"deleted,omitempty"`
+	// Cutoff is the cutoff of the first telling that covered the entry
+	// (step 5): a re-deposit keeps it, and a later telling does not move it.
+	Cutoff time.Time `json:"cutoff,omitzero"`
 }
 
 // KeepDropRecord is the record of a mailbox's member messages dropped at
@@ -146,7 +161,8 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 			return
 		}
 		if e.Type != "" && keepable(e, e.Type) {
-			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: e.Type}, e, now)
+			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: e.Type,
+				MessageID: e.MessageID, Cutoff: e.Cutoff}, e, now)
 		}
 		return
 	}
@@ -161,7 +177,7 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	if err != nil {
 		return
 	}
-	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: now.UTC(), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp}
+	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff}
 	if keptDeliver(in.Type) {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
 			k.MessageID, _ = o.String("message_id")
@@ -180,21 +196,84 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if _, ok := p.Keep.Deleted[k.MessageID]; ok && k.MessageID != "" {
 		k.Deleted = true // deleted locally before its 201
 	}
+	if t, told := p.Keep.Told[e.Mailbox]; told && e.Mailbox != p.Relay.Mailbox {
+		// A 201 still to come at a mailbox P has already told (step 5):
+		// judged against its last_msg_id at once, never pinned again. One
+		// kept already (a re-deposit's entry, waiting with no mailbox)
+		// gives its first 201, its delete and its cutoff, and is replaced.
+		if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
+			k = keepReplacing(p.Keep.Entries[i], k)
+			p.Keep.Entries = slices.Delete(p.Keep.Entries, i, i+1)
+			m.dirty = true
+		}
+		if t.LastMsgID != "" && !msgIDBefore(t.LastMsgID, k.MsgID) {
+			wipeBytes(k.Inner) // P processed it
+			return
+		}
+		if k.Cutoff.IsZero() {
+			k.Cutoff = t.Cutoff
+		}
+		k.Mailbox = e.Mailbox
+		p.Keep.Entries = append(p.Keep.Entries, k)
+		m.dirty = true
+		last := &p.Keep.Entries[len(p.Keep.Entries)-1]
+		if len(last.Inner) == 0 {
+			m.keepUnconfirmed(p, last, now)
+			p.Keep.Entries = p.Keep.Entries[:len(p.Keep.Entries)-1]
+			return
+		}
+		m.redeposit(p, last, now)
+		m.keepCap(p, now)
+		return
+	}
 	if e.Mailbox != p.Relay.Mailbox {
 		// A 201 at a mailbox the vault has since followed the peer away
 		// from: pinned from that follow.
 		m.pinMailbox(p, e.Mailbox, m.followedAt(p, e.Mailbox, now))
 	}
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
-		old := p.Keep.Entries[i]
-		k.First, k.Deleted = old.First, old.Deleted
-		wipeBytes(old.Inner)
-		p.Keep.Entries[i] = k
+		p.Keep.Entries[i] = keepReplacing(p.Keep.Entries[i], k)
 	} else {
 		p.Keep.Entries = append(p.Keep.Entries, k)
 	}
 	m.dirty = true
 	m.keepCap(p, now)
+}
+
+// keepReplacing is new entry k for the same inner id as kept entry old (a
+// re-deposit's 201): it takes old's first 201, its delete and its cutoff
+// (its first telling's cutoff stays), and, when k's inner could not be
+// read back, old's readable inner and message_id, never a marker for a
+// readable entry (GC #21857 item 5). The inner not kept is wiped.
+func keepReplacing(old, k KeptEntry) KeptEntry {
+	k.First, k.Deleted = old.First, old.Deleted || k.Deleted
+	if !old.Cutoff.IsZero() {
+		k.Cutoff = old.Cutoff
+	}
+	if len(k.Inner) == 0 && len(old.Inner) > 0 {
+		k.Inner, old.Inner = old.Inner, nil
+		if k.MessageID == "" {
+			k.MessageID = old.MessageID
+		}
+		if k.Exp.IsZero() {
+			k.Exp = old.Exp // the readable entry's exp still bounds it (GC #21924 item 1)
+		}
+		if k.Type == "" {
+			k.Type = old.Type
+		}
+	}
+	wipeBytes(old.Inner)
+	return k
+}
+
+// firstOf is the first 201 of the deposit e is: a re-deposit carries its
+// entry's (step 3 "A local delete": a re-deposit's 201 does not extend
+// the 60 days), any other deposit is its own first.
+func firstOf(e *OutboxEntry, now time.Time) time.Time {
+	if !e.KeepFirst.IsZero() {
+		return e.KeepFirst
+	}
+	return now.UTC()
 }
 
 func wipeBytes(b []byte) {
@@ -229,6 +308,15 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 
 // keepDrop records or audits a kept entry dropped at the cap.
 func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
+	if e.Deleted {
+		m.endRedeposit(p, e.InnerID, now) // a deleted message leaving the keep takes its re-deposit with it
+	}
+	if e.Mailbox == "" {
+		// Its re-deposit is on its way (step 5), with its cutoff: that
+		// carries it, so no record is made for it.
+		m.auditRef(now, "keep_dropped", p.ID, e.InnerID)
+		return
+	}
 	if !keepTold(e) {
 		m.auditRef(now, "keep_dropped", p.ID, e.InnerID)
 		return
@@ -266,6 +354,14 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 		return
 	}
 	m.keepRemove(p, func(e *KeptEntry) bool { return keptDeliver(e.Type) && e.MessageID == id })
+	// (GC #21857 item 1) P has the message: a re-deposit of it still
+	// waiting ends too, silently (audited), never told at its cutoff.
+	now := m.now()
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == id {
+			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
+		}
+	}
 }
 
 // keepRemove ends the keep of p's entries for which match holds, silently.
@@ -305,9 +401,28 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 	if p.Keep == nil {
 		return // whatever the switch says now, kept entries are marked below
 	}
+	found := false
 	for i := range p.Keep.Entries {
-		if e := &p.Keep.Entries[i]; keptDeliver(e.Type) && e.MessageID == messageID && !e.Deleted {
-			e.Deleted, m.dirty = true, true
+		if e := &p.Keep.Entries[i]; keptDeliver(e.Type) && e.MessageID == messageID {
+			found = true
+			if !e.Deleted {
+				e.Deleted, m.dirty = true, true
+			}
+		}
+	}
+	if !found {
+		// Its kept entry has left the keep: a re-deposit still waiting goes
+		// on until 60 days after its first 201 (KeepFirst), as its entry
+		// would have, and ends then (deletedRedepositTicks); one past that,
+		// or with no first 201 recorded, ends now, so that a deleted
+		// message's content never outlives its bound (step 3 "A local
+		// delete").
+		now := m.now()
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == messageID &&
+				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) || !m.holdApplies(p)) {
+				m.endRedeposit(p, o.InnerID, now)
+			}
 		}
 	}
 }
@@ -391,6 +506,11 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			if pinned {
 				m.auditRef(now, "keep_deleted_ended", p.ID, e.InnerID) // deleted, pinned: audited only
 			}
+			if e.Deleted {
+				// Leaving the keep also takes it out of a re-deposit still
+				// waiting (step 3 "A local delete"), audited only.
+				m.endRedeposit(p, e.InnerID, now)
+			}
 			gone = true
 		}
 		if gone {
@@ -420,10 +540,16 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			m.dirty = true
 		}
 	}
+	for mb, t := range k.Told {
+		if !now.Before(t.At.Add(KeepWindow)) {
+			delete(k.Told, mb)
+			m.dirty = true
+		}
+	}
 	if len(k.Entries) != n || len(k.Dropped) != nd {
 		m.dirty = true
 	}
-	if len(k.Entries) == 0 && len(k.Dropped) == 0 && len(k.Pins) == 0 && len(k.Deleted) == 0 {
+	if len(k.Entries) == 0 && len(k.Dropped) == 0 && len(k.Pins) == 0 && len(k.Deleted) == 0 && len(k.Told) == 0 {
 		p.Keep, m.dirty = nil, true
 	}
 }

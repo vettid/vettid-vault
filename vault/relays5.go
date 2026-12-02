@@ -167,9 +167,8 @@ func (m *Manager) deleteOldKeys(now time.Time) {
 //   - its mailbox's collects have not ended (RK14 step 1): what still waits
 //     there needs the key, for a vault with devices only too;
 //   - toward a peer vault (all advertise relay_follow by the gate, so all
-//     implement §3.4.2), relay.mailbox.closed is not yet queued (TellingDue:
-//     this release does not send the telling yet, so no key is deleted
-//     between vaults).
+//     implement §3.4.2), relay.mailbox.closed is not yet queued (TellingDue;
+//     queueTellings queues it in the run that records the stop).
 func (m *Manager) oldKeyKept(i int, now time.Time) bool {
 	if i >= len(m.keys.oldRelay) {
 		return true

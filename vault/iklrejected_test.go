@@ -287,6 +287,29 @@ func TestARekeyFromTheCurrentKeyGivesItsFeatures(t *testing.T) {
 	}
 }
 
+// (GC #22629) A rekey hs.init refused for another reason than Table B (here
+// from a key the vault does not know) still gives its features, as §10.8
+// counts them; only a Table B refusal gives none.
+func TestARekeyRefusedNotByTableBGivesItsFeatures(t *testing.T) {
+	f := newIKL(t, "")
+	ku := rcKey(t, 0x48)
+	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+		Purpose: handshake.PurposeRekey, Identity: ku.ik, StaticKEM: ku.kem.Public(), Relay: f.n.addr,
+		ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
+		Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_unknown"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deliver(ini.Envelope(), f.stJTI)
+	if f.awaiting() != 0 || !f.d.audited("rekey_rejected") {
+		t.Fatal("setup: not refused rekey_rejected")
+	}
+	if !f.hasFeature("zz_unknown") {
+		t.Fatal("the features of a rekey refused outside Table B were not taken")
+	}
+}
+
 // An answer from the current key is taken, features and all, whatever its
 // fresh links (they are not followed): the feature gate is the refusal's own
 // condition, which judges links only for an answer from another key.

@@ -451,7 +451,11 @@ func AcceptRekey(raw []byte, in *envelope.Inner, e *Epoch, now time.Time) (*Pend
 }
 
 // Purpose returns the handshake purpose of the initiator.
-func (i *Initiator) Purpose() Purpose { return i.cfg.Purpose }
+func (i *Initiator) Purpose() Purpose {
+	i.mu.Lock() // DropIdentity rewrites cfg
+	defer i.mu.Unlock()
+	return i.cfg.Purpose
+}
 
 // ExportSendOnly returns the epoch's sending half only: the send key and
 // kids and the send counter, with no receive key and no rekey secret. It

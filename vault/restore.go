@@ -293,14 +293,13 @@ func (m *Manager) markRekeysReplaced(p *Peer) {
 		}
 		if og.New == nil && og.PeerID == p.ID && og.Purpose == handshake.PurposeRekey {
 			og.Replaced = true
-			// Its hs.fin is never sent: kept in memory as fork evidence only, as a
-			// restore after a lock keeps it (verify-only, no identity key), so it
-			// does not hold back the wipe of an ik a rotation replaces.
+			// Its hs.fin is never sent: it signs nothing more, so it does not hold
+			// back the wipe of an ik a rotation replaces. In memory it is kept as
+			// fork evidence only, as a restore after a lock keeps it (verify-only,
+			// no identity key: DropIdentity, which cannot fail), so a second
+			// copy's answer is still caught in this session.
 			if i := m.outgoing[sortedK]; i != nil {
-				if v, err := handshake.RestoreInitiatorVerifyOnly(og.Init); err == nil {
-					i.Abort()
-					m.outgoing[sortedK] = v
-				}
+				i.DropIdentity()
 			}
 		}
 	}

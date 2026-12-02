@@ -1684,8 +1684,9 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		return ackAfterFlush
 	}
 	if res.Fin == nil {
-		// A verify-only initiator (restoreLive) is never used beyond the
-		// replaced line's evidence above.
+		// A verify-only initiator (restoreLive, or a replaced rekey's after
+		// DropIdentity) is never used beyond the replaced line's evidence
+		// above.
 		res.Epoch.Destroy()
 		m.audit(now, "hs_resp_dropped", og.PeerID)
 		return ackAfterFlush

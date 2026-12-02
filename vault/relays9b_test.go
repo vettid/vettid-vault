@@ -958,4 +958,3 @@ func TestRedepositCutoffKeptEntryDeleted(t *testing.T) {
 		t.Fatal("a deleted message was told at the cutoff")
 	}
 }
-

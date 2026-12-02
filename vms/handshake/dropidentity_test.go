@@ -3,6 +3,7 @@ package handshake
 import (
 	"bytes"
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -86,16 +87,20 @@ func TestDropIdentityAndTheGettersDoNotRace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for n := 0; n < 100; n++ {
-			_ = live.Purpose()
-			_ = live.ResponderRelayKey()
-		}
-	}()
+	// Each getter on its own goroutine, so one's lock orders nothing of the
+	// other's read.
+	var wg sync.WaitGroup
+	for _, get := range []func(){func() { _ = live.Purpose() }, func() { _ = live.ResponderRelayKey() }} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for n := 0; n < 100; n++ {
+				get()
+			}
+		}()
+	}
 	live.DropIdentity()
-	<-done
+	wg.Wait()
 	if live.Purpose() != PurposeConnection || !bytes.Equal(live.ResponderRelayKey(), r.relayPK()) {
 		t.Fatal("the kept fields changed")
 	}

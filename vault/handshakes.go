@@ -420,9 +420,11 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// §3.4.1 Table B (step 5, after the evidence and Table A above), the
 	// Rejected row: from.ik a key the member rejected, or links that pass
 	// through one, is refused (rejected_ik) before anything is answered,
-	// taken or issued. It comes before rule T's token check below (RK8):
-	// a rejected key is refused by its key whatever its tokens, as
-	// handleResp judges sig_R's key before the tokens the answer carries.
+	// taken or issued. Here it comes before rule T's token check below
+	// (RK8), so a rejected key is refused by its key whatever its tokens.
+	// The hs.resp and hs.fin paths judge their tokens and the Rejected row
+	// in their own orders; the order only decides which reason is audited,
+	// never whether anything of the message is taken.
 	// Every carried link is judged, followed or not: a key reached only
 	// through a rejected one is Rejected (§3.4.1 Terms) also when its
 	// links do not resolve from the stored ik (the rejected copy's own).
@@ -1135,7 +1137,8 @@ func (m *Manager) responderEstablish(p *Peer, aw *AwaitingHS, fr *handshake.FinR
 		// recorded and is not judged. A record without InitEpoch (written
 		// before it) runs none, as before.
 		if reason := p.linksRefused(final, all[n:]); reason != "" {
-			// Table B (backstop; the hs.init was judged so too).
+			// Table B (backstop): the hs.init was judged against the keys
+			// rejected then; a key rejected since it was answered is caught here.
 			fr.Epoch.Destroy()
 			for _, t := range aw.Issued {
 				m.revokeIssued(t, p.ID, now)
@@ -1254,7 +1257,8 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 		}
 	}
 	if reason := p.linksRefused(aw.Signer, fresh); len(fresh) > 0 && reason != "" {
-		// Table B (backstop; the hs.init was judged so too): links that
+		// Table B (backstop: the hs.init was judged against the keys rejected
+		// then; a key rejected since it was answered is caught here): links that
 		// pass through a rejected key are not followed.
 		fr.Epoch.Destroy()
 		denyIssued()
@@ -1654,7 +1658,11 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		// A rekey made on the replaced line (§6.6): the answer verified, so
 		// it is authenticated. From a second copy (a later ts) it is fork
 		// evidence; otherwise it is dropped and nothing activates. Its
-		// hs.fin, if any was made, is never sent.
+		// hs.fin, if any was made, is never sent. It is judged before the
+		// Rejected row below, unlike handleFin (which refuses first): both
+		// end with nothing activated, and a rejected key's answer on the
+		// replaced line is still the copy's, so its evidence is kept (a
+		// resolve abandons every handshake, so none is reached today).
 		res.Epoch.Destroy()
 		m.replacedRekeyAnswered(p, res.Inner.TS, now)
 		return ackAfterFlush

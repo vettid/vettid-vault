@@ -247,6 +247,23 @@ func (i *Initiator) ResponderRelayKey() ed25519.PublicKey {
 	return append(ed25519.PublicKey(nil), i.cfg.ResponderRelayKey...)
 }
 
+// DropIdentity makes a live handshake evidence only, as
+// RestoreInitiatorVerifyOnly makes a restored one: it keeps its ephemeral
+// key, th1 and hs.init, so HandleResp still opens and verifies an hs.resp
+// (sig_R) and returns its epoch, but it signs nothing and makes no hs.fin.
+// It holds no identity key: its configuration becomes exactly the fields a
+// restore keeps (the identity, the relay, the tokens, the rotations and the
+// rest of the hs.init's own settings dropped). It cannot fail.
+func (i *Initiator) DropIdentity() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.verifyOnly = true
+	c := i.cfg
+	i.cfg = InitiatorConfig{Purpose: c.Purpose, Suites: c.Suites, PinnedSuite: c.PinnedSuite, Policy: c.Policy,
+		ResponderIK: c.ResponderIK, ResponderRelayKey: c.ResponderRelayKey, KnownResponderChain: c.KnownResponderChain,
+		Features: c.Features}
+}
+
 // Abort destroys the handshake state. Any later HandleResp fails.
 func (i *Initiator) Abort() {
 	i.mu.Lock()

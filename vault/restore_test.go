@@ -1040,13 +1040,28 @@ func TestOpenRekeysAtRestore(t *testing.T) {
 		if raw == nil {
 			t.Fatal("no rekey hs.init")
 		}
+		var live *handshake.Initiator
+		m.mu.Lock()
+		for id, og := range m.st.Outgoing {
+			if og.Purpose == handshake.PurposeRekey {
+				live = m.outgoing[id]
+			}
+		}
+		ik := m.keys.ik
+		m.mu.Unlock()
 		restore(f)
 		last := append([]byte(nil), f.p.LastEpochID...)
 		marked := 0
 		m.mu.Lock()
-		for _, og := range m.st.Outgoing {
+		for id, og := range m.st.Outgoing {
 			if og.Purpose == handshake.PurposeRekey && og.Replaced {
 				marked++
+				// In this session, no unlock: the live initiator itself is kept
+				// as the evidence (DropIdentity), signing nothing.
+				if live == nil || m.outgoing[id] != live || live.Done() || live.SignsWith(ik) {
+					m.mu.Unlock()
+					t.Fatal("the replaced rekey's live initiator is not the evidence kept")
+				}
 			}
 		}
 		blocked := m.hasOutgoing(f.p.ID, handshake.PurposeRekey)

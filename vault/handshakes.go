@@ -1572,13 +1572,6 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		m.s1Heard(m.peer(og.PeerID), now) // §3.4.2 RK13: sig_R verified
 	}
 	if err != nil {
-		if ini.Done() && og.Replaced {
-			// A rekey of the replaced line whose verify-only copy could not be
-			// made (markRekeysReplaced): its record is the fork evidence, kept
-			// until the next unlock; an answer that does not open is dropped.
-			m.audit(now, "hs_resp_dropped", og.PeerID)
-			return ackAfterFlush
-		}
 		if ini.Done() { // Export would marshal the hs.init again
 			// Aborted (§6.3): the handshake is gone.
 			m.audit(now, "hs_resp_aborted", og.PeerID)

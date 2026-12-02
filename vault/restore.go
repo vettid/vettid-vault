@@ -296,16 +296,10 @@ func (m *Manager) markRekeysReplaced(p *Peer) {
 			// Its hs.fin is never sent: it signs nothing more, so it does not hold
 			// back the wipe of an ik a rotation replaces. In memory it is kept as
 			// fork evidence only, as a restore after a lock keeps it (verify-only,
-			// no identity key). If that copy cannot be made, the aborted one stays
-			// and an answer to it is dropped (handleResp), the record kept: the
-			// evidence then lasts until the next unlock, which restores it.
+			// no identity key: DropIdentity, which cannot fail), so a second
+			// copy's answer is still caught in this session.
 			if i := m.outgoing[sortedK]; i != nil {
-				i.Abort()
-				if v, err := handshake.RestoreInitiatorVerifyOnly(og.Init); err == nil {
-					m.outgoing[sortedK] = v
-				} else {
-					m.note(m.now(), "replaced_rekey_copy_failed", p.ID)
-				}
+				i.DropIdentity()
 			}
 		}
 	}

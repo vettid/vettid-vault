@@ -272,11 +272,18 @@ func (m *Manager) attAnswerError(f *attFetch, code string) {
 // a standing token it issued the vault.
 func (m *Manager) attPeerReady(conn string) *Peer {
 	p := m.st.Connections[conn]
-	if p == nil || p.State != PeerActive || p.Standing.Token == "" {
+	if p == nil || p.State != PeerActive || p.Standing.Token == "" || attPeerHeld(p) || !serviceMayReceive(p, TypeAttDeliver) {
+		// (GC #22136 item 1) Nor one sendTo sends nothing: an upload for it
+		// would never be offered, so never counted against
+		// attachment_reoffers. Its upload stays owed; missing_window ends it.
 		return nil
 	}
 	return p
 }
+
+// attPeerHeld reports a connection that is sent nothing for now: suspended
+// (§3.4, §6.6) or with two relay successors (§3.4.1 rule C).
+func attPeerHeld(p *Peer) bool { return p.suspended() || p.RelayConflict != nil }
 
 // attSchedule picks the transfers to start now, by priority, within the
 // vault's free slots: owner fetches, then preparing, first deliveries and
@@ -335,6 +342,12 @@ func (m *Manager) attSchedule(now time.Time) []attJob {
 	for _, e := range later {
 		if free <= 0 {
 			break
+		}
+		if pp := m.peer(e.Conn); e.Redeposit != "" && pp != nil && attPeerHeld(pp) {
+			// (GC #21960 item 4) Toward a connection suspended since: the
+			// re-deposit ends (told or audited), nothing is uploaded.
+			m.redepositWithoutUpload(e, now)
+			continue
 		}
 		if m.attPeerReady(e.Conn) == nil {
 			continue
@@ -430,10 +443,7 @@ func (m *Manager) transfer(r *attRunner, prio int, id string, deadline time.Time
 // from 0.25 s doubling to 30 s; after the first hour at most once every
 // 10 minutes).
 func attRetry(e *AttEntry, now time.Time, retryAfter int) {
-	e.Attempts++
-	d := time.Duration(250*(1<<min(e.Attempts, 7))) * time.Millisecond
-	d = min(d, outboxMaxBackoff)
-	d = time.Duration(rand.Int64N(int64(d)) + 1)
+	d := attBackoff(e)
 	if now.Sub(e.SentAt) > time.Hour {
 		d = 10 * time.Minute
 	}
@@ -441,6 +451,15 @@ func attRetry(e *AttEntry, now time.Time, retryAfter int) {
 		d = ra
 	}
 	e.NotBefore = now.Add(d)
+}
+
+// attBackoff counts one more attempt of e and returns §8.6's full jitter
+// for it: from 0.25 s doubling, at most 30 s.
+func attBackoff(e *AttEntry) time.Duration {
+	e.Attempts++
+	d := time.Duration(250*(1<<min(e.Attempts, 7))) * time.Millisecond
+	d = min(d, outboxMaxBackoff)
+	return time.Duration(rand.Int64N(int64(d)) + 1)
 }
 
 // relayRetryAfter is a relay error's retry_after in seconds (0 if none).
@@ -779,7 +798,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		if e.Redeposit != "" {
 			// (GC #21960 item 4) Toward a connection suspended since: the
 			// re-deposit ends (told or audited), nothing is uploaded.
-			if pp := m.peer(e.Conn); pp != nil && (pp.suspended() || pp.RelayConflict != nil) {
+			if pp := m.peer(e.Conn); pp != nil && attPeerHeld(pp) {
 				m.redepositWithoutUpload(e, now)
 				return
 			}
@@ -883,9 +902,10 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			case upErr != nil && transient(upErr):
 				attRetry(e, now, relayRetryAfter(upErr))
 			default:
-				// (GC #22057 item 2) The new mailbox never failed: tried again
-				// at once (attMinGap keeps it from looping).
-				e.NotBefore = time.Time{}
+				// (GC #22057 item 2) The new mailbox never failed: no hour's 10
+				// minutes, but (GC #22136 item 2) a peer moving during every
+				// upload is still backed off, at most 30 s.
+				e.NotBefore = now.Add(attBackoff(e))
 				m.dirty = true
 			}
 			return

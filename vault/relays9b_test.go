@@ -2,11 +2,14 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-relay/relayclient"
+	"github.com/vettid/vettid-vault/vault/store"
 	"github.com/vettid/vettid-vault/vms/attwire"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
@@ -878,6 +881,9 @@ func TestRedepositUploadCountedWhenErased(t *testing.T) {
 		if n := len(m.st.attach().Reuploads[c]); n != 1 {
 			t.Fatalf("%d re-uploads counted", n)
 		}
+		if a := m.st.Attach.Entries[att9bID]; a.Reoffers != 1 {
+			t.Fatalf("spent, not counted as a re-offer: %+v", a)
+		}
 	})
 }
 
@@ -1196,36 +1202,34 @@ func TestWithdrawnLimitSentAtTheLimit(t *testing.T) {
 }
 
 // (Item 1) A first delivery (step 7) whose peer moved during its upload:
-// made again to the new mailbox, at once, whatever the old one answered.
+// neither counted nor stamped, retried after the backoff (GC #22136 item
+// 2), whatever the old mailbox answered; then made to the new mailbox, and
+// the deliver names that upload.
 func TestFirstDeliveryToAMovedPeer(t *testing.T) {
 	for name, err := range map[string]error{"stored": nil, "mailbox_unknown": relayErr(404, CodeMailboxUnknown)} {
 		t.Run(name, func(t *testing.T) {
-			fx, c := att9bFx(t, func(_ *Manager, a *AttEntry) { a.State = AttDelivered })
-			var r *attRunner
-			fx.do(func(m *Manager) {
-				a := m.st.Attach.Entries[att9bID]
-				a.State, a.Owed, a.DeliverID = AttSending, false, ""
-				ctx, cancel := context.WithCancel(context.Background())
-				t.Cleanup(cancel)
-				r = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
-				m.att = r
-			})
+			fx, c := firstDeliveryFx(t)
+			r := testAttRunner(t)
+			var newMailbox string
 			fx.w.mu.Lock()
 			fx.w.blobErr = err
 			fx.w.onBlob = func() {
 				fx.do(func(m *Manager) {
 					p := m.peer(c)
 					k := rkKey(0xe9)
-					p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+					newMailbox = relayauth.MailboxID(rkPub(k))
+					p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: newMailbox, PK: rkPub(k)}
 				})
 			}
 			fx.w.mu.Unlock()
-			fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), false, false)
+			deliverOnce(t, fx, r, []byte("0123456789"), false)
 			fx.do(func(m *Manager) {
-				m.att = nil
 				a := m.st.Attach.Entries[att9bID]
-				if a.DeliverID != "" || a.Stopped || !a.NotBefore.IsZero() {
-					t.Fatalf("not made again at once: %+v", a)
+				if a.DeliverID != "" || a.Stopped || a.Reoffers != 0 || len(m.st.attach().Reuploads[c]) != 0 {
+					t.Fatalf("not made again, or counted: %+v", a)
+				}
+				if a.Attempts != 1 || !a.NotBefore.After(m.now().Add(-time.Second)) || a.NotBefore.After(m.now().Add(outboxMaxBackoff)) {
+					t.Fatalf("not backed off: %+v", a)
 				}
 				for _, o := range m.st.Outbox {
 					if !o.Done && o.Type == TypeAttDeliver {
@@ -1233,6 +1237,20 @@ func TestFirstDeliveryToAMovedPeer(t *testing.T) {
 					}
 				}
 			})
+			fx.w.mu.Lock()
+			fx.w.blobErr, fx.w.onBlob = nil, nil
+			fx.w.mu.Unlock()
+			deliverOnce(t, fx, r, []byte("0123456789"), false)
+			fx.drain()
+			fx.w.mu.Lock()
+			to := fx.w.blobTo[len(fx.w.blobTo)-1]
+			fx.w.mu.Unlock()
+			if a := att9b(fx); to != newMailbox || a.DeliverID == "" || a.Reoffers != 0 {
+				t.Fatalf("not made to the new mailbox (%s): %+v", to, a)
+			}
+			if !keptDeliverNaming(t, fx, c, newBlob, newMailbox) {
+				t.Fatal("no deliver naming the new upload")
+			}
 		})
 	}
 }
@@ -1274,4 +1292,290 @@ func TestSchedulerLimitIsForUploadsOnly(t *testing.T) {
 			t.Fatalf("%d jobs: a deliver without upload is not held by the limit", len(jobs))
 		}
 	})
+}
+
+// testAttRunner is a runner without its loop, for attSchedule and deliver.
+func testAttRunner(t *testing.T) *attRunner {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
+}
+
+// keptDeliverNaming reports a kept message.attachment.deliver to c naming
+// the blob id, deposited to mailbox.
+func keptDeliverNaming(t *testing.T, fx *rotFx, c, blobID, mailbox string) bool {
+	t.Helper()
+	for _, k := range kept(fx, c) {
+		if k.Type != TypeAttDeliver {
+			continue
+		}
+		in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(in.Body), blobID) && k.Mailbox == mailbox {
+			return true
+		}
+	}
+	return false
+}
+
+// deliverOnce runs one deliver with r as the manager's runner.
+func deliverOnce(t *testing.T, fx *rotFx, r *attRunner, content []byte, noUpload bool) {
+	t.Helper()
+	fx.do(func(m *Manager) { m.att = r })
+	fx.m.deliver(context.Background(), r, att9bID, content, false, noUpload)
+	fx.do(func(m *Manager) { m.att = nil })
+}
+
+func uploads(fx *rotFx) int {
+	fx.w.mu.Lock()
+	defer fx.w.mu.Unlock()
+	return len(fx.w.blobTo)
+}
+
+// (GC #22136 item 1) Toward a connection that is sent nothing (suspended
+// on a rotation conflict or fork evidence, two relay successors), an owed
+// upload is never made, from the scheduler or the runner, for P's missing
+// or a first delivery: it stays owed, and goes on once the hold lifts.
+func TestNoUploadTowardAHeldPeer(t *testing.T) {
+	holds := map[string]func(p *Peer, on bool){
+		"conflict": func(p *Peer, on bool) {
+			p.Conflict = nil
+			if on {
+				p.Conflict = &RotationConflict{}
+			}
+		},
+		"fork": func(p *Peer, on bool) {
+			p.Fork = nil
+			if on {
+				p.Fork = &ForkSuspension{}
+			}
+		},
+		"relay conflict": func(p *Peer, on bool) {
+			p.RelayConflict = nil
+			if on {
+				p.RelayConflict = &RelayConflict{}
+			}
+		},
+	}
+	for name, hold := range holds {
+		for _, first := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s first=%v", name, first), func(t *testing.T) {
+				fx, c := att9bKept(t)
+				fx.do(func(m *Manager) {
+					if first {
+						a := m.st.Attach.Entries[att9bID]
+						a.Owed, a.OwedMissing, a.DeliverID = false, false, ""
+					}
+					hold(m.peer(c), true)
+				})
+				for i := 0; i < 5; i++ {
+					fx.do(func(m *Manager) {
+						m.att = testAttRunner(t)
+						defer func() { m.att = nil }()
+						if jobs := m.attSchedule(m.now()); len(jobs) != 0 {
+							t.Fatalf("%d jobs toward a held peer", len(jobs))
+						}
+					})
+					att9bRun(t, fx, nil)
+				}
+				if n := uploads(fx); n != 0 {
+					t.Fatalf("%d uploads toward a held peer", n)
+				}
+				a := att9b(fx)
+				if a.Reoffers != 0 || a.DeliverID != "" && first || a.State != AttSending || a.Owed == first {
+					t.Fatalf("not left owed: %+v", a)
+				}
+				fx.do(func(m *Manager) { hold(m.peer(c), false) })
+				att9bRun(t, fx, nil)
+				if a := att9b(fx); uploads(fx) != 1 || a.Owed || a.DeliverID == "" {
+					t.Fatalf("not made once the hold lifted (%d uploads): %+v", uploads(fx), a)
+				}
+			})
+		}
+	}
+}
+
+// (GC #22136 item 1) A re-deposit toward a connection held since it was
+// owed ends from the scheduler too (told or audited), with no upload.
+func TestRedepositTowardAHeldPeerEndsFromTheScheduler(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.do(func(m *Manager) {
+		if m.st.Attach.Entries[att9bID].Redeposit == "" {
+			t.Fatal("no re-deposit owed")
+		}
+		m.peer(c).RelayConflict = &RelayConflict{}
+		m.att = testAttRunner(t)
+		defer func() { m.att = nil }()
+		if jobs := m.attSchedule(m.now()); len(jobs) != 0 {
+			t.Fatalf("%d jobs", len(jobs))
+		}
+		if a := m.st.Attach.Entries[att9bID]; a.Redeposit != "" || a.Owed {
+			t.Fatalf("the re-deposit not ended: %+v", a)
+		}
+	})
+	if n := uploads(fx); n != 0 {
+		t.Fatalf("%d uploads", n)
+	}
+}
+
+// moveDuringUpload has P's mailbox change (no telling) during each upload.
+func moveDuringUpload(fx *rotFx, c string) {
+	seed := byte(0xa0)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() {
+		seed++
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			k := rkKey(seed)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k)), PK: rkPub(k)}
+		})
+	}
+	fx.w.mu.Unlock()
+}
+
+// firstDeliveryFx is an attachment sending to c, never delivered.
+func firstDeliveryFx(t *testing.T) (*rotFx, string) {
+	fx, c := att9bFx(t, func(_ *Manager, a *AttEntry) { a.State = AttDelivered })
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		a.State, a.Owed, a.DeliverID = AttSending, false, ""
+	})
+	return fx, c
+}
+
+// (GC #22136 item 2) A peer moving during every upload: each retry is
+// backed off (its attempts counted, at most 30 s), never at once.
+func TestMovingPeerIsBackedOff(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	moveDuringUpload(fx, c)
+	r := testAttRunner(t)
+	for i := 1; i <= 9; i++ {
+		var before time.Time
+		fx.do(func(m *Manager) { before = m.now() })
+		deliverOnce(t, fx, r, []byte("0123456789"), false)
+		fx.do(func(m *Manager) {
+			a := m.st.Attach.Entries[att9bID]
+			if a.Attempts != i || !a.NotBefore.After(before) || a.NotBefore.After(m.now().Add(outboxMaxBackoff)) || a.DeliverID != "" {
+				t.Fatalf("try %d not backed off: %+v", i, a)
+			}
+		})
+	}
+}
+
+// (GC #22136 item 3) A transient failure while P moved keeps the relay's
+// retry_after.
+func TestMovedTransientKeepsRetryAfter(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	moveDuringUpload(fx, c)
+	var before time.Time
+	fx.do(func(m *Manager) { before = m.now() })
+	fx.w.mu.Lock()
+	fx.w.blobErr = &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 120}
+	fx.w.mu.Unlock()
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	if a := att9b(fx); a.NotBefore.Before(before.Add(120*time.Second)) || a.DeliverID != "" {
+		t.Fatalf("retry_after not kept: %+v", a)
+	}
+}
+
+// (GC #22136 item 3) An upload made but not offered at the limit minus
+// one: no withdrawn{limit}; the next, offered, reaches the limit and still
+// goes, for P's missing and for a re-deposit.
+func TestLimitAfterUnofferedUpload(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) (*rotFx, string){"missing": att9bKept, "redeposit": func(t *testing.T) (*rotFx, string) { return att9bFx(t, nil) }} {
+		t.Run(name, func(t *testing.T) {
+			fx, c := mk(t)
+			var tok, mailbox string
+			fx.do(func(m *Manager) {
+				m.st.Attach.Entries[att9bID].Reoffers = m.attLim().Reoffers - 1
+				tok, mailbox = m.peer(c).Standing.Token, m.peer(c).Relay.Mailbox
+			})
+			fx.w.mu.Lock()
+			fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).Standing.Token = "" }) }
+			fx.w.mu.Unlock()
+			att9bRun(t, fx, nil)
+			fx.do(func(m *Manager) {
+				a := m.st.Attach.Entries[att9bID]
+				if a.Reoffers != m.attLim().Reoffers-1 || !a.Owed || a.State != AttSending {
+					t.Fatalf("not offered, yet counted or ended: %+v", a)
+				}
+				m.peer(c).Standing.Token = tok
+			})
+			fx.w.mu.Lock()
+			fx.w.onBlob = nil
+			fx.w.mu.Unlock()
+			att9bRun(t, fx, nil)
+			fx.do(func(m *Manager) {
+				if a := m.st.Attach.Entries[att9bID]; a.Reoffers != m.attLim().Reoffers || a.Owed || a.State != AttSending {
+					t.Fatalf("offered: %+v", a)
+				}
+			})
+			if withdrawnLimitSent(t, fx, c) {
+				t.Fatal("withdrawn{limit} for an offered upload")
+			}
+			if !keptDeliverNaming(t, fx, c, newBlob, mailbox) {
+				t.Fatal("no deliver naming the new blob")
+			}
+		})
+	}
+}
+
+// moveOnGet has P's mailbox change while the vault reads an object.
+type moveOnGet struct {
+	store.Store
+	move func()
+}
+
+func (s *moveOnGet) Get(ctx context.Context, key string) ([]byte, store.Version, error) {
+	if s.move != nil {
+		s.move()
+		s.move = nil
+	}
+	return s.Store.Get(ctx, key)
+}
+
+// (GC #22136 item 3) A deliver without an upload (the token tried) whose
+// peer moves meanwhile (during the thumbnail's read): nothing of the old
+// mailbox was made, so it goes to the new one, without blob.
+func TestUploadSkippedMovedPeer(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	var newMailbox string
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		a.Key = make([]byte, 32)
+		obj, err := attwire.SealObject(a.Key, m.st.VaultID, att9bID, attwire.PartThumb, []byte("thumb"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.opt.Store.Put(context.Background(), attwire.ThumbKey(m.st.VaultID, att9bID), obj, ""); err != nil {
+			t.Fatal(err)
+		}
+		a.TW = true
+		k := rkKey(0xb1)
+		newMailbox = relayauth.MailboxID(rkPub(k))
+		w := &moveOnGet{Store: m.opt.Store}
+		w.move = func() {
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: newMailbox, PK: rkPub(k)}
+			})
+		}
+		m.opt.Store = w
+	})
+	deliverOnce(t, fx, testAttRunner(t), nil, true)
+	fx.drain()
+	if a := att9b(fx); a.DeliverID == "" || a.Attempts != 0 {
+		t.Fatalf("not delivered: %+v", a)
+	}
+	if n := uploads(fx); n != 0 {
+		t.Fatalf("%d uploads", n)
+	}
+	for _, k := range kept(fx, c) {
+		if k.Type == TypeAttDeliver && k.Mailbox == newMailbox {
+			return
+		}
+	}
+	t.Fatal("no deliver to the new mailbox")
 }

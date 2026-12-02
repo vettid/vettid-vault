@@ -272,11 +272,18 @@ func (m *Manager) attAnswerError(f *attFetch, code string) {
 // a standing token it issued the vault.
 func (m *Manager) attPeerReady(conn string) *Peer {
 	p := m.st.Connections[conn]
-	if p == nil || p.State != PeerActive || p.Standing.Token == "" {
+	if p == nil || p.State != PeerActive || p.Standing.Token == "" || attPeerHeld(p) || !serviceMayReceive(p, TypeAttDeliver) {
+		// (GC #22136 item 1) Nor one sendTo sends nothing: an upload for it
+		// would never be offered, so never counted against
+		// attachment_reoffers. Its upload stays owed; missing_window ends it.
 		return nil
 	}
 	return p
 }
+
+// attPeerHeld reports a connection that is sent nothing for now: suspended
+// (§3.4, §6.6) or with two relay successors (§3.4.1 rule C).
+func attPeerHeld(p *Peer) bool { return p.suspended() || p.RelayConflict != nil }
 
 // attSchedule picks the transfers to start now, by priority, within the
 // vault's free slots: owner fetches, then preparing, first deliveries and
@@ -335,6 +342,12 @@ func (m *Manager) attSchedule(now time.Time) []attJob {
 	for _, e := range later {
 		if free <= 0 {
 			break
+		}
+		if pp := m.peer(e.Conn); e.Redeposit != "" && pp != nil && attPeerHeld(pp) {
+			// (GC #21960 item 4) Toward a connection suspended since: the
+			// re-deposit ends (told or audited), nothing is uploaded.
+			m.redepositWithoutUpload(e, now)
+			continue
 		}
 		if m.attPeerReady(e.Conn) == nil {
 			continue
@@ -430,10 +443,7 @@ func (m *Manager) transfer(r *attRunner, prio int, id string, deadline time.Time
 // from 0.25 s doubling to 30 s; after the first hour at most once every
 // 10 minutes).
 func attRetry(e *AttEntry, now time.Time, retryAfter int) {
-	e.Attempts++
-	d := time.Duration(250*(1<<min(e.Attempts, 7))) * time.Millisecond
-	d = min(d, outboxMaxBackoff)
-	d = time.Duration(rand.Int64N(int64(d)) + 1)
+	d := attBackoff(e)
 	if now.Sub(e.SentAt) > time.Hour {
 		d = 10 * time.Minute
 	}
@@ -441,6 +451,15 @@ func attRetry(e *AttEntry, now time.Time, retryAfter int) {
 		d = ra
 	}
 	e.NotBefore = now.Add(d)
+}
+
+// attBackoff counts one more attempt of e and returns §8.6's full jitter
+// for it: from 0.25 s doubling, at most 30 s.
+func attBackoff(e *AttEntry) time.Duration {
+	e.Attempts++
+	d := time.Duration(250*(1<<min(e.Attempts, 7))) * time.Millisecond
+	d = min(d, outboxMaxBackoff)
+	return time.Duration(rand.Int64N(int64(d)) + 1)
 }
 
 // relayRetryAfter is a relay error's retry_after in seconds (0 if none).
@@ -779,7 +798,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		if e.Redeposit != "" {
 			// (GC #21960 item 4) Toward a connection suspended since: the
 			// re-deposit ends (told or audited), nothing is uploaded.
-			if pp := m.peer(e.Conn); pp != nil && (pp.suspended() || pp.RelayConflict != nil) {
+			if pp := m.peer(e.Conn); pp != nil && attPeerHeld(pp) {
 				m.redepositWithoutUpload(e, now)
 				return
 			}
@@ -837,16 +856,34 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		if e == nil {
 			return
 		}
-		// (GC #22011 item 4) An upload made is counted, whatever comes of it
-		// below (an entry erased or ended meanwhile included).
-		if reupload && blob != nil {
-			m.countReupload(e, now)
+		// (GC #22011 item 4) An upload made is stamped against peer_reuploads,
+		// whatever comes of it below. (GC #22057 item 3) It counts as a
+		// re-offer only once it is offered, or spent (an ending, a move): an
+		// upload whose deliver could not go now never brings the limit early.
+		made := reupload && blob != nil
+		if made {
+			m.stampReupload(e, now)
+		}
+		reoffered := func() {
+			if made {
+				e.Reoffers++
+				made = false
+			}
 		}
 		if e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
+			reoffered() // ended meanwhile: spent
 			return
 		}
 		p := m.attPeerReady(e.Conn)
 		if p == nil {
+			// Not offered: the next try makes it again. (GC #22215 item 3) After
+			// an upload made or tried, that next try is backed off (at most
+			// 30 s), so a peer flapping in and out of a hold is not uploaded to
+			// on every pass.
+			if !uploadSkipped {
+				e.NotBefore = now.Add(attBackoff(e))
+				m.dirty = true
+			}
 			return
 		}
 		e.LatePending = false // the one attempt after an unlock past the window (§10.5.1)
@@ -856,18 +893,28 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			// flight: nothing is queued for it. (GC #22011 item 2) With P's
 			// missing owed and the mailbox the same, the upload answers it.
 			if !(blob != nil && e.OwedMissing && p.Relay.Mailbox == mailbox) {
+				reoffered() // spent
 				return
 			}
 		}
-		if !uploadSkipped && p.Relay.Mailbox != mailbox && (e.Redeposit != "" || e.Owed || blob != nil || upErr != nil) {
+		if !uploadSkipped && p.Relay.Mailbox != mailbox {
 			// (GC #21960 item 6, #22011 item 1, #22034 item 1) The peer's
-			// mailbox changed while an upload was in flight: whatever it made
-			// (or a refusal such as mailbox_unknown) is of the old mailbox, so
-			// it is made again to the new one, within attachment_reoffers.
-			if e.Reoffers >= m.attLim().Reoffers {
+			// mailbox changed while an upload was in flight (uploadSkipped is
+			// false, so it made a blob or got a refusal): whatever it got is of
+			// the old mailbox, so it is made again to the new one, within
+			// attachment_reoffers.
+			reoffered() // spent on the old mailbox
+			switch {
+			case e.Reoffers >= m.attLim().Reoffers:
 				m.attReofferLimit(e, now)
-			} else {
-				attRetry(e, now, 0)
+			case upErr != nil && transient(upErr):
+				attRetry(e, now, relayRetryAfter(upErr))
+			default:
+				// (GC #22057 item 2) The new mailbox never failed: no hour's 10
+				// minutes, but (GC #22136 item 2) a peer moving during every
+				// upload is still backed off, at most 30 s.
+				e.NotBefore = now.Add(attBackoff(e))
+				m.dirty = true
 			}
 			return
 		}
@@ -929,6 +976,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			// again with the fresh upload (or without a blob after a quota).
 			inner = m.redepositAttachment(p, e, view, now)
 			if inner == "" {
+				reoffered() // the re-deposit ended (its cutoff, its kept message gone): spent
 				e.Redeposit, e.RedepositCutoff, e.Owed = "", time.Time{}, e.OwedMissing
 				// As success does (GC #21960 item 7): its attempts are over.
 				e.Attempts, e.NotBefore, e.TokenAsked, e.TokenTried = 0, time.Time{}, time.Time{}, false
@@ -939,10 +987,11 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			inner = m.sendTo(p, TypeAttDeliver, body.Raw("attachment", view).Bytes(), m.now())
 		}
 		if inner == "" {
-			attRetry(e, now, 0)
+			attRetry(e, now, 0) // not offered: the next try makes it again
 			m.dirty = true
 			return
 		}
+		reoffered() // offered
 		if e.DeliverAt.IsZero() {
 			e.DeliverAt = now
 		}
@@ -974,10 +1023,9 @@ func (m *Manager) attReofferLimit(e *AttEntry, now time.Time) {
 	m.dirty = true
 }
 
-// countReupload counts an upload made for e: a re-offer and a re-upload
-// stamp (§10.5.1's attachment_reoffers and peer_reuploads).
-func (m *Manager) countReupload(e *AttEntry, now time.Time) {
-	e.Reoffers++
+// stampReupload stamps an upload made for e against §10.5.1's
+// peer_reuploads (its attachment_reoffers count is the caller's).
+func (m *Manager) stampReupload(e *AttEntry, now time.Time) {
 	a := m.st.attach()
 	a.Reuploads[e.Conn] = append(a.Reuploads[e.Conn], AttStamp{At: now, Bytes: int64(e.Size), Att: e.ID})
 	m.dirty = true

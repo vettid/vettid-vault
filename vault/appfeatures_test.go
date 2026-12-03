@@ -83,8 +83,8 @@ func TestAppFeaturesLastList(t *testing.T) {
 	}
 }
 
-// A connection not told (a failed send, a pending rotation) is told again at the next batch's end, until every one
-// is; then nothing more. And Session.AppFeature answers from the real manager.
+// A connection not told (a failed send) is told again at the next batch's end, until every one is; then nothing
+// more. (One whose rotation is pending is told when its epoch is active: ConnectionRotated.) And Session.AppFeature answers from the real manager.
 func TestAppFeaturesToldAgainUntilEveryoneIs(t *testing.T) {
 	d := newDevFixture(t)
 	o := &appFeaturesStub{fail: 2}
@@ -157,5 +157,55 @@ func TestBatchEndChangesAreWrittenAndIdleBatchesAreNot(t *testing.T) {
 	}
 	if d.m.st.StateSeq != seq || o.told != told+5 || !d.m.st.AppDocumentPending {
 		t.Fatalf("retries wrote the state: %d -> %d, told %d", seq, d.m.st.StateSeq, o.told-told)
+	}
+}
+
+// profileRotatedStub is a ProfileObserver whose ConnectionRotated reports told.
+type profileRotatedStub struct{ told bool }
+
+func (o *profileRotatedStub) Name() string                   { return "profilerotatedstub" }
+func (o *profileRotatedStub) Types() []TypeSpec              { return nil }
+func (o *profileRotatedStub) Load(json.RawMessage) error     { return nil }
+func (o *profileRotatedStub) Save() (json.RawMessage, error) { return nil, nil }
+func (o *profileRotatedStub) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	return nil, nil
+}
+func (o *profileRotatedStub) ProfileCoreChanged(*Session)             {}
+func (o *profileRotatedStub) ConnectionRotated(*Session, string) bool { return o.told }
+
+// A connection whose names did not go out when its epoch under the new ik became active (a failed send) keeps the
+// batch ends' retry going: AppDocumentPending is set, and the next batch's end tells the observers again.
+func TestConnectionRotatedNotToldKeepsTheRetryGoing(t *testing.T) {
+	d := newDevFixture(t)
+	r := &profileRotatedStub{told: true}
+	d.m.addFeature(r)
+	o := &appFeaturesStub{}
+	d.m.addFeature(o)
+	d.m.mu.Lock()
+	d.m.dirty = false
+	d.m.connectionRotated("c1", testNow())
+	pending, dirty := d.m.st.AppDocumentPending, d.m.dirty
+	r.told = false
+	d.m.connectionRotated("c1", testNow())
+	d.m.mu.Unlock()
+	if pending || dirty || !d.m.st.AppDocumentPending || !d.m.dirty {
+		t.Fatalf("after told: pending %v, dirty %v; after not told: pending %v, dirty %v", pending, dirty, d.m.st.AppDocumentPending, d.m.dirty)
+	}
+	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+	if o.told != 1 || d.m.st.AppDocumentPending {
+		t.Fatalf("the batch end: told %d, pending %v", o.told, d.m.st.AppDocumentPending)
+	}
+}
+
+// A connection suspended on fork evidence reads as such to the features (PeerInfo.ForkSuspended); no other peer
+// does.
+func TestPeerInfoForkSuspended(t *testing.T) {
+	fork := &ForkSuspension{At: testNow()}
+	if !info(&Peer{Kind: KindConnection, Fork: fork}).ForkSuspended {
+		t.Fatal("a fork-suspended connection not marked")
+	}
+	if info(&Peer{Kind: KindConnection}).ForkSuspended || info(&Peer{Kind: KindApp, Fork: fork}).ForkSuspended ||
+		info(&Peer{Kind: KindConnection, Conflict: &RotationConflict{}}).ForkSuspended {
+		t.Fatal("marked without fork evidence")
 	}
 }

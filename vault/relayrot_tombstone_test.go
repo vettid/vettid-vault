@@ -33,6 +33,9 @@ func ownIats(t *testing.T, fx *rotFx) map[string]time.Time {
 			}
 		}
 	})
+	if len(out) == 0 {
+		t.Fatal("no recipient tokens")
+	}
 	return out
 }
 
@@ -217,6 +220,62 @@ func TestRelayRotCreatedAndTombstoneWaitForTheLater(t *testing.T) {
 	fx.batch()
 	if fx.mailbox() != pmb {
 		t.Fatal("not made current after the wait")
+	}
+}
+
+// T first reported in this answer, its wait over while the call ran (the
+// relay client's retries): the tokens are judged and minted by the clock
+// after the answer, so every iat is at or after T.
+func TestRelayRotTombstoneJudgedByTheClockAfterTheAnswer(t *testing.T) {
+	fx, pmb, _ := tombstoneFx(t)
+	start := fx.clk
+	at := start.Add(-50 * time.Second)
+	fx.w.notBefore = at
+	fx.w.onRotate = func() { fx.setClk(start.Add(45 * time.Second)) } // the call takes 45 s
+	fx.batch()
+	fx.w.onRotate = nil
+	if fx.mailbox() != pmb {
+		t.Fatal("not made current: the wait was over when the answer came")
+	}
+	for k, iat := range ownIats(t, fx) {
+		if iat.Before(at) {
+			t.Fatalf("%s: iat %v before the tombstone's time %v", k, iat, at)
+		}
+	}
+}
+
+// A key in the refused state gets its one attempt at an unlock; the rotate
+// succeeds and reports a tombstone whose wait runs: the refused state ends
+// (the relay has the mailbox), and a sooner retry after the wait completes
+// the key, with no unlock.
+func TestRelayRotTombstoneEndsTheRefusedState(t *testing.T) {
+	fx := newRotFx(t)
+	fx.w.rotate = []error{relayErr(503, ""), relayErr(403, "forbidden")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.setClk(fx.clk.Truncate(time.Second).Add(2 * time.Minute))
+	fx.batch()
+	pmb := fx.pendingMailbox()
+	if pr := fx.pending(); pr == nil || pr.Refused == "" {
+		t.Fatal("not refused")
+	}
+	at := fx.clk.Add(5 * time.Minute)
+	fx.w.notBefore = at
+	fx.do(func(m *Manager) {
+		m.rk.triedRefused = false
+		m.relayKeyStep(context.Background(), true) // the unlock's one attempt
+	})
+	if pr := fx.pending(); pr == nil || pr.Refused != "" || !pr.TokensNotBefore.Equal(at) || fx.mailbox() == pmb {
+		t.Fatalf("after the unlock's attempt: %+v", pr)
+	}
+	if st := fx.m.RelayKeyStatus(); st.PendingMailbox != pmb {
+		t.Fatalf("status %+v", st)
+	}
+	fx.setClk(at.Add(specSkew))
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatal("not made current after the wait without an unlock")
 	}
 }
 

@@ -751,11 +751,11 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 	if ans, err = rot.Rotate(ctx, m.keys.pendingRelay); err == nil {
 		// The successor's tombstone (RELAY-PROTOCOL 0.13.0 §6.7): no token
 		// for it before its time plus the skew (freshWaitEnd), and every
-		// held one minted again (mayBeFresh). A rotate is repeated only
-		// once a stored wait is over, so the time an answer reports is
-		// stored as it is; an answer without one keeps a stored one (its
-		// tokens are still minted again).
-		if pr := m.st.Relay.Pending; pr != nil && !ans.TokensNotBefore.IsZero() {
+		// held one minted again (mayBeFresh). The largest reported stands:
+		// a rotate is repeated only once a stored wait is over, but no
+		// answer may shorten one. An answer without one keeps a stored one
+		// (its tokens are still minted again).
+		if pr := m.st.Relay.Pending; pr != nil && ans.TokensNotBefore.After(pr.TokensNotBefore) {
 			pr.TokensNotBefore = ans.TokensNotBefore.UTC()
 		}
 		// The new mailbox's limits: registering a key the relay already
@@ -1014,13 +1014,18 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 			}
 			return false
 		}
-		if m.freshWaitRuns(pr) {
+		// The clock after the answer: the tokens minted now must be at or
+		// after a tombstone it reported, judged and minted by the same time.
+		now = m.now()
+		if now.Before(freshWaitEnd(pr)) {
 			// A rotate answer reported a tombstone whose wait still runs
 			// (RELAY-PROTOCOL 0.13.0 §6.7): stored with the key, in a write of
 			// its own, so that a lock or a restart waits too; the attempt after
-			// the wait completes the key, its tokens minted again. A write
-			// that fails leaves the state behind: memory waits, and the next
-			// attempt's own write stores it.
+			// the wait completes the key, its tokens minted again. The relay
+			// has the mailbox, so a refused state ends (as after a 201). A
+			// write that fails leaves the state behind: memory waits, and the
+			// next attempt's own write stores it.
+			pr.Refused, pr.RetryAfter = "", time.Time{}
 			m.rk.fails, m.rk.next = 0, freshWaitEnd(pr)
 			_ = m.persist(ctx, false)
 			return false

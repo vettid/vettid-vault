@@ -27,6 +27,8 @@ type ikl struct {
 	*svcFx
 	k0, k1 rcKeys
 	r1     *handshake.Rotation
+	// respFeatures is the inner `features` of the hs.resp answer sends.
+	respFeatures []string
 }
 
 func newIKL(t *testing.T, kind string) *ikl {
@@ -109,7 +111,7 @@ func (f *ikl) answer(og *OutgoingHS, env []byte, k rcKeys, rots []*handshake.Rot
 	}
 	r, renv, err := pi.Respond(handshake.ResponderConfig{Identity: k.ik, Token: f.mint(), ReconnectToken: f.mint(),
 		Policy: policyFor(KindConnection), CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(),
-		KnownInitiatorIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ExpectedCtx: pi.Init().Ctx, Rotations: rots, Now: f.now()})
+		KnownInitiatorIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ExpectedCtx: pi.Init().Ctx, Rotations: rots, Now: f.now(), Features: f.respFeatures})
 	if err != nil {
 		f.t.Fatal(err)
 	}

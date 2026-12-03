@@ -733,6 +733,69 @@ func TestR29RefusedReconnectLinksAllOrNothing(t *testing.T) {
 	}
 }
 
+// (GC #22562) A refused reconnect whose links come back to an ancestor of
+// the ik on record (Q followed a -> b; the links are b -> c, c -> a, from a)
+// has none of them followed: Table B refuses them (ik_rollback).
+func TestR29RefusedReconnectLinksEndingAtAnAncestor(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	e0 := append([]byte(nil), f.cur(0)...)
+	aIK, aKEM := append(ed25519.PrivateKey(nil), f.m(1).keys.ik...), f.m(1).keys.kem
+	f.rotate(1) // a -> b, followed by side 0
+	f.deliver(1, 0, kRotate)
+	if len(f.p(0).Chain) != 1 {
+		f.dump()
+		t.Fatal("setup: a -> b not followed")
+	}
+	bIK := f.m(1).keys.ik
+	f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+	f.deliver(0, 1, kHSInit)
+	f.deliver(1, 0, kHSResp) // Q's reconnect pending
+	f.lose(0, 1, kAny)
+	pe := f.p(0).Pending
+	if pe == nil {
+		t.Fatal("setup: not pending")
+	}
+	ck := rcKey(t, 0x61)
+	r1, err := handshake.NewRotation(bIK, ck.ik, ck.kem.Public()) // b -> c
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := handshake.NewRotation(ck.ik, aIK, aKEM.Public()) // c -> a: an ancestor
+	if err != nil {
+		t.Fatal(err)
+	}
+	ik := append([]byte(nil), f.p(0).IK...)
+	m1 := f.m(1)
+	rc := relayclient.New(f.p(1).Relay.URL, m1.keys.relay)
+	mint := func() string {
+		tok, err := rc.MintToken(relayauth.EncodeKey(f.pk(0)), f.p(1).Relay.URL, relayclient.TokenOptions{TTL: 24 * time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+		Purpose: handshake.PurposeReconnect, Ctx: handshake.EpochCtx(epochIDOf(e0)),
+		Identity: aIK, StaticKEM: aKEM.Public(), Relay: m1.ownAddr(), Token: mint(), ReconnectToken: mint(),
+		Rotations:   []*handshake.Rotation{r1, r2},
+		ResponderIK: f.m(0).keys.ik.Public().(ed25519.PublicKey), ResponderEK: f.m(0).keys.kem.Public(), ResponderRelayKey: f.pk(0),
+		Policy: handshake.PolicyVaultToVault, Now: f.clk,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.process(0, Message{MsgID: "anc", Sender: relayauth.EncodeKey(f.pk(1)), Payload: ini.Envelope()})
+	if len(f.m(0).st.Awaiting) != 0 {
+		f.dump()
+		t.Fatal("the reconnect was answered")
+	}
+	if !bytes.Equal(f.p(0).IK, ik) || len(f.p(0).Chain) != 1 {
+		f.dump()
+		t.Fatal("a link ending at an ancestor was followed")
+	}
+}
+
 // The links of a refused reconnect are followed only when its ctx would
 // otherwise be accepted and is not fork evidence (aligned with the model,
 // b36edf0). Q (side 1) has E1 (signer a) confirmed after E0 and its own

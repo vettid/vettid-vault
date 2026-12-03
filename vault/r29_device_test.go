@@ -111,6 +111,19 @@ func TestR29D4MessageWithoutConfirm(t *testing.T) {
 	}
 }
 
+// (GC #22629) A device's bare rekey hs.init (no features, as an app from
+// before release 29 sends) raises it too: a device's hs.init gives its
+// features as any message does, though its rekey is refused here.
+func TestR29D4BareDeviceRekey(t *testing.T) {
+	d := newDevFixture(t)
+	sink := sinkOf(d)
+	td := d.addDevice(t, "old-desk", KindDesktop, 0x4b)
+	d.sendBare(t, td, handshake.TypeInit)
+	if updateNotices(sink, td.peer.ID) != 1 {
+		t.Fatal("a device's bare rekey hs.init did not raise device.update_needed")
+	}
+}
+
 // B passing for a pending epoch toward a device without hs_confirm raises
 // it, but not for a device that has sent nothing yet.
 func TestR29D4AtB(t *testing.T) {

@@ -197,6 +197,19 @@ func addrOf(r PeerRelay) handshake.RelayAddr {
 	return handshake.RelayAddr{URL: r.URL, Mailbox: r.Mailbox, PK: append([]byte(nil), r.PK...)}
 }
 
+// oldOrRejected is Table B's refusal of an hs.resp or hs.fin whose ik is
+// ik (§3.4.1, the Ancestor and Rejected rows): ancestor_ik, rejected_ik,
+// or "" when ik is neither.
+func oldOrRejected(p *Peer, ik []byte) string {
+	switch {
+	case p.ancestor(ik):
+		return "ancestor_ik"
+	case p.rejected(ik):
+		return "rejected_ik"
+	}
+	return ""
+}
+
 // ikReason is Table B's refusal for a message whose ik is ik: the reason
 // RK5's ik requirement fails with (the spec names none; a reading of this
 // release, as rule U's rk5).

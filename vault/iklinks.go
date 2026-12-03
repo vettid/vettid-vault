@@ -68,6 +68,49 @@ func (p *Peer) signedByLinks(signer []byte, links []*handshake.Rotation) bool {
 	return false
 }
 
+// linksRefused is §3.4.1 Table B for the links p has not followed that an
+// hs.init, hs.resp or hs.fin carries, from p.IK to final (the key they lead
+// to): rejected_ik when final is a key the member rejected or the links
+// pass through one (an old_ik or a new_ik rejected: §3.4.1 Terms, a key
+// reached only through a rejected one is Rejected), ik_rollback when a link
+// reaches an ancestor or comes back to a key the chain has left; ""
+// otherwise. (An ancestor final is refused by the callers' own ancestor_ik
+// row.)
+func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
+	if r := p.rejectedLinks(final, links); r != "" {
+		return r
+	}
+	before := [][]byte{p.IK} // the iks these links leave behind
+	for _, r := range links {
+		if p.ancestor(r.NewIK) {
+			return "ik_rollback"
+		}
+		for _, b := range before {
+			if bytes.Equal(b, r.NewIK) {
+				return "ik_rollback"
+			}
+		}
+		before = append(before, r.NewIK)
+	}
+	return ""
+}
+
+// rejectedLinks is linksRefused's Rejected row alone, for an hs.init (whose
+// ancestor and backward links are judged at its hs.fin, or by §6.6 "The
+// links of a refused reconnect"): rejected_ik when final is a key the
+// member rejected or a link passes through one; "" else.
+func (p *Peer) rejectedLinks(final []byte, links []*handshake.Rotation) string {
+	if p.rejected(final) {
+		return "rejected_ik"
+	}
+	for _, r := range links {
+		if p.rejected(r.NewIK) || p.rejected(r.OldIK) {
+			return "rejected_ik"
+		}
+	}
+	return ""
+}
+
 // rejected reports whether ik was dropped at connection.rotation.resolve.
 func (p *Peer) rejected(ik []byte) bool {
 	for _, x := range p.Rejected {
@@ -1009,6 +1052,10 @@ func (m *Manager) rekeyOtherEpoch(p *Peer, ep *handshake.Epoch, rots []*handshak
 	}
 }
 
+// errPeerKeyRefused is a rekey hs.init refused by §3.4.1 Table B: already
+// audited as drop.peer_key (refusePeerKey), so not also rekey_rejected.
+var errPeerKeyRefused = errors.New("vault: peer key refused")
+
 // rekeyPrecheck applies, before anything is changed, every check of a
 // rekey hs.init that does not depend on the outcome (what AcceptRekey and
 // the responder's initiator check would refuse): it parses, is a rekey,
@@ -1030,6 +1077,15 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 	if !bytes.Equal(sender, m.recordRelayKey(p, sender)) || !bytes.Equal(sender, body.From.Relay.PK) {
 		return handshake.ErrSender
 	}
+	// §3.4.1 Table B, the Rejected row: from a key the member rejected, or
+	// one its carried links reach only through a rejected key, whatever
+	// those links (none, or ones that do not resolve from p.IK, as the
+	// rejected copy's own rekeys carry), before the identity checks below
+	// would refuse it unnamed.
+	if reason := p.rejectedLinks(body.From.IK, body.Rotations); reason != "" {
+		m.refusePeerKey(p, reason, now)
+		return errPeerKeyRefused
+	}
 	if len(body.Rotations) == 0 {
 		if !bytes.Equal(body.From.IK, p.IK) {
 			return handshake.ErrIdentity
@@ -1040,6 +1096,8 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 	if err != nil || !bytes.Equal(final, body.From.IK) {
 		return handshake.ErrIdentity
 	}
+	// Links that lead to a rejected key or pass through one were refused
+	// above (every carried link is judged there).
 	return nil
 }
 

@@ -616,8 +616,13 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush
 	}
 	// §10.8: counted once the message is not refused for its epoch
-	// (destroyed, demoted; review L4).
-	m.noteFeatures(p, in.Features)
+	// (destroyed, demoted; review L4). A connection's rekey hs.init's are
+	// taken in handleRekeyInit, unless Table B refuses it (rejected_ik); a
+	// device's and an agent's here as any message's (R29-D4 needs them,
+	// and no Rejected row applies to them).
+	if in.Type != handshake.TypeInit || p.Kind != KindConnection {
+		m.noteFeatures(p, in.Features)
+	}
 	m.idResend(p, ep, in, now)
 	if in.Type == handshake.TypeConfirm { // 0ee0078 inbound.go:481: an unknown type, unsupported_type
 		return ackAfterFlush // not a request: never answered; one that confirms nothing is ignored, unaudited

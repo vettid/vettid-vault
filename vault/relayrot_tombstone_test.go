@@ -91,7 +91,14 @@ func TestRelayRotTombstoneWaitSurvivesARestart(t *testing.T) {
 	fx.w.notBefore = at
 	// The sooner retry alone, then a crash: no later write of the batch's
 	// stores the time, only the attempt's own.
-	fx.do(func(m *Manager) { m.relayKeyStep(context.Background(), false) })
+	fx.do(func(m *Manager) {
+		m.relayKeyStep(context.Background(), false)
+		// Under the vault's lock, so no batch of the collect loop writes in
+		// between: the attempt wrote the wait itself, and retries after it.
+		if m.dirty || !m.rk.next.Equal(at.Add(specSkew)) {
+			t.Fatalf("dirty %v, retry at %v: want the wait written and the retry at %v", m.dirty, m.rk.next, at.Add(specSkew))
+		}
+	})
 	fx.crash()
 	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
 		t.Fatalf("the tombstone's time was not stored: %+v", pr)

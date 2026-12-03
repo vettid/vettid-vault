@@ -355,3 +355,32 @@ func TestRelayRotDeleteCurrentFailsPendingStillAsked(t *testing.T) {
 		t.Fatalf("the current mailbox's entries did not stay queued: %s", sent)
 	}
 }
+
+// The current mailbox's deletion fails and the pending one stalls: the
+// pending mailbox's deletion is still cut off at the bound, and the drain's
+// notices go out.
+func TestRelayRotDeleteCurrentFailsPendingStallsIsCutOff(t *testing.T) {
+	fx, _, cur, _, _ := deletionAfterRotation(t)
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	pmb := fx.pendingMailbox()
+	if pmb == "" {
+		t.Fatal("setup: no key pending")
+	}
+	fx.deleteBudget(200 * time.Millisecond)
+	fx.w.mu.Lock()
+	fx.w.deleteErr = map[string]error{cur: relayErr(503, "")}
+	fx.w.deleteStall = map[string]bool{pmb: true}
+	fx.w.mu.Unlock()
+	n := fx.deposits()
+	start := time.Now()
+	fx.deleteVault()
+	if el := time.Since(start); el > 5*time.Second {
+		t.Fatalf("the deletion took %v", el)
+	}
+	if fx.deposits() == n {
+		t.Fatal("no notice was deposited after the cut-off")
+	}
+}

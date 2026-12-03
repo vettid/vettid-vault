@@ -9,7 +9,10 @@ import (
 // RELAY-PROTOCOL 0.13.0 §6.7 "Tombstones at rotation": a rotate answer that
 // reports a tombstone time T for the successor's id. The vault mints no
 // token for the new key until its clock reads T plus the skew, then mints
-// every held token again with iat at or after T.
+// every held token again with iat at or after T. The tests use the spec's
+// 90 s (RELAY-PROTOCOL §6.1 "Field present"), not the constant.
+
+const specSkew = 90 * time.Second
 
 // ownIats are the iat of every standing and reconnect token the vault
 // issued its recipients.
@@ -58,12 +61,12 @@ func TestRelayRotTombstoneWaitsThenMintsAfterIt(t *testing.T) {
 	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
 		t.Fatalf("completed before the tombstone's time, or not stored: %+v", pr)
 	}
-	fx.setClk(at.Add(tombstoneSkew - time.Second))
+	fx.setClk(at.Add(specSkew - time.Second))
 	fx.batch()
 	if fx.mailbox() == pmb {
 		t.Fatal("completed before the tombstone's time plus the skew")
 	}
-	fx.setClk(at.Add(tombstoneSkew))
+	fx.setClk(at.Add(specSkew))
 	fx.batch()
 	if fx.mailbox() != pmb {
 		t.Fatalf("mailbox %s, want %s after the wait", fx.mailbox(), pmb)
@@ -86,17 +89,19 @@ func TestRelayRotTombstoneWaitSurvivesARestart(t *testing.T) {
 	fx, pmb, _ := tombstoneFx(t)
 	at := fx.clk.Add(10 * time.Minute) // past the 241 s of a mailbox made afresh
 	fx.w.notBefore = at
-	fx.batch()
+	// The sooner retry alone, then a crash: no later write of the batch's
+	// stores the time, only the attempt's own.
+	fx.do(func(m *Manager) { m.relayKeyStep(context.Background(), false) })
 	fx.crash()
 	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
 		t.Fatalf("the tombstone's time was not stored: %+v", pr)
 	}
-	fx.setClk(at.Add(tombstoneSkew - time.Second))
+	fx.setClk(at.Add(specSkew - time.Second))
 	fx.batch()
 	if fx.mailbox() == pmb {
 		t.Fatal("completed inside the wait after a restart")
 	}
-	fx.setClk(at.Add(tombstoneSkew))
+	fx.setClk(at.Add(specSkew))
 	fx.batch()
 	if fx.mailbox() != pmb {
 		t.Fatal("not made current after the wait")
@@ -132,7 +137,7 @@ func TestRelayRotTombstoneAnswerLostAtACrashWaits(t *testing.T) {
 	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
 		t.Fatalf("completed before the repeated rotate's tombstone time: %+v", pr)
 	}
-	fx.setClk(at.Add(tombstoneSkew))
+	fx.setClk(at.Add(specSkew))
 	fx.batch()
 	if fx.mailbox() != pmb {
 		t.Fatal("not made current after the wait")
@@ -177,6 +182,37 @@ func TestRelayRotNoTombstoneAsBefore(t *testing.T) {
 	})
 }
 
+// A 201 after the rotate (the successor made afresh) with a tombstone time
+// later than its 241 s: the key waits for the later, and its sooner retry
+// is scheduled for it.
+func TestRelayRotCreatedAndTombstoneWaitForTheLater(t *testing.T) {
+	fx, pmb, _ := tombstoneFx(t)
+	at := fx.clk.Add(10 * time.Minute)
+	fx.w.notBefore = at
+	fx.w.onRotate = func() {
+		fx.w.mu.Lock()
+		delete(fx.w.live, pmb) // gone again before the registration: a 201
+		fx.w.mu.Unlock()
+	}
+	fx.do(func(m *Manager) {
+		m.relayKeyStep(context.Background(), false)
+		if pr := m.st.Relay.Pending; pr == nil || pr.Created.IsZero() || !m.rk.next.Equal(at.Add(specSkew)) {
+			t.Fatalf("retry at %v, want %v (pending %+v)", m.rk.next, at.Add(specSkew), pr)
+		}
+	})
+	fx.w.onRotate = nil
+	fx.setClk(fx.pending().Created.Add(freshMailboxWait))
+	fx.batch()
+	if fx.mailbox() == pmb {
+		t.Fatal("completed after the 241 s, before the tombstone's time plus the skew")
+	}
+	fx.setClk(at.Add(specSkew))
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatal("not made current after the wait")
+	}
+}
+
 // freshWaitEnd: the later of a mailbox made afresh's wait and T plus the
 // skew.
 func TestRelayRotFreshWaitEndTakesTheLater(t *testing.T) {
@@ -186,10 +222,10 @@ func TestRelayRotFreshWaitEndTakesTheLater(t *testing.T) {
 		want time.Time
 	}{
 		{PendingRelay{}, time.Time{}},
-		{PendingRelay{TokensNotBefore: t0}, t0.Add(tombstoneSkew)},
+		{PendingRelay{TokensNotBefore: t0}, t0.Add(specSkew)},
 		{PendingRelay{Created: t0, TokensNotBefore: t0}, t0.Add(freshMailboxWait)},
-		{PendingRelay{Created: t0, TokensNotBefore: t0.Add(time.Hour)}, t0.Add(time.Hour + tombstoneSkew)},
-		{PendingRelay{Unconfirmed: t0, TokensNotBefore: t0.Add(time.Hour)}, t0.Add(time.Hour + tombstoneSkew)},
+		{PendingRelay{Created: t0, TokensNotBefore: t0.Add(time.Hour)}, t0.Add(time.Hour + specSkew)},
+		{PendingRelay{Unconfirmed: t0, TokensNotBefore: t0.Add(time.Hour)}, t0.Add(time.Hour + specSkew)},
 	} {
 		if got := freshWaitEnd(&c.pr); !got.Equal(c.want) {
 			t.Fatalf("%+v: %v, want %v", c.pr, got, c.want)

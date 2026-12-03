@@ -127,6 +127,9 @@ type ProfileObserver interface {
 	// the connection now has the feature names it should (§10.8
 	// `features`); false: they are sent again at the batch ends
 	// (AppDocumentPending, syncAppFeatures), as after a failed send there.
+	// That retry goes through AppFeaturesObserver: a feature that
+	// implements this interface implements that one too (the items
+	// feature, today).
 	ConnectionRotated(s *Session, id string) bool
 }
 

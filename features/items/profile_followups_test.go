@@ -112,7 +112,6 @@ func TestConnectionRotatedReportsWhetherTheNamesWentOut(t *testing.T) {
 	c := e.h.Conns["cB"]
 	c.RotationPending = true
 	e.h.Conns["cB"] = c
-	e.h.DownConns["cC"] = false
 	if !e.set.Items.AppFeaturesChanged(s) || len(e.sentTo("cB", "profile.update")) != 0 {
 		t.Fatalf("rotation pending: %v", e.h.Sent)
 	}
@@ -130,6 +129,37 @@ func TestConnectionRotatedReportsWhetherTheNamesWentOut(t *testing.T) {
 		t.Fatal("reported not told once it has its names")
 	}
 	if !e.set.Items.ConnectionRotated(s, "gone") {
-		t.Fatal("a connection that is gone keeps the retry going")
+		t.Fatal("a connection that is gone was reported not told: it would keep the retry going")
+	}
+}
+
+// The send at the epoch's activation that goes out: reported told, with that one send and no retry before it.
+func TestConnectionRotatedToldWhenItsSendGoesOut(t *testing.T) {
+	e, s := serviceEnv(t)
+	c := e.h.Conns["cB"]
+	c.RotationPending = true
+	e.h.Conns["cB"] = c
+	e.set.Items.AppFeaturesChanged(s) // cB skipped, cC told
+	c.RotationPending = false
+	e.h.Conns["cB"] = c
+	e.h.Reset()
+	if !e.set.Items.ConnectionRotated(s, "cB") || len(e.sentTo("cB", "profile.update")) != 1 {
+		t.Fatalf("activation: %v", e.h.Sent)
+	}
+}
+
+// The activation that finds the core changed (syncCore, which sends to every connection): a service it could not
+// reach is reported not told, one it reached told.
+func TestConnectionRotatedAfterACoreChange(t *testing.T) {
+	for _, down := range []bool{true, false} {
+		e, s := serviceEnv(t)
+		e.h.FirstName = "Augusta" // the core differs from the one last sent
+		e.h.DownConns["cB"] = down
+		if got := e.set.Items.ConnectionRotated(s, "cB"); got == down {
+			t.Fatalf("down %v: reported told %v (sent %v)", down, got, e.h.Sent)
+		}
+		if n := len(e.sentTo("cC", "profile.update")); n != 1 {
+			t.Fatalf("down %v: the other service got %d updates", down, n)
+		}
 	}
 }

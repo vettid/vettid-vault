@@ -182,13 +182,14 @@ func TestConnectionRotatedNotToldKeepsTheRetryGoing(t *testing.T) {
 	o := &appFeaturesStub{}
 	d.m.addFeature(o)
 	d.m.mu.Lock()
+	d.m.dirty = false
 	d.m.connectionRotated("c1", testNow())
-	pending := d.m.st.AppDocumentPending
+	pending, dirty := d.m.st.AppDocumentPending, d.m.dirty
 	r.told = false
 	d.m.connectionRotated("c1", testNow())
 	d.m.mu.Unlock()
-	if pending || !d.m.st.AppDocumentPending {
-		t.Fatalf("pending after told %v, after not told %v", pending, d.m.st.AppDocumentPending)
+	if pending || dirty || !d.m.st.AppDocumentPending || !d.m.dirty {
+		t.Fatalf("after told: pending %v, dirty %v; after not told: pending %v, dirty %v", pending, dirty, d.m.st.AppDocumentPending, d.m.dirty)
 	}
 	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
 	if o.told != 1 || d.m.st.AppDocumentPending {

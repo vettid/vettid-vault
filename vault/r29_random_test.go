@@ -140,12 +140,12 @@ const rpStandingQuota = 2
 const rpSpentQuota = 24
 
 // rpModes are the optional modes of a run.
-type rpModes struct{ shuffle, refresh, spent, lost bool }
+type rpModes struct{ shuffle, refresh, spent, lost, relayrot bool }
 
 func rpEnvModes() rpModes {
 	refresh := os.Getenv("R29RP_REFRESH") != ""
 	return rpModes{shuffle: os.Getenv("R29RP_SHUFFLE") != "", refresh: refresh, spent: refresh && os.Getenv("R29RP_SPENT") != "",
-		lost: os.Getenv("R29RP_LOSTANS") != ""}
+		lost: os.Getenv("R29RP_LOSTANS") != "", relayrot: os.Getenv("R29RP_RELAYROT") != ""}
 }
 
 func (md rpModes) weights() [rpNumOps]int {
@@ -242,6 +242,7 @@ type rpMsg struct {
 	from int
 	typ  string // what the depositor sealed (decoded at deposit time)
 	note string // a test.note's inner id ("" for any other message)
+	mb   string // R29RP_RELAYROT: the mailbox it waits in
 }
 
 // rpWorld is one run.
@@ -302,6 +303,8 @@ type rpWorld struct {
 	fiveNote  map[string]bool      // a deposit of it answered an injected 5xx (possibly stored, to the vault)
 	crashNote map[string]bool      // waiting in its sender's outbox when the sender crashed (#6875: possibly tried)
 	lastRef   [2]time.Time
+	// R29RP_RELAYROT: the relay's mailboxes (r29_relayrot_test.go)
+	rr *rrState
 }
 
 // rpIssuedRevokedRuns are the runs in which a side stored a revoked token
@@ -323,10 +326,14 @@ var rpIssuedRevokedRuns = map[string]bool{}
 func (w *rpWorld) judgeAdoption(s int, kind, tok, from string) {
 	o := 1 - s
 	c, err := relayauth.ParseToken(tok, w.pub[o])
+	var rrDeny []string
+	if w.md.relayrot {
+		c, rrDeny, err = w.rrParse(o, tok)
+	}
 	if err != nil {
 		return
 	}
-	denied := false
+	denied := slices.Contains(rrDeny, "jti:"+c.Jti)
 	if st := w.f.m(o).st; st != nil && !w.locked[o] {
 		for _, t := range st.Issued {
 			if t.JTI == c.Jti && t.Denied {
@@ -387,10 +394,17 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 		return &relayclient.Error{Status: 503, Code: "unavailable"}
 	}
 	o := 1 - s
-	if mailbox != w.mbox[o] {
+	opk := w.pub[o]
+	if w.md.relayrot {
+		pub, err := w.rrCheck(s, mailbox, token)
+		if err != nil || pub == nil {
+			return err
+		}
+		opk = pub
+	} else if mailbox != w.mbox[o] {
 		return nil
 	}
-	c, err := relayauth.ParseToken(token, w.pub[o])
+	c, err := relayauth.ParseToken(token, opk)
 	if err != nil {
 		return nil // not a token this relay judges (an open token, a placeholder)
 	}
@@ -409,10 +423,12 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 	if !w.f.clk.Before(c.Exp) {
 		return refuse(401, CodeTokenExpired)
 	}
-	or := w.f.d[o].relay
-	for _, x := range or.revoked {
-		if x == "jti:"+c.Jti || x == "sub:"+c.Sub {
-			return refuse(403, CodeTokenRevoked)
+	if !w.md.relayrot { // (rrCheck judged the issuing mailbox's denylist)
+		or := w.f.d[o].relay
+		for _, x := range or.revoked {
+			if x == "jti:"+c.Jti || x == "sub:"+c.Sub {
+				return refuse(403, CodeTokenRevoked)
+			}
 		}
 	}
 	if q := c.Quota; q != nil && q.Msgs != nil {
@@ -632,9 +648,19 @@ func (w *rpWorld) pull(s int) {
 	deps := r.deposits
 	r.deposits = nil
 	r.mu.Unlock()
-	opk := w.pub[o]
-	for _, d := range deps {
-		if d.mailbox != w.mbox[o] {
+	var signers []ed25519.PublicKey
+	if w.md.relayrot {
+		signers = w.rrSigners(s, len(deps))
+	}
+	for i, d := range deps {
+		opk, sender := w.pub[o], w.pub[s]
+		if w.md.relayrot {
+			x := w.rr.mb[d.mailbox]
+			if x == nil || x.side != o {
+				continue
+			}
+			opk, sender = x.pub, signers[i]
+		} else if d.mailbox != w.mbox[o] {
 			continue
 		}
 		jti := ""
@@ -645,8 +671,8 @@ func (w *rpWorld) pull(s int) {
 		typ := w.typeOf(s, d.payload)
 		note := w.noteAccepted(s, d.payload)
 		w.hasher = append(w.hasher, fmt.Sprintf("dep %d m%08d %s %s", s, w.n, typ, w.f.clk.Format(time.RFC3339)))
-		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: fmt.Sprintf("m%08d", w.n), Sender: relayauth.EncodeKey(w.pub[s]), JTI: jti,
-			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, from: s, typ: typ, note: note})
+		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: fmt.Sprintf("m%08d", w.n), Sender: relayauth.EncodeKey(sender), JTI: jti,
+			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, from: s, typ: typ, note: note, mb: d.mailbox})
 	}
 }
 
@@ -682,6 +708,9 @@ func (w *rpWorld) noteGrants() {
 
 // expire drops what the relay held 14 days (T).
 func (w *rpWorld) expire() {
+	if w.md.relayrot {
+		w.rrExpire()
+	}
 	for s := 0; s < 2; s++ {
 		kept := w.q[s][:0]
 		for _, x := range w.q[s] {
@@ -709,6 +738,10 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 		return
 	}
 	w.expire()
+	if w.md.relayrot {
+		w.rrCollect(s, max, redeliver)
+		return
+	}
 	k := min(max, len(w.q[s]))
 	batch := make([]Message, 0, k)
 	if w.md.shuffle && k > 0 {
@@ -815,11 +848,13 @@ func (w *rpWorld) open(s int) {
 		w.t.Fatalf("side %d: unlock: %v", s, err)
 	}
 	d.m = m
-	old.mu.Lock()
-	d.relay.mu.Lock()
-	d.relay.deposits, d.relay.revoked, d.relay.claims, d.relay.blobs = old.deposits, old.revoked, old.claims, old.blobs
-	d.relay.mu.Unlock()
-	old.mu.Unlock()
+	if old != d.relay { // (R29RP_RELAYROT keeps one stub per side: nothing to carry over)
+		old.mu.Lock()
+		d.relay.mu.Lock()
+		d.relay.deposits, d.relay.revoked, d.relay.claims, d.relay.blobs = old.deposits, old.revoked, old.claims, old.blobs
+		d.relay.mu.Unlock()
+		old.mu.Unlock()
+	}
 	m.now = func() time.Time { return f.clk }
 	m.register(TypeSpec{Type: "test.note", From: []string{KindConnection}, Connections: PeersBoth},
 		HandlerFunc(func(_ context.Context, _ *Session, in *envelope.Inner) (json.RawMessage, error) {
@@ -829,6 +864,11 @@ func (w *rpWorld) open(s int) {
 		}))
 	m.features = append(m.features, f.sink[s])
 	w.hook(s)
+	if w.md.relayrot {
+		m.mu.Lock()
+		followAll(m) // relay_follow, as the switch-on would advertise it (RK0)
+		m.mu.Unlock()
+	}
 	startWrite(m)
 	if w.locked[s] {
 		w.maxLock = max(w.maxLock, f.clk.Sub(w.lockAt[s]))
@@ -880,6 +920,9 @@ func (w *rpWorld) do(s int, fn func(m *Manager, p *Peer)) {
 	}
 	m := w.f.m(s)
 	m.mu.Lock()
+	if w.md.relayrot {
+		followAll(m)
+	}
 	fn(m, w.f.p(s))
 	_ = m.flushThenDrain(context.Background())
 	m.mu.Unlock()
@@ -1375,12 +1418,23 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	}
 	w.hook(0)
 	w.hook(1)
+	if w.md.relayrot {
+		w.rrSetup()
+	}
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
 	}
 	w.quiesce()
 	v := w.verdict()
+	if w.rr != nil {
+		rrTotals.rotates += w.rr.rotates
+		rrTotals.removals += w.rr.removals
+		rrTotals.unknown += w.rr.unknown
+		if w.rr.rotates > 0 {
+			rrTotals.rotRuns++
+		}
+	}
 	rpTotals.shuffled += w.shuffled
 	rpTotals.refreshes += w.refreshes
 	rpTotals.quotaed += w.quotaed
@@ -1519,6 +1573,10 @@ func TestR29RandomPair(t *testing.T) {
 	}
 	md := rpRunModes
 	t.Logf("shuffle %v: %d messages delivered ahead of an older one, in %d runs", md.shuffle, rpTotals.shuffled, rpTotals.shuffleRuns)
+	if md.relayrot {
+		t.Logf("relayrot: %d relay-key rotations in %d runs; %d mailboxes removed; %d collects answered mailbox_unknown",
+			rrTotals.rotates, rrTotals.rotRuns, rrTotals.removals, rrTotals.unknown)
+	}
 	t.Logf("refresh %v (spent %v): ~%d quota refreshes asked (by the harness) in %d runs, ~%d granted (approximate), %d standing-quota refusals (quota %d, spent %d)", md.refresh, md.spent,
 		rpTotals.refreshes, rpTotals.refreshRuns, rpTotals.granted, rpTotals.quotaed, rpStandingQuota, rpSpentQuota)
 	if md.spent {

@@ -255,6 +255,10 @@ func TestRelayRotDeleteTwoOldMailboxes(t *testing.T) {
 		if strings.Contains(sent, ":o2-") {
 			t.Fatalf("fail %v: the deleted old2's claim deletions were sent: %s", fail, sent)
 		}
+		// The failed old1 keeps the sender keys' revocations routed to it.
+		if fail && !strings.Contains(sent, old1+":sub:") {
+			t.Fatalf("the failed old1's sender key revocations not sent: %s", sent)
+		}
 	}
 }
 
@@ -298,7 +302,15 @@ func TestRelayRotDeleteStalledDeletionIsCutOff(t *testing.T) {
 		fx.w.deleteStall = map[string]bool{pmb: true}
 		fx.w.mu.Unlock()
 		r, c := fx.sentMark()
+		n := fx.deposits()
+		start := time.Now()
 		fx.deleteVault()
+		if el := time.Since(start); el > 5*time.Second {
+			t.Fatalf("the deletion took %v", el)
+		}
+		if fx.deposits() == n {
+			t.Fatal("no notice was deposited after the cut-off")
+		}
 		if got := fx.deletedMailboxes(); strings.Contains(got, old) {
 			t.Fatalf("an old mailbox was asked after the bound: %q", got)
 		}
@@ -307,4 +319,39 @@ func TestRelayRotDeleteStalledDeletionIsCutOff(t *testing.T) {
 			t.Fatalf("the unreached old mailbox's claim deletion not sent: %s", sent)
 		}
 	})
+}
+
+// The current mailbox's deletion fails while a key is pending (a rotation
+// whose second write never landed, its mailbox possibly live): the pending
+// mailbox is still deleted, with the client's retries (not one attempt);
+// the old mailboxes are not asked, and every entry stays queued for the
+// drain, as when the current one's deletion fails with nothing pending.
+func TestRelayRotDeleteCurrentFailsPendingStillAsked(t *testing.T) {
+	fx, old, cur, _, after := deletionAfterRotation(t)
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	pmb := fx.pendingMailbox()
+	if pmb == "" {
+		t.Fatal("setup: no key pending")
+	}
+	fx.w.mu.Lock()
+	fx.w.deleteErr = map[string]error{cur: relayErr(503, "")}
+	fx.w.mu.Unlock()
+	r, c := fx.sentMark()
+	fx.deleteVault()
+	if got := fx.deletedMailboxes(); got != pmb {
+		t.Fatalf("deleted %q, want the pending %q alone", got, pmb)
+	}
+	fx.w.mu.Lock()
+	once := strings.Join(fx.w.deletedOnce, ",")
+	fx.w.mu.Unlock()
+	if strings.Contains(once, pmb) || strings.Contains(once, old) {
+		t.Fatalf("asked with one attempt: %q", once)
+	}
+	sent := strings.Join(fx.sentSince(r, c), ",")
+	if !strings.Contains(sent, cur+":claim:"+after.ClaimID) {
+		t.Fatalf("the current mailbox's entries did not stay queued: %s", sent)
+	}
 }

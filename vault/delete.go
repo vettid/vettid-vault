@@ -443,25 +443,30 @@ func (m *Manager) finishMarked(ctx context.Context) {
 // mailbox it would go to (outboxMailboxes) is deleted: they concerned
 // those mailboxes, which no longer exist. One for an old mailbox whose
 // deletion failed or was cut off stays queued, as all do when the current
-// one's fails; one for an old mailbox past the vault's stop is done
+// one's fails (the pending mailbox is still asked then, the old ones are
+// not); one for an old mailbox past the vault's stop is done
 // whatever its deletion's answer, since the drain sends nothing for it.
 func (m *Manager) deleteMailbox(ctx context.Context) {
 	if m.holdForMark() {
 		return
 	}
-	if err := m.relay.DeleteMailbox(ctx); err != nil {
-		return // the revocations and claim deletions remain the fallback
-	}
+	curErr := m.relay.DeleteMailbox(ctx)
 	now := m.now()
 	gone := map[string]bool{m.st.Relay.Mailbox: true}
 	if m.relayRotation() && m.keys != nil {
 		octx, cancel := context.WithTimeout(ctx, m.deleteRetry().Others)
 		defer cancel()
+		// The pending mailbox (a rotation's successor whose second write
+		// never landed) is asked whatever became of the current one's
+		// deletion: it may be live at the relay, and nothing else ends it.
+		// A mailbox never made answers 204 too.
 		if m.keys.pendingRelay != nil {
-			// A mailbox never made answers 204 too.
 			if r := m.pendingRelayClient(); r != nil {
 				_ = r.DeleteMailbox(octx)
 			}
+		}
+		if curErr != nil {
+			return // the revocations and claim deletions remain the fallback
 		}
 		once := withOneAttempt(octx)
 		for i := range m.st.Relay.Old {
@@ -481,6 +486,9 @@ func (m *Manager) deleteMailbox(ctx context.Context) {
 				gone[m.st.Relay.Old[i].Mailbox] = true
 			}
 		}
+	}
+	if curErr != nil {
+		return // the revocations and claim deletions remain the fallback
 	}
 	for _, e := range m.st.Outbox {
 		if e.Op != OpRevoke && e.Op != OpDeleteClaim && e.Op != OpDeletePairCode {

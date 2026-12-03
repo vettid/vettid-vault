@@ -1,0 +1,201 @@
+package vault
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+// RELAY-PROTOCOL 0.13.0 §6.7 "Tombstones at rotation": a rotate answer that
+// reports a tombstone time T for the successor's id. The vault mints no
+// token for the new key until its clock reads T plus the skew, then mints
+// every held token again with iat at or after T.
+
+// ownIats are the iat of every standing and reconnect token the vault
+// issued its recipients.
+func ownIats(t *testing.T, fx *rotFx) map[string]time.Time {
+	t.Helper()
+	out := map[string]time.Time{}
+	fx.do(func(m *Manager) {
+		for id, r := range m.st.Relay.Recipients {
+			for kind, s := range map[string]string{"standing": r.Standing, "reconnect": r.Reconnect} {
+				if s == "" {
+					continue
+				}
+				c, err := parseOwnToken(m, s)
+				if err != nil {
+					t.Fatalf("%s %s: %v", id, kind, err)
+				}
+				out[id+"/"+kind] = c.Iat
+			}
+		}
+	})
+	return out
+}
+
+// tombstoneFx stores a pending key whose first rotate got no answer, so
+// that the rotate of the next batch, after two minutes, is the one tested.
+func tombstoneFx(t *testing.T) (fx *rotFx, pmb, held string) {
+	t.Helper()
+	fx = newRotFx(t)
+	fx.w.rotate = []error{relayErr(503, "")}
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.setClk(fx.clk.Truncate(time.Second).Add(2 * time.Minute))
+	return fx, fx.pendingMailbox(), fx.pending().Held["c1"].Standing
+}
+
+// The vettid-relay #29 case: the rotate removed the successor's old
+// mailbox first, so T is about 90 s after it. The key is completed only
+// once the vault's clock reads T plus the skew, and its tokens then all
+// have iat at or after T, none of them the held ones minted before.
+func TestRelayRotTombstoneWaitsThenMintsAfterIt(t *testing.T) {
+	fx, pmb, held := tombstoneFx(t)
+	at := fx.clk.Add(90 * time.Second)
+	fx.w.notBefore = at
+	fx.batch()
+	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
+		t.Fatalf("completed before the tombstone's time, or not stored: %+v", pr)
+	}
+	fx.setClk(at.Add(tombstoneSkew - time.Second))
+	fx.batch()
+	if fx.mailbox() == pmb {
+		t.Fatal("completed before the tombstone's time plus the skew")
+	}
+	fx.setClk(at.Add(tombstoneSkew))
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatalf("mailbox %s, want %s after the wait", fx.mailbox(), pmb)
+	}
+	fx.do(func(m *Manager) {
+		if m.st.Relay.Recipients["c1"].Standing == held {
+			t.Fatal("the held token, minted before the tombstone, was kept")
+		}
+	})
+	for k, iat := range ownIats(t, fx) {
+		if iat.Before(at) {
+			t.Fatalf("%s: iat %v before the tombstone's time %v", k, iat, at)
+		}
+	}
+}
+
+// The wait is stored with the key: a restart inside it completes nothing
+// until the wait is over, and the tokens then have iat at or after T.
+func TestRelayRotTombstoneWaitSurvivesARestart(t *testing.T) {
+	fx, pmb, _ := tombstoneFx(t)
+	at := fx.clk.Add(10 * time.Minute) // past the 241 s of a mailbox made afresh
+	fx.w.notBefore = at
+	fx.batch()
+	fx.crash()
+	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
+		t.Fatalf("the tombstone's time was not stored: %+v", pr)
+	}
+	fx.setClk(at.Add(tombstoneSkew - time.Second))
+	fx.batch()
+	if fx.mailbox() == pmb {
+		t.Fatal("completed inside the wait after a restart")
+	}
+	fx.setClk(at.Add(tombstoneSkew))
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatal("not made current after the wait")
+	}
+	for k, iat := range ownIats(t, fx) {
+		if iat.Before(at) {
+			t.Fatalf("%s: iat %v before the tombstone's time %v", k, iat, at)
+		}
+	}
+}
+
+// A crash before the answer's write: the attempt's own mark waits
+// freshMailboxWait, and the rotate it then repeats reports T again, whose
+// wait still runs: nothing is minted before T plus the skew.
+func TestRelayRotTombstoneAnswerLostAtACrashWaits(t *testing.T) {
+	fx, pmb, _ := tombstoneFx(t)
+	at := fx.clk.Add(10 * time.Minute)
+	fx.w.notBefore = at
+	fx.w.onRotate = func() { fx.fs.setFail(1 << 20) }                       // every write after the rotate fails
+	fx.do(func(m *Manager) { m.relayKeyStep(context.Background(), false) }) // the sooner retry
+	if pr := fx.pending(); pr == nil || !pr.TokensNotBefore.Equal(at) || fx.mailbox() == pmb {
+		t.Fatalf("not waiting in memory: %+v", pr)
+	}
+	fx.w.onRotate = nil
+	fx.fs.setFail(0)
+	fx.crash()
+	pr := fx.pending()
+	if pr == nil || !pr.TokensNotBefore.IsZero() || pr.Unconfirmed.IsZero() {
+		t.Fatalf("pending %+v: want the attempt's mark and no stored time", pr)
+	}
+	fx.setClk(pr.Unconfirmed.Add(freshMailboxWait))
+	fx.batch()
+	if pr := fx.pending(); fx.mailbox() == pmb || pr == nil || !pr.TokensNotBefore.Equal(at) {
+		t.Fatalf("completed before the repeated rotate's tombstone time: %+v", pr)
+	}
+	fx.setClk(at.Add(tombstoneSkew))
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatal("not made current after the wait")
+	}
+	for k, iat := range ownIats(t, fx) {
+		if iat.Before(at) {
+			t.Fatalf("%s: iat %v before the tombstone's time %v", k, iat, at)
+		}
+	}
+}
+
+// An older tombstone, T already behind the vault's clock plus the skew:
+// no wait, but the held tokens are minted again (theirs may be before T).
+func TestRelayRotPastTombstoneMintsAgainWithoutWaiting(t *testing.T) {
+	fx, pmb, held := tombstoneFx(t)
+	at := fx.clk.Add(-time.Hour)
+	fx.w.notBefore = at
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatal("an old tombstone made the key wait")
+	}
+	fx.do(func(m *Manager) {
+		if m.st.Relay.Recipients["c1"].Standing == held {
+			t.Fatal("the held token was kept under a reported tombstone")
+		}
+	})
+}
+
+// An answer without a tombstone (no marker, or the marker without the
+// field: a relay before 0.13.0, or none held) is as before: completed at
+// once, the held tokens kept.
+func TestRelayRotNoTombstoneAsBefore(t *testing.T) {
+	fx, pmb, held := tombstoneFx(t)
+	fx.batch()
+	if fx.mailbox() != pmb {
+		t.Fatal("not made current at once")
+	}
+	fx.do(func(m *Manager) {
+		if m.st.Relay.Pending != nil || m.st.Relay.Recipients["c1"].Standing != held {
+			t.Fatal("the held token was not the one delivered")
+		}
+	})
+}
+
+// freshWaitEnd: the later of a mailbox made afresh's wait and T plus the
+// skew.
+func TestRelayRotFreshWaitEndTakesTheLater(t *testing.T) {
+	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		pr   PendingRelay
+		want time.Time
+	}{
+		{PendingRelay{}, time.Time{}},
+		{PendingRelay{TokensNotBefore: t0}, t0.Add(tombstoneSkew)},
+		{PendingRelay{Created: t0, TokensNotBefore: t0}, t0.Add(freshMailboxWait)},
+		{PendingRelay{Created: t0, TokensNotBefore: t0.Add(time.Hour)}, t0.Add(time.Hour + tombstoneSkew)},
+		{PendingRelay{Unconfirmed: t0, TokensNotBefore: t0.Add(time.Hour)}, t0.Add(time.Hour + tombstoneSkew)},
+	} {
+		if got := freshWaitEnd(&c.pr); !got.Equal(c.want) {
+			t.Fatalf("%+v: %v, want %v", c.pr, got, c.want)
+		}
+	}
+	if !mayBeFresh(&PendingRelay{TokensNotBefore: t0}, false) || mayBeFresh(&PendingRelay{}, false) {
+		t.Fatal("mayBeFresh does not follow a reported tombstone")
+	}
+}

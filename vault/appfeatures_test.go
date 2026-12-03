@@ -195,3 +195,16 @@ func TestConnectionRotatedNotToldKeepsTheRetryGoing(t *testing.T) {
 		t.Fatalf("the batch end: told %d, pending %v", o.told, d.m.st.AppDocumentPending)
 	}
 }
+
+// A connection suspended on fork evidence reads as such to the features (PeerInfo.ForkSuspended); no other peer
+// does.
+func TestPeerInfoForkSuspended(t *testing.T) {
+	fork := &ForkSuspension{At: testNow()}
+	if !info(&Peer{Kind: KindConnection, Fork: fork}).ForkSuspended {
+		t.Fatal("a fork-suspended connection not marked")
+	}
+	if info(&Peer{Kind: KindConnection}).ForkSuspended || info(&Peer{Kind: KindApp, Fork: fork}).ForkSuspended ||
+		info(&Peer{Kind: KindConnection, Conflict: &RotationConflict{}}).ForkSuspended {
+		t.Fatal("marked without fork evidence")
+	}
+}

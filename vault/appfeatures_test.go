@@ -83,8 +83,8 @@ func TestAppFeaturesLastList(t *testing.T) {
 	}
 }
 
-// A connection not told (a failed send, a pending rotation) is told again at the next batch's end, until every one
-// is; then nothing more. And Session.AppFeature answers from the real manager.
+// A connection not told (a failed send) is told again at the next batch's end, until every one is; then nothing
+// more. (One whose rotation is pending is told when its epoch is active: ConnectionRotated.) And Session.AppFeature answers from the real manager.
 func TestAppFeaturesToldAgainUntilEveryoneIs(t *testing.T) {
 	d := newDevFixture(t)
 	o := &appFeaturesStub{fail: 2}
@@ -157,5 +157,41 @@ func TestBatchEndChangesAreWrittenAndIdleBatchesAreNot(t *testing.T) {
 	}
 	if d.m.st.StateSeq != seq || o.told != told+5 || !d.m.st.AppDocumentPending {
 		t.Fatalf("retries wrote the state: %d -> %d, told %d", seq, d.m.st.StateSeq, o.told-told)
+	}
+}
+
+// profileRotatedStub is a ProfileObserver whose ConnectionRotated reports told.
+type profileRotatedStub struct{ told bool }
+
+func (o *profileRotatedStub) Name() string                   { return "profilerotatedstub" }
+func (o *profileRotatedStub) Types() []TypeSpec              { return nil }
+func (o *profileRotatedStub) Load(json.RawMessage) error     { return nil }
+func (o *profileRotatedStub) Save() (json.RawMessage, error) { return nil, nil }
+func (o *profileRotatedStub) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	return nil, nil
+}
+func (o *profileRotatedStub) ProfileCoreChanged(*Session)             {}
+func (o *profileRotatedStub) ConnectionRotated(*Session, string) bool { return o.told }
+
+// A connection whose names did not go out when its epoch under the new ik became active (a failed send) keeps the
+// batch ends' retry going: AppDocumentPending is set, and the next batch's end tells the observers again.
+func TestConnectionRotatedNotToldKeepsTheRetryGoing(t *testing.T) {
+	d := newDevFixture(t)
+	r := &profileRotatedStub{told: true}
+	d.m.addFeature(r)
+	o := &appFeaturesStub{}
+	d.m.addFeature(o)
+	d.m.mu.Lock()
+	d.m.connectionRotated("c1", testNow())
+	pending := d.m.st.AppDocumentPending
+	r.told = false
+	d.m.connectionRotated("c1", testNow())
+	d.m.mu.Unlock()
+	if pending || !d.m.st.AppDocumentPending {
+		t.Fatalf("pending after told %v, after not told %v", pending, d.m.st.AppDocumentPending)
+	}
+	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+	if o.told != 1 || d.m.st.AppDocumentPending {
+		t.Fatalf("the batch end: told %d, pending %v", o.told, d.m.st.AppDocumentPending)
 	}
 }

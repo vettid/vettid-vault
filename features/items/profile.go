@@ -71,14 +71,24 @@ func (f *Feature) ProfileCoreChanged(s *vault.Session) {
 }
 
 // ConnectionRotated implements vault.ProfileObserver: the update with
-// the vault's new ik goes to the peer in the epoch under it (§10.8).
-func (f *Feature) ConnectionRotated(s *vault.Session, id string) {
+// the vault's new ik goes to the peer in the epoch under it (§10.8). It
+// reports whether the peer now has the names it should: advertise skipped
+// it while its rotation was pending, so a send that failed here is sent
+// again at the batch ends.
+func (f *Feature) ConnectionRotated(s *vault.Session, id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.syncCore(s) {
-		return
+	if !f.syncCore(s) {
+		f.sendTo(s, id)
 	}
-	f.sendTo(s, id)
+	c, ok := s.Connection(id)
+	return !ok || c.State != vault.PeerActive || !f.untold(s, c)
+}
+
+// untold reports whether connection c's last update does not carry what it
+// should: its feature names, or (a service) this image's contract.
+func (f *Feature) untold(s *vault.Session, c vault.PeerInfo) bool {
+	return !sameNames(f.st.Profile.Advertised[c.ID], f.namesFor(s, c)) || f.contractDue(c)
 }
 
 // syncCore counts a changed core as a change of the shared profile and
@@ -214,22 +224,24 @@ func (f *Feature) Unlocked(s *vault.Session) {
 // included. Both at one unlock go in one update.
 func (f *Feature) advertise(s *vault.Session) (allTold bool) {
 	// The next version is taken only by an update that went out: a pass whose sends all fail (a connection with no
-	// session or suspended on fork evidence, tried again at the next batch's end) changes nothing, the version
-	// included, so a retry writes nothing either.
+	// session, tried again at the next batch's end) changes nothing, the version included, so a retry writes
+	// nothing either.
 	next := f.st.Profile.Shared + 1
 	sent := false
 	allTold = true
 	for _, c := range s.Connections() {
 		// A connection whose rotation is pending gets the update with the new ik when its epoch is active
-		// (ConnectionRotated): not one to retry here.
-		if c.State != vault.PeerActive || c.RotationPending {
+		// (ConnectionRotated, which keeps the retry going if that send fails): not one to retry here. One suspended
+		// on fork evidence is sent nothing, and only a new invitation, which replaces it, ends that: never one to
+		// retry (§6.6).
+		if c.State != vault.PeerActive || c.RotationPending || c.ForkSuspended {
 			continue
 		}
-		if sameNames(f.st.Profile.Advertised[c.ID], f.namesFor(s, c)) && !f.contractDue(c) {
+		if !f.untold(s, c) {
 			continue
 		}
 		if f.st.Profile.Core == nil {
-			return allTold // no shared profile yet: the connection's first update carries them
+			break // no shared profile yet: the connection's first update carries them
 		}
 		var body []byte
 		var ok bool
@@ -243,7 +255,8 @@ func (f *Feature) advertise(s *vault.Session) (allTold bool) {
 				f.coreMissingNoted = true
 				s.Record(vault.Activity{Kind: "profile.core_missing", Audit: true})
 			}
-			return false
+			allTold = false
+			break // the end below still marks what an earlier send of this pass changed
 		}
 		f.coreMissingNoted = false
 		var done bool

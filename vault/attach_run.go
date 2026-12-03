@@ -876,12 +876,27 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 		}
 		p := m.attPeerReady(e.Conn)
 		if p == nil {
+			if e.Redeposit != "" {
+				// (GC #22281 item 1) A re-deposit whose peer became held during
+				// its upload: as the first closure, it ends (told or audited)
+				// without an upload, and the upload made is spent.
+				if pp := m.peer(e.Conn); pp != nil && attPeerHeld(pp) {
+					reoffered()
+					m.redepositWithoutUpload(e, now)
+					return
+				}
+			}
 			// Not offered: the next try makes it again. (GC #22215 item 3) After
 			// an upload made or tried, that next try is backed off (at most
 			// 30 s), so a peer flapping in and out of a hold is not uploaded to
-			// on every pass.
+			// on every pass; (GC #22281 item 1) a transient refusal keeps the
+			// relay's retry_after, as when the peer moved.
 			if !uploadSkipped {
-				e.NotBefore = now.Add(attBackoff(e))
+				if upErr != nil && transient(upErr) {
+					attRetry(e, now, relayRetryAfter(upErr))
+				} else {
+					e.NotBefore = now.Add(attBackoff(e))
+				}
 				m.dirty = true
 			}
 			return

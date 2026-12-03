@@ -1678,3 +1678,66 @@ func TestFlappingHoldIsBackedOff(t *testing.T) {
 		t.Fatalf("backed off without an upload: %+v", a)
 	}
 }
+
+// (GC #22281 item 2) A peer held during its upload past the first hour: the
+// retry is backed off (at most 30 s), not the hour's 10 minutes.
+func TestFlappingHoldPastTheHour(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].SentAt = m.now().Add(-2 * time.Hour) })
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	fx.do(func(m *Manager) {
+		if a := m.st.Attach.Entries[att9bID]; a.NotBefore.After(m.now().Add(outboxMaxBackoff)) || a.NotBefore.IsZero() || a.DeliverID != "" {
+			t.Fatalf("not the backoff: %+v", a)
+		}
+	})
+}
+
+// (GC #22281 items 1 and 2) A peer held during an upload the relay refused
+// for now: the relay's retry_after is kept, and the attempt counted.
+func TestFlappingHoldTransientKeepsRetryAfter(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.w.mu.Lock()
+	fx.w.blobErr = &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 120}
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	var before time.Time
+	fx.do(func(m *Manager) { before = m.now() })
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	if a := att9b(fx); a.Attempts != 1 || a.NotBefore.Before(before.Add(120*time.Second)) || a.DeliverID != "" {
+		t.Fatalf("retry_after not kept: %+v", a)
+	}
+}
+
+// (GC #22281 item 1) A re-deposit whose peer became held during its upload
+// ends without an upload, as before one, and the upload made counts as
+// spent.
+func TestRedepositHeldDuringItsUpload(t *testing.T) {
+	fx, c := att9bFx(t, nil)
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	r := testAttRunner(t)
+	var reoffers int
+	fx.do(func(m *Manager) {
+		a := m.st.Attach.Entries[att9bID]
+		if a.Redeposit == "" {
+			t.Fatal("no re-deposit to begin with")
+		}
+		reoffers = a.Reoffers
+		m.att = r
+	})
+	fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), true, false)
+	fx.do(func(m *Manager) {
+		m.att = nil
+		a := m.st.Attach.Entries[att9bID]
+		if a.Redeposit != "" || a.Reoffers != reoffers+1 {
+			t.Fatalf("the re-deposit did not end, or the upload was not spent: %+v", a)
+		}
+	})
+	if n := uploads(fx); n != 1 {
+		t.Fatalf("%d uploads", n)
+	}
+}

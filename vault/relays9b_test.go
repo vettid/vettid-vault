@@ -1711,33 +1711,81 @@ func TestFlappingHoldTransientKeepsRetryAfter(t *testing.T) {
 	}
 }
 
-// (GC #22281 item 1) A re-deposit whose peer became held during its upload
-// ends without an upload, as before one, and the upload made counts as
-// spent.
-func TestRedepositHeldDuringItsUpload(t *testing.T) {
+// heldDuringRedeposit runs one re-deposit upload of att9bFx's attachment with
+// the peer held during it (and edit applied there too), the relay answering
+// blobErr; it returns the entry before and after, and the audits of
+// undelivered_cutoff and redeposit_upload_gone made by it.
+func heldDuringRedeposit(t *testing.T, blobErr error, edit func(m *Manager, a *AttEntry)) (before, after AttEntry, told []string) {
+	t.Helper()
 	fx, c := att9bFx(t, nil)
 	fx.w.mu.Lock()
-	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.blobErr = blobErr
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			m.peer(c).RelayConflict = &RelayConflict{}
+			if edit != nil {
+				edit(m, m.st.Attach.Entries[att9bID])
+			}
+		})
+	}
 	fx.w.mu.Unlock()
 	r := testAttRunner(t)
-	var reoffers int
+	var n0 int
 	fx.do(func(m *Manager) {
-		a := m.st.Attach.Entries[att9bID]
-		if a.Redeposit == "" {
-			t.Fatal("no re-deposit to begin with")
-		}
-		reoffers = a.Reoffers
+		before = *m.st.Attach.Entries[att9bID]
+		n0 = len(m.st.Audit)
 		m.att = r
 	})
+	if before.Redeposit == "" {
+		t.Fatal("no re-deposit to begin with")
+	}
 	fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), true, false)
 	fx.do(func(m *Manager) {
 		m.att = nil
-		a := m.st.Attach.Entries[att9bID]
-		if a.Redeposit != "" || a.Reoffers != reoffers+1 {
-			t.Fatalf("the re-deposit did not end, or the upload was not spent: %+v", a)
+		after = *m.st.Attach.Entries[att9bID]
+		for _, a := range m.st.Audit[n0:] {
+			if a.Event == "undelivered_cutoff" || a.Event == "redeposit_upload_gone" {
+				told = append(told, a.Event+":"+a.Ref)
+			}
 		}
 	})
 	if n := uploads(fx); n != 1 {
 		t.Fatalf("%d uploads", n)
+	}
+	return before, after, told
+}
+
+// (GC #22281 item 1) A re-deposit whose peer became held during its upload
+// ends without an upload, as before one: its kept message is told or
+// audited (undelivered_cutoff), and the upload made counts as spent.
+func TestRedepositHeldDuringItsUpload(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, nil, nil)
+	if after.Redeposit != "" || after.Reoffers != before.Reoffers+1 {
+		t.Fatalf("the re-deposit did not end, or the upload was not spent: %+v", after)
+	}
+	if len(told) != 1 || told[0] != "undelivered_cutoff:"+before.Redeposit {
+		t.Fatalf("not ended as it is before an upload: %v", told)
+	}
+}
+
+// The same with the upload refused for now: no upload made, so none spent;
+// the re-deposit still ends, and nothing is backed off.
+func TestRedepositHeldDuringATransientRefusal(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 120}, nil)
+	if after.Redeposit != "" || after.Reoffers != before.Reoffers || !after.NotBefore.Equal(before.NotBefore) ||
+		len(told) != 1 || told[0] != "undelivered_cutoff:"+before.Redeposit {
+		t.Fatalf("after %+v, told %v", after, told)
+	}
+}
+
+// A re-deposit that ended while its upload was in flight, the peer held by
+// then: nothing more is told or counted for it, and the next try is backed
+// off as any other.
+func TestRedepositEndedDuringItsHeldUpload(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, nil, func(_ *Manager, a *AttEntry) {
+		a.Redeposit, a.RedepositCutoff = "", time.Time{} // ended meanwhile (its own path told it)
+	})
+	if len(told) != 0 || after.Reoffers != before.Reoffers || after.NotBefore.IsZero() || after.DeliverID != before.DeliverID {
+		t.Fatalf("after %+v, told %v", after, told)
 	}
 }

@@ -39,6 +39,13 @@ const (
 	// document and signs the document form; it also advertises the name to service connections while the
 	// member's app lists it in device.features.
 	CapApprovalDocument = "approval_document"
+	// CapItemWays: the ways to use a secret (§10.11, 0.42.0; AGENT-PLAN
+	// AV9): each item an agent's rules include has its ways
+	// (leash.item.set, leash.item.list), and item.get is answered only for
+	// an item whose ways hold reveal. Built since release 33 but not listed
+	// until now; the apps offer an automatic agent rule only with it
+	// (ANDROID-PLAN decision 17).
+	CapItemWays = "item_ways"
 )
 
 // Bounds on a capability list (§11.10.9).
@@ -53,9 +60,9 @@ const (
 // recovery_offered, compiled into the image like every release constant).
 func ReleaseCapabilities(offered bool) []string {
 	if offered {
-		return []string{CapApprovalDocument, CapAttachments, CapHSConfirm, CapRecoveryOffered, CapRecoveryR, CapVoteRows}
+		return []string{CapApprovalDocument, CapAttachments, CapHSConfirm, CapItemWays, CapRecoveryOffered, CapRecoveryR, CapVoteRows}
 	}
-	return []string{CapApprovalDocument, CapAttachments, CapHSConfirm, CapRecoveryR, CapVoteRows}
+	return []string{CapApprovalDocument, CapAttachments, CapHSConfirm, CapItemWays, CapRecoveryR, CapVoteRows}
 }
 
 // HasCapability reports whether caps names c.

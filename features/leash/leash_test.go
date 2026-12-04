@@ -603,17 +603,31 @@ func TestAgentRules(t *testing.T) {
 	if _, err := r.f.SetAgentRule(sess, &stale); err == nil || err.(*vault.HandlerError).Code != "conflict" {
 		t.Fatalf("stale: %v", err)
 	}
-	// Reads of an included item are allowed whatever the mode (inclusion
-	// was the member's decision), within per_hour; then referred. (A
-	// reveal, item.get, is referred every time since 0.42.0.)
+	// 0.99.0 (owner decision of 2026-12-04): under an ask rule every use
+	// of an included item is referred to the member, not only its
+	// inclusion. (A reveal, item.get, is referred every time since 0.42.0.)
 	r.it.incl[id] = map[string]bool{r.wifi: true}
 	body := `{"op":"item.use","item_id":"` + r.wifi + `","field_id":"f1","action":"hmac-sha256","data":"aGk="}`
 	for i := 0; i < 2; i++ {
-		if d := r.decide(t0.Add(time.Duration(i)*time.Second), "agent.request", body); d != vault.AgentAllow {
-			t.Fatalf("read %d: %v", i, d)
+		if d := r.decide(t0.Add(time.Duration(i)*time.Second), "agent.request", body); d != vault.AgentAsk {
+			t.Fatalf("ask rule, read %d: %v", i, d)
 		}
 	}
-	if d := r.decide(t0.Add(3*time.Second), "agent.request", body); d != vault.AgentAsk {
+	// Under an auto rule, reads of an included item are allowed within
+	// per_hour; then referred.
+	spec.Version = 2
+	spec.Terms.Mode = Auto
+	if ar, err = r.f.SetAgentRule(sess, spec); err != nil || ar.Version != 3 {
+		t.Fatalf("back to auto: %v", err)
+	}
+	r.it.incl[id] = map[string]bool{r.wifi: true}
+	t1 := t0.Add(time.Hour)
+	for i := 0; i < 2; i++ {
+		if d := r.decide(t1.Add(time.Duration(i)*time.Second), "agent.request", body); d != vault.AgentAllow {
+			t.Fatalf("auto rule, read %d: %v", i, d)
+		}
+	}
+	if d := r.decide(t1.Add(3*time.Second), "agent.request", body); d != vault.AgentAsk {
 		t.Fatalf("past per_hour: %v", d)
 	}
 	from, _ := r.h.Device(agent)
@@ -627,7 +641,7 @@ func TestAgentRules(t *testing.T) {
 	if !r.f.DeleteAgentRule(sess, id) || r.f.DeleteAgentRule(sess, id) {
 		t.Fatal("delete")
 	}
-	if d := r.decide(t0.Add(time.Hour), "agent.request", body); d != vault.AgentDeny {
+	if d := r.decide(t1.Add(time.Hour), "agent.request", body); d != vault.AgentDeny {
 		t.Fatal("covered after delete")
 	}
 }

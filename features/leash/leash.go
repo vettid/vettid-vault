@@ -591,6 +591,24 @@ func (f *Feature) matching(agent, scope, conn, item string, now time.Time) []*Gr
 	return out
 }
 
+// askRule reports whether an item.get, item.use, item.run or item.proxy is
+// covered by an ask rule (0.99.0, owner decision of 2026-12-04, replacing
+// that of 2026-10-03 for ask rules): every such use of the item is then
+// referred to the member, not only its inclusion; the rule's per_hour and
+// per_day still bound it. An ask rule that covers the item wins over an
+// auto one (§10.12 Overlapping rules), so one ask rule among gs refers.
+func askRule(scope, item string, gs []*Grant) bool {
+	if scope != ScopeItems || item == "" {
+		return false
+	}
+	for _, g := range gs {
+		if g.Rule != nil && g.Approval != Auto {
+			return true
+		}
+	}
+	return false
+}
+
 // rulesOf returns the share rules of items.read grants.
 func rulesOf(gs []*Grant) []itemspec.AgentRule {
 	var out []itemspec.AgentRule
@@ -777,7 +795,7 @@ func (f *Feature) AgentDecision(s *vault.Session, typ string, body json.RawMessa
 			proxy = &n
 		}
 	}
-	refer := reveal || run != nil && run.Refer || proxy != nil
+	refer := reveal || run != nil && run.Refer || proxy != nil || askRule(scope, item, gs)
 	delete(st.Cool, scope)
 	if refer && st.Referred >= MaxReferralsPerHour {
 		gs = nil // past the referral cap it is throttled below: nothing counted in the windows

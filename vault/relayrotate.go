@@ -747,7 +747,36 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 	if !ok || !ok2 {
 		return relayNoAnswer, false, false, errors.New("vault: the relay cannot rotate")
 	}
-	if _, err = rot.Rotate(ctx, m.keys.pendingRelay); err == nil {
+	var ans RotateAnswer
+	if ans, err = rot.Rotate(ctx, m.keys.pendingRelay); err == nil {
+		// The successor's tombstone (RELAY-PROTOCOL 0.13.0 §6.7): no token
+		// for it before its time plus the skew (freshWaitEnd), and every
+		// held one minted again (mayBeFresh). The largest reported stands:
+		// a rotate is repeated only once a stored wait is over, but no
+		// answer may shorten one. An answer without one keeps a stored one
+		// (its tokens are still minted again).
+		if pr := m.st.Relay.Pending; pr != nil && !ans.TokensNotBefore.IsZero() {
+			at := m.now()
+			if ans.TokensNotBefore.After(at.Add(tombstoneBound)) {
+				// A time no honest relay reports (RELAY-PROTOCOL 0.14.2: later
+				// than the answer plus 240 s) is unreadable: the no-report rule
+				// (§6.1's no-flag rule, the 241 s wait from the answer),
+				// never stored (a far time would hold the key for good, or
+				// make the state unwritable), and audited with the relay's
+				// value.
+				// The wait runs once: the rotate repeated after it reports the
+				// same time again, and a mark already there stands (as a stored
+				// wait does), or the key would wait for good.
+				m.auditRef(at, "relay_tombstone_unreadable", "", ans.TokensNotBefore.UTC().Format(time.RFC3339Nano))
+				if pr.Unconfirmed.IsZero() {
+					pr.Unconfirmed = at.UTC()
+				}
+			} else if t := roundUpSecond(ans.TokensNotBefore); t.After(pr.TokensNotBefore) {
+				// Bounded as received, then rounded up to the whole second
+				// (RELAY-PROTOCOL §6.1: the value §5.3 compares iat with).
+				pr.TokensNotBefore = t
+			}
+		}
 		// The new mailbox's limits: registering a key the relay already
 		// has creates nothing (RELAY-PROTOCOL §6.1); a failure keeps the
 		// limits the vault has. A 201 here means the relay created the
@@ -827,7 +856,8 @@ func (m *Manager) freshWaitRuns(pr *PendingRelay) bool {
 
 // freshWaitEnd is when the pending key's wait for a mailbox that may have
 // been made afresh ends: freshMailboxWait after the later of its Created and
-// Unconfirmed; zero with neither.
+// Unconfirmed, and no sooner than its reported tombstone's time plus
+// tombstoneSkew; zero with none of them.
 func freshWaitEnd(pr *PendingRelay) time.Time {
 	if pr == nil {
 		return time.Time{}
@@ -836,16 +866,44 @@ func freshWaitEnd(pr *PendingRelay) time.Time {
 	if pr.Unconfirmed.After(from) {
 		from = pr.Unconfirmed
 	}
-	if from.IsZero() {
-		return time.Time{}
+	var end time.Time
+	if !from.IsZero() {
+		end = from.Add(freshMailboxWait)
 	}
-	return from.Add(freshMailboxWait)
+	if t := pr.TokensNotBefore; !t.IsZero() && t.Add(tombstoneSkew).After(end) {
+		end = t.Add(tombstoneSkew)
+	}
+	return end
 }
 
+// roundUpSecond is t rounded up to the whole second (UTC).
+func roundUpSecond(t time.Time) time.Time {
+	t = t.UTC()
+	if w := t.Truncate(time.Second); w.Before(t) {
+		return w.Add(time.Second)
+	}
+	return t
+}
+
+// tombstoneSkew is how long after a reported tombstone's time T the vault
+// waits before it mints tokens for the mailbox (RELAY-PROTOCOL §6.1 "Field
+// present", §6.7): the skew RELAY-PROTOCOL §4.1 allows, so that an iat at
+// or after T is not ahead of the relay's clock; the tokens' backdate then
+// keeps every iat at or after T (T + 90 s - 60 s, in whole seconds).
+const tombstoneSkew = collectedToWindow
+
+// tombstoneBound is how far after its answer a reported tombstone time may
+// be (RELAY-PROTOCOL 0.14.2): an honest relay reports at most its removal
+// plus 90 s, after the vault's clock by up to §4.1's skew, plus a second for
+// rounding up, and a relay on several servers a little more; 240 s covers
+// that. A later one is unreadable.
+const tombstoneBound = 240 * time.Second
+
 // mayBeFresh reports whether the pending key's held tokens must be minted
-// again when it is completed: the relay may have made its mailbox afresh.
+// again when it is completed: the relay may have made its mailbox afresh,
+// or reported a tombstone for it (the held tokens' iat may be before it).
 func mayBeFresh(pr *PendingRelay, created bool) bool {
-	return created || !pr.Created.IsZero() || !pr.Unconfirmed.IsZero()
+	return created || !pr.Created.IsZero() || !pr.Unconfirmed.IsZero() || !pr.TokensNotBefore.IsZero()
 }
 
 // relayKeyStep completes a pending relay key after a state write: at the
@@ -981,7 +1039,7 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 			pr.Created, pr.Refused, pr.RetryAfter = at.UTC(), "", time.Time{}
 			pr.Unconfirmed = time.Time{} // a real answer's wait replaces the open's mark
 			m.dirty = true
-			m.rk.fails, m.rk.next = 0, at.Add(freshMailboxWait)
+			m.rk.fails, m.rk.next = 0, freshWaitEnd(pr)
 			_ = m.persist(ctx, false)
 			if err != nil && ctx.Err() == nil {
 				// The wait was restarted by a registration with no answer: the
@@ -989,6 +1047,22 @@ func (m *Manager) relayKeyAttempt(ctx context.Context, atUnlock bool) bool {
 				// lock cut short is not a failure of the relay.
 				m.relayKeyFailed(at)
 			}
+			return false
+		}
+		// The clock after the answer: the tokens minted now must be at or
+		// after a tombstone it reported, judged and minted by the same time.
+		now = m.now()
+		if now.Before(freshWaitEnd(pr)) {
+			// A rotate answer reported a tombstone whose wait still runs
+			// (RELAY-PROTOCOL 0.13.0 §6.7): stored with the key, in a write of
+			// its own, so that a lock or a restart waits too; the attempt after
+			// the wait completes the key, its tokens minted again. The relay
+			// has the mailbox, so a refused state ends (as after a 201). A
+			// write that fails leaves the state behind: memory waits, and the
+			// next attempt's own write stores it.
+			pr.Refused, pr.RetryAfter = "", time.Time{}
+			m.rk.fails, m.rk.next = 0, freshWaitEnd(pr)
+			_ = m.persist(ctx, false)
 			return false
 		}
 		if !m.makePendingCurrent(mayBeFresh(pr, created), now) {

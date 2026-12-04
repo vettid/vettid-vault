@@ -106,7 +106,7 @@ func (m *Manager) inheritedKeyAtOpen(ctx context.Context, p RecoveryOpenParams, 
 		if cur := m.st.Relay.Pending; cur == pr && pr.Refused == "" && !answered201 {
 			at := m.now()
 			pr.Unconfirmed = at.UTC()
-			m.rk.next = at.Add(freshMailboxWait)
+			m.rk.next = freshWaitEnd(pr)
 			m.dirty = true
 		}
 		// The mark or this answer's wait comes after any answer of an
@@ -134,7 +134,7 @@ func (m *Manager) inheritedKeyAtOpen(ctx context.Context, p RecoveryOpenParams, 
 		at := m.now()
 		pr.Created, pr.Refused, pr.RetryAfter = at.UTC(), "", time.Time{}
 		pr.Unconfirmed = time.Time{} // a real answer's wait replaces a mark
-		m.rk.next = at.Add(freshMailboxWait)
+		m.rk.next = freshWaitEnd(pr)
 		answered201 = true
 		if err != nil && ctx.Err() == nil {
 			// The wait came from a registration after a rotate with no

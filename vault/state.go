@@ -330,6 +330,15 @@ type PendingRelay struct {
 	// so the key is marked Unconfirmed at that run's first look and waits
 	// freshMailboxWait. Absent in a state written before. Not secret.
 	Attempt time.Time `json:"attempt,omitzero"`
+	// TokensNotBefore is the largest tombstone time a rotate answer onto
+	// this key reported for its mailbox (RELAY-PROTOCOL 0.13.0 §6.7, "Marker
+	// and field T"): the key's tokens are minted again at its completion,
+	// which waits until the vault's clock reads it plus RELAY-PROTOCOL
+	// §4.1's skew (freshWaitEnd), so that every iat is at or after it.
+	// Stored with the rest of the key, so a lock or a restart waits too.
+	// Absent in a state written before, and for an answer without it. Not
+	// secret.
+	TokensNotBefore time.Time `json:"tokens_not_before,omitzero"`
 }
 
 // HeldTokens are one recipient's tokens for a pending relay key, and their

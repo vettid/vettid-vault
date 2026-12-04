@@ -309,7 +309,7 @@ func TestRelayRotTombstoneBeyondTheBoundIsUnreadable(t *testing.T) {
 				}
 				found := false
 				for _, a := range m.st.Audit[n:] {
-					found = found || a.Event == "relay_tombstone_unreadable" && a.Ref == at.UTC().Format(time.RFC3339)
+					found = found || a.Event == "relay_tombstone_unreadable" && a.Ref == at.UTC().Format(time.RFC3339Nano)
 				}
 				if !found {
 					t.Fatal("not audited with the relay's value")
@@ -341,6 +341,41 @@ func TestRelayRotTombstoneBeyondTheBoundIsUnreadable(t *testing.T) {
 	if pr := fx.pending(); pr == nil || !pr.TokensNotBefore.Equal(at) || fx.mailbox() == pmb {
 		t.Fatalf("a time at the bound not read: %+v", pr)
 	}
+}
+
+// (RELAY-PROTOCOL 0.14.2) The bound judges the time as received, before it
+// is rounded up: a T just within it, whose rounding goes past it, is read
+// (and stored rounded); one just past it is unreadable, audited as received.
+func TestRelayRotTombstoneBoundBeforeRounding(t *testing.T) {
+	fx, pmb, _ := tombstoneFx(t)
+	fx.setClk(fx.clk.Add(100 * time.Millisecond)) // the answer's clock A, a fraction past the second
+	answered := fx.clk
+	within := answered.Add(honestMax - 50*time.Millisecond) // A + 239.95 s: rounds up to A + 240.9 s
+	fx.w.notBefore = within
+	fx.batch()
+	if pr := fx.pending(); pr == nil || !pr.TokensNotBefore.Equal(roundUpSecond(within)) || fx.mailbox() == pmb {
+		t.Fatalf("a time within the bound as received was not read, rounded: %+v", pr)
+	}
+
+	fx2, _, _ := tombstoneFx(t)
+	fx2.setClk(fx2.clk.Add(100 * time.Millisecond))
+	past := fx2.clk.Add(honestMax + 50*time.Millisecond)
+	fx2.w.notBefore = past
+	fx2.do(func(m *Manager) {
+		n := len(m.st.Audit)
+		m.relayKeyStep(context.Background(), false)
+		pr := m.st.Relay.Pending
+		if pr == nil || !pr.TokensNotBefore.IsZero() || pr.Unconfirmed.IsZero() {
+			t.Fatalf("a time past the bound as received was read: %+v", pr)
+		}
+		found := false
+		for _, a := range m.st.Audit[n:] {
+			found = found || a.Event == "relay_tombstone_unreadable" && a.Ref == past.UTC().Format(time.RFC3339Nano)
+		}
+		if !found {
+			t.Fatal("not audited with the value as received")
+		}
+	})
 }
 
 // The tokens' backdate is within the skew the tombstone's wait allows for:

@@ -43,8 +43,8 @@ func TestClientRelayRotateAsBefore(t *testing.T) {
 	for answer, want := range map[string]time.Time{
 		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}`: {},
 		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"2026-11-25T12:00:00Z"}`: at,
-		// A fractional second is rounded up (RELAY-PROTOCOL §6.1).
-		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"2026-11-25T11:59:59.2Z"}`: at,
+		// A fractional second as received: the vault bounds it, then rounds it up (RELAY-PROTOCOL 0.14.2).
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"2026-11-25T11:59:59.2Z"}`: at.Add(-800 * time.Millisecond),
 		// The marker without the field, the field without the marker, a
 		// marker that isn't true, a field that can't be read: no time.
 		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true}`:                                              {},

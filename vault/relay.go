@@ -62,14 +62,35 @@ type Relay interface {
 type RotateAnswer struct {
 	// Mailbox is the successor's mailbox id.
 	Mailbox string
-	// TokensNotBefore is the tombstone the relay reported holding for the
-	// successor's id (RELAY-PROTOCOL 0.13.0 §6.7, "Marker and field T"):
+	// TokensNotBefore is the tombstone time, as received (not rounded), the
+	// relay reported holding for the successor's id (RELAY-PROTOCOL 0.13.0 §6.7, "Marker and field T"):
 	// tokens for it with iat before it are refused. Zero when the answer
 	// reported none (the marker without the field), reported nothing (no
 	// marker: a relay before 0.13.0), or reported what can't be read (as no
 	// marker); relayclient's Rotation.Tombstone reads it, rounded up to the
 	// whole second.
 	TokensNotBefore time.Time
+}
+
+// rawTombstone is the tombstone time a rotate answer reported, as received:
+// relayclient's Rotation.Tombstone decides whether there is one (the
+// marker, a field that parses), and the time is read again without its
+// rounding up, so that RELAY-PROTOCOL 0.14.2's bound judges the value
+// received (relayKeyCall), not the rounded one. Zero when none.
+func rawTombstone(rot relayclient.Rotation) time.Time {
+	nb, ok := rot.Tombstone()
+	if !ok || nb.IsZero() {
+		return time.Time{}
+	}
+	var s string
+	if json.Unmarshal(rot.TokensNotBefore, &s) != nil {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t.UTC()
 }
 
 // RelayRotator is what a Relay offers for the vault's own relay-key
@@ -516,8 +537,7 @@ func (r *ClientRelay) once() *relayclient.Client {
 func (r *ClientRelay) Rotate(ctx context.Context, newKey ed25519.PrivateKey) (RotateAnswer, error) {
 	return guarded(r, ctx, func(c context.Context) (RotateAnswer, error) {
 		rot, err := r.once().Rotate(c, newKey)
-		nb, _ := rot.Tombstone()
-		return RotateAnswer{Mailbox: rot.MailboxID, TokensNotBefore: nb}, err
+		return RotateAnswer{Mailbox: rot.MailboxID, TokensNotBefore: rawTombstone(rot)}, err
 	})
 }
 

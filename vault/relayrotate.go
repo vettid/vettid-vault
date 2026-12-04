@@ -767,12 +767,14 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 				// The wait runs once: the rotate repeated after it reports the
 				// same time again, and a mark already there stands (as a stored
 				// wait does), or the key would wait for good.
-				m.auditRef(at, "relay_tombstone_unreadable", "", ans.TokensNotBefore.UTC().Format(time.RFC3339))
+				m.auditRef(at, "relay_tombstone_unreadable", "", ans.TokensNotBefore.UTC().Format(time.RFC3339Nano))
 				if pr.Unconfirmed.IsZero() {
 					pr.Unconfirmed = at.UTC()
 				}
-			} else if ans.TokensNotBefore.After(pr.TokensNotBefore) {
-				pr.TokensNotBefore = ans.TokensNotBefore.UTC()
+			} else if t := roundUpSecond(ans.TokensNotBefore); t.After(pr.TokensNotBefore) {
+				// Bounded as received, then rounded up to the whole second
+				// (RELAY-PROTOCOL §6.1: the value §5.3 compares iat with).
+				pr.TokensNotBefore = t
 			}
 		}
 		// The new mailbox's limits: registering a key the relay already
@@ -872,6 +874,15 @@ func freshWaitEnd(pr *PendingRelay) time.Time {
 		end = t.Add(tombstoneSkew)
 	}
 	return end
+}
+
+// roundUpSecond is t rounded up to the whole second (UTC).
+func roundUpSecond(t time.Time) time.Time {
+	t = t.UTC()
+	if w := t.Truncate(time.Second); w.Before(t) {
+		return w.Add(time.Second)
+	}
+	return t
 }
 
 // tombstoneSkew is how long after a reported tombstone's time T the vault

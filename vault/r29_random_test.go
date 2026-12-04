@@ -351,6 +351,11 @@ func (w *rpWorld) judgeAdoption(s int, kind, tok, from string) {
 		w.logf("side %d stored a revoked %s token from relay.token.issued", s, kind)
 		return
 	}
+	if denied && w.md.relayrot {
+		// Which issuing mailbox's key the token verifies under, and which record denies it (the trace).
+		w.logf("R29-T1 detail: %s token, jti %s, iss %s, by the mailbox denylist %v, by the issuer's own record %v, from %q",
+			kind, c.Jti, short(c.Iss), slices.Contains(rrDeny, "jti:"+c.Jti), w.issuerDenied(o, c.Jti), from)
+	}
 	if denied {
 		v := fmt.Sprintf("%d:%s@%s", s, kind, w.f.clk.Format("01-02 15:04:05"))
 		w.violations = append(w.violations, v)

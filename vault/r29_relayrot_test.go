@@ -427,6 +427,23 @@ func (w *rpWorld) rrParse(o int, tok string) (relayauth.Claims, []string, error)
 	return relayauth.Claims{}, nil, errors.New("not side o's")
 }
 
+// issuerDenied reports whether side o's own record marks the token jti denied.
+func (w *rpWorld) issuerDenied(o int, jti string) bool {
+	if w.locked[o] {
+		return false
+	}
+	st := w.f.m(o).st
+	if st == nil {
+		return false
+	}
+	for _, t := range st.Issued {
+		if t.JTI == jti && t.Denied {
+			return true
+		}
+	}
+	return false
+}
+
 func short(mb string) string {
 	if len(mb) > 6 {
 		return mb[:6]

@@ -14,6 +14,10 @@ import (
 
 const specSkew = 90 * time.Second
 
+// honestMax is the latest tombstone time an honest relay reports, after its
+// answer: a removal by the rotate itself plus 90 s, and the skew.
+const honestMax = 90*time.Second + specSkew
+
 // ownIats are the iat of every standing and reconnect token the vault
 // issued its recipients.
 func ownIats(t *testing.T, fx *rotFx) map[string]time.Time {
@@ -90,7 +94,7 @@ func TestRelayRotTombstoneWaitsThenMintsAfterIt(t *testing.T) {
 // until the wait is over, and the tokens then have iat at or after T.
 func TestRelayRotTombstoneWaitSurvivesARestart(t *testing.T) {
 	fx, pmb, _ := tombstoneFx(t)
-	at := fx.clk.Add(10 * time.Minute) // past the 241 s of a mailbox made afresh
+	at := fx.clk.Add(honestMax) // its wait (to T + 90 s) past the 241 s of a mailbox made afresh
 	fx.w.notBefore = at
 	// The sooner retry alone, then a crash: no later write of the batch's
 	// stores the time, only the attempt's own.
@@ -124,11 +128,12 @@ func TestRelayRotTombstoneWaitSurvivesARestart(t *testing.T) {
 }
 
 // A crash before the answer's write: the attempt's own mark waits
-// freshMailboxWait, and the rotate it then repeats reports T again, whose
-// wait still runs: nothing is minted before T plus the skew.
+// freshMailboxWait, and the rotate it then repeats reports T again (at the
+// honest bound, its wait runs past the mark's): nothing is minted before T
+// plus the skew.
 func TestRelayRotTombstoneAnswerLostAtACrashWaits(t *testing.T) {
 	fx, pmb, _ := tombstoneFx(t)
-	at := fx.clk.Add(10 * time.Minute)
+	at := fx.clk.Add(honestMax)
 	fx.w.notBefore = at
 	fx.w.onRotate = func() { fx.fs.setFail(1 << 20) }                       // every write after the rotate fails
 	fx.do(func(m *Manager) { m.relayKeyStep(context.Background(), false) }) // the sooner retry
@@ -197,7 +202,7 @@ func TestRelayRotNoTombstoneAsBefore(t *testing.T) {
 // is scheduled for it.
 func TestRelayRotCreatedAndTombstoneWaitForTheLater(t *testing.T) {
 	fx, pmb, _ := tombstoneFx(t)
-	at := fx.clk.Add(10 * time.Minute)
+	at := fx.clk.Add(honestMax)
 	fx.w.notBefore = at
 	fx.w.onRotate = func() {
 		fx.w.mu.Lock()
@@ -260,7 +265,7 @@ func TestRelayRotTombstoneEndsTheRefusedState(t *testing.T) {
 	if pr := fx.pending(); pr == nil || pr.Refused == "" {
 		t.Fatal("not refused")
 	}
-	at := fx.clk.Add(5 * time.Minute)
+	at := fx.clk.Add(honestMax)
 	fx.w.notBefore = at
 	fx.do(func(m *Manager) {
 		m.rk.triedRefused = false
@@ -276,6 +281,73 @@ func TestRelayRotTombstoneEndsTheRefusedState(t *testing.T) {
 	fx.batch()
 	if fx.mailbox() != pmb {
 		t.Fatal("not made current after the wait without an unlock")
+	}
+}
+
+// A tombstone time no honest relay reports (later than the answer plus 90 s
+// plus the skew): unreadable, so the no-report rule's 241 s wait from the
+// answer, never stored, audited with the relay's value; the state is written
+// throughout. A year-10000 time (which no state could be written with) and
+// one a century out alike; at the bound itself, it is read.
+func TestRelayRotTombstoneBeyondTheBoundIsUnreadable(t *testing.T) {
+	for name, far := range map[string]func(time.Time) time.Time{
+		"year 10000": func(time.Time) time.Time { return time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC) },
+		"a century":  func(now time.Time) time.Time { return now.AddDate(100, 0, 0) },
+		"one second": func(now time.Time) time.Time { return now.Add(specSkew + 90*time.Second + time.Second) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx, pmb, _ := tombstoneFx(t)
+			at := far(fx.clk)
+			fx.w.notBefore = at
+			answered := fx.clk
+			fx.do(func(m *Manager) {
+				n := len(m.st.Audit)
+				m.relayKeyStep(context.Background(), false)
+				pr := m.st.Relay.Pending
+				if pr == nil || !pr.TokensNotBefore.IsZero() || !pr.Unconfirmed.Equal(answered) || m.dirty {
+					t.Fatalf("not the no-report rule, or not written: %+v dirty %v", pr, m.dirty)
+				}
+				found := false
+				for _, a := range m.st.Audit[n:] {
+					found = found || a.Event == "relay_tombstone_unreadable" && a.Ref == at.UTC().Format(time.RFC3339)
+				}
+				if !found {
+					t.Fatal("not audited with the relay's value")
+				}
+			})
+			fx.crash() // the state reads back
+			fx.setClk(answered.Add(freshMailboxWait))
+			fx.batch()
+			if name == "one second" {
+				// The rotate repeated after the wait reports it again, now
+				// within its answer's bound: read, and waited for.
+				if pr := fx.pending(); pr == nil || !pr.TokensNotBefore.Equal(at) {
+					t.Fatalf("the repeat's time not read: %+v", pr)
+				}
+				fx.setClk(at.Add(specSkew))
+				fx.batch()
+			}
+			if fx.mailbox() != pmb {
+				pr := fx.pending()
+				t.Fatalf("not made current after the 241 s: %+v (now %v)", pr, fx.clk)
+			}
+		})
+	}
+	// At the bound itself: read, and waited for.
+	fx, pmb, _ := tombstoneFx(t)
+	at := fx.clk.Add(specSkew + 90*time.Second)
+	fx.w.notBefore = at
+	fx.batch()
+	if pr := fx.pending(); pr == nil || !pr.TokensNotBefore.Equal(at) || fx.mailbox() == pmb {
+		t.Fatalf("a time at the bound not read: %+v", pr)
+	}
+}
+
+// The tokens' backdate is within the skew the tombstone's wait allows for:
+// a mint at T plus the skew has iat at or after T.
+func TestTokenBackdateWithinTheTombstoneSkew(t *testing.T) {
+	if tokenBackdate > tombstoneSkew {
+		t.Fatalf("backdate %v over the skew %v", tokenBackdate, tombstoneSkew)
 	}
 }
 

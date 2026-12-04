@@ -755,8 +755,25 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 		// a rotate is repeated only once a stored wait is over, but no
 		// answer may shorten one. An answer without one keeps a stored one
 		// (its tokens are still minted again).
-		if pr := m.st.Relay.Pending; pr != nil && ans.TokensNotBefore.After(pr.TokensNotBefore) {
-			pr.TokensNotBefore = ans.TokensNotBefore.UTC()
+		if pr := m.st.Relay.Pending; pr != nil && !ans.TokensNotBefore.IsZero() {
+			at := m.now()
+			if ans.TokensNotBefore.After(at.Add(tombstoneBound)) {
+				// A time no honest relay reports (at most about the rotate
+				// plus its 90 s, §6.7) is unreadable: the no-report rule
+				// (§6.1's no-flag rule, the 241 s wait from the answer),
+				// never stored (a far time would hold the key for good, or
+				// make the state unwritable), and audited with the relay's
+				// value.
+				// The wait runs once: the rotate repeated after it reports the
+				// same time again, and a mark already there stands (as a stored
+				// wait does), or the key would wait for good.
+				m.auditRef(at, "relay_tombstone_unreadable", "", ans.TokensNotBefore.UTC().Format(time.RFC3339))
+				if pr.Unconfirmed.IsZero() {
+					pr.Unconfirmed = at.UTC()
+				}
+			} else if ans.TokensNotBefore.After(pr.TokensNotBefore) {
+				pr.TokensNotBefore = ans.TokensNotBefore.UTC()
+			}
 		}
 		// The new mailbox's limits: registering a key the relay already
 		// has creates nothing (RELAY-PROTOCOL §6.1); a failure keeps the
@@ -863,6 +880,12 @@ func freshWaitEnd(pr *PendingRelay) time.Time {
 // or after T is not ahead of the relay's clock; the tokens' backdate then
 // keeps every iat at or after T (T + 90 s - 60 s, in whole seconds).
 const tombstoneSkew = collectedToWindow
+
+// tombstoneBound is how far after its answer a reported tombstone time may
+// be: §6.10's 90 s after a removal the rotate itself made (vettid-relay
+// #29), plus the skew §4.1 allows between the relay's clock and the
+// vault's. A later one is unreadable.
+const tombstoneBound = freshMailboxTombstone + collectedToWindow
 
 // mayBeFresh reports whether the pending key's held tokens must be minted
 // again when it is completed: the relay may have made its mailbox afresh,

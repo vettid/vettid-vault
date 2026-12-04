@@ -1469,9 +1469,10 @@ func (f *Feature) answer(s *vault.Session, r *Request) (json.RawMessage, error) 
 		return nil, errForbidden
 	}
 	rules := rulesOf(gs)
-	// (0.100.0) Checked again in each use, fail secure, after its own
-	// refusals: a use of an item an ask rule covers runs only from the
-	// member's approval (§10.11).
+	// (0.100.0) Checked again for item.use and item.run, fail secure: a use
+	// of an item an ask rule covers runs only from the member's approval
+	// (§10.11). For item.run it comes before the run's own refusals, which
+	// the decision already gave; item.proxy checks approval itself.
 	unapprovedAsk := func() bool { return !s.Approved() && f.askCovers(agent, ScopeItems, r.ItemID, gs, s.Now()) }
 	switch r.Op {
 	case "catalog":

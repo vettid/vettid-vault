@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -355,6 +356,18 @@ func (w *rpWorld) rrExpire() {
 		for _, m := range w.q[x.side] {
 			if m.mb != mb {
 				kept = append(kept, m)
+				continue
+			}
+			if !x.removeAt.Before(m.at.Add(14 * 24 * time.Hour)) {
+				// Its T ended no later than the removal: the relay drops it at
+				// T (a tie included), as expire would; booked as a TTL drop.
+				w.expired++
+				if m.note != "" {
+					w.ttlNote[m.note] = true
+				}
+				d := fmt.Sprintf("%s %s from %d (deposited %s) dropped at T", m.m.MsgID, m.typ, m.from, m.at.Format("01-02 15:04"))
+				w.drops = append(w.drops, w.f.clk.Format("01-02 15:04 ")+d)
+				w.logf("relay: %s (its mailbox's grace over too)", d)
 				continue
 			}
 			if m.note != "" {

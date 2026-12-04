@@ -264,12 +264,37 @@ func TestLeashAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(1100 * time.Millisecond)
-	// Included again: readable through a use (its earlier settings went
-	// with the deleted rule, so a reveal would be refused).
-	if rr, err := agent.AgentRequest(ctx, "item.use", map[string]any{"item_id": wifi, "field_id": "f1", "action": "hmac-sha256",
-		"data": base64.StdEncoding.EncodeToString([]byte("x"))}); err != nil || !rr.OK() {
-		t.Fatalf("after approval: %v %+v", err, rr)
+	// Included again: usable (its earlier settings went with the deleted
+	// rule, so a reveal would be refused). 0.100.0: under the ask rule each
+	// use is referred and runs once the member approves it, once.
+	decided := map[string]bool{field(t, apg.Body, "approval_id"): true}
+	approvedUse := func(step string, body map[string]any) {
+		t.Helper()
+		got := make(chan res, 1)
+		go func() {
+			rr, err := agent.AgentRequest(ctxT(t, 60*time.Second), "item.use", body)
+			got <- res{rr, err}
+		}()
+		ap := waitEvent(t, a.app, "approval.pending", func(b json.RawMessage) bool {
+			o, err := strictjson.ParseObject(b)
+			if err != nil {
+				return false
+			}
+			typ, _ := o.String("type")
+			id, _ := o.String("approval_id")
+			return typ == "agent.request" && !decided[id]
+		})
+		id := field(t, ap.Body, "approval_id")
+		decided[id] = true
+		if result, err := a.app.ApprovalDecide(ctx, id, true); err != nil || result != "ok" {
+			t.Fatalf("%s: decide: %q %v", step, result, err)
+		}
+		if r := <-got; r.err != nil || !r.r.OK() || !strings.Contains(string(r.r.Body()), `"result"`) {
+			t.Fatalf("%s: %v %+v", step, r.err, r.r)
+		}
 	}
+	approvedUse("after approval", map[string]any{"item_id": wifi, "field_id": "f1", "action": "hmac-sha256",
+		"data": base64.StdEncoding.EncodeToString([]byte("x"))})
 
 	// Spam after refusals: the agent hammers a type no grant covers; it
 	// is throttled and, past the limit, suspended until an app resumes it.
@@ -286,9 +311,7 @@ func TestLeashAgent(t *testing.T) {
 	}
 	mustOK(t, a.request(a.app, "leash.agent.resume", `{"agent_id":"`+agent.DeviceID()+`"}`))
 	higher("resumed", waitEvent(t, agent, "leash.grant.updated", newer(func(b json.RawMessage) bool { return strings.Contains(string(b), `"suspended":false`) })).Body)
-	if rr, err := agent.AgentRequest(ctx, "item.use", useBody); err != nil || !rr.OK() {
-		t.Fatalf("after resume: %v %+v", err, rr)
-	}
+	approvedUse("after resume", useBody)
 	// The agent's own list describes the same set: the same number.
 	if n, err := mustOK(t, a.request(agent, "leash.grant.list", `{}`)).Uint("grant_seq", 1, strictjson.MaxSafeInteger); err != nil || n != lastSeq {
 		t.Fatalf("agent list grant_seq %d, want %d (%v)", n, lastSeq, err)

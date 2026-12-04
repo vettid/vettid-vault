@@ -41,8 +41,11 @@ type fakeItems struct {
 	// lastRead is the content AgentRead last returned (the very slice).
 	lastRead []byte
 	incl     map[string]map[string]bool // rule → item
-	items    map[string]*itemspec.Item
-	used     map[string]int
+	// covers are the items a rule matches whatever their inclusion
+	// (pending or declined), for AgentAskCovers.
+	covers map[string]map[string]bool // rule → item
+	items  map[string]*itemspec.Item
+	used   map[string]int
 	// ways are the settings per agent and item (the real feature keeps a
 	// copy per inclusion).
 	ways map[[2]string]*itemspec.ItemWays
@@ -94,6 +97,15 @@ func (f *fakeItems) AgentWaysList(agent string, rules []itemspec.AgentRule) []it
 		}
 	}
 	return out
+}
+
+func (f *fakeItems) AgentAskCovers(agent string, rules []itemspec.AgentRule, item string, _ time.Time) bool {
+	for _, r := range rules {
+		if r.AgentID == agent && r.Terms.Mode != itemspec.ModeAuto && (f.incl[r.ID][item] || f.covers[r.ID][item]) {
+			return true
+		}
+	}
+	return false
 }
 
 func (f *fakeItems) AgentIncluding(agent string, rules []itemspec.AgentRule, item string) []string {
@@ -513,18 +525,23 @@ func TestAgentRequest(t *testing.T) {
 	if res := call(`{"op":"item.get","item_id":"` + r.bank + `"}`); res.Code != "forbidden" {
 		t.Fatalf("item outside the rule: %q", res.Code)
 	}
-	res = featuretest.Call(r.f, r.h, t0, vault.KindAgent, "agent.request", `{"op":"item.use","item_id":"`+r.wifi+`","field_id":"f1","action":"hmac-sha256","data":"aGk="}`)
+	// (0.100.0) Under the ask rule a use runs only from an approval.
+	useBody := `{"op":"item.use","item_id":"` + r.wifi + `","field_id":"f1","action":"hmac-sha256","data":"aGk="}`
+	if res := featuretest.Call(r.f, r.h, t0, vault.KindAgent, "agent.request", useBody); res.Code != "forbidden" {
+		t.Fatalf("item.use unapproved under ask: %q", res.Code)
+	}
+	out, err := r.approved(t0, useBody, nil)
 	mac := hmac.New(sha256.New, []byte("hunter22"))
 	mac.Write([]byte("hi"))
-	if !res.OK() || !strings.Contains(string(res.Body), base64.StdEncoding.EncodeToString(mac.Sum(nil))) || strings.Contains(string(res.Body), "hunter22") {
-		t.Fatalf("item.use: %s %s", res.Code, res.Body)
+	if err != nil || !strings.Contains(string(out), base64.StdEncoding.EncodeToString(mac.Sum(nil))) || strings.Contains(string(out), "hunter22") {
+		t.Fatalf("item.use: %s %v", out, err)
 	}
 	if !r.h.HasActivity(KindUsed) {
 		t.Fatal("use not recorded")
 	}
 	// An address field cannot be used; an unknown field is not found.
-	if res := featuretest.Call(r.f, r.h, t0, vault.KindAgent, "agent.request", `{"op":"item.use","item_id":"`+r.wifi+`","field_id":"f2","action":"hmac-sha256","data":"aGk="}`); res.Code != "not_found" {
-		t.Fatalf("address use: %q", res.Code)
+	if _, err := r.approved(t0, `{"op":"item.use","item_id":"`+r.wifi+`","field_id":"f2","action":"hmac-sha256","data":"aGk="}`, nil); codeOf(err) != "not_found" {
+		t.Fatalf("address use: %q", codeOf(err))
 	}
 	for name, body := range map[string]string{
 		"no op":        `{}`,
@@ -603,7 +620,7 @@ func TestAgentRules(t *testing.T) {
 	if _, err := r.f.SetAgentRule(sess, &stale); err == nil || err.(*vault.HandlerError).Code != "conflict" {
 		t.Fatalf("stale: %v", err)
 	}
-	// 0.99.0 (owner decision of 2026-12-04): under an ask rule every use
+	// 0.100.0 (owner decision of 2026-12-04): under an ask rule every use
 	// of an included item is referred to the member, not only its
 	// inclusion. (A reveal, item.get, is referred every time since 0.42.0.)
 	r.it.incl[id] = map[string]bool{r.wifi: true}

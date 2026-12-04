@@ -87,6 +87,9 @@ type AgentItems interface {
 	// AgentIncluding returns the ids of the rules that include the item
 	// (none if one of them has no use left; 0.23.0).
 	AgentIncluding(agent string, rules []itemspec.AgentRule, itemID string) []string
+	// AgentAskCovers reports whether an ask rule of rules matches the item
+	// now, included, pending or declined (0.100.0).
+	AgentAskCovers(agent string, rules []itemspec.AgentRule, itemID string, now time.Time) bool
 	AgentCatalog(agent string, rules []itemspec.AgentRule) []itemspec.AgentEntry
 	AgentRead(agent string, rules []itemspec.AgentRule, itemID string, fields []string) ([]byte, bool)
 	AgentFieldValue(agent string, rules []itemspec.AgentRule, itemID, fieldID string) (string, bool)
@@ -591,13 +594,16 @@ func (f *Feature) matching(agent, scope, conn, item string, now time.Time) []*Gr
 	return out
 }
 
-// askRule reports whether an item.get, item.use, item.run or item.proxy is
-// covered by an ask rule (0.99.0, owner decision of 2026-12-04, replacing
-// that of 2026-10-03 for ask rules): every such use of the item is then
-// referred to the member, not only its inclusion; the rule's per_hour and
-// per_day still bound it. An ask rule that covers the item wins over an
-// auto one (§10.12 Overlapping rules), so one ask rule among gs refers.
-func askRule(scope, item string, gs []*Grant) bool {
+// askCovers reports whether an item.get, item.use, item.run or item.proxy
+// is covered by an ask rule of the agent (0.100.0, owner decision of
+// 2026-12-04, replacing that of 2026-10-03 for ask rules): every such use
+// of the item is then referred to the member, not only its inclusion; the
+// rules' per_hour and per_day count it (the referral cap bounds it). Covered means an ask rule
+// among gs (those that include the item) or, decision (a), any ask rule of
+// the agent in force that matches the item, its inclusion pending or
+// declined: an ask rule that covers an item wins over an auto one
+// (§10.12 Overlapping rules).
+func (f *Feature) askCovers(agent, scope, item string, gs []*Grant, now time.Time) bool {
 	if scope != ScopeItems || item == "" {
 		return false
 	}
@@ -606,7 +612,10 @@ func askRule(scope, item string, gs []*Grant) bool {
 			return true
 		}
 	}
-	return false
+	if f.items == nil {
+		return true // fail secure: no items feature to ask
+	}
+	return f.items.AgentAskCovers(agent, f.itemRules(agent, now), item, now)
 }
 
 // rulesOf returns the share rules of items.read grants.
@@ -795,7 +804,7 @@ func (f *Feature) AgentDecision(s *vault.Session, typ string, body json.RawMessa
 			proxy = &n
 		}
 	}
-	refer := reveal || run != nil && run.Refer || proxy != nil || askRule(scope, item, gs)
+	refer := reveal || run != nil && run.Refer || proxy != nil || f.askCovers(agent, scope, item, gs, now)
 	delete(st.Cool, scope)
 	if refer && st.Referred >= MaxReferralsPerHour {
 		gs = nil // past the referral cap it is throttled below: nothing counted in the windows
@@ -1460,6 +1469,10 @@ func (f *Feature) answer(s *vault.Session, r *Request) (json.RawMessage, error) 
 		return nil, errForbidden
 	}
 	rules := rulesOf(gs)
+	// (0.100.0) Checked again in each use, fail secure, after its own
+	// refusals: a use of an item an ask rule covers runs only from the
+	// member's approval (§10.11).
+	unapprovedAsk := func() bool { return !s.Approved() && f.askCovers(agent, ScopeItems, r.ItemID, gs, s.Now()) }
 	switch r.Op {
 	case "catalog":
 		arr := []byte{'['}
@@ -1486,10 +1499,16 @@ func (f *Feature) answer(s *vault.Session, r *Request) (json.RawMessage, error) 
 		s.CacheResponseAs(getCached(answer)) // no value in the response cache (#14595)
 		return answer, nil
 	case "item.run":
+		if unapprovedAsk() {
+			return nil, errForbidden
+		}
 		return f.itemRun(s, agent, rules, r)
 	case "item.proxy":
 		return f.itemProxy(s, agent, rules, r)
 	case "item.use":
+		if unapprovedAsk() {
+			return nil, errForbidden
+		}
 		value, ok := f.items.AgentFieldValue(agent, rules, r.ItemID, r.FieldID)
 		if !ok {
 			return nil, errNotFound

@@ -238,6 +238,28 @@ func (f *Feature) AgentIncluding(agent string, rules []itemspec.AgentRule, itemI
 	return ids
 }
 
+// AgentAskCovers reports whether an ask rule of the agent (of rules: its
+// items.read rules in force) matches the item now, whatever the item's
+// state in it: included, pending or declined (0.100.0, owner decision of
+// 2026-12-04, (a)). Every use of such an item is referred to the member,
+// even when an auto rule includes it: an ask rule that covers an item
+// wins (§10.11, §10.12 Overlapping rules).
+func (f *Feature) AgentAskCovers(agent string, rules []itemspec.AgentRule, itemID string, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it := f.st.Items[itemID]
+	for i := range rules {
+		r := &rules[i]
+		if r.AgentID != agent || r.Terms.Mode == itemspec.ModeAuto {
+			continue
+		}
+		if v := agentView(r); v.matches(it, now) {
+			return true
+		}
+	}
+	return false
+}
+
 // AgentCatalog lists the items the agent's rules include (with a use
 // left): metadata only, and (0.42.0) the agent's settings for each.
 func (f *Feature) AgentCatalog(agent string, rules []itemspec.AgentRule) []itemspec.AgentEntry {

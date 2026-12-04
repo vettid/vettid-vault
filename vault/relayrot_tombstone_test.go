@@ -14,9 +14,9 @@ import (
 
 const specSkew = 90 * time.Second
 
-// honestMax is the latest tombstone time an honest relay reports, after its
-// answer: a removal by the rotate itself plus 90 s, and the skew.
-const honestMax = 90*time.Second + specSkew
+// honestMax is the latest tombstone time the vault reads, after its answer
+// (RELAY-PROTOCOL 0.14.2's bound): its literal, not the constant.
+const honestMax = 240 * time.Second
 
 // ownIats are the iat of every standing and reconnect token the vault
 // issued its recipients.
@@ -129,7 +129,7 @@ func TestRelayRotTombstoneWaitSurvivesARestart(t *testing.T) {
 
 // A crash before the answer's write: the attempt's own mark waits
 // freshMailboxWait, and the rotate it then repeats reports T again (at the
-// honest bound, its wait runs past the mark's): nothing is minted before T
+// bound, its wait runs past the mark's): nothing is minted before T
 // plus the skew.
 func TestRelayRotTombstoneAnswerLostAtACrashWaits(t *testing.T) {
 	fx, pmb, _ := tombstoneFx(t)
@@ -284,8 +284,8 @@ func TestRelayRotTombstoneEndsTheRefusedState(t *testing.T) {
 	}
 }
 
-// A tombstone time no honest relay reports (later than the answer plus 90 s
-// plus the skew): unreadable, so the no-report rule's 241 s wait from the
+// A tombstone time no honest relay reports (later than the answer plus 240 s,
+// RELAY-PROTOCOL 0.14.2): unreadable, so the no-report rule's 241 s wait from the
 // answer, never stored, audited with the relay's value; the state is written
 // throughout. A year-10000 time (which no state could be written with) and
 // one a century out alike; at the bound itself, it is read.
@@ -293,7 +293,7 @@ func TestRelayRotTombstoneBeyondTheBoundIsUnreadable(t *testing.T) {
 	for name, far := range map[string]func(time.Time) time.Time{
 		"year 10000": func(time.Time) time.Time { return time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC) },
 		"a century":  func(now time.Time) time.Time { return now.AddDate(100, 0, 0) },
-		"one second": func(now time.Time) time.Time { return now.Add(specSkew + 90*time.Second + time.Second) },
+		"one second": func(now time.Time) time.Time { return now.Add(honestMax + time.Second) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			fx, pmb, _ := tombstoneFx(t)
@@ -335,7 +335,7 @@ func TestRelayRotTombstoneBeyondTheBoundIsUnreadable(t *testing.T) {
 	}
 	// At the bound itself: read, and waited for.
 	fx, pmb, _ := tombstoneFx(t)
-	at := fx.clk.Add(specSkew + 90*time.Second)
+	at := fx.clk.Add(honestMax)
 	fx.w.notBefore = at
 	fx.batch()
 	if pr := fx.pending(); pr == nil || !pr.TokensNotBefore.Equal(at) || fx.mailbox() == pmb {

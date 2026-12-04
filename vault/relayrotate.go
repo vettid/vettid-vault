@@ -758,8 +758,8 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 		if pr := m.st.Relay.Pending; pr != nil && !ans.TokensNotBefore.IsZero() {
 			at := m.now()
 			if ans.TokensNotBefore.After(at.Add(tombstoneBound)) {
-				// A time no honest relay reports (at most about the rotate
-				// plus its 90 s, §6.7) is unreadable: the no-report rule
+				// A time no honest relay reports (RELAY-PROTOCOL 0.14.2: later
+				// than the answer plus 240 s) is unreadable: the no-report rule
 				// (§6.1's no-flag rule, the 241 s wait from the answer),
 				// never stored (a far time would hold the key for good, or
 				// make the state unwritable), and audited with the relay's
@@ -882,10 +882,11 @@ func freshWaitEnd(pr *PendingRelay) time.Time {
 const tombstoneSkew = collectedToWindow
 
 // tombstoneBound is how far after its answer a reported tombstone time may
-// be: §6.10's 90 s after a removal the rotate itself made (vettid-relay
-// #29), plus the skew §4.1 allows between the relay's clock and the
-// vault's. A later one is unreadable.
-const tombstoneBound = freshMailboxTombstone + collectedToWindow
+// be (RELAY-PROTOCOL 0.14.2): an honest relay reports at most its removal
+// plus 90 s, after the vault's clock by up to §4.1's skew, plus a second for
+// rounding up, and a relay on several servers a little more; 240 s covers
+// that. A later one is unreadable.
+const tombstoneBound = 240 * time.Second
 
 // mayBeFresh reports whether the pending key's held tokens must be minted
 // again when it is completed: the relay may have made its mailbox afresh,

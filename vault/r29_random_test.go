@@ -49,7 +49,10 @@ import (
 // duplicate note. An honest pair must not suspend, nor end stale, except
 // the stated residuals, counted apart: rapid rotations (3 or more key
 // changes within 2 hours on a side, ending by quota_exceeded), a lock
-// longer than T, and a note told rather than delivered (rpToldResidual,
+// longer than T (with R29RP_RELAYROT, a copy whose recorded T had ended by
+// the time its mailbox was removed, a tie included, counts as dropped at T;
+// one with any of its T left then is a loss), and a note told rather than
+// delivered (rpToldResidual,
 // rpCrashToldResidual). The quota-wait and lock-wait residuals are closed
 // by card GC #6875's re-stamp at deposit. TestR29RandomPair fails when any
 // run ends outside them (rpAccepted).
@@ -236,9 +239,14 @@ type rpEpochSeen struct {
 	since time.Time
 }
 
+// rpTTL is the relay's message_ttl_seconds (T), 14 days; each copy records
+// its own T at the deposit (rpMsg.exp), which the drops then read.
+const rpTTL = 14 * 24 * time.Hour
+
 type rpMsg struct {
 	m    Message
 	at   time.Time
+	exp  time.Time // the relay's T for it, recorded at the deposit (at + rpTTL)
 	from int
 	typ  string // what the depositor sealed (decoded at deposit time)
 	note string // a test.note's inner id ("" for any other message)
@@ -677,7 +685,7 @@ func (w *rpWorld) pull(s int) {
 		note := w.noteAccepted(s, d.payload)
 		w.hasher = append(w.hasher, fmt.Sprintf("dep %d m%08d %s %s", s, w.n, typ, w.f.clk.Format(time.RFC3339)))
 		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: fmt.Sprintf("m%08d", w.n), Sender: relayauth.EncodeKey(sender), JTI: jti,
-			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, from: s, typ: typ, note: note, mb: d.mailbox})
+			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, exp: w.f.clk.Add(rpTTL), from: s, typ: typ, note: note, mb: d.mailbox})
 	}
 }
 
@@ -719,7 +727,7 @@ func (w *rpWorld) expire() {
 	for s := 0; s < 2; s++ {
 		kept := w.q[s][:0]
 		for _, x := range w.q[s] {
-			if w.f.clk.Sub(x.at) < 14*24*time.Hour {
+			if w.f.clk.Before(x.exp) {
 				kept = append(kept, x)
 			} else {
 				w.expired++

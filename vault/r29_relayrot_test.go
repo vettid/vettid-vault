@@ -358,9 +358,11 @@ func (w *rpWorld) rrExpire() {
 				kept = append(kept, m)
 				continue
 			}
-			if !x.removeAt.Before(m.at.Add(14 * 24 * time.Hour)) {
-				// Its T ended no later than the removal: the relay drops it at
-				// T (a tie included), as expire would; booked as a TTL drop.
+			if !x.removeAt.Before(m.exp) {
+				// Its T, as the relay recorded it at the deposit, ended no
+				// later than the removal (a tie included): dropped at T, as
+				// expire would drop it, so booked as a TTL drop (the lead's
+				// yes, #9441). With any of its T left it is a loss below.
 				w.expired++
 				if m.note != "" {
 					w.ttlNote[m.note] = true

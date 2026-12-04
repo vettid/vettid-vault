@@ -40,12 +40,13 @@ func inviteBundleCapabilities(t *testing.T, notOffered bool) {
 			t.Fatalf("%s: %v", kind, err)
 		}
 		if kind == KindApp {
-			want := 6 // hs_confirm from 0.86.0, approval_document from 0.89.0
+			want := 7 // hs_confirm from 0.86.0, approval_document from 0.89.0, item_ways (AV9)
 			if notOffered {
-				want = 5
+				want = 6
 			}
 			if len(b.Capabilities) != want || !altchan.HasCapability(b.Capabilities, altchan.CapRecoveryR) ||
 				!altchan.HasCapability(b.Capabilities, altchan.CapAttachments) ||
+				!altchan.HasCapability(b.Capabilities, altchan.CapItemWays) ||
 				altchan.HasCapability(b.Capabilities, altchan.CapRecoveryOffered) == notOffered {
 				t.Fatalf("transfer bundle: %q", b.Capabilities)
 			}

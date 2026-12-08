@@ -306,6 +306,12 @@ func (w *rpWorld) rrCheck(s int, mailbox, token string) (ed25519.PublicKey, erro
 		return nil, nil // not a mailbox of the pair's vaults (their apps'): not judged here, as in every mode
 	}
 	x := rr.live(mailbox)
+	if x != nil && !x.removeAt.IsZero() && !w.f.clk.Before(x.removeAt) {
+		// Its grace is over: the relay has removed it (RELAY-PROTOCOL
+		// §6.7), whether or not rrExpire has swept it yet. Accepting the
+		// deposit would drop it unseen at the sweep.
+		x = nil
+	}
 	if x == nil {
 		w.refused[CodeMailboxUnknown]++
 		w.logf("relay: %d's deposit to %s refused %s", s, short(mailbox), CodeMailboxUnknown)

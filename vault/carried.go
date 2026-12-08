@@ -315,20 +315,13 @@ func (m *Manager) discardCarried(p *Peer, e *OutboxEntry, tok, why string, now t
 }
 
 // carriedAdoptable reports whether c's tokens could be adopted: with
-// relay-key rotation a carried token naming an earlier key of the vault's
-// (a peer in S1 toward it) serves only its handshake's deposits and is
-// never adopted (adoptHeld asks for the current key), so it is not waited
-// for.
+// relay-key rotation a carried token naming a key of the vault's that
+// §3.4.2 RK17 does not keep (rk17Keeps, the rule adoptHeld applies through
+// keyForTokenFrom) serves only its handshake's deposits and is never
+// adopted, so it is not waited for.
 func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 	if !m.opt.RelayKeyRotation {
 		return true
-	}
-	cur := m.ownRelaySub()
-	keyFor := ""
-	if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
-		if m.ownKeyRank(rec.KeyFor) >= 0 {
-			keyFor = rec.KeyFor // adoptHeld takes one naming it too, while the key is held (keyForTokenFrom)
-		}
 	}
 	any := false
 	for i, t := range []string{c.Standing.Token, c.Reconnect.Token} {
@@ -336,12 +329,13 @@ func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 			continue
 		}
 		any = true
-		if sub, ok := tokenSub(t); !ok || sub == cur || keyFor != "" && sub == keyFor {
-			return true // one that may be adopted (adoptHeld judges it)
+		kind := TokStanding
+		if i == 1 {
+			kind = TokReconnect
 		}
-		// (§3.4.2 RK17) A standing token naming a held key newer than the
-		// key for p, between two vaults.
-		if sub, _ := tokenSub(t); i == 0 && p.Kind == KindConnection && keyFor != "" && m.ownKeyRank(sub) > m.ownKeyRank(keyFor) {
+		// One that may be adopted: adoptHeld judges it, by the same rule
+		// (keyForTokenFrom, §3.4.2 RK17).
+		if sub, ok := tokenSub(t); !ok || m.rk17Keeps(p, kind, m.ownKeyRank(sub)) {
 			return true
 		}
 	}

@@ -302,7 +302,7 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 // Either kind moves S2, so the order in which the two arrive does not
 // matter.
 func (m *Manager) storeIssuedRK17(p *Peer, kind, tok string, now time.Time) {
-	ht, n, err := m.heldTokenAnyKey(tok, p, p.Relay, kind)
+	ht, n, sub, err := m.heldTokenAnyKey(tok, p, p.Relay, kind)
 	if err != nil {
 		m.audit(now, "bad_issued_token", p.ID)
 		return
@@ -313,10 +313,6 @@ func (m *Manager) storeIssuedRK17(p *Peer, kind, tok string, now time.Time) {
 	if n < m.rk17Floor(p) {
 		m.audit(now, "bad_issued_token", p.ID)
 		return
-	}
-	sub := m.ownRelaySub()
-	if n < len(m.keys.oldRelay) {
-		sub = relayauth.EncodeKey(pubOf(m.keys.oldRelay[n]))
 	}
 	if kind == TokReconnect {
 		adopt := m.replacesHeldTok(p.Reconnect, ht)

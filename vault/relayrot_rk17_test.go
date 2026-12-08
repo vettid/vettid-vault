@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"crypto/ed25519"
+	"fmt"
 	"testing"
 	"time"
 
@@ -57,8 +59,10 @@ func (fx *rotFx) issue(m *Manager, c, kind string, i int, life time.Duration, jt
 	return ht
 }
 
-// keyFor is the age order of the vault's key for the connection.
-func keyFor(m *Manager, c string) int { return m.ownKeyRank(m.st.Relay.Recipients[c].KeyFor) }
+// keyFor is the age of the vault's key for the connection, as rk17Key
+// counts it (0 = K0): its rotation number less one, as the fixture's
+// vault numbers K0 1.
+func keyFor(m *Manager, c string) int { return m.keyForRank(m.st.Relay.Recipients[c]) - 1 }
 
 // audits counts the audit entries of event for the peer c.
 func audits(m *Manager, c, event string) int {
@@ -423,26 +427,121 @@ func TestRK17ReconnectFirstDepositsWaitForTheStandingToken(t *testing.T) {
 	}
 }
 
-// When the key for the peer is no longer held (a stale S1's), a token for
-// any held key is kept (every held key is newer); an advance to a key
-// between leaves the record stale, and one to the current key ends it.
+// When the key for the peer is no longer held (a stale S1's, K0 deleted),
+// a token for any held key is kept (every held key is newer); an advance to
+// a key between leaves the record stale, and one to the current key ends it.
 func TestRK17KeyForGoneFloorAndStale(t *testing.T) {
 	fx, c := rk17Fx(t)
 	fx.do(func(m *Manager) {
 		rec := m.st.Relay.Recipients[c]
-		rec.KeyFor, rec.Stale = relayauth.EncodeKey(rkPub(rkKey(0x5b))), true
-		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		rec.Stale = true
+		m.deleteOldKey(0, m.now()) // K0, the key for the peer
+		if m.ownKeyRank(rec.KeyFor) >= 0 {
+			t.Fatal("setup: K0 is still held")
+		}
+		fx.issue(m, c, TokStanding, 0, 20*24*time.Hour, "st-k1") // K1, now the first old key
 		if audits(m, c, "bad_issued_token") != 0 || keyFor(m, c) != 1 {
 			t.Fatal("a token for a held key was refused when the key for the peer is gone")
 		}
 		if !rec.Stale {
 			t.Fatal("an advance to a key between ended a stale S1")
 		}
-		fx.issue(m, c, TokStanding, 2, 20*24*time.Hour, "st-k2")
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k2")
 		if rec.Stale {
 			t.Fatal("the advance to the current key did not end the stale S1")
 		}
 	})
+}
+
+// Old keys are deleted each on its own, not oldest first: with the key for
+// the peer at K1 and K1 deleted while K0 stays, a token naming K0 is older
+// than the key for the peer, and is refused in relay.token.issued (S2 does
+// not move back) and from an update, a follow or a carried adoption
+// (keyForTokenFrom), while one for K2 is kept.
+func TestRK17KeyOrderSurvivesDeletion(t *testing.T) {
+	for _, kind := range []string{TokStanding, TokReconnect} {
+		t.Run(kind, func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			fx.do(func(m *Manager) {
+				fx.issue(m, c, kind, 1, 20*24*time.Hour, "k1-"+kind)
+				if keyFor(m, c) != 1 {
+					t.Fatal("setup: the key for the peer is not K1")
+				}
+				k0 := rk17Key(m, 0)
+				m.deleteOldKey(1, m.now()) // K1; K0 stays
+				if m.ownKeyRank(relayauth.EncodeKey(k0)) < 0 {
+					t.Fatal("setup: K0 is gone")
+				}
+				p := m.peer(c)
+				held := p.Standing
+				if kind == TokReconnect {
+					held = p.Reconnect
+				}
+				bad := audits(m, c, "bad_issued_token")
+				ht := fx.peerTok(m, c, k0, 25*24*time.Hour, "late-k0-"+kind)
+				m.storeIssuedTo(p, peerwire.TokenIssuedBody(kind, ht.Token), m.now())
+				if audits(m, c, "bad_issued_token") != bad+1 {
+					t.Error("a token naming K0, older than the deleted key for the peer, was not refused")
+				}
+				if keyFor(m, c) != 1 {
+					t.Errorf("S2 moved the key for the peer back to K%d", keyFor(m, c))
+				}
+				now := p.Standing
+				if kind == TokReconnect {
+					now = p.Reconnect
+				}
+				if now.Token != held.Token {
+					t.Error("the token naming K0 replaced the held one")
+				}
+				if _, err := m.keyForTokenFrom(ht.Token, p, p.Relay, kind); err == nil {
+					t.Error("keyForTokenFrom kept a token naming K0")
+				}
+				if m.carriedAdoptable(p, carriedOf(kind, ht)) {
+					t.Error("a carried token naming K0 is waited for")
+				}
+			})
+		})
+	}
+}
+
+// carriedOf is carried tokens holding only ht, as kind.
+func carriedOf(kind string, ht HeldToken) *CarriedTokens {
+	if kind == TokReconnect {
+		return &CarriedTokens{Reconnect: ht}
+	}
+	return &CarriedTokens{Standing: ht}
+}
+
+// Waiting for carried tokens and adopting them judge by one rule (RK17,
+// rk17Keeps): for each kind and each key, with the key for the peer held,
+// moved to a key between, and deleted, carriedAdoptable waits exactly for
+// the tokens keyForTokenFrom would keep.
+func TestRK17CarriedWaitMatchesAdoption(t *testing.T) {
+	for _, step := range []string{"held", "between", "deleted"} {
+		t.Run(step, func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				keys := [][]byte{rk17Key(m, 0), rk17Key(m, 1), rk17Key(m, 2), rkPub(rkKey(0x5e))}
+				switch step {
+				case "between":
+					fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+				case "deleted":
+					fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+					m.deleteOldKey(1, m.now())
+				}
+				for _, kind := range []string{TokStanding, TokReconnect} {
+					for i, k := range keys {
+						ht := fx.peerTok(m, c, k, 20*24*time.Hour, fmt.Sprintf("w-%s-%d", kind, i))
+						_, err := m.keyForTokenFrom(ht.Token, p, p.Relay, kind)
+						if got := m.carriedAdoptable(p, carriedOf(kind, ht)); got != (err == nil) {
+							t.Errorf("%s token for key %d: waited for %v, adopted %v", kind, i, got, err == nil)
+						}
+					}
+				}
+			})
+		})
+	}
 }
 
 // At an advance to a key between, an update still owed stays owed, and an
@@ -464,4 +563,26 @@ func TestRK17AdvanceBetweenUpdates(t *testing.T) {
 			t.Fatal("an owed update was no longer owed after an advance to a key between")
 		}
 	})
+}
+
+// setKeyFor sets rec's key for the recipient to sub, as a test's shortcut
+// for S2 or a rotation: its rotation number is then judged from sub (the
+// key's own while held, else older than every key held), as for a record
+// from before KeyForSeq.
+func setKeyFor(rec *RelayRecipient, sub string) {
+	rec.KeyFor, rec.KeyForSeq = sub, 0
+}
+
+// addOldKeys gives m the earlier relay keys ks, after those it holds, as a
+// test's shortcut for rotations: each with its state entry, the keys
+// numbered by position, the current key last.
+func addOldKeys(m *Manager, ks ...ed25519.PrivateKey) {
+	for _, k := range ks {
+		m.keys.oldRelay = append(m.keys.oldRelay, k)
+		m.st.Relay.Old = append(m.st.Relay.Old, OldRelayKey{Mailbox: mailboxOf(k)})
+	}
+	for i := range m.st.Relay.Old {
+		m.st.Relay.Old[i].Seq = i + 1
+	}
+	m.st.Relay.Seq = len(m.st.Relay.Old) + 1
 }

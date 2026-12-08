@@ -28,18 +28,42 @@ func (m *Manager) ownRelaySub() string {
 }
 
 // ownKeyRank is the age order of the vault's relay key whose sub is sub:
-// the old keys by index, then the current key; -1 for a key the vault does
-// not hold.
+// its rotation number (RelayState.Seq), which an older key's deletion does
+// not change; -1 for a key the vault does not hold.
 func (m *Manager) ownKeyRank(sub string) int {
+	m.st.Relay.seqs()
 	if sub == m.ownRelaySub() {
-		return len(m.keys.oldRelay)
+		return m.st.Relay.Seq
 	}
+	if i := m.ownKeyIndex(sub); i >= 0 && i < len(m.st.Relay.Old) {
+		return m.st.Relay.Old[i].Seq
+	}
+	return -1
+}
+
+// ownKeyIndex is the index in keys.oldRelay (and RelayState.Old) of the
+// vault's old relay key whose sub is sub, or -1.
+func (m *Manager) ownKeyIndex(sub string) int {
 	for i, k := range m.keys.oldRelay {
 		if relayauth.EncodeKey(pubOf(k)) == sub {
 			return i
 		}
 	}
 	return -1
+}
+
+// keyForRank is the age order of the vault's key for the recipient of rec
+// (§3.4.1 S1), held or deleted since: §3.4.2 RK17 judges a token's key
+// against it. A record from before KeyForSeq whose key is gone counts it as
+// older than every key held, as such a state deleted no key out of order.
+func (m *Manager) keyForRank(rec *RelayRecipient) int {
+	if rec.KeyForSeq > 0 {
+		return rec.KeyForSeq
+	}
+	if n := m.ownKeyRank(rec.KeyFor); n >= 0 {
+		return n
+	}
+	return 0
 }
 
 // inS1 reports whether the vault's key for the recipient id is not its
@@ -134,11 +158,11 @@ func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 		return false
 	}
 	n := m.ownKeyRank(sub)
-	if n < 0 || m.ownKeyRank(rec.KeyFor) >= n {
+	if n < 0 || m.keyForRank(rec) >= n {
 		return false
 	}
 	cur := sub == m.ownRelaySub()
-	rec.KeyFor, m.dirty = sub, true
+	rec.KeyFor, rec.KeyForSeq, m.dirty = sub, n, true
 	if cur {
 		// S1 is over; at a key between it goes on, and a stale S1 stays stale.
 		rec.Stale = false
@@ -171,8 +195,8 @@ func (m *Manager) standingBehindKeyFor(p *Peer) bool {
 	if !ok {
 		return false
 	}
-	have, want := m.ownKeyRank(sub), m.ownKeyRank(rec.KeyFor)
-	return have >= 0 && want >= 0 && have < want
+	have := m.ownKeyRank(sub)
+	return have >= 0 && have < m.keyForRank(rec)
 }
 
 // offerStanding is the adoption of p's valid standing token ht (from:
@@ -476,7 +500,7 @@ func (m *Manager) rekeyAddr(p *Peer) handshake.RelayAddr {
 	if p.Kind == KindConnection || !m.inS1(p.ID) {
 		return m.ownAddr()
 	}
-	i := m.ownKeyRank(m.st.Relay.Recipients[p.ID].KeyFor)
+	i := m.ownKeyIndex(m.st.Relay.Recipients[p.ID].KeyFor)
 	if i < 0 || i >= len(m.keys.oldRelay) || i >= len(m.st.Relay.Old) {
 		return m.ownAddr()
 	}
@@ -539,11 +563,8 @@ func (m *Manager) restartOwedTick(p *Peer, now time.Time) {
 		return
 	}
 	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && rec.RestartOwed {
-		n := m.ownKeyRank(rec.KeyFor) // (§3.4.2 RK17) S2 may have moved it to a key between
-		if n < 0 {
-			n = m.ownKeyRank(m.ownRelaySub())
-		}
-		m.restartOldReconnects(p, n, now)
+		// (§3.4.2 RK17) S2 may have moved it to a key between.
+		m.restartOldReconnects(p, m.keyForRank(rec), now)
 	}
 }
 

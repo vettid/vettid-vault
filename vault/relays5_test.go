@@ -558,7 +558,7 @@ func TestS1RestartKeepsAnOwedRestart(t *testing.T) {
 	fx.ackKey(c)
 	fx.do(func(m *Manager) {
 		m.st.Relay.Recipients[c].RestartOwed = true
-		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(pubOf(m.keys.relay)) // acknowledged: the reset applies at the next write
+		setKeyFor(m.st.Relay.Recipients[c], encodeRelayKey(pubOf(m.keys.relay))) // acknowledged: the reset applies at the next write
 	})
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)

@@ -22,7 +22,7 @@ import (
 func rk17Held(f *r29Fx) (oK0, oK1 ed25519.PrivateKey) {
 	oK0, oK1 = rkKey(0xc0), rkKey(0xc1)
 	f.do(0, func(m *Manager, p *Peer) {
-		m.keys.oldRelay = append(m.keys.oldRelay, oK0, oK1)
+		addOldKeys(m, oK0, oK1)
 		if m.st.Relay.Recipients == nil {
 			m.st.Relay.Recipients = map[string]*RelayRecipient{}
 		}

@@ -914,6 +914,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 }
 
 func (st *State) init() {
+	st.Relay.seqs()
 	// Any waiting session-mode deposit may have reached the relay:
 	//   - card GC #6875: not a clean end (a crash after a deposit the relay
 	//     accepted, before the write that stored its Tried);

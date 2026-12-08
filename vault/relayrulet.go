@@ -237,20 +237,59 @@ func unverifiedIss(tok string) string {
 // vault names that key in its update's tokens and in a reconnect's carried
 // ones (lead's ruling, GC #20678); refusing them would leave both sides of
 // a pair that rotated at once each refusing the other's update.
+//
+// (0.100.2, §3.4.2 RK17) Between two vaults, from an update, an RK8 follow
+// or a carried adoption: a standing token is kept when it names the current
+// key or a key the vault holds no older than its key for p; a reconnect
+// token when it names the current key or the key for p, while held.
 func (m *Manager) keyForTokenFrom(tok string, p *Peer, r PeerRelay, kind string) (HeldToken, error) {
 	ht, err := m.heldTokenFrom(tok, p, r, kind)
 	if err == nil || !m.opt.RelayKeyRotation || m.st.Relay.Recipients == nil {
 		return ht, err
 	}
 	rec := m.st.Relay.Recipients[p.ID]
-	sub, ok := tokenSub(tok)
-	if rec == nil || !ok || sub != rec.KeyFor || sub == m.ownRelaySub() {
+	if rec == nil {
 		return ht, err
 	}
-	for _, k := range m.keys.oldRelay {
-		if relayauth.EncodeKey(pubOf(k)) == sub {
-			return m.tokenFromFor(tok, p, r, kind, pubOf(k))
-		}
+	floor := m.ownKeyRank(rec.KeyFor)
+	t, n, err2 := m.heldTokenAnyKey(tok, p, r, kind)
+	if err2 != nil || floor < 0 || n == m.ownKeyRank(m.ownRelaySub()) {
+		return ht, err
+	}
+	if n == floor || n > floor && kind == TokStanding && p.Kind == KindConnection {
+		return t, nil
 	}
 	return ht, err
+}
+
+// heldTokenAnyKey is heldTokenFrom for a token whose sub may name any relay
+// key the vault holds (its current key or an earlier one it keeps for
+// deposits; never the pending key), with the age order (ownKeyRank) of the
+// key it names: §7.1's holder's checks, before RK17 judges the key.
+func (m *Manager) heldTokenAnyKey(tok string, p *Peer, r PeerRelay, kind string) (HeldToken, int, error) {
+	own := m.keys.relay.Public().(ed25519.PublicKey)
+	n := len(m.keys.oldRelay)
+	if sub, ok := tokenSub(tok); ok {
+		for i, k := range m.keys.oldRelay {
+			if relayauth.EncodeKey(pubOf(k)) == sub {
+				own, n = pubOf(k), i
+			}
+		}
+	}
+	ht, err := m.tokenFromFor(tok, p, r, kind, own)
+	return ht, n, err
+}
+
+// rk17Floor is the age order (ownKeyRank) of the oldest key a token p gives
+// in relay.token.issued may name (§3.4.2 RK17): the vault's key for p while
+// it holds that key, else its current key.
+func (m *Manager) rk17Floor(p *Peer) int {
+	if m.st.Relay.Recipients != nil {
+		if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
+			if f := m.ownKeyRank(rec.KeyFor); f >= 0 {
+				return f
+			}
+		}
+	}
+	return m.ownKeyRank(m.ownRelaySub())
 }

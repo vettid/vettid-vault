@@ -32,7 +32,7 @@ func (m *Manager) adoptHeld(p *Peer, kind string, held *HeldToken, c HeldToken) 
 		}
 	}
 	if kind == TokStanding && held == &p.Standing && c.Token != "" {
-		m.offerStanding(p, c, "carried", m.now()) // §3.4.1 S2 at a carried token's adoption
+		m.offerStanding(p, c, "carried", m.now()) // between vaults no S2 (§3.4.2 RK3, RK17)
 		return
 	}
 	if c.Token != "" && m.replacesHeldTok(*held, c) {
@@ -331,13 +331,18 @@ func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 		}
 	}
 	any := false
-	for _, t := range []string{c.Standing.Token, c.Reconnect.Token} {
+	for i, t := range []string{c.Standing.Token, c.Reconnect.Token} {
 		if t == "" {
 			continue
 		}
 		any = true
 		if sub, ok := tokenSub(t); !ok || sub == cur || keyFor != "" && sub == keyFor {
 			return true // one that may be adopted (adoptHeld judges it)
+		}
+		// (§3.4.2 RK17) A standing token naming a held key newer than the
+		// key for p, between two vaults.
+		if sub, _ := tokenSub(t); i == 0 && p.Kind == KindConnection && keyFor != "" && m.ownKeyRank(sub) > m.ownKeyRank(keyFor) {
+			return true
 		}
 	}
 	return !any

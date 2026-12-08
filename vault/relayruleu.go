@@ -203,10 +203,14 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 			p.RelayAwaitRC = now.UTC()
 		}
 	}
-	// §3.4.1 S2: a token for the vault's current key arrived. After the
-	// reconnect token is replaced, so that S2 (a)'s restart judges the new
-	// one, and an owed restart waiting for it is made.
-	m.s2Advance(p, st.Token, now)
+	// §3.4.1 S2 toward a device: a token for the vault's current key
+	// arrived. After the reconnect token is replaced, so that S2 (a)'s
+	// restart judges the new one, and an owed restart waiting for it is
+	// made. Between two vaults an update's tokens move nothing: the key for
+	// p advances only at p's relay.token.issued (§3.4.2 RK3, RK17).
+	if p.Kind != KindConnection {
+		m.s2Advance(p, st.Token, now)
+	}
 	if p.Kind == KindConnection {
 		m.restartOwedTick(p, now)
 	}

@@ -1,0 +1,283 @@
+package vault
+
+import (
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+
+	"github.com/vettid/vettid-vault/vms/peerwire"
+)
+
+// VAULT-MESSAGING 0.100.2 §3.4.2 RK17, "Which key a kept token may name":
+// between two vaults, a token in relay.token.issued, of either kind, is kept
+// when it names a relay key the vault holds that is no older than its key
+// for the peer, and moves that key (S2) to the key it names; an update's, a
+// follow's or a carried token moves nothing.
+
+// rk17Fx is s1Fx after a second rotation: the vault holds K0 and K1 as old
+// keys and K2 as current, and the connection's key for it is still K0 (it
+// followed neither rotation).
+func rk17Fx(t *testing.T) (*rotFx, string) {
+	t.Helper()
+	fx, c := s1Fx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.do(func(m *Manager) {
+		if len(m.keys.oldRelay) != 2 {
+			t.Fatalf("setup: %d old relay keys, want 2", len(m.keys.oldRelay))
+		}
+		if got := m.st.Relay.Recipients[c].KeyFor; got != relayauth.EncodeKey(pubOf(m.keys.oldRelay[0])) {
+			t.Fatal("setup: the connection's key for the vault is not K0")
+		}
+		// The held standing token names K0, as the peer's before it follows.
+		m.peer(c).Standing = fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "held-k0")
+	})
+	return fx, c
+}
+
+// rk17Key is the vault's relay key of age i (0 = K0, 1 = K1, 2 = K2, the
+// current one).
+func rk17Key(m *Manager, i int) []byte {
+	if i < len(m.keys.oldRelay) {
+		return pubOf(m.keys.oldRelay[i])
+	}
+	return pubOf(m.keys.relay)
+}
+
+// issue is the connection's relay.token.issued of kind for the vault's key
+// of age i, valid for life.
+func (fx *rotFx) issue(m *Manager, c, kind string, i int, life time.Duration, jti string) HeldToken {
+	fx.t.Helper()
+	ht := fx.peerTok(m, c, rk17Key(m, i), life, jti)
+	m.storeIssuedTo(m.peer(c), peerwire.TokenIssuedBody(kind, ht.Token), m.now())
+	return ht
+}
+
+// keyFor is the age order of the vault's key for the connection.
+func keyFor(m *Manager, c string) int { return m.ownKeyRank(m.st.Relay.Recipients[c].KeyFor) }
+
+// audits counts the audit entries of event for the peer c.
+func audits(m *Manager, c, event string) int {
+	n := 0
+	for _, a := range m.st.Audit {
+		if a.Event == event && a.PeerID == c {
+			n++
+		}
+	}
+	return n
+}
+
+// The peer followed only the first of two quick rotations: its token for K1
+// is kept and moves the key for it from K0 to K1, S1 going on toward K2;
+// its later token for K2 ends S1. Either kind moves it.
+func TestRK17IssuedForAKeyBetweenAdvances(t *testing.T) {
+	for _, kind := range []string{TokStanding, TokReconnect} {
+		t.Run(kind, func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			fx.do(func(m *Manager) {
+				ht := fx.issue(m, c, kind, 1, 20*24*time.Hour, "k1-"+kind)
+				if audits(m, c, "bad_issued_token") != 0 {
+					t.Fatal("a token for K1, newer than the key for the peer, was refused")
+				}
+				held := m.peer(c).Standing
+				if kind == TokReconnect {
+					held = m.peer(c).Reconnect
+				}
+				if held.Token != ht.Token {
+					t.Fatal("the token for K1 was not held")
+				}
+				if keyFor(m, c) != 1 {
+					t.Fatalf("the key for the peer is K%d, want K1", keyFor(m, c))
+				}
+				if !m.inS1(c) {
+					t.Fatal("S1 ended at a key that is not the current one")
+				}
+				fx.issue(m, c, kind, 2, 20*24*time.Hour, "k2-"+kind)
+				if keyFor(m, c) != 2 || m.inS1(c) {
+					t.Fatal("the token for the current key did not end S1")
+				}
+			})
+		})
+	}
+}
+
+// Both kinds for the same key, in either order: the first moves the key,
+// the second is kept and moves nothing more.
+func TestRK17EitherOrderOfTheTwoKinds(t *testing.T) {
+	for _, first := range []string{TokStanding, TokReconnect} {
+		t.Run(first+"-first", func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			second := TokReconnect
+			if first == TokReconnect {
+				second = TokStanding
+			}
+			fx.do(func(m *Manager) {
+				fx.issue(m, c, first, 1, 20*24*time.Hour, "a")
+				s1 := m.st.Relay.Recipients[c].S1Since
+				b := fx.issue(m, c, second, 1, 20*24*time.Hour, "b")
+				if keyFor(m, c) != 1 {
+					t.Fatalf("the key for the peer is K%d, want K1", keyFor(m, c))
+				}
+				held := m.peer(c).Standing
+				if second == TokReconnect {
+					held = m.peer(c).Reconnect
+				}
+				if held.Token != b.Token {
+					t.Fatal("the second kind for the same key was not held")
+				}
+				if !m.st.Relay.Recipients[c].S1Since.Equal(s1) {
+					t.Fatal("an advance restarted S1's clock (#20657 D)")
+				}
+				if audits(m, c, "bad_issued_token") != 0 {
+					t.Fatal("a token was refused")
+				}
+			})
+		})
+	}
+}
+
+// A token naming a key older than the key for the peer is refused
+// (bad_issued_token), as is one naming a key the vault does not hold; the
+// held token stays and nothing moves.
+func TestRK17IssuedForAnOlderOrUnheldKeyRefused(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "k1")
+		held := m.peer(c).Standing
+		for _, tc := range []struct {
+			name string
+			own  []byte
+		}{
+			{"older", rk17Key(m, 0)},
+			{"unheld", rkPub(rkKey(0x5a))},
+		} {
+			before := audits(m, c, "bad_issued_token")
+			for _, kind := range []string{TokStanding, TokReconnect} {
+				ht := fx.peerTok(m, c, tc.own, 20*24*time.Hour, tc.name+kind)
+				m.storeIssuedTo(m.peer(c), peerwire.TokenIssuedBody(kind, ht.Token), m.now())
+				if m.peer(c).Standing.Token == ht.Token || m.peer(c).Reconnect.Token == ht.Token {
+					t.Fatalf("%s %s: held", tc.name, kind)
+				}
+			}
+			if got := audits(m, c, "bad_issued_token") - before; got != 2 {
+				t.Fatalf("%s: %d bad_issued_token, want 2", tc.name, got)
+			}
+			if keyFor(m, c) != 1 || m.peer(c).Standing.Token != held.Token {
+				t.Fatalf("%s: the key for the peer or the held token moved", tc.name)
+			}
+		}
+	})
+}
+
+// A reconnect token with the held one's jti is ignored before RK17's other
+// rules, without an audit entry, even when it now names a key older than
+// the key for the peer.
+func TestRK17SameJTIIgnoredFirst(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		rc := fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+		fx.issue(m, c, TokStanding, 2, 20*24*time.Hour, "st-k2") // the key for the peer moves to K2
+		if keyFor(m, c) != 2 || m.peer(c).Reconnect.Token != rc.Token {
+			t.Fatal("setup")
+		}
+		n := len(m.st.Audit)
+		m.storeIssuedTo(m.peer(c), peerwire.TokenIssuedBody(TokReconnect, rc.Token), m.now())
+		if len(m.st.Audit) != n {
+			t.Fatalf("the same-jti duplicate was audited %q", m.st.Audit[len(m.st.Audit)-1].Event)
+		}
+		if m.peer(c).Reconnect.Token != rc.Token || keyFor(m, c) != 2 {
+			t.Fatal("the duplicate changed what is held or the key for the peer")
+		}
+	})
+}
+
+// Between reconnect tokens, the newer key wins whatever their exp: one for
+// K2 with a short exp replaces one for K1 with a long exp; one for K1 with a
+// later exp does not replace it, is audited issued_token_not_newer, and
+// still counts for S2.
+func TestRK17ReconnectOrderByKeyBeforeExp(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		fx.issue(m, c, TokReconnect, 1, 90*24*time.Hour, "rc-k1-long")
+		k2 := fx.issue(m, c, TokReconnect, 2, 2*24*time.Hour, "rc-k2-short")
+		if m.peer(c).Reconnect.Token != k2.Token {
+			t.Fatal("a reconnect token for the newer key did not replace one with a later exp")
+		}
+	})
+	fx2, c2 := rk17Fx(t)
+	fx2.do(func(m *Manager) {
+		// The held reconnect token names K2 (an update's, which moves
+		// nothing): the key for the peer is still K0.
+		k2 := fx2.peerTok(m, c2, rk17Key(m, 2), 2*24*time.Hour, "rc-k2-update")
+		m.peer(c2).Reconnect = k2
+		fx2.issue(m, c2, TokReconnect, 1, 90*24*time.Hour, "rc-k1-later")
+		if m.peer(c2).Reconnect.Token != k2.Token {
+			t.Fatal("a reconnect token for an older key replaced one for a newer key")
+		}
+		if audits(m, c2, "issued_token_not_newer") != 1 {
+			t.Fatal("the loser was not audited issued_token_not_newer")
+		}
+		if keyFor(m, c2) != 1 {
+			t.Fatalf("the loser did not count for S2: the key for the peer is K%d, want K1", keyFor(m, c2))
+		}
+	})
+}
+
+// From a carried adoption: a reconnect token naming the key for the peer,
+// and a standing token naming a held key newer than it, are kept; neither
+// moves the key for the peer. A carried reconnect token naming a key newer
+// than the key for the peer that is not the current one is not kept.
+func TestRK17CarriedTokensKeptMoveNothing(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		rc := fx.peerTok(m, c, rk17Key(m, 0), 20*24*time.Hour, "c-rc-k0")
+		st := fx.peerTok(m, c, rk17Key(m, 1), 20*24*time.Hour, "c-st-k1")
+		p.Reconnect, p.Standing = HeldToken{}, HeldToken{}
+		m.adoptCarried(p, &CarriedTokens{Standing: st, Reconnect: rc})
+		if p.Reconnect.Token != rc.Token {
+			t.Fatal("a carried reconnect token naming the key for the peer was not kept")
+		}
+		if p.Standing.Token != st.Token {
+			t.Fatal("a carried standing token naming a held key newer than the key for the peer was not kept")
+		}
+		if keyFor(m, c) != 0 {
+			t.Fatal("a carried adoption moved the key for the peer")
+		}
+		rc1 := fx.peerTok(m, c, rk17Key(m, 1), 20*24*time.Hour, "c-rc-k1")
+		m.adoptCarried(p, &CarriedTokens{Reconnect: rc1})
+		if p.Reconnect.Token == rc1.Token {
+			t.Fatal("a carried reconnect token naming a key between was kept")
+		}
+	})
+}
+
+// Toward a device relay.token.issued is as built: only a token for the
+// current key is kept (it runs S2); one for an earlier key is refused.
+func TestRK17DeviceIssuedUnchanged(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.oldKeyStanding("dev1")
+	fx.do(func(m *Manager) {
+		if !m.inS1("dev1") {
+			t.Fatal("setup: the app is not in S1")
+		}
+		before := audits(m, "dev1", "bad_issued_token")
+		old := fx.peerTok(m, "dev1", pubOf(m.keys.oldRelay[0]), 20*24*time.Hour, "dev-old")
+		m.storeIssuedTo(m.peer("dev1"), peerwire.TokenIssuedBody(TokStanding, old.Token), m.now())
+		if audits(m, "dev1", "bad_issued_token") != before+1 {
+			t.Fatal("a device's token for an earlier key was not refused")
+		}
+		cur := fx.peerTok(m, "dev1", pubOf(m.keys.relay), 10*24*time.Hour, "dev-cur")
+		m.storeIssuedTo(m.peer("dev1"), peerwire.TokenIssuedBody(TokStanding, cur.Token), m.now())
+		if m.peer("dev1").Standing.Token != cur.Token || m.inS1("dev1") {
+			t.Fatal("a device's token for the current key did not run S2")
+		}
+	})
+}

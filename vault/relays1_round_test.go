@@ -61,14 +61,25 @@ func TestRelayS2AtAnIssuedTokenWithAnEarlierExp(t *testing.T) {
 	})
 }
 
-func TestRelayS2AtACarriedToken(t *testing.T) {
+// (0.100.2, §3.4.2 RK3, RK17) Between two vaults a carried standing token
+// for the current key is adopted but moves nothing: the key for the peer
+// moves only at its relay.token.issued, which then runs S2.
+func TestRelayRK17CarriedTokenMovesNothing(t *testing.T) {
 	fx, c := s1Fx(t)
 	fx.oldKeyStanding(c)
 	fx.do(func(m *Manager) {
 		ht := fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "carried-cur")
 		m.adoptCarried(m.peer(c), &CarriedTokens{Standing: ht})
-		if m.peer(c).Standing.Token != ht.Token || m.inS1(c) {
-			t.Fatal("a carried token for the current key did not run S2")
+		if m.peer(c).Standing.Token != ht.Token {
+			t.Fatal("the carried token for the current key was not adopted")
+		}
+		if !m.inS1(c) {
+			t.Fatal("a carried token moved the key for the peer (S2)")
+		}
+		is := fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "issued-cur")
+		m.storeIssuedTo(m.peer(c), peerwire.TokenIssuedBody(TokStanding, is.Token), m.now())
+		if m.inS1(c) {
+			t.Fatal("the later relay.token.issued did not run S2")
 		}
 	})
 }
@@ -107,7 +118,8 @@ func TestRelayS1UpdateOnlyOnTheKeyForToken(t *testing.T) {
 			t.Fatal("setup: no update queued")
 		}
 		upd = m.st.Outbox[len(m.st.Outbox)-1].ID
-		// The held token moved to the current key by a path that ran no S2.
+		// The held token moved to the current key by a path that ran no S2
+		// (an update's or a carried token, §3.4.2 RK17).
 		m.peer(c).Standing = fx.peerTok(m, c, pubOf(m.keys.relay), 10*24*time.Hour, "cur-no-s2")
 	})
 	got := fx.depositedIDs(fx.drain)
@@ -115,8 +127,39 @@ func TestRelayS1UpdateOnlyOnTheKeyForToken(t *testing.T) {
 		t.Fatal("the update was deposited on a token for another key")
 	}
 	fx.do(func(m *Manager) {
-		if m.inS1(c) {
-			t.Fatal("the token for the current key did not run S2 at the update's deposit")
+		if !m.inS1(c) {
+			t.Fatal("between two vaults the update's deposit ran S2 (only relay.token.issued moves it)")
+		}
+	})
+}
+
+// Toward a device the guard is as built: a held token naming the current
+// key is S2's arrival at the update's deposit.
+func TestRelayS1DeviceUpdateOnTheCurrentKeyRunsS2(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.drain()
+	fx.oldKeyStanding("dev1")
+	var upd string
+	fx.do(func(m *Manager) {
+		if !m.inS1("dev1") {
+			t.Fatal("setup: the app is not in S1")
+		}
+		if !m.depositAddressUpdate(m.peer("dev1"), m.st.Relay.Recipients["dev1"], m.now()) {
+			t.Fatal("setup: no update queued")
+		}
+		upd = m.st.Outbox[len(m.st.Outbox)-1].ID
+		m.peer("dev1").Standing = fx.peerTok(m, "dev1", pubOf(m.keys.relay), 10*24*time.Hour, "dev-cur-no-s2")
+	})
+	got := fx.depositedIDs(fx.drain)
+	if got[upd] {
+		t.Fatal("the update was deposited on a token for another key")
+	}
+	fx.do(func(m *Manager) {
+		if m.inS1("dev1") {
+			t.Fatal("toward a device the token for the current key no longer runs S2 at the update's deposit")
 		}
 	})
 }

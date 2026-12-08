@@ -283,6 +283,12 @@ type rpWorld struct {
 	// (judgeAdoption).
 	violations    []string
 	issuedRevoked int
+	// R29RP_RELAYROT: the relay keys side o's record of the other side has
+	// named (current or earlier), and the current one, as last read while o
+	// was unlocked (rkSample), so that rk17KeyFor can judge an issuer that is
+	// locked or has deleted the earlier key since
+	rkKeys [2][][]byte
+	rkCur  [2][]byte
 	// the optional modes (R29RP_SHUFFLE, R29RP_REFRESH)
 	md        rpModes
 	srng      *rand.Rand      // the shuffle's, seeded from the run
@@ -671,6 +677,7 @@ func (w *rpWorld) pull(s int) {
 		m.mu.Lock()
 		_ = m.flushThenDrain(context.Background())
 		m.mu.Unlock()
+		w.rkSample(s)
 	}
 	w.seeEpoch(s)
 	r := w.f.d[s].relay
@@ -1454,6 +1461,8 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
+		w.rkSample(0)
+		w.rkSample(1)
 	}
 	w.quiesce()
 	v := w.verdict()
@@ -1654,8 +1663,10 @@ func TestR29UnlockCollectSeeds(t *testing.T) {
 // rk17KeyFor reports whether sub is side s's key for the other side (its
 // RelayRecipient.KeyFor), read in the write in which s adopts (the Adopt
 // hook runs under s's lock), and the other side, the issuer, has followed
-// s past that key (it is an earlier relay key on its record of s): RK17's
-// case of a carried reconnect token, revoked at that follow. A token the
+// s past that key (its record of s named it once and names another now):
+// RK17's case of a carried reconnect token, revoked at that follow. The
+// issuer's record is read live while it is unlocked, else as last sampled
+// (rkSample); an earlier key it has deleted since still counts. A token the
 // issuer revoked for any other reason (an abandoned or dropped handshake)
 // stays an R29-T1 violation.
 func (w *rpWorld) rk17KeyFor(s int, sub string) bool {
@@ -1667,14 +1678,34 @@ func (w *rpWorld) rk17KeyFor(s int, sub string) bool {
 	if rec == nil || rec.KeyFor != sub || sub == m.ownRelaySub() {
 		return false
 	}
-	o := 1 - s
-	if w.locked[o] || w.f.m(o).st == nil {
-		return false
-	}
 	pk, ok := relayauth.DecodeKey(sub)
 	if !ok {
 		return false
 	}
-	q := w.f.p(o) // the issuer's record of s
-	return q != nil && !bytes.Equal(q.Relay.PK, pk) && q.earlierRelay(pk) != nil
+	o := 1 - s // the issuer
+	w.rkSample(o)
+	return w.rkCur[o] != nil && !bytes.Equal(w.rkCur[o], pk) &&
+		slices.ContainsFunc(w.rkKeys[o], func(k []byte) bool { return bytes.Equal(k, pk) })
+}
+
+// rkSample records the relay keys side o's record of the other side names
+// (R29RP_RELAYROT), unless o is locked.
+func (w *rpWorld) rkSample(o int) {
+	if !w.md.relayrot || w.locked[o] || w.f.m(o).st == nil {
+		return
+	}
+	q := w.f.p(o)
+	if q == nil {
+		return
+	}
+	add := func(k []byte) {
+		if !slices.ContainsFunc(w.rkKeys[o], func(x []byte) bool { return bytes.Equal(x, k) }) {
+			w.rkKeys[o] = append(w.rkKeys[o], bytes.Clone(k))
+		}
+	}
+	add(q.Relay.PK)
+	for _, e := range q.EarlierRelays {
+		add(e.Relay.PK)
+	}
+	w.rkCur[o] = bytes.Clone(q.Relay.PK)
 }

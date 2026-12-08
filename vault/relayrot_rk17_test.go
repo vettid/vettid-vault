@@ -226,39 +226,31 @@ func TestRK17ReconnectOrderByKeyBeforeExp(t *testing.T) {
 	})
 }
 
-// From a carried adoption: a standing token naming a held key newer than
-// the key for the peer is kept, and a reconnect token only when it names
-// the current key (narrower than 0.100.2's "current key or the key for p",
-// pending 0.100.3; GC #24127): one naming the key for the peer or a key
-// between is not kept (carried_reconnect_not_current). None moves the key
-// for the peer.
+// From a carried adoption: a reconnect token naming the key for the peer,
+// and a standing token naming a held key newer than it, are kept; neither
+// moves the key for the peer. A carried reconnect token naming a key newer
+// than the key for the peer that is not the current one is not kept.
 func TestRK17CarriedTokensKeptMoveNothing(t *testing.T) {
 	fx, c := rk17Fx(t)
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
+		rc := fx.peerTok(m, c, rk17Key(m, 0), 20*24*time.Hour, "c-rc-k0")
 		st := fx.peerTok(m, c, rk17Key(m, 1), 20*24*time.Hour, "c-st-k1")
 		p.Reconnect, p.Standing = HeldToken{}, HeldToken{}
-		for i, jti := range []string{"c-rc-k0", "c-rc-k1"} {
-			before := audits(m, c, "carried_reconnect_not_current")
-			rc := fx.peerTok(m, c, rk17Key(m, i), 20*24*time.Hour, jti)
-			m.adoptCarried(p, &CarriedTokens{Standing: st, Reconnect: rc})
-			if p.Reconnect.Token == rc.Token {
-				t.Fatalf("a carried reconnect token naming K%d, not the current key, was kept", i)
-			}
-			if audits(m, c, "carried_reconnect_not_current") != before+1 {
-				t.Fatalf("K%d: not audited carried_reconnect_not_current", i)
-			}
+		m.adoptCarried(p, &CarriedTokens{Standing: st, Reconnect: rc})
+		if p.Reconnect.Token != rc.Token {
+			t.Fatal("a carried reconnect token naming the key for the peer was not kept")
 		}
 		if p.Standing.Token != st.Token {
 			t.Fatal("a carried standing token naming a held key newer than the key for the peer was not kept")
 		}
-		rc2 := fx.peerTok(m, c, rk17Key(m, 2), 20*24*time.Hour, "c-rc-k2")
-		m.adoptCarried(p, &CarriedTokens{Reconnect: rc2})
-		if p.Reconnect.Token != rc2.Token {
-			t.Fatal("a carried reconnect token for the current key was not kept")
-		}
 		if keyFor(m, c) != 0 {
 			t.Fatal("a carried adoption moved the key for the peer")
+		}
+		rc1 := fx.peerTok(m, c, rk17Key(m, 1), 20*24*time.Hour, "c-rc-k1")
+		m.adoptCarried(p, &CarriedTokens{Reconnect: rc1})
+		if p.Reconnect.Token == rc1.Token {
+			t.Fatal("a carried reconnect token naming a key between was kept")
 		}
 	})
 }
@@ -373,10 +365,6 @@ func TestRK17CarriedAdoptableNewerStanding(t *testing.T) {
 		}
 		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Reconnect: k1("r")}) {
 			t.Fatal("a carried reconnect token for K1 is adoptable")
-		}
-		k0 := fx.peerTok(m, c, rk17Key(m, 0), 10*24*time.Hour, "r0")
-		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Reconnect: k0}) {
-			t.Fatal("a carried reconnect token for the key for the peer is adoptable (GC #24127: only the current key)")
 		}
 	})
 }

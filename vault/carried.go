@@ -27,7 +27,20 @@ import (
 // were kept only to deposit its answer, and are never held.
 func (m *Manager) adoptHeld(p *Peer, kind string, held *HeldToken, c HeldToken) {
 	if m.opt.RelayKeyRotation && c.Token != "" {
-		if _, err := m.keyForTokenFrom(c.Token, p, p.Relay, kind); err != nil {
+		if kind == TokReconnect {
+			// A carried reconnect token must name the vault's current relay
+			// key (narrower than 0.100.2 §3.4.2 RK17's "current key or the
+			// key for p", pending the 0.100.3 erratum; lead, GC #24127). One
+			// naming an earlier key is one its issuer revokes when it
+			// follows the vault's relay link (rule U, RK16 E 16), a follow
+			// it must make to reach the current key, so adopting it would
+			// only hold a revoked token (R29-T1). The issuer's
+			// relay.token.issued for a newer key replaces it.
+			if _, err := m.heldTokenFrom(c.Token, p, p.Relay, kind); err != nil {
+				m.audit(m.now(), "carried_reconnect_not_current", p.ID)
+				return
+			}
+		} else if _, err := m.keyForTokenFrom(c.Token, p, p.Relay, kind); err != nil {
 			return
 		}
 	}
@@ -336,7 +349,9 @@ func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 			continue
 		}
 		any = true
-		if sub, ok := tokenSub(t); !ok || sub == cur || keyFor != "" && sub == keyFor {
+		// A carried reconnect token is adopted only for the current key
+		// (adoptHeld; GC #24127); a standing one for the key for p too.
+		if sub, ok := tokenSub(t); !ok || sub == cur || i == 0 && keyFor != "" && sub == keyFor {
 			return true // one that may be adopted (adoptHeld judges it)
 		}
 		// (§3.4.2 RK17) A standing token naming a held key newer than the

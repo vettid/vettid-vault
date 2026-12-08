@@ -1653,12 +1653,28 @@ func TestR29UnlockCollectSeeds(t *testing.T) {
 
 // rk17KeyFor reports whether sub is side s's key for the other side (its
 // RelayRecipient.KeyFor), read in the write in which s adopts (the Adopt
-// hook runs under s's lock): RK17's case of a carried reconnect token.
+// hook runs under s's lock), and the other side, the issuer, has followed
+// s past that key (it is an earlier relay key on its record of s): RK17's
+// case of a carried reconnect token, revoked at that follow. A token the
+// issuer revoked for any other reason (an abandoned or dropped handshake)
+// stays an R29-T1 violation.
 func (w *rpWorld) rk17KeyFor(s int, sub string) bool {
 	m := w.f.m(s)
 	if m.st == nil || m.st.Relay.Recipients == nil {
 		return false
 	}
 	rec := m.st.Relay.Recipients[w.f.p(s).ID]
-	return rec != nil && rec.KeyFor == sub && sub != m.ownRelaySub()
+	if rec == nil || rec.KeyFor != sub || sub == m.ownRelaySub() {
+		return false
+	}
+	o := 1 - s
+	if w.locked[o] || w.f.m(o).st == nil {
+		return false
+	}
+	pk, ok := relayauth.DecodeKey(sub)
+	if !ok {
+		return false
+	}
+	q := w.f.p(o) // the issuer's record of s
+	return q != nil && !bytes.Equal(q.Relay.PK, pk) && q.earlierRelay(pk) != nil
 }

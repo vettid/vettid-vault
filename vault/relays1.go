@@ -138,8 +138,10 @@ func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 		return false
 	}
 	cur := sub == m.ownRelaySub()
-	rec.KeyFor, rec.Stale, m.dirty = sub, false, true
+	rec.KeyFor, m.dirty = sub, true
 	if cur {
+		// S1 is over; at a key between it goes on, and a stale S1 stays stale.
+		rec.Stale = false
 		rec.RCRevoked, rec.RCWait, rec.S9At, rec.S9Short, rec.S9Done = false, false, time.Time{}, time.Time{}, false // RK9, S9: that S1 is over
 	}
 	m.restartOldReconnects(p, n, now)
@@ -150,6 +152,27 @@ func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 		rec.UpdateDue = false
 	}
 	return true
+}
+
+// standingBehindKeyFor reports whether p is a connection whose held
+// standing token names a relay key of the vault's older than the vault's
+// key for p (both held): S2 moved at p's reconnect token in
+// relay.token.issued, and p's standing token for that key has not arrived
+// yet (§3.4.2 RK17). Deposits on the standing token wait for it.
+func (m *Manager) standingBehindKeyFor(p *Peer) bool {
+	if p == nil || p.Kind != KindConnection || !m.relayRotation() || m.st.Relay.Recipients == nil {
+		return false
+	}
+	rec := m.st.Relay.Recipients[p.ID]
+	if rec == nil {
+		return false
+	}
+	sub, ok := tokenSub(p.Standing.Token)
+	if !ok {
+		return false
+	}
+	have, want := m.ownKeyRank(sub), m.ownKeyRank(rec.KeyFor)
+	return have >= 0 && want >= 0 && have < want
 }
 
 // offerStanding is the adoption of p's valid standing token ht (from:

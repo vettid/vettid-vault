@@ -6,6 +6,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayauth"
 
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
@@ -365,6 +366,102 @@ func TestRK17CarriedAdoptableNewerStanding(t *testing.T) {
 		}
 		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Reconnect: k1("r")}) {
 			t.Fatal("a carried reconnect token for K1 is adoptable")
+		}
+	})
+}
+
+// S2 moved by a reconnect token first, the standing token for that key
+// still outstanding: deposits on the held standing token (naming K0) wait,
+// S2's re-deposit of a kept hs.resp included, and none is signed with K0;
+// when the standing token for the key arrives they go, with that key.
+func TestRK17ReconnectFirstDepositsWaitForTheStandingToken(t *testing.T) {
+	fx, c := rk17Fx(t)
+	var resp, msg, k0MB, curMB string
+	fx.do(func(m *Manager) {
+		k0MB, curMB = relayauth.MailboxID(pubOf(m.keys.oldRelay[0])), m.st.Relay.Mailbox
+		resp = queueIn(m, c, &OutboxEntry{Handshake: true})
+		m.st.Awaiting["aw-1"] = &AwaitingHS{ID: "aw-1", PeerID: c, Purpose: handshake.PurposeRekey, RespOutbox: resp, Created: m.now()}
+		for _, e := range m.st.Outbox {
+			if e.ID == resp { // accepted with K0 before
+				e.Done, e.KeptSub = true, relayauth.EncodeKey(pubOf(m.keys.oldRelay[0]))
+			}
+		}
+		msg = queueIn(m, c, &OutboxEntry{Type: "test.note"})
+	})
+	fx.drain()
+	n := fx.depositCount()
+	fx.do(func(m *Manager) {
+		fx.issue(m, c, TokReconnect, 2, 20*24*time.Hour, "rc-k2")
+		if m.inS1(c) {
+			t.Fatal("setup: the reconnect token for the current key did not end S1")
+		}
+	})
+	fx.drain()
+	for _, s := range fx.signersTo(c, n) {
+		if s == k0MB {
+			t.Fatal("a deposit was signed with K0 after S2 moved the key for the peer to K2")
+		}
+	}
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if (e.ID == resp || e.ID == msg) && e.Done {
+				t.Fatalf("%s was deposited before the standing token for the key arrived", e.ID)
+			}
+		}
+	})
+	n = fx.depositCount()
+	fx.do(func(m *Manager) { fx.issue(m, c, TokStanding, 2, 20*24*time.Hour, "st-k2") })
+	fx.drain()
+	got := fx.signersTo(c, n)
+	if len(got) < 2 {
+		t.Fatalf("%d deposits after the standing token, want the re-deposit and the message", len(got))
+	}
+	for _, s := range got {
+		if s != curMB {
+			t.Fatal("a deposit after the standing token was not signed with the current key")
+		}
+	}
+}
+
+// When the key for the peer is no longer held (a stale S1's), a token for
+// any held key is kept (every held key is newer); an advance to a key
+// between leaves the record stale, and one to the current key ends it.
+func TestRK17KeyForGoneFloorAndStale(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients[c]
+		rec.KeyFor, rec.Stale = relayauth.EncodeKey(rkPub(rkKey(0x5b))), true
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		if audits(m, c, "bad_issued_token") != 0 || keyFor(m, c) != 1 {
+			t.Fatal("a token for a held key was refused when the key for the peer is gone")
+		}
+		if !rec.Stale {
+			t.Fatal("an advance to a key between ended a stale S1")
+		}
+		fx.issue(m, c, TokStanding, 2, 20*24*time.Hour, "st-k2")
+		if rec.Stale {
+			t.Fatal("the advance to the current key did not end the stale S1")
+		}
+	})
+}
+
+// At an advance to a key between, an update still owed stays owed, and an
+// update in the outbox (its links from the key the peer has passed) ends.
+func TestRK17AdvanceBetweenUpdates(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients[c]
+		if !m.depositAddressUpdate(m.peer(c), rec, m.now()) {
+			t.Fatal("setup: no update queued")
+		}
+		upd := m.st.Outbox[len(m.st.Outbox)-1]
+		rec.UpdateDue = true
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		if !upd.Done {
+			t.Fatal("the update with links from K0 was not ended at the advance to K1")
+		}
+		if !rec.UpdateDue {
+			t.Fatal("an owed update was no longer owed after an advance to a key between")
 		}
 	})
 }

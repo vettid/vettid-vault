@@ -253,8 +253,11 @@ func (m *Manager) keyForTokenFrom(tok string, p *Peer, r PeerRelay, kind string)
 	}
 	floor := m.ownKeyRank(rec.KeyFor)
 	t, n, err2 := m.heldTokenAnyKey(tok, p, r, kind)
-	if err2 != nil || floor < 0 || n == m.ownKeyRank(m.ownRelaySub()) {
+	if err2 != nil || n == m.ownKeyRank(m.ownRelaySub()) {
 		return ht, err
+	}
+	if floor < 0 && kind == TokStanding && p.Kind == KindConnection {
+		return t, nil // the key for p is gone: every key the vault holds is newer
 	}
 	if n == floor || n > floor && kind == TokStanding && p.Kind == KindConnection {
 		return t, nil
@@ -282,13 +285,16 @@ func (m *Manager) heldTokenAnyKey(tok string, p *Peer, r PeerRelay, kind string)
 
 // rk17Floor is the age order (ownKeyRank) of the oldest key a token p gives
 // in relay.token.issued may name (§3.4.2 RK17): the vault's key for p while
-// it holds that key, else its current key.
+// it holds that key; any key it holds when that key is gone (by rotation
+// order every held key is newer); its current key when it has no record
+// for p.
 func (m *Manager) rk17Floor(p *Peer) int {
 	if m.st.Relay.Recipients != nil {
 		if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
 			if f := m.ownKeyRank(rec.KeyFor); f >= 0 {
 				return f
 			}
+			return 0
 		}
 	}
 	return m.ownKeyRank(m.ownRelaySub())

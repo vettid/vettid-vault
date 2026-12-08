@@ -281,3 +281,90 @@ func TestRK17DeviceIssuedUnchanged(t *testing.T) {
 		}
 	})
 }
+
+// rk17OldReconnect opens the vault's own reconnect to c announcing K0, with
+// the held reconnect token naming the key of age rc.
+func (fx *rotFx) rk17OldReconnect(c string, rc int) string {
+	fx.t.Helper()
+	fx.openReconnect(c)
+	fx.markOldReconnect(c)
+	fx.do(func(m *Manager) {
+		m.peer(c).Reconnect = fx.peerTok(m, c, rk17Key(m, rc), 20*24*time.Hour, "held-rc")
+	})
+	og := fx.ownReconnect(c)
+	if og == nil {
+		fx.t.Fatal("setup: no open reconnect")
+	}
+	return og.ID
+}
+
+// S2 to a key between restarts the vault's own reconnect that announced an
+// older key when the held reconnect token names the new key for the peer:
+// it is not left owed for want of a token for the current key.
+func TestRK17AdvanceBetweenRestartsOnATokenForThatKey(t *testing.T) {
+	fx, c := rk17Fx(t)
+	before := fx.rk17OldReconnect(c, 1)
+	fx.do(func(m *Manager) {
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		if m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("the restart was left owed although the held reconnect token names the new key for the peer")
+		}
+	})
+	if og := fx.ownReconnect(c); og == nil || og.ID == before {
+		t.Fatal("the reconnect announcing K0 was not started again at S2 to K1")
+	}
+}
+
+// A restart owed at S2 to a key between is made when a reconnect token for
+// that key arrives, not only one for the current key.
+func TestRK17OwedRestartMadeAtATokenForTheKeyBetween(t *testing.T) {
+	fx, c := rk17Fx(t)
+	before := fx.rk17OldReconnect(c, 0)
+	fx.do(func(m *Manager) {
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		if !m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("setup: the restart is not owed (the held reconnect token names K0)")
+		}
+		fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+		if m.st.Relay.Recipients[c].RestartOwed {
+			t.Fatal("the owed restart was not made at a reconnect token for the key for the peer")
+		}
+	})
+	if og := fx.ownReconnect(c); og == nil || og.ID == before {
+		t.Fatal("the reconnect announcing K0 was not started again")
+	}
+}
+
+// RK9's and S9's record of S1 stays through an advance to a key between
+// (S1 goes on) and ends at the advance to the current key.
+func TestRK17AdvanceBetweenKeepsS1sRecord(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients[c]
+		rec.RCRevoked, rec.S9Short = true, m.now()
+		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		if !rec.RCRevoked || rec.S9Short.IsZero() {
+			t.Fatal("an advance to a key between ended S1's RK9/S9 record")
+		}
+		fx.issue(m, c, TokStanding, 2, 20*24*time.Hour, "st-k2")
+		if rec.RCRevoked || !rec.S9Short.IsZero() {
+			t.Fatal("the advance to the current key kept S1's RK9/S9 record")
+		}
+	})
+}
+
+// A carried standing token naming a held key newer than the key for the
+// peer may be adopted (so it is waited for); a carried reconnect token
+// naming such a key, not the current one, may not.
+func TestRK17CarriedAdoptableNewerStanding(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		k1 := func(jti string) HeldToken { return fx.peerTok(m, c, rk17Key(m, 1), 10*24*time.Hour, jti) }
+		if !m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: k1("s")}) {
+			t.Fatal("a carried standing token for K1 is not adoptable")
+		}
+		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Reconnect: k1("r")}) {
+			t.Fatal("a carried reconnect token for K1 is adoptable")
+		}
+	})
+}

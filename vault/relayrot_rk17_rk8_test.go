@@ -102,3 +102,57 @@ func TestRK17RK8InitStandingOlderThanKeyForRefused(t *testing.T) {
 		})
 	}
 }
+
+// (§3.4.2 RK8, RK17) A linked hs.resp or hs.init whose links are all
+// already followed follows nothing: RK17's check is rule U's, for links
+// still to follow, so a standing token naming a held key older than the
+// key for the peer does not refuse it (token_unusable); the handshake goes
+// on, and rule T judges its tokens.
+func TestRK17RK8AllLinksFollowedNotRefused(t *testing.T) {
+	follow := func(f *r29Fx) (ed25519.PrivateKey, ed25519.PrivateKey) {
+		k, k1 := f.m(1).keys.relay, rkKey(rkK1)
+		f.do(0, func(m *Manager, p *Peer) {
+			m.relayAt, m.msgID = f.clk, "rk-0500"
+			if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, k, k1)}, rkAddr(k1)); err != nil {
+				f.t.Fatal(err)
+			}
+		})
+		return k, k1
+	}
+	t.Run("hs.resp", func(t *testing.T) {
+		f := rkPair(t)
+		oK0, _ := rk17Held(f)
+		f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+		k, k1 := follow(f)
+		resp := f.rk8RespWith(k1, []*handshake.RelayLink{rkLink(t, k, k1)}, k1, "rk-2000", func(c *handshake.ResponderConfig) {
+			c.Token = f.rk17Tok(k1, oK0, "rk17-st")
+		})
+		f.process(0, resp)
+		if got := f.refusedFor("token_unusable"); got != 0 {
+			t.Fatalf("token_unusable %d: refused with every link already followed", got)
+		}
+		if f.p(0).Pending == nil {
+			t.Fatal("the answer was not taken")
+		}
+	})
+	t.Run("hs.init", func(t *testing.T) {
+		f := rkPair(t)
+		oK0, _ := rk17Held(f)
+		k, k1 := follow(f)
+		ini, init := f.rk8InitWith(k1, []*handshake.RelayLink{rkLink(t, k, k1)}, k1, "rk-1000", func(c *handshake.InitiatorConfig) {
+			c.Token = f.rk17Tok(k1, oK0, "rk17-st")
+		})
+		f.process(0, init)
+		if len(f.m(0).st.Awaiting) != 1 {
+			t.Fatal("setup: the hs.init was not answered")
+		}
+		cur := append([]byte(nil), f.cur(0)...)
+		f.process(0, f.rk8Fin(ini, relayauth.MailboxID(rkPub(k1)), "rk-1100"))
+		if got := f.refusedFor("token_unusable"); got != 0 {
+			t.Fatalf("token_unusable %d: refused with every link already followed", got)
+		}
+		if string(f.cur(0)) == string(cur) {
+			t.Fatal("the reconnect was not established")
+		}
+	})
+}

@@ -1257,8 +1257,11 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 		} else if rk8Rest, reason = m.rk8Checks(p, links, pend.Announced.PK); reason == "" {
 			if _, err := m.carriedTokenFrom(pend.Standing.Token, p, *pend.Announced, TokStanding); err != nil {
 				reason = "token_unusable"
-			} else if _, err := m.keyForTokenFrom(pend.Standing.Token, p, *pend.Announced, TokStanding); err != nil {
-				reason = "token_unusable" // (0.100.2 §3.4.2 RK17) the follow's standing token: rule U's check
+			} else if _, err := m.keyForTokenFrom(pend.Standing.Token, p, *pend.Announced, TokStanding); err != nil && len(rk8Rest) > 0 {
+				// (0.100.2 §3.4.2 RK17) the follow's standing token: rule U's check, when
+				// links remain to follow; with every link followed already nothing is
+				// followed, the handshake goes on and rule T takes its tokens (RK8).
+				reason = "token_unusable"
 			} else if !rk8IKOK(p, aw.Signer, parseRotations(pend.Rotations)) {
 				reason = ikReason(p, aw.Signer)
 			}
@@ -1730,8 +1733,10 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 			if rk8Rest, reason = m.rk8Checks(p, res.Resp.RelayLinks, res.Resp.Relay.PK); reason == "" {
 				if _, err := m.carriedTokenFrom(res.Resp.Token, p, relayOf(*res.Resp.Relay), TokStanding); err != nil {
 					reason = "token_unusable"
-				} else if _, err := m.keyForTokenFrom(res.Resp.Token, p, relayOf(*res.Resp.Relay), TokStanding); err != nil {
-					reason = "token_unusable" // (0.100.2 §3.4.2 RK17, §7.1) the follow's standing token: rule U's check
+				} else if _, err := m.keyForTokenFrom(res.Resp.Token, p, relayOf(*res.Resp.Relay), TokStanding); err != nil && len(rk8Rest) > 0 {
+					// (0.100.2 §3.4.2 RK17, §7.1) the follow's standing token: rule U's check,
+					// when links remain to follow (as at the hs.init's hs.fin).
+					reason = "token_unusable"
 				} else if !rk8IKOK(p, res.ResponderIK, res.Resp.Rotations) {
 					reason = ikReason(p, res.ResponderIK)
 				}

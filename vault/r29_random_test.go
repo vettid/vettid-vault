@@ -283,12 +283,10 @@ type rpWorld struct {
 	// (judgeAdoption).
 	violations    []string
 	issuedRevoked int
-	// R29RP_RELAYROT: the relay keys side o's record of the other side has
-	// named (current or earlier), and the current one, as last read while o
-	// was unlocked (rkSample), so that rk17KeyFor can judge an issuer that is
-	// locked or has deleted the earlier key since
-	rkKeys [2][][]byte
-	rkCur  [2][]byte
+	// followRevoked[s]: the jtis of the reconnect tokens side s revoked
+	// at a follow of the other side's relay link (Hooks.Revoke, "follow";
+	// revokePassedReconnect), RK17's known case (rk17Known)
+	followRevoked [2]map[string]bool
 	// the optional modes (R29RP_SHUFFLE, R29RP_REFRESH)
 	md        rpModes
 	srng      *rand.Rand      // the shuffle's, seeded from the run
@@ -326,11 +324,12 @@ type rpWorld struct {
 var rpIssuedRevokedRuns = map[string]bool{}
 
 // rpRK17CarriedRevoked counts the carried reconnect tokens naming the
-// holder's key for the issuer that the issuer had already revoked when they
-// were adopted, and rpRK17CarriedRevokedRuns the runs with one: VAULT-MESSAGING
-// 0.100.2 §3.4.2 RK17 keeps such a token (the issuer revokes it at the follow
-// of the holder's relay link, which the holder cannot see), and RK9 meets its
-// token_revoked (lead, GC #24133). Reported in the summary, not a violation.
+// holder's key for the issuer that the issuer had already revoked, at its
+// follow of the holder's relay link (rk17Known), when they were adopted, and
+// rpRK17CarriedRevokedRuns the runs with one: VAULT-MESSAGING 0.100.2 §3.4.2
+// RK17 keeps such a token (the holder cannot see that follow), and RK9 meets
+// its token_revoked (lead, GC #24133). Reported in the summary, not a
+// violation.
 var (
 	rpRK17CarriedRevoked     int
 	rpRK17CarriedRevokedRuns = map[string]bool{}
@@ -376,7 +375,7 @@ func (w *rpWorld) judgeAdoption(s int, kind, tok, from string) {
 		w.logf("side %d stored a revoked %s token from relay.token.issued", s, kind)
 		return
 	}
-	if denied && w.md.relayrot && from == "carried" && kind == TokReconnect && w.rk17KeyFor(s, c.Sub) {
+	if denied && w.md.relayrot && from == "carried" && kind == TokReconnect && w.rk17Known(s, c.Jti, c.Sub) {
 		rpRK17CarriedRevoked++
 		rpRK17CarriedRevokedRuns[w.f.t.Name()] = true
 		w.logf("RK17: side %d adopted a carried reconnect token for its key for %d, revoked by %d (RK9 meets it)", s, o, o)
@@ -408,6 +407,15 @@ func (w *rpWorld) hook(s int) {
 	r.checkPayload = func(mailbox, token string, payload []byte) error { return w.check(s, mailbox, token, payload) }
 	r.mu.Unlock()
 	w.f.m(s).opt.Hooks.Adopt = func(_, kind, tok, from string) { w.judgeAdoption(s, kind, tok, from) }
+	w.f.m(s).opt.Hooks.Revoke = func(_, jti, why string) {
+		if why != "follow" {
+			return
+		}
+		if w.followRevoked[s] == nil {
+			w.followRevoked[s] = map[string]bool{}
+		}
+		w.followRevoked[s][jti] = true
+	}
 }
 
 // check is the relay's judgement of a deposit by side s (RELAY-PROTOCOL
@@ -677,7 +685,6 @@ func (w *rpWorld) pull(s int) {
 		m.mu.Lock()
 		_ = m.flushThenDrain(context.Background())
 		m.mu.Unlock()
-		w.rkSample(s)
 	}
 	w.seeEpoch(s)
 	r := w.f.d[s].relay
@@ -1461,8 +1468,6 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
-		w.rkSample(0)
-		w.rkSample(1)
 	}
 	w.quiesce()
 	v := w.verdict()
@@ -1660,16 +1665,14 @@ func TestR29UnlockCollectSeeds(t *testing.T) {
 	}
 }
 
-// rk17KeyFor reports whether sub is side s's key for the other side (its
-// RelayRecipient.KeyFor), read in the write in which s adopts (the Adopt
-// hook runs under s's lock), and the other side, the issuer, has followed
-// s past that key (its record of s named it once and names another now):
-// RK17's case of a carried reconnect token, revoked at that follow. The
-// issuer's record is read live while it is unlocked, else as last sampled
-// (rkSample); an earlier key it has deleted since still counts. A token the
-// issuer revoked for any other reason (an abandoned or dropped handshake)
-// stays an R29-T1 violation.
-func (w *rpWorld) rk17KeyFor(s int, sub string) bool {
+// rk17Known reports whether side s's adoption of the carried reconnect
+// token jti, naming sub, revoked by its issuer, is RK17's known case: sub
+// is s's key for the other side (its RelayRecipient.KeyFor, read in the
+// write in which s adopts: the Adopt hook runs under s's lock), and the
+// issuer revoked that very token at its follow of s's relay link past the
+// key (Hooks.Revoke, "follow"). A token the issuer revoked for any other
+// reason (an abandoned or dropped handshake) stays an R29-T1 violation.
+func (w *rpWorld) rk17Known(s int, jti, sub string) bool {
 	m := w.f.m(s)
 	if m.st == nil || m.st.Relay.Recipients == nil {
 		return false
@@ -1678,34 +1681,5 @@ func (w *rpWorld) rk17KeyFor(s int, sub string) bool {
 	if rec == nil || rec.KeyFor != sub || sub == m.ownRelaySub() {
 		return false
 	}
-	pk, ok := relayauth.DecodeKey(sub)
-	if !ok {
-		return false
-	}
-	o := 1 - s // the issuer
-	w.rkSample(o)
-	return w.rkCur[o] != nil && !bytes.Equal(w.rkCur[o], pk) &&
-		slices.ContainsFunc(w.rkKeys[o], func(k []byte) bool { return bytes.Equal(k, pk) })
-}
-
-// rkSample records the relay keys side o's record of the other side names
-// (R29RP_RELAYROT), unless o is locked.
-func (w *rpWorld) rkSample(o int) {
-	if !w.md.relayrot || w.locked[o] || w.f.m(o).st == nil {
-		return
-	}
-	q := w.f.p(o)
-	if q == nil {
-		return
-	}
-	add := func(k []byte) {
-		if !slices.ContainsFunc(w.rkKeys[o], func(x []byte) bool { return bytes.Equal(x, k) }) {
-			w.rkKeys[o] = append(w.rkKeys[o], bytes.Clone(k))
-		}
-	}
-	add(q.Relay.PK)
-	for _, e := range q.EarlierRelays {
-		add(e.Relay.PK)
-	}
-	w.rkCur[o] = bytes.Clone(q.Relay.PK)
+	return w.followRevoked[1-s][jti]
 }

@@ -282,6 +282,12 @@ type Hooks struct {
 	// R29-T1) or "issued" (relay.token.issued). The random pair's oracle
 	// judges it against the issuer's registry.
 	Adopt func(peerID, kind, tok, from string)
+	// Revoke, if set, is called in the write in which the vault revokes
+	// the token jti it issued to the peer, with why: "follow" for a
+	// reconnect token naming a relay key of the peer's that the vault
+	// followed it past (revokePassedReconnect, §3.4.1 rule U). The random
+	// pair's oracle tells RK17's known case from other revocations by it.
+	Revoke func(peerID, jti, why string)
 	// AfterFlush runs after a batch's state flush and before its acks. An
 	// error stops processing there, like a crash: nothing is acked and the
 	// in-memory state is discarded.

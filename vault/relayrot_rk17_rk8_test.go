@@ -156,3 +156,25 @@ func TestRK17RK8AllLinksFollowedNotRefused(t *testing.T) {
 		}
 	})
 }
+
+// Hooks.Revoke reports each reconnect token the vault revokes at a follow
+// past the key it names ("follow"): in the registry, those for a passed key
+// not yet denied, and no other.
+func TestRevokeHookAtFollow(t *testing.T) {
+	f := rkPair(t)
+	passed, other := rkPub(rkKey(0xd1)), rkPub(rkKey(0xd2))
+	got := map[string]string{}
+	f.m(0).opt.Hooks.Revoke = func(_, jti, why string) { got[jti] = why }
+	f.do(0, func(m *Manager, p *Peer) {
+		ps, os := relayauth.EncodeKey(passed), relayauth.EncodeKey(other)
+		m.st.Issued = append(m.st.Issued,
+			IssuedToken{PeerID: p.ID, Kind: TokReconnect, Sub: ps, JTI: "rc-passed"},
+			IssuedToken{PeerID: p.ID, Kind: TokStanding, Sub: ps, JTI: "st-passed"},
+			IssuedToken{PeerID: p.ID, Kind: TokReconnect, Sub: os, JTI: "rc-other"},
+			IssuedToken{PeerID: p.ID, Kind: TokReconnect, Sub: ps, JTI: "rc-denied", Denied: true})
+		m.revokePassedReconnect(p, []ed25519.PublicKey{passed}, f.clk)
+	})
+	if len(got) != 1 || got["rc-passed"] != "follow" {
+		t.Fatalf("reported %v, want only rc-passed as follow", got)
+	}
+}

@@ -135,13 +135,13 @@ func (r *rrRelay) RegisterCreated(ctx context.Context) (Limits, bool, error) {
 	return l, created, err
 }
 
-func (r *rrRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (string, error) {
+func (r *rrRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateAnswer, error) {
 	rr := r.w.rr
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
 	old := rr.live(r.mailbox())
 	if old == nil {
-		return "", errRRUnknown
+		return RotateAnswer{}, errRRUnknown
 	}
 	now := r.w.f.clk
 	nw := relayauth.MailboxID(pubOf(newKey))
@@ -152,7 +152,8 @@ func (r *rrRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (string, 
 	}
 	rr.rotates++
 	r.w.logf("relay: %d rotates %s > %s (grace to %s)", r.side, short(r.mailbox()), short(nw), old.removeAt.Format("01-02 15:04"))
-	return nw, nil
+	// RELAY-PROTOCOL 0.13.0 §6.7: the successor's tombstone bound, if any.
+	return RotateAnswer{Mailbox: nw, TokensNotBefore: rr.mb[nw].notBefore}, nil
 }
 
 // Deposit is the side stub's (judged by check, recorded for pull), with the

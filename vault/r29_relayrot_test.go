@@ -43,6 +43,7 @@ type rrMailbox struct {
 	removed   bool
 	notBefore time.Time // a tombstone's bound, for a mailbox made again at the id
 	deny      []string  // "jti:<jti>", "sub:<sub>" (§5.5)
+	succ      string    // the successor its last rotate made (§6.7: deleting it ends this one's grace too)
 }
 
 // rrState is the relay of a R29RP_RELAYROT run.
@@ -56,6 +57,9 @@ type rrState struct {
 	// what the run did, for the summary and the oracles
 	rotates, removals, collects, unknown int
 	removedNotes                         map[string]bool // a copy dropped with a removed mailbox
+	// depSigner is the key of the deposit being made (its X-VettID-Key),
+	// for §5.3 step 7 in check.
+	depSigner ed25519.PublicKey
 	// signers[s] are the keys side s's recorded deposits were made with,
 	// in the order of its stub's deposits (the collect's sender).
 	signers [2][]ed25519.PublicKey
@@ -70,10 +74,13 @@ var rrTotals struct {
 	rotates, rotRuns, removals, unknown int
 }
 
-// owner is the live mailbox mb, or nil when it is unknown or gone.
-func (r *rrState) live(mb string) *rrMailbox {
+// live is the live mailbox mb at now, or nil when it is unknown or gone:
+// removed, or past the end of its grace (the relay removes it then,
+// RELAY-PROTOCOL §6.7, whether or not rrExpire has swept it yet). Every
+// request to a mailbox (deposit, collect, rotate, revoke) judges by it.
+func (r *rrState) live(mb string, now time.Time) *rrMailbox {
 	x := r.mb[mb]
-	if x == nil || x.removed {
+	if x == nil || x.removed || !x.removeAt.IsZero() && !now.Before(x.removeAt) {
 		return nil
 	}
 	return x
@@ -127,6 +134,7 @@ func (r *rrRelay) Register(ctx context.Context) (Limits, error) {
 }
 
 func (r *rrRelay) RegisterCreated(ctx context.Context) (Limits, bool, error) {
+	r.w.rrExpire() // a mailbox past its grace is removed first, leaving its tombstone
 	rr := r.w.rr
 	rr.mu.Lock()
 	created := rr.make(r.mailbox(), r.side, pubOf(r.key), r.w.f.clk)
@@ -139,13 +147,14 @@ func (r *rrRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateAn
 	rr := r.w.rr
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
-	old := rr.live(r.mailbox())
+	now := r.w.f.clk
+	old := rr.live(r.mailbox(), now)
 	if old == nil {
 		return RotateAnswer{}, errRRUnknown
 	}
-	now := r.w.f.clk
 	nw := relayauth.MailboxID(pubOf(newKey))
 	rr.make(nw, r.side, pubOf(newKey), now)
+	old.succ = nw
 	// The old mailbox's deletion time is never moved later (§6.7).
 	if end := now.Add(rrGrace); old.removeAt.IsZero() || end.Before(old.removeAt) {
 		old.removeAt = end
@@ -159,6 +168,9 @@ func (r *rrRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateAn
 // Deposit is the side stub's (judged by check, recorded for pull), with the
 // key it was made with recorded beside it.
 func (r *rrRelay) Deposit(ctx context.Context, url, mailbox, token string, payload []byte) (string, error) {
+	r.w.rr.mu.Lock()
+	r.w.rr.depSigner = pubOf(r.key)
+	r.w.rr.mu.Unlock()
 	r.stubRelay.mu.Lock()
 	n := len(r.stubRelay.deposits)
 	r.stubRelay.mu.Unlock()
@@ -172,6 +184,10 @@ func (r *rrRelay) Deposit(ctx context.Context, url, mailbox, token string, paylo
 		rr.signers[r.side] = append(rr.signers[r.side], pubOf(r.key))
 		rr.mu.Unlock()
 	}
+	rr := r.w.rr
+	rr.mu.Lock()
+	rr.depSigner = nil
+	rr.mu.Unlock()
 	return id, err
 }
 
@@ -183,7 +199,7 @@ func (r *rrRelay) Revoke(_ context.Context, kind, value string) error {
 	rr := r.w.rr
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
-	x := rr.live(r.mailbox())
+	x := rr.live(r.mailbox(), r.w.f.clk)
 	if x == nil {
 		return errRRUnknown
 	}
@@ -195,7 +211,21 @@ func (r *rrRelay) DeleteMailbox(context.Context) error {
 	rr := r.w.rr
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
-	rr.remove(r.mailbox(), r.w.f.clk)
+	// Deleting a mailbox also deletes each earlier one whose grace runs
+	// toward it (RELAY-PROTOCOL §6.7: "Deleting the successor also deletes
+	// an old mailbox still in its grace period").
+	gone := map[string]bool{r.mailbox(): true}
+	for more := true; more; {
+		more = false
+		for _, mb := range slices.Sorted(maps.Keys(rr.mb)) {
+			if x := rr.mb[mb]; !gone[mb] && x.succ != "" && gone[x.succ] && rr.live(mb, r.w.f.clk) != nil {
+				gone[mb], more = true, true
+			}
+		}
+	}
+	for _, mb := range slices.Sorted(maps.Keys(gone)) {
+		rr.remove(mb, r.w.f.clk)
+	}
 	return nil
 }
 
@@ -229,7 +259,7 @@ func (c *rrCollector) Next(context.Context) ([]Message, error) {
 	rr := c.w.rr
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
-	x := rr.live(c.mb)
+	x := rr.live(c.mb, c.w.f.clk)
 	if x == nil {
 		rr.unknown++
 		return nil, errRRUnknown
@@ -305,13 +335,7 @@ func (w *rpWorld) rrCheck(s int, mailbox, token string) (ed25519.PublicKey, erro
 	if rr.mb[mailbox] == nil {
 		return nil, nil // not a mailbox of the pair's vaults (their apps'): not judged here, as in every mode
 	}
-	x := rr.live(mailbox)
-	if x != nil && !x.removeAt.IsZero() && !w.f.clk.Before(x.removeAt) {
-		// Its grace is over: the relay has removed it (RELAY-PROTOCOL
-		// §6.7), whether or not rrExpire has swept it yet. Accepting the
-		// deposit would drop it unseen at the sweep.
-		x = nil
-	}
+	x := rr.live(mailbox, w.f.clk) // past its grace too: accepting it would drop it unseen at the sweep
 	if x == nil {
 		w.refused[CodeMailboxUnknown]++
 		w.logf("relay: %d's deposit to %s refused %s", s, short(mailbox), CodeMailboxUnknown)

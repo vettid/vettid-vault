@@ -467,6 +467,15 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 	if !w.f.clk.Before(c.Exp) {
 		return refuse(401, CodeTokenExpired)
 	}
+	if w.md.relayrot {
+		// §5.3 step 7: the request is signed by the key the token names.
+		w.rr.mu.Lock()
+		sig := w.rr.depSigner
+		w.rr.mu.Unlock()
+		if sig != nil && c.Sub != relayauth.EncodeKey(sig) {
+			return refuse(401, "signature_invalid")
+		}
+	}
 	if !w.md.relayrot { // (rrCheck judged the issuing mailbox's denylist)
 		or := w.f.d[o].relay
 		for _, x := range or.revoked {
@@ -1544,6 +1553,9 @@ func TestR29RandomPairReplay(t *testing.T) {
 		}
 	}
 	t.Logf("%d of %d seeds replayed identically; differing: %v", same, len(ss), diff)
+	if len(diff) > 0 {
+		t.Errorf("%d seeds did not replay identically: %v", len(diff), diff)
+	}
 }
 
 func TestR29RandomPair(t *testing.T) {

@@ -586,3 +586,102 @@ func addOldKeys(m *Manager, ks ...ed25519.PrivateKey) {
 	}
 	m.st.Relay.Seq = len(m.st.Relay.Old) + 1
 }
+
+// replacesHeld orders tokens naming two held keys by key before exp
+// (§3.4.2 RK17, the lead's a): a token for a newer key replaces one for an
+// older key whatever its exp, and never the reverse; for the same key, exp
+// decides.
+func TestRK17ReplacesHeldKeyBeforeExp(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		k0short := fx.peerTok(m, c, rk17Key(m, 0), 2*24*time.Hour, "k0-short")
+		k0long := fx.peerTok(m, c, rk17Key(m, 0), 25*24*time.Hour, "k0-long")
+		k1short := fx.peerTok(m, c, rk17Key(m, 1), 2*24*time.Hour, "k1-short")
+		k1long := fx.peerTok(m, c, rk17Key(m, 1), 25*24*time.Hour, "k1-long")
+		if !m.replacesHeld(k0long, k1short) {
+			t.Error("a token for K1 with an earlier exp did not replace one for K0")
+		}
+		if m.replacesHeld(k1short, k0long) {
+			t.Error("a token for K0 with a later exp replaced one for K1")
+		}
+		if !m.replacesHeld(k1short, k1long) || m.replacesHeld(k1long, k1short) {
+			t.Error("for the same key, exp did not decide")
+		}
+		if !m.replacesHeld(k0short, k0long) {
+			t.Error("for K0, the later exp did not replace")
+		}
+	})
+}
+
+// A record from before KeyForSeq whose key for the peer is no longer held
+// (keyForRank's fallback): every held key counts as newer, so a standing
+// token for any held key is kept from an update or a carried adoption,
+// while a reconnect token is kept only for the current key.
+func TestRK17LegacyRecordKeyGone(t *testing.T) {
+	fx, c := rk17Fx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		setKeyFor(m.st.Relay.Recipients[c], relayauth.EncodeKey(rkPub(rkKey(0x5c))))
+		st := fx.peerTok(m, c, rk17Key(m, 1), 20*24*time.Hour, "lg-st")
+		if _, err := m.keyForTokenFrom(st.Token, p, p.Relay, TokStanding); err != nil {
+			t.Errorf("a standing token for K1 was refused: %v", err)
+		}
+		rc := fx.peerTok(m, c, rk17Key(m, 1), 20*24*time.Hour, "lg-rc")
+		if _, err := m.keyForTokenFrom(rc.Token, p, p.Relay, TokReconnect); err == nil {
+			t.Error("a reconnect token for K1, not the key for the peer, was kept")
+		}
+		cur := fx.peerTok(m, c, rk17Key(m, 2), 20*24*time.Hour, "lg-cur")
+		if _, err := m.keyForTokenFrom(cur.Token, p, p.Relay, TokReconnect); err != nil {
+			t.Errorf("a reconnect token for the current key was refused: %v", err)
+		}
+	})
+}
+
+// With no record for the peer (no S1 toward it), relay.token.issued's floor
+// is the current key (rk17Floor): a token for an earlier key is refused.
+func TestRK17NoRecordFloorIsCurrent(t *testing.T) {
+	for _, kind := range []string{TokStanding, TokReconnect} {
+		t.Run(kind, func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			fx.do(func(m *Manager) {
+				delete(m.st.Relay.Recipients, c)
+				fx.issue(m, c, kind, 1, 20*24*time.Hour, "nr-k1-"+kind)
+				if audits(m, c, "bad_issued_token") != 1 {
+					t.Error("a token for K1 was kept with no record for the peer")
+				}
+				fx.issue(m, c, kind, 2, 20*24*time.Hour, "nr-k2-"+kind)
+				if audits(m, c, "bad_issued_token") != 1 {
+					t.Error("a token for the current key was refused")
+				}
+			})
+		})
+	}
+}
+
+// A reconnect token in relay.token.issued that moves S2, adopted or not
+// (a loser by key order still counts for S2), retries what waits for the
+// peer at once.
+func TestRK17ReconnectS2MoveRetries(t *testing.T) {
+	for _, adopt := range []bool{true, false} {
+		t.Run(fmt.Sprintf("adopted-%v", adopt), func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			fx.do(func(m *Manager) {
+				if !adopt {
+					// A held reconnect token for the current key: the token for K1 loses by key.
+					m.peer(c).Reconnect = fx.peerTok(m, c, rk17Key(m, 2), 20*24*time.Hour, "held-k2")
+				}
+				later := m.now().Add(time.Hour)
+				m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "waits", Op: OpDeposit, PeerID: c, NotBefore: later, AwaitToken: true})
+				fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "mv-k1")
+				if keyFor(m, c) != 1 {
+					t.Fatal("setup: S2 did not move to K1")
+				}
+				for _, e := range m.st.Outbox {
+					if e.ID == "waits" && (e.AwaitToken || !e.NotBefore.IsZero()) {
+						t.Fatal("the S2 move did not retry what waits for the peer")
+					}
+				}
+			})
+		})
+	}
+}

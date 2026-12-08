@@ -319,6 +319,17 @@ type rpWorld struct {
 // from relay.token.issued (reported in the summary, not a verdict).
 var rpIssuedRevokedRuns = map[string]bool{}
 
+// rpRK17CarriedRevoked counts the carried reconnect tokens naming the
+// holder's key for the issuer that the issuer had already revoked when they
+// were adopted, and rpRK17CarriedRevokedRuns the runs with one: VAULT-MESSAGING
+// 0.100.2 §3.4.2 RK17 keeps such a token (the issuer revokes it at the follow
+// of the holder's relay link, which the holder cannot see), and RK9 meets its
+// token_revoked (lead, GC #24133). Reported in the summary, not a violation.
+var (
+	rpRK17CarriedRevoked     int
+	rpRK17CarriedRevokedRuns = map[string]bool{}
+)
+
 // judgeAdoption is R29-T1's oracle (0.88.2 §6.3.1 "A handshake's tokens
 // are adopted at confirmation", "Revocation by the issuer"), called by the
 // Adopt hook in the write in which side s starts to hold tok: the issuer
@@ -357,6 +368,12 @@ func (w *rpWorld) judgeAdoption(s int, kind, tok, from string) {
 		w.issuedRevoked++
 		rpIssuedRevokedRuns[w.f.t.Name()] = true
 		w.logf("side %d stored a revoked %s token from relay.token.issued", s, kind)
+		return
+	}
+	if denied && w.md.relayrot && from == "carried" && kind == TokReconnect && w.rk17KeyFor(s, c.Sub) {
+		rpRK17CarriedRevoked++
+		rpRK17CarriedRevokedRuns[w.f.t.Name()] = true
+		w.logf("RK17: side %d adopted a carried reconnect token for its key for %d, revoked by %d (RK9 meets it)", s, o, o)
 		return
 	}
 	if denied && w.md.relayrot {
@@ -1577,6 +1594,8 @@ func TestR29RandomPair(t *testing.T) {
 		t.Logf("%-50s %5d  e.g. %s", k, len(seeds), strings.Join(ss, " "))
 	}
 	t.Logf("runs in which relay.token.issued delivered a token already revoked (follow-up, not R29-T1): %d", len(rpIssuedRevokedRuns))
+	t.Logf("RK17 (0.100.2): carried reconnect tokens for the key for the issuer adopted already revoked (RK9 meets them, not R29-T1): %d in %d runs",
+		rpRK17CarriedRevoked, len(rpRK17CarriedRevokedRuns))
 	// The search fails when any run ends outside the accepted residuals (the
 	// lead, GC #7066): a PASS then means no such run, not just no crash.
 	for _, k := range ks {
@@ -1630,4 +1649,16 @@ func TestR29UnlockCollectSeeds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rk17KeyFor reports whether sub is side s's key for the other side (its
+// RelayRecipient.KeyFor), read in the write in which s adopts (the Adopt
+// hook runs under s's lock): RK17's case of a carried reconnect token.
+func (w *rpWorld) rk17KeyFor(s int, sub string) bool {
+	m := w.f.m(s)
+	if m.st == nil || m.st.Relay.Recipients == nil {
+		return false
+	}
+	rec := m.st.Relay.Recipients[w.f.p(s).ID]
+	return rec != nil && rec.KeyFor == sub && sub != m.ownRelaySub()
 }

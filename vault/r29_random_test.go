@@ -1044,7 +1044,16 @@ func (w *rpWorld) exec(a rpAction, rng *rand.Rand) {
 			w.unlockCollect(s)
 		}
 	case rpCrash:
+		// A crash ends a locked side's lock (open), so it takes the first
+		// collect as an unlock does: without it, two locks either side of
+		// the crash with no collect between them, longer than T together,
+		// let the relay drop a note at T that a real vault would have taken
+		// (seed 12042912861268708665 with R29RP_REFRESH; GC #24465).
+		wasLocked := w.locked[s]
 		w.crash(s)
+		if wasLocked {
+			w.unlockCollect(s)
+		}
 	case rpFault:
 		w.fail[s], w.fail429[s] = 1+a.N%3, a.B%2 == 0
 	case rpRefresh:
@@ -1415,6 +1424,11 @@ func (w *rpWorld) dumpAudit() {
 			ev = append(ev, a.Event)
 		}
 		w.trace = append(w.trace, fmt.Sprintf("audit %d: %s", s, strings.Join(ev, " ")))
+		for _, a := range w.f.m(s).st.Audit {
+			if a.Event != "crossing_abandoned" {
+				w.trace = append(w.trace, fmt.Sprintf("AUD %d %s %s ref=%s", s, a.At.Format("01-02 15:04:05"), a.Event, a.Ref))
+			}
+		}
 	}
 }
 

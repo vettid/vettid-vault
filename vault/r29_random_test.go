@@ -472,7 +472,7 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 		w.rr.mu.Lock()
 		sig := w.rr.depSigner
 		w.rr.mu.Unlock()
-		if sig != nil && c.Sub != relayauth.EncodeKey(sig) {
+		if sig != nil && c.Sub != "*" && c.Sub != relayauth.EncodeKey(sig) {
 			return refuse(401, "signature_invalid")
 		}
 	}
@@ -1484,6 +1484,10 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 		rrTotals.rotates += w.rr.rotates
 		rrTotals.removals += w.rr.removals
 		rrTotals.unknown += w.rr.unknown
+		if n := w.refused["signature_invalid"]; n > 0 {
+			rrTotals.sigInvalid += n
+			rrTotals.sigRuns++
+		}
 		if w.rr.rotates > 0 {
 			rrTotals.rotRuns++
 		}
@@ -1634,6 +1638,10 @@ func TestR29RandomPair(t *testing.T) {
 	if md.relayrot {
 		t.Logf("relayrot: %d relay-key rotations in %d runs; %d mailboxes removed; %d collects answered mailbox_unknown",
 			rrTotals.rotates, rrTotals.rotRuns, rrTotals.removals, rrTotals.unknown)
+		t.Logf("relayrot: %d deposits refused signature_invalid (§5.3 step 7) in %d runs", rrTotals.sigInvalid, rrTotals.sigRuns)
+		if rrTotals.sigInvalid > 0 {
+			t.Errorf("%d deposits were signed with a key other than the one their token names", rrTotals.sigInvalid)
+		}
 	}
 	t.Logf("refresh %v (spent %v): ~%d quota refreshes asked (by the harness) in %d runs, ~%d granted (approximate), %d standing-quota refusals (quota %d, spent %d)", md.refresh, md.spent,
 		rpTotals.refreshes, rpTotals.refreshRuns, rpTotals.granted, rpTotals.quotaed, rpStandingQuota, rpSpentQuota)

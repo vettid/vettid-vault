@@ -72,6 +72,7 @@ func newRRState() *rrState {
 // rrTotals sums what the mode did over a search (the summary).
 var rrTotals struct {
 	rotates, rotRuns, removals, unknown int
+	sigInvalid, sigRuns                 int // §5.3 step 7 refusals: none expected (the vault deposits with the key its token names)
 }
 
 // live is the live mailbox mb at now, or nil when it is unknown or gone:
@@ -224,7 +225,13 @@ func (r *rrRelay) DeleteMailbox(context.Context) error {
 		}
 	}
 	for _, mb := range slices.Sorted(maps.Keys(gone)) {
+		x := rr.mb[mb]
+		if x == nil || x.removed {
+			continue
+		}
 		rr.remove(mb, r.w.f.clk)
+		r.w.rrDrop(mb, x, r.w.f.clk) // what waits in it goes with it: a mailbox made again at the id starts empty
+		r.w.logf("relay: %s deleted", short(mb))
 	}
 	return nil
 }
@@ -281,9 +288,9 @@ func (c *rrCollector) Ack(_ context.Context, id string) error {
 	if rr.lease {
 		return nil
 	}
-	x := rr.mb[c.mb]
+	x := rr.live(c.mb, c.w.f.clk)
 	if x == nil {
-		return nil
+		return errRRUnknown
 	}
 	q := c.w.q[x.side][:0]
 	for _, m := range c.w.q[x.side] {
@@ -383,34 +390,43 @@ func (w *rpWorld) rrExpire() {
 			continue
 		}
 		rr.remove(mb, x.removeAt)
-		kept := w.q[x.side][:0]
-		for _, m := range w.q[x.side] {
-			if m.mb != mb {
-				kept = append(kept, m)
-				continue
-			}
-			if !x.removeAt.Before(m.exp) {
-				// Its T, as the relay recorded it at the deposit, ended no
-				// later than the removal (a tie included): dropped at T, as
-				// expire would drop it, so booked as a TTL drop (the lead's
-				// yes, #9441). With any of its T left it is a loss below.
-				w.expired++
-				if m.note != "" {
-					w.ttlNote[m.note] = true
-				}
-				d := fmt.Sprintf("%s %s from %d (deposited %s) dropped at T", m.m.MsgID, m.typ, m.from, m.at.Format("01-02 15:04"))
-				w.drops = append(w.drops, w.f.clk.Format("01-02 15:04 ")+d)
-				w.logf("relay: %s (its mailbox's grace over too)", d)
-				continue
-			}
-			if m.note != "" {
-				rr.removedNotes[m.note] = true
-			}
-			w.logf("relay: %s %s from %d dropped with %s", m.m.MsgID, m.typ, m.from, short(mb))
-		}
-		w.q[x.side] = kept
+		w.rrDrop(mb, x, x.removeAt)
 		w.logf("relay: %s removed (its grace over)", short(mb))
 	}
+}
+
+// rrDrop drops what waits in mailbox mb, removed at at (its grace's end or
+// a deletion; rr.mu held): a copy whose T, as the relay recorded it at the
+// deposit, ended by then is a TTL drop, any other a loss (counted: a note
+// dropped so is lost unless delivered another way).
+func (w *rpWorld) rrDrop(mb string, x *rrMailbox, at time.Time) {
+	rr := w.rr
+	kept := w.q[x.side][:0]
+	for _, m := range w.q[x.side] {
+		if m.mb != mb {
+			kept = append(kept, m)
+			continue
+		}
+		if !at.Before(m.exp) {
+			// Its T, as the relay recorded it at the deposit, ended no
+			// later than the removal (a tie included): dropped at T, as
+			// expire would drop it, so booked as a TTL drop (the lead's
+			// yes, #9441). With any of its T left it is a loss below.
+			w.expired++
+			if m.note != "" {
+				w.ttlNote[m.note] = true
+			}
+			d := fmt.Sprintf("%s %s from %d (deposited %s) dropped at T", m.m.MsgID, m.typ, m.from, m.at.Format("01-02 15:04"))
+			w.drops = append(w.drops, w.f.clk.Format("01-02 15:04 ")+d)
+			w.logf("relay: %s (its mailbox gone too)", d)
+			continue
+		}
+		if m.note != "" {
+			rr.removedNotes[m.note] = true
+		}
+		w.logf("relay: %s %s from %d dropped with %s", m.m.MsgID, m.typ, m.from, short(mb))
+	}
+	w.q[x.side] = kept
 }
 
 // rrCollect is collect under this mode: one Step of side s's vault, which

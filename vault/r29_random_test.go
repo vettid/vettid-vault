@@ -796,8 +796,9 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 		w.rrCollect(s, max, redeliver)
 		return
 	}
-	noteOf := map[string]string{}
+	var noteOf map[string]string
 	if w.verbose {
+		noteOf = map[string]string{}
 		for _, x := range w.q[s] {
 			noteOf[x.m.MsgID] = x.note
 		}
@@ -850,7 +851,9 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 				notes = append(notes, mm)
 			}
 		}
-		audits = len(w.f.m(s).st.Audit)
+		if st := w.f.m(s).st; st != nil {
+			audits = len(st.Audit)
+		}
 	}
 	if err := w.f.m(s).ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
 		w.logf("side %d: batch error %v: restart", s, err)

@@ -274,6 +274,7 @@ type rpWorld struct {
 	hasher  []string // what the run did, for its fingerprint
 	trace   []string
 	verbose bool
+	el      *epochLedger // trace only (r29_epochtrace_test.go)
 	// the relay keys and mailboxes, which never change (A5), kept here
 	// so that a locked side's are known
 	pub  [2]ed25519.PublicKey
@@ -840,12 +841,13 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 			w.q[s] = w.q[s][k:]
 		}
 	}
-	var notes []string
+	var notes []Message
 	audits := 0
 	if w.verbose { // trace only: which collected note a batch did not handle
+		w.epochSnap("before collect")
 		for _, mm := range batch {
-			if n := noteOf[mm.MsgID]; n != "" {
-				notes = append(notes, n)
+			if noteOf[mm.MsgID] != "" {
+				notes = append(notes, mm)
 			}
 		}
 		audits = len(w.f.m(s).st.Audit)
@@ -862,11 +864,12 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 				ev = append(ev, a.Event)
 			}
 		}
-		for _, n := range notes {
-			if got[n] == 0 {
-				w.logf("side %d collected note %s, not handled; batch audits: %s", s, n, strings.Join(ev, " "))
+		for _, mm := range notes {
+			if n := noteOf[mm.MsgID]; got[n] == 0 {
+				w.logf("side %d collected note %s, not handled; batch audits: %s; %s", s, n, strings.Join(ev, " "), w.droppedNote(s, n, mm.Payload))
 			}
 		}
+		w.epochSnap("collect")
 	}
 	w.pullBoth()
 }
@@ -1521,6 +1524,7 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
+		w.epochSnap(a.String())
 	}
 	w.quiesce()
 	v := w.verdict()

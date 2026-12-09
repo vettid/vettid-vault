@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,10 +78,14 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 			d := newDevFixture(t)
 			cs := &countStore{Store: d.store}
 			got := make(chan *PanicError, 1)
+			var planted atomic.Bool
 			plant := func() {
 				d.m.mu.Lock() // a region locked inline, never unlocked
+				planted.Store(true)
 				panic(plantedPanic{})
 			}
+			before := attLoopIDs()
+			t.Cleanup(func() { releasePlanted(t, d.m, &planted, before, c.site != "attLoop") })
 			id := "01JB2Z6V9K3M4N5P6Q7R8S9T70"
 			began := time.Now()
 			d.withLock(func(m *Manager) {
@@ -140,6 +145,76 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 				t.Fatalf("%d writes after the panic", n-writes)
 			}
 		})
+	}
+}
+
+// attLoopIDs gives the ids of the goroutines in an attachments runner's
+// loop.
+func attLoopIDs() map[string]bool {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	ids := map[string]bool{}
+	for _, g := range bytes.Split(buf, []byte("\n\n")) {
+		if !bytes.Contains(g, []byte(".(*Manager).attLoop(")) {
+			continue
+		}
+		if f := bytes.Fields(g); len(f) > 1 && string(f[0]) == "goroutine" {
+			ids[string(f[1])] = true
+		}
+	}
+	return ids
+}
+
+// releasePlanted ends what a planted panic left behind once its test is
+// over. The planted region never unlocks m.mu, so Crash gives up on it
+// and the test's runner is never stopped: its next pass would wait on the
+// lock for the rest of the run, which a slow -race run can't tell from a
+// hang. Under the planted lock the vault is zeroized as Crash would have
+// (attStop ends the runner), the lock is released, and the test waits for
+// its own runners (those not in before) to end. ownRunner: the runner
+// outlives the panic (it didn't panic itself), so there is one to wait for.
+func releasePlanted(t *testing.T, m *Manager, planted *atomic.Bool, before map[string]bool, ownRunner bool) {
+	if !planted.Load() {
+		return
+	}
+	ours := map[string]bool{}
+	for id := range attLoopIDs() {
+		if !before[id] {
+			ours[id] = true
+		}
+	}
+	if ownRunner && len(ours) == 0 {
+		t.Error("no runner of the test's own to wait for")
+	}
+	if m.mu.TryLock() {
+		// Unlocking an unlocked mutex would end the whole test binary.
+		m.mu.Unlock()
+		t.Error("the panic's path released the planted lock")
+		return
+	}
+	m.zeroize()
+	m.mu.Unlock()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		left := 0
+		for id := range attLoopIDs() {
+			if ours[id] {
+				left++
+			}
+		}
+		if left == 0 {
+			return
+		}
+		if time.Now().After(end) {
+			t.Errorf("%d of the test's attachments runners still parked", left)
+			return
+		}
 	}
 }
 

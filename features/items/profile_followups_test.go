@@ -128,6 +128,13 @@ func TestConnectionRotatedReportsWhetherTheNamesWentOut(t *testing.T) {
 	if !e.set.Items.ConnectionRotated(s, "cB") {
 		t.Fatal("reported not told once it has its names")
 	}
+	// The names match, but a new image's contract is due and its send fails: not told.
+	e.set.Items.SetContract("9.9")
+	e.h.DownConns["cB"] = true
+	if e.set.Items.ConnectionRotated(s, "cB") {
+		t.Fatal("reported told with the contract due after a failed send")
+	}
+	e.h.DownConns["cB"] = false
 	if !e.set.Items.ConnectionRotated(s, "gone") {
 		t.Fatal("a connection that is gone was reported not told: it would keep the retry going")
 	}

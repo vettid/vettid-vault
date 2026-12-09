@@ -127,10 +127,10 @@ type ProfileObserver interface {
 	// the connection now has the feature names it should (§10.8
 	// `features`); false: they are sent again at the batch ends
 	// (AppDocumentPending, syncAppFeatures), as after a failed send there.
-	// That retry goes through AppFeaturesObserver: a feature that
-	// implements this interface implements that one too (the items
-	// feature, today).
+	// That retry goes through AppFeaturesObserver, which this interface
+	// embeds so that a feature implementing it has that retry.
 	ConnectionRotated(s *Session, id string) bool
+	AppFeaturesObserver
 }
 
 // AccountNames returns the account's names (§10.8); ok is false on a host

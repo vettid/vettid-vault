@@ -12,6 +12,7 @@ import (
 	"github.com/vettid/vettid-relay/relayauth"
 
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
@@ -241,9 +242,10 @@ func TestRK8InitInARealPair(t *testing.T) {
 }
 
 // Rule U's follow of the peer's update takes the token it carries for the
-// vault's current key: when the vault is itself in S1 toward that peer,
-// that is S2 (both sides rotated).
-func TestRelayS2AtTheFollowedUpdate(t *testing.T) {
+// vault's current key, but between two vaults that moves nothing (0.100.2,
+// §3.4.2 RK3, RK17): the vault stays in S1 toward the peer until the peer's
+// relay.token.issued, which then runs S2 (both sides rotated).
+func TestRelayRK17FollowedUpdateMovesNothing(t *testing.T) {
 	f, rs := rotatingPair(t)
 	f.do(0, func(m *Manager, p *Peer) {
 		// Q is in S1 toward P from a rotation of its own (its record of
@@ -259,8 +261,15 @@ func TestRelayS2AtTheFollowedUpdate(t *testing.T) {
 		if !suite.EqualPublic(p.Relay.PK, pubOf(f.m(1).keys.relay)) {
 			t.Fatal("setup: Q did not follow")
 		}
+		if sub, _ := tokenSub(p.Standing.Token); sub != m.ownRelaySub() {
+			t.Fatal("setup: the update's token does not name Q's current key")
+		}
+		if !m.inS1(p.ID) {
+			t.Fatal("the followed update's token moved Q's key for P (S2)")
+		}
+		m.storeIssuedTo(p, peerwire.TokenIssuedBody(TokStanding, p.Standing.Token), m.now())
 		if m.inS1(p.ID) {
-			t.Fatal("the followed update's token for Q's current key did not run S2")
+			t.Fatal("P's relay.token.issued for Q's current key did not run S2")
 		}
 	})
 }
@@ -624,10 +633,11 @@ func TestS1ClockHeardAtTheFin(t *testing.T) {
 	}
 }
 
-// Rule U's S2 after its reconnect token: the restart at the follow is
-// deposited on the update's reconnect token, issued by the peer's new
-// mailbox, not on one held for the mailbox it passed (even one naming the
-// vault's current key).
+// S2's restart after rule U's follow took the update's reconnect token: the
+// restart, made at the peer's later relay.token.issued (between two vaults
+// the follow moves nothing, §3.4.2 RK17), is deposited on the update's
+// reconnect token, issued by the peer's new mailbox, not on one held for
+// the mailbox it passed (even one naming the vault's current key).
 func TestRelayS2RestartAtTheFollowUsesTheNewMailbox(t *testing.T) {
 	f, rs := rotatingPair(t)
 	var before string
@@ -635,7 +645,7 @@ func TestRelayS2RestartAtTheFollowUsesTheNewMailbox(t *testing.T) {
 		if m.st.Relay.Recipients == nil {
 			m.st.Relay.Recipients = map[string]*RelayRecipient{}
 		}
-		m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key"}
+		m.st.Relay.Recipients[p.ID] = &RelayRecipient{KeyFor: "an-earlier-key", S1Since: f.clk, LastAuth: f.clk} // S1 just begun
 		m.startReconnect(p, f.clk)
 		for _, k := range sortedKeys(m.st.Outgoing) {
 			if og := m.st.Outgoing[k]; og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
@@ -660,6 +670,13 @@ func TestRelayS2RestartAtTheFollowUsesTheNewMailbox(t *testing.T) {
 		}
 	})
 	rs.toQ(t, f)
+	f.do(0, func(m *Manager, p *Peer) {
+		if !m.inS1(p.ID) {
+			t.Fatal("the follow moved the key for P (S2)")
+		}
+		// P's relay.token.issued for Q's current key: S2, and its restart.
+		m.storeIssuedTo(p, peerwire.TokenIssuedBody(TokStanding, p.Standing.Token), m.now())
+	})
 	f.do(0, func(m *Manager, p *Peer) {
 		m.opt.Hooks.DropDeposit = nil
 		if m.st.Outgoing[before] != nil {

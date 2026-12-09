@@ -49,7 +49,10 @@ import (
 // duplicate note. An honest pair must not suspend, nor end stale, except
 // the stated residuals, counted apart: rapid rotations (3 or more key
 // changes within 2 hours on a side, ending by quota_exceeded), a lock
-// longer than T, and a note told rather than delivered (rpToldResidual,
+// longer than T (with R29RP_RELAYROT, a copy whose recorded T had ended by
+// the time its mailbox was removed, a tie included, counts as dropped at T;
+// one with any of its T left then is a loss), and a note told rather than
+// delivered (rpToldResidual,
 // rpCrashToldResidual). The quota-wait and lock-wait residuals are closed
 // by card GC #6875's re-stamp at deposit. TestR29RandomPair fails when any
 // run ends outside them (rpAccepted).
@@ -140,12 +143,12 @@ const rpStandingQuota = 2
 const rpSpentQuota = 24
 
 // rpModes are the optional modes of a run.
-type rpModes struct{ shuffle, refresh, spent, lost bool }
+type rpModes struct{ shuffle, refresh, spent, lost, relayrot bool }
 
 func rpEnvModes() rpModes {
 	refresh := os.Getenv("R29RP_REFRESH") != ""
 	return rpModes{shuffle: os.Getenv("R29RP_SHUFFLE") != "", refresh: refresh, spent: refresh && os.Getenv("R29RP_SPENT") != "",
-		lost: os.Getenv("R29RP_LOSTANS") != ""}
+		lost: os.Getenv("R29RP_LOSTANS") != "", relayrot: os.Getenv("R29RP_RELAYROT") != ""}
 }
 
 func (md rpModes) weights() [rpNumOps]int {
@@ -236,12 +239,18 @@ type rpEpochSeen struct {
 	since time.Time
 }
 
+// rpTTL is the relay's message_ttl_seconds (T), 14 days; each copy records
+// its own T at the deposit (rpMsg.exp), which the drops then read.
+const rpTTL = 14 * 24 * time.Hour
+
 type rpMsg struct {
 	m    Message
 	at   time.Time
+	exp  time.Time // the relay's T for it, recorded at the deposit (at + rpTTL)
 	from int
 	typ  string // what the depositor sealed (decoded at deposit time)
 	note string // a test.note's inner id ("" for any other message)
+	mb   string // R29RP_RELAYROT: the mailbox it waits in
 }
 
 // rpWorld is one run.
@@ -274,6 +283,10 @@ type rpWorld struct {
 	// (judgeAdoption).
 	violations    []string
 	issuedRevoked int
+	// followRevoked[s]: the jtis of the reconnect tokens side s revoked
+	// at a follow of the other side's relay link (Hooks.Revoke, "follow";
+	// revokePassedReconnect), RK17's known case (rk17Known)
+	followRevoked [2]map[string]bool
 	// the optional modes (R29RP_SHUFFLE, R29RP_REFRESH)
 	md        rpModes
 	srng      *rand.Rand      // the shuffle's, seeded from the run
@@ -302,11 +315,25 @@ type rpWorld struct {
 	fiveNote  map[string]bool      // a deposit of it answered an injected 5xx (possibly stored, to the vault)
 	crashNote map[string]bool      // waiting in its sender's outbox when the sender crashed (#6875: possibly tried)
 	lastRef   [2]time.Time
+	// R29RP_RELAYROT: the relay's mailboxes (r29_relayrot_test.go)
+	rr *rrState
 }
 
 // rpIssuedRevokedRuns are the runs in which a side stored a revoked token
 // from relay.token.issued (reported in the summary, not a verdict).
 var rpIssuedRevokedRuns = map[string]bool{}
+
+// rpRK17CarriedRevoked counts the carried reconnect tokens naming the
+// holder's key for the issuer that the issuer had already revoked, at its
+// follow of the holder's relay link (rk17Known), when they were adopted, and
+// rpRK17CarriedRevokedRuns the runs with one: VAULT-MESSAGING 0.100.2 §3.4.2
+// RK17 keeps such a token (the holder cannot see that follow), and RK9 meets
+// its token_revoked (lead, GC #24133). Reported in the summary, not a
+// violation.
+var (
+	rpRK17CarriedRevoked     int
+	rpRK17CarriedRevokedRuns = map[string]bool{}
+)
 
 // judgeAdoption is R29-T1's oracle (0.88.2 §6.3.1 "A handshake's tokens
 // are adopted at confirmation", "Revocation by the issuer"), called by the
@@ -323,10 +350,14 @@ var rpIssuedRevokedRuns = map[string]bool{}
 func (w *rpWorld) judgeAdoption(s int, kind, tok, from string) {
 	o := 1 - s
 	c, err := relayauth.ParseToken(tok, w.pub[o])
+	var rrDeny []string
+	if w.md.relayrot {
+		c, rrDeny, err = w.rrParse(o, tok)
+	}
 	if err != nil {
 		return
 	}
-	denied := false
+	denied := slices.Contains(rrDeny, "jti:"+c.Jti)
 	if st := w.f.m(o).st; st != nil && !w.locked[o] {
 		for _, t := range st.Issued {
 			if t.JTI == c.Jti && t.Denied {
@@ -343,6 +374,17 @@ func (w *rpWorld) judgeAdoption(s int, kind, tok, from string) {
 		rpIssuedRevokedRuns[w.f.t.Name()] = true
 		w.logf("side %d stored a revoked %s token from relay.token.issued", s, kind)
 		return
+	}
+	if denied && w.md.relayrot && from == "carried" && kind == TokReconnect && w.rk17Known(s, c.Jti, c.Sub) {
+		rpRK17CarriedRevoked++
+		rpRK17CarriedRevokedRuns[w.f.t.Name()] = true
+		w.logf("RK17: side %d adopted a carried reconnect token for its key for %d, revoked by %d (RK9 meets it)", s, o, o)
+		return
+	}
+	if denied && w.md.relayrot {
+		// Which issuing mailbox's key the token verifies under, and which record denies it (the trace).
+		w.logf("R29-T1 detail: %s token, jti %s, iss %s, by the mailbox denylist %v, by the issuer's own record %v, from %q",
+			kind, c.Jti, short(c.Iss), slices.Contains(rrDeny, "jti:"+c.Jti), w.issuerDenied(o, c.Jti), from)
 	}
 	if denied {
 		v := fmt.Sprintf("%d:%s@%s", s, kind, w.f.clk.Format("01-02 15:04:05"))
@@ -365,6 +407,15 @@ func (w *rpWorld) hook(s int) {
 	r.checkPayload = func(mailbox, token string, payload []byte) error { return w.check(s, mailbox, token, payload) }
 	r.mu.Unlock()
 	w.f.m(s).opt.Hooks.Adopt = func(_, kind, tok, from string) { w.judgeAdoption(s, kind, tok, from) }
+	w.f.m(s).opt.Hooks.Revoke = func(_, jti, why string) {
+		if why != "follow" {
+			return
+		}
+		if w.followRevoked[s] == nil {
+			w.followRevoked[s] = map[string]bool{}
+		}
+		w.followRevoked[s][jti] = true
+	}
 }
 
 // check is the relay's judgement of a deposit by side s (RELAY-PROTOCOL
@@ -387,10 +438,17 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 		return &relayclient.Error{Status: 503, Code: "unavailable"}
 	}
 	o := 1 - s
-	if mailbox != w.mbox[o] {
+	opk := w.pub[o]
+	if w.md.relayrot {
+		pub, err := w.rrCheck(s, mailbox, token)
+		if err != nil || pub == nil {
+			return err
+		}
+		opk = pub
+	} else if mailbox != w.mbox[o] {
 		return nil
 	}
-	c, err := relayauth.ParseToken(token, w.pub[o])
+	c, err := relayauth.ParseToken(token, opk)
 	if err != nil {
 		return nil // not a token this relay judges (an open token, a placeholder)
 	}
@@ -409,10 +467,21 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 	if !w.f.clk.Before(c.Exp) {
 		return refuse(401, CodeTokenExpired)
 	}
-	or := w.f.d[o].relay
-	for _, x := range or.revoked {
-		if x == "jti:"+c.Jti || x == "sub:"+c.Sub {
-			return refuse(403, CodeTokenRevoked)
+	if w.md.relayrot {
+		// §5.3 step 7: the request is signed by the key the token names.
+		w.rr.mu.Lock()
+		sig := w.rr.depSigner
+		w.rr.mu.Unlock()
+		if sig != nil && c.Sub != "*" && c.Sub != relayauth.EncodeKey(sig) {
+			return refuse(401, "signature_invalid")
+		}
+	}
+	if !w.md.relayrot { // (rrCheck judged the issuing mailbox's denylist)
+		or := w.f.d[o].relay
+		for _, x := range or.revoked {
+			if x == "jti:"+c.Jti || x == "sub:"+c.Sub {
+				return refuse(403, CodeTokenRevoked)
+			}
 		}
 	}
 	if q := c.Quota; q != nil && q.Msgs != nil {
@@ -632,9 +701,19 @@ func (w *rpWorld) pull(s int) {
 	deps := r.deposits
 	r.deposits = nil
 	r.mu.Unlock()
-	opk := w.pub[o]
-	for _, d := range deps {
-		if d.mailbox != w.mbox[o] {
+	var signers []ed25519.PublicKey
+	if w.md.relayrot {
+		signers = w.rrSigners(s, len(deps))
+	}
+	for i, d := range deps {
+		opk, sender := w.pub[o], w.pub[s]
+		if w.md.relayrot {
+			x := w.rr.mb[d.mailbox]
+			if x == nil || x.side != o {
+				continue
+			}
+			opk, sender = x.pub, signers[i]
+		} else if d.mailbox != w.mbox[o] {
 			continue
 		}
 		jti := ""
@@ -645,8 +724,8 @@ func (w *rpWorld) pull(s int) {
 		typ := w.typeOf(s, d.payload)
 		note := w.noteAccepted(s, d.payload)
 		w.hasher = append(w.hasher, fmt.Sprintf("dep %d m%08d %s %s", s, w.n, typ, w.f.clk.Format(time.RFC3339)))
-		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: fmt.Sprintf("m%08d", w.n), Sender: relayauth.EncodeKey(w.pub[s]), JTI: jti,
-			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, from: s, typ: typ, note: note})
+		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: fmt.Sprintf("m%08d", w.n), Sender: relayauth.EncodeKey(sender), JTI: jti,
+			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, exp: w.f.clk.Add(rpTTL), from: s, typ: typ, note: note, mb: d.mailbox})
 	}
 }
 
@@ -682,10 +761,13 @@ func (w *rpWorld) noteGrants() {
 
 // expire drops what the relay held 14 days (T).
 func (w *rpWorld) expire() {
+	if w.md.relayrot {
+		w.rrExpire()
+	}
 	for s := 0; s < 2; s++ {
 		kept := w.q[s][:0]
 		for _, x := range w.q[s] {
-			if w.f.clk.Sub(x.at) < 14*24*time.Hour {
+			if w.f.clk.Before(x.exp) {
 				kept = append(kept, x)
 			} else {
 				w.expired++
@@ -709,6 +791,10 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 		return
 	}
 	w.expire()
+	if w.md.relayrot {
+		w.rrCollect(s, max, redeliver)
+		return
+	}
 	k := min(max, len(w.q[s]))
 	batch := make([]Message, 0, k)
 	if w.md.shuffle && k > 0 {
@@ -815,11 +901,13 @@ func (w *rpWorld) open(s int) {
 		w.t.Fatalf("side %d: unlock: %v", s, err)
 	}
 	d.m = m
-	old.mu.Lock()
-	d.relay.mu.Lock()
-	d.relay.deposits, d.relay.revoked, d.relay.claims, d.relay.blobs = old.deposits, old.revoked, old.claims, old.blobs
-	d.relay.mu.Unlock()
-	old.mu.Unlock()
+	if old != d.relay { // (R29RP_RELAYROT keeps one stub per side: nothing to carry over)
+		old.mu.Lock()
+		d.relay.mu.Lock()
+		d.relay.deposits, d.relay.revoked, d.relay.claims, d.relay.blobs = old.deposits, old.revoked, old.claims, old.blobs
+		d.relay.mu.Unlock()
+		old.mu.Unlock()
+	}
 	m.now = func() time.Time { return f.clk }
 	m.register(TypeSpec{Type: "test.note", From: []string{KindConnection}, Connections: PeersBoth},
 		HandlerFunc(func(_ context.Context, _ *Session, in *envelope.Inner) (json.RawMessage, error) {
@@ -829,6 +917,11 @@ func (w *rpWorld) open(s int) {
 		}))
 	m.features = append(m.features, f.sink[s])
 	w.hook(s)
+	if w.md.relayrot {
+		m.mu.Lock()
+		followAll(m) // relay_follow, as the switch-on would advertise it (RK0)
+		m.mu.Unlock()
+	}
 	startWrite(m)
 	if w.locked[s] {
 		w.maxLock = max(w.maxLock, f.clk.Sub(w.lockAt[s]))
@@ -880,6 +973,9 @@ func (w *rpWorld) do(s int, fn func(m *Manager, p *Peer)) {
 	}
 	m := w.f.m(s)
 	m.mu.Lock()
+	if w.md.relayrot {
+		followAll(m)
+	}
 	fn(m, w.f.p(s))
 	_ = m.flushThenDrain(context.Background())
 	m.mu.Unlock()
@@ -1375,12 +1471,27 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	}
 	w.hook(0)
 	w.hook(1)
+	if w.md.relayrot {
+		w.rrSetup()
+	}
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
 	}
 	w.quiesce()
 	v := w.verdict()
+	if w.rr != nil {
+		rrTotals.rotates += w.rr.rotates
+		rrTotals.removals += w.rr.removals
+		rrTotals.unknown += w.rr.unknown
+		if n := w.refused["signature_invalid"]; n > 0 {
+			rrTotals.sigInvalid += n
+			rrTotals.sigRuns++
+		}
+		if w.rr.rotates > 0 {
+			rrTotals.rotRuns++
+		}
+	}
 	rpTotals.shuffled += w.shuffled
 	rpTotals.refreshes += w.refreshes
 	rpTotals.quotaed += w.quotaed
@@ -1446,6 +1557,9 @@ func TestR29RandomPairReplay(t *testing.T) {
 		}
 	}
 	t.Logf("%d of %d seeds replayed identically; differing: %v", same, len(ss), diff)
+	if len(diff) > 0 {
+		t.Errorf("%d seeds did not replay identically: %v", len(diff), diff)
+	}
 }
 
 func TestR29RandomPair(t *testing.T) {
@@ -1510,6 +1624,8 @@ func TestR29RandomPair(t *testing.T) {
 		t.Logf("%-50s %5d  e.g. %s", k, len(seeds), strings.Join(ss, " "))
 	}
 	t.Logf("runs in which relay.token.issued delivered a token already revoked (follow-up, not R29-T1): %d", len(rpIssuedRevokedRuns))
+	t.Logf("RK17 (0.100.2): carried reconnect tokens for the key for the issuer adopted already revoked (RK9 meets them, not R29-T1): %d in %d runs",
+		rpRK17CarriedRevoked, len(rpRK17CarriedRevokedRuns))
 	// The search fails when any run ends outside the accepted residuals (the
 	// lead, GC #7066): a PASS then means no such run, not just no crash.
 	for _, k := range ks {
@@ -1519,6 +1635,14 @@ func TestR29RandomPair(t *testing.T) {
 	}
 	md := rpRunModes
 	t.Logf("shuffle %v: %d messages delivered ahead of an older one, in %d runs", md.shuffle, rpTotals.shuffled, rpTotals.shuffleRuns)
+	if md.relayrot {
+		t.Logf("relayrot: %d relay-key rotations in %d runs; %d mailboxes removed; %d collects answered mailbox_unknown",
+			rrTotals.rotates, rrTotals.rotRuns, rrTotals.removals, rrTotals.unknown)
+		t.Logf("relayrot: %d deposits refused signature_invalid (§5.3 step 7) in %d runs", rrTotals.sigInvalid, rrTotals.sigRuns)
+		if rrTotals.sigInvalid > 0 {
+			t.Errorf("%d deposits were signed with a key other than the one their token names", rrTotals.sigInvalid)
+		}
+	}
 	t.Logf("refresh %v (spent %v): ~%d quota refreshes asked (by the harness) in %d runs, ~%d granted (approximate), %d standing-quota refusals (quota %d, spent %d)", md.refresh, md.spent,
 		rpTotals.refreshes, rpTotals.refreshRuns, rpTotals.granted, rpTotals.quotaed, rpStandingQuota, rpSpentQuota)
 	if md.spent {
@@ -1559,4 +1683,23 @@ func TestR29UnlockCollectSeeds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// rk17Known reports whether side s's adoption of the carried reconnect
+// token jti, naming sub, revoked by its issuer, is RK17's known case: sub
+// is s's key for the other side (its RelayRecipient.KeyFor, read in the
+// write in which s adopts: the Adopt hook runs under s's lock), and the
+// issuer revoked that very token at its follow of s's relay link past the
+// key (Hooks.Revoke, "follow"). A token the issuer revoked for any other
+// reason (an abandoned or dropped handshake) stays an R29-T1 violation.
+func (w *rpWorld) rk17Known(s int, jti, sub string) bool {
+	m := w.f.m(s)
+	if m.st == nil || m.st.Relay.Recipients == nil {
+		return false
+	}
+	rec := m.st.Relay.Recipients[w.f.p(s).ID]
+	if rec == nil || rec.KeyFor != sub || sub == m.ownRelaySub() {
+		return false
+	}
+	return w.followRevoked[1-s][jti]
 }

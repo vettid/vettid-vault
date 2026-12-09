@@ -203,10 +203,14 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 			p.RelayAwaitRC = now.UTC()
 		}
 	}
-	// §3.4.1 S2: a token for the vault's current key arrived. After the
-	// reconnect token is replaced, so that S2 (a)'s restart judges the new
-	// one, and an owed restart waiting for it is made.
-	m.s2Advance(p, st.Token, now)
+	// §3.4.1 S2 toward a device: a token for the vault's current key
+	// arrived. After the reconnect token is replaced, so that S2 (a)'s
+	// restart judges the new one, and an owed restart waiting for it is
+	// made. Between two vaults an update's tokens move nothing: the key for
+	// p advances only at p's relay.token.issued (§3.4.2 RK3, RK17).
+	if p.Kind != KindConnection {
+		m.s2Advance(p, st.Token, now)
+	}
 	if p.Kind == KindConnection {
 		m.restartOwedTick(p, now)
 	}
@@ -474,12 +478,13 @@ func (m *Manager) revokePassedReconnect(p *Peer, passed []ed25519.PublicKey, now
 		if t.PeerID == p.ID && t.Kind == TokReconnect && subs[t.Sub] && !t.Denied {
 			t.Denied = true
 			m.queueRevoke("jti", t.JTI, now)
+			m.revokeHook(p.ID, t.JTI, "follow")
 		}
 	}
 	inflight := func(ts []IssuedToken) {
 		for _, t := range ts {
-			if t.Kind == TokReconnect && subs[t.Sub] {
-				m.revokeIssued(t, p.ID, now)
+			if t.Kind == TokReconnect && subs[t.Sub] && m.revokeIssued(t, p.ID, now) {
+				m.revokeHook(p.ID, t.JTI, "follow") // only a token this follow revoked
 			}
 		}
 	}
@@ -492,6 +497,13 @@ func (m *Manager) revokePassedReconnect(p *Peer, passed []ed25519.PublicKey, now
 		}
 	}
 	m.dirty = true
+}
+
+// revokeHook is Hooks.Revoke for the token jti issued to the peer.
+func (m *Manager) revokeHook(peerID, jti, why string) {
+	if h := m.opt.Hooks.Revoke; h != nil {
+		h(peerID, jti, why)
+	}
 }
 
 // rk6 is §3.4.2 RK6, Q's mirror of S2, at a follow of p's relay link from

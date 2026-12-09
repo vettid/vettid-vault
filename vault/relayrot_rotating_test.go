@@ -24,6 +24,9 @@ type rotWorld struct {
 	// (nil: as the relay would answer); onRotate runs at each rotate.
 	rotate, register []error
 	onRotate         func()
+	// notBefore is the tombstone time each rotate answer reports for the
+	// successor (RELAY-PROTOCOL 0.13.0 §6.7); zero: none.
+	notBefore time.Time
 	// rotates are "old>new" per rotate call; registers the mailbox of each
 	// registration (Register and RegisterCreated); signers the mailbox of
 	// the key that signed each deposit; deleted the mailboxes deleted.
@@ -161,11 +164,11 @@ func (r *rotRelay) RegisterCreated(ctx context.Context) (Limits, bool, error) {
 	return l, created, err
 }
 
-func (r *rotRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (string, error) {
+func (r *rotRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateAnswer, error) {
 	r.w.mu.Lock()
 	old, nw := mailboxOf(r.key), mailboxOf(newKey)
 	r.w.rotates = append(r.w.rotates, old+">"+nw)
-	hook := r.w.onRotate
+	hook, nb := r.w.onRotate, r.w.notBefore
 	err := r.w.pop(&r.w.rotate)
 	if err == nil && !r.w.live[old] {
 		err = &relayclient.Error{Status: 404, Code: CodeMailboxUnknown}
@@ -178,9 +181,9 @@ func (r *rotRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (string,
 		hook()
 	}
 	if err != nil {
-		return "", err
+		return RotateAnswer{}, err
 	}
-	return nw, nil
+	return RotateAnswer{Mailbox: nw, TokensNotBefore: nb}, nil
 }
 
 func (r *rotRelay) Collector(_ context.Context, ws bool) (Collector, error) {

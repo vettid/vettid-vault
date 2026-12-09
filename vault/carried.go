@@ -32,7 +32,7 @@ func (m *Manager) adoptHeld(p *Peer, kind string, held *HeldToken, c HeldToken) 
 		}
 	}
 	if kind == TokStanding && held == &p.Standing && c.Token != "" {
-		m.offerStanding(p, c, "carried", m.now()) // §3.4.1 S2 at a carried token's adoption
+		m.offerStanding(p, c, "carried", m.now()) // between vaults no S2 (§3.4.2 RK3, RK17)
 		return
 	}
 	if c.Token != "" && m.replacesHeldTok(*held, c) {
@@ -315,29 +315,28 @@ func (m *Manager) discardCarried(p *Peer, e *OutboxEntry, tok, why string, now t
 }
 
 // carriedAdoptable reports whether c's tokens could be adopted: with
-// relay-key rotation a carried token naming an earlier key of the vault's
-// (a peer in S1 toward it) serves only its handshake's deposits and is
-// never adopted (adoptHeld asks for the current key), so it is not waited
-// for.
+// relay-key rotation a carried token naming a key of the vault's that
+// §3.4.2 RK17 does not keep (rk17Keeps, the rule adoptHeld applies through
+// keyForTokenFrom) serves only its handshake's deposits and is never
+// adopted, so it is not waited for.
 func (m *Manager) carriedAdoptable(p *Peer, c *CarriedTokens) bool {
 	if !m.opt.RelayKeyRotation {
 		return true
 	}
-	cur := m.ownRelaySub()
-	keyFor := ""
-	if rec := m.st.Relay.Recipients[p.ID]; rec != nil {
-		if m.ownKeyRank(rec.KeyFor) >= 0 {
-			keyFor = rec.KeyFor // adoptHeld takes one naming it too, while the key is held (keyForTokenFrom)
-		}
-	}
 	any := false
-	for _, t := range []string{c.Standing.Token, c.Reconnect.Token} {
+	for i, t := range []string{c.Standing.Token, c.Reconnect.Token} {
 		if t == "" {
 			continue
 		}
 		any = true
-		if sub, ok := tokenSub(t); !ok || sub == cur || keyFor != "" && sub == keyFor {
-			return true // one that may be adopted (adoptHeld judges it)
+		kind := TokStanding
+		if i == 1 {
+			kind = TokReconnect
+		}
+		// One that may be adopted: adoptHeld judges it, by the same rule
+		// (keyForTokenFrom, §3.4.2 RK17).
+		if sub, ok := tokenSub(t); !ok || m.rk17Keeps(p, kind, m.ownKeyRank(sub)) {
+			return true
 		}
 	}
 	return !any

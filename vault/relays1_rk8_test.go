@@ -137,11 +137,11 @@ func TestRK8CarriedAdoptable(t *testing.T) {
 			t.Error("a carried token for the key for the peer in S1 does not count")
 		}
 		gone := rkPub(rkKey(0x5d)) // a key for the peer the vault no longer holds
-		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(gone)
+		setKeyFor(m.st.Relay.Recipients[c], encodeRelayKey(gone))
 		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: fx.peerTok(m, c, gone, 10*24*time.Hour, "ad-gone")}) {
 			t.Error("a carried token for a key no longer held counts as adoptable")
 		}
-		m.st.Relay.Recipients[c].KeyFor = m.ownRelaySub() // it acknowledged: the old key is no longer its key
+		setKeyFor(m.st.Relay.Recipients[c], m.ownRelaySub()) // it acknowledged: the old key is no longer its key
 		if m.carriedAdoptable(m.peer(c), &CarriedTokens{Standing: old}) {
 			t.Error("an old key's carried token counts as adoptable")
 		}
@@ -173,7 +173,7 @@ func TestRK8CarriedWaitSkipsAnOldKeysToken(t *testing.T) {
 			t.Skip("setup: carried tokens do not wait in this fixture")
 		}
 		p.Carried[0].Standing = old
-		m.st.Relay.Recipients[c].KeyFor = m.ownRelaySub() // the old key is not its key for the vault any more
+		setKeyFor(m.st.Relay.Recipients[c], m.ownRelaySub()) // the old key is not its key for the vault any more
 		if m.carriedWait(p, now) {
 			t.Fatal("a carried token naming an old key is waited for")
 		}
@@ -356,7 +356,7 @@ func TestRK8KeyForTokenOnlyThatKey(t *testing.T) {
 	c := fx.connID()
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
-		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(pubOf(m.keys.oldRelay[1]))
+		setKeyFor(m.st.Relay.Recipients[c], encodeRelayKey(pubOf(m.keys.oldRelay[1])))
 		forKey := fx.peerTok(m, c, pubOf(m.keys.oldRelay[1]), 10*24*time.Hour, "kf-1")
 		older := fx.peerTok(m, c, pubOf(m.keys.oldRelay[0]), 10*24*time.Hour, "kf-0")
 		if _, err := m.keyForTokenFrom(forKey.Token, p, p.Relay, TokStanding); err != nil {
@@ -454,7 +454,7 @@ func TestRK8ReplacesHeldByKey(t *testing.T) {
 		if !m.replacesHeldTok(mid, cur) {
 			t.Error("a token for the current key did not replace one for the middle key")
 		}
-		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(pubOf(m.keys.oldRelay[1]))
+		setKeyFor(m.st.Relay.Recipients[c], encodeRelayKey(pubOf(m.keys.oldRelay[1])))
 		if _, err := m.keyForTokenFrom(mid.Token, m.peer(c), m.peer(c).Relay, TokStanding); err != nil {
 			t.Errorf("a token for the middle key, the key for the peer, was refused: %v", err)
 		}

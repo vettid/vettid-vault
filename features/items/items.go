@@ -256,10 +256,6 @@ func New(cred Credential) *Feature {
 // SetGrants connects the grants feature (at construction).
 func (f *Feature) SetGrants(g RuleGrants) { f.grants = g }
 
-// SetPeerFeatures names the optional features this image registers that a
-// service can use (0.81.0, §10.8 `features`): the profile.update to a
-// service connection carries them, sorted, and is never sent to a person
-// connection. Empty: the member is absent. At construction.
 // SetAppGatedFeatures names the features this image implements that are advertised to a service only while the
 // member's app lists them (§10.8, §10.4 "Approval documents").
 func (f *Feature) SetAppGatedFeatures(names []string) {
@@ -268,7 +264,9 @@ func (f *Feature) SetAppGatedFeatures(names []string) {
 
 // AppFeaturesChanged implements vault.AppFeaturesObserver: an app-gated name came or went, so the services whose
 // last update does not carry this set get one (§10.8; not sticky). It reports whether every service connection now
-// carries it (a failed send, or a connection whose rotation is pending, is tried again).
+// carries it (a failed send is tried again; a connection whose rotation is pending is told when its epoch under the
+// new ik is active, ConnectionRotated, and again from then on if that send fails; one suspended on fork evidence is
+// never told).
 func (f *Feature) AppFeaturesChanged(s *vault.Session) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

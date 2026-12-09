@@ -123,8 +123,14 @@ type ProfileObserver interface {
 	ProfileCoreChanged(s *Session)
 	// ConnectionRotated: connection id's first epoch under the vault's
 	// current ik is active, after an ik rotation (§10.8): the update with
-	// the new ik goes to that peer now, in that epoch.
-	ConnectionRotated(s *Session, id string)
+	// the new ik goes to that peer now, in that epoch. It reports whether
+	// the connection now has the feature names it should (§10.8
+	// `features`); false: they are sent again at the batch ends
+	// (AppDocumentPending, syncAppFeatures), as after a failed send there.
+	// That retry goes through AppFeaturesObserver: a feature that
+	// implements this interface implements that one too (the items
+	// feature, which asserts it at compile time).
+	ConnectionRotated(s *Session, id string) bool
 }
 
 // AccountNames returns the account's names (§10.8); ok is false on a host
@@ -319,11 +325,16 @@ func (m *Manager) notifyUnlocked(now time.Time) {
 }
 
 // connectionRotated tells ProfileObserver features that a connection's
-// epoch caught up with the vault's current ik (§10.8).
+// epoch caught up with the vault's current ik (§10.8). A connection not
+// told its names then (a failed send) keeps the batch ends' retry going:
+// advertise skipped it while its rotation was pending and counted it told.
 func (m *Manager) connectionRotated(id string, now time.Time) {
 	for _, f := range m.features {
 		if o, ok := f.(ProfileObserver); ok {
-			o.ConnectionRotated(m.session(now), id)
+			if !o.ConnectionRotated(m.session(now), id) && !m.st.AppDocumentPending {
+				m.st.AppDocumentPending = true
+				m.dirty = true
+			}
 		}
 	}
 }

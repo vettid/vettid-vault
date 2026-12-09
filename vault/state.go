@@ -54,7 +54,8 @@ type State struct {
 
 	Devices map[string]*Peer `json:"devices"`
 	// AppDocumentTold (0.89.0) is whether the connections were last told that the member's app lists
-	// approval_document, and AppDocumentPending that some were not reached yet (syncAppFeatures).
+	// approval_document, and AppDocumentPending that some were not reached yet (syncAppFeatures), or that a
+	// connection's names failed to go out when its epoch under a new ik became active (connectionRotated).
 	AppDocumentTold    bool             `json:"app_document_told,omitempty"`
 	AppDocumentPending bool             `json:"app_document_pending,omitempty"`
 	Connections        map[string]*Peer `json:"connections"`

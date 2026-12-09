@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,10 +78,14 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 			d := newDevFixture(t)
 			cs := &countStore{Store: d.store}
 			got := make(chan *PanicError, 1)
+			var planted atomic.Bool
 			plant := func() {
 				d.m.mu.Lock() // a region locked inline, never unlocked
+				planted.Store(true)
 				panic(plantedPanic{})
 			}
+			loops := attLoops()
+			t.Cleanup(func() { releasePlanted(t, d.m, &planted, loops) })
 			id := "01JB2Z6V9K3M4N5P6Q7R8S9T70"
 			began := time.Now()
 			d.withLock(func(m *Manager) {
@@ -140,6 +145,47 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 				t.Fatalf("%d writes after the panic", n-writes)
 			}
 		})
+	}
+}
+
+// attLoops counts the goroutines in an attachments runner's loop.
+func attLoops() int {
+	buf := make([]byte, 1<<16)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	c := 0
+	for _, g := range bytes.Split(buf, []byte("\n\n")) {
+		if bytes.Contains(g, []byte(".(*Manager).attLoop(")) {
+			c++
+		}
+	}
+	return c
+}
+
+// releasePlanted ends what a planted panic left behind once its test is
+// over. The planted region never unlocks m.mu, so Crash gives up on it
+// and the runner is never stopped: a runner's pass waits on the lock for
+// ever, which a slow -race run can't tell from a hang. The lock is
+// released and the vault zeroized as Crash would have, and the test waits
+// for the runner to end. loops is attLoops() before the test.
+func releasePlanted(t *testing.T, m *Manager, planted *atomic.Bool, loops int) {
+	if !planted.Load() {
+		return
+	}
+	m.mu.Unlock()
+	m.Crash() // the zeroize the held lock stopped: it ends the runner
+	for end := time.Now().Add(10 * time.Second); attLoops() > loops; {
+		if time.Now().After(end) {
+			t.Errorf("an attachments runner is still parked: %d loops, %d before", attLoops(), loops)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

@@ -795,6 +795,12 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 		w.rrCollect(s, max, redeliver)
 		return
 	}
+	noteOf := map[string]string{}
+	if w.verbose {
+		for _, x := range w.q[s] {
+			noteOf[x.m.MsgID] = x.note
+		}
+	}
 	k := min(max, len(w.q[s]))
 	batch := make([]Message, 0, k)
 	if w.md.shuffle && k > 0 {
@@ -834,9 +840,33 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 			w.q[s] = w.q[s][k:]
 		}
 	}
+	var notes []string
+	audits := 0
+	if w.verbose { // trace only: which collected note a batch did not handle
+		for _, mm := range batch {
+			if n := noteOf[mm.MsgID]; n != "" {
+				notes = append(notes, n)
+			}
+		}
+		audits = len(w.f.m(s).st.Audit)
+	}
 	if err := w.f.m(s).ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
 		w.logf("side %d: batch error %v: restart", s, err)
 		w.crash(s)
+	}
+	if w.verbose && len(notes) > 0 {
+		got := w.f.handledIDs(s)
+		var ev []string
+		if st := w.f.m(s).st; st != nil && len(st.Audit) > audits {
+			for _, a := range st.Audit[audits:] {
+				ev = append(ev, a.Event)
+			}
+		}
+		for _, n := range notes {
+			if got[n] == 0 {
+				w.logf("side %d collected note %s, not handled; batch audits: %s", s, n, strings.Join(ev, " "))
+			}
+		}
 	}
 	w.pullBoth()
 }

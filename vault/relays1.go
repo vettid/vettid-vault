@@ -328,18 +328,21 @@ func (m *Manager) restartReconnects(p *Peer, n int, waitToken bool, now time.Tim
 
 // announcedRank is the age order (ownKeyRank) of the relay key og's hs.init
 // announced: its RelaySub, or for a record without one the key current when
-// it was made (each old key was current until its MadeOld).
+// it was made, by its rotation number: each old key was current until its
+// MadeOld, so it is the oldest key kept made old after og.Created, else the
+// current key. (Such a record is from before RelaySub was stored; a key
+// deleted since is not among those kept, and the next kept one stands in.)
 func (m *Manager) announcedRank(og *OutgoingHS) int {
 	if og.RelaySub != "" {
 		return m.ownKeyRank(og.RelaySub)
 	}
-	r := 0
-	for _, o := range m.st.Relay.Old {
-		if !o.MadeOld.After(og.Created) {
-			r++
+	m.st.Relay.seqs()
+	for _, o := range m.st.Relay.Old { // oldest first
+		if o.MadeOld.After(og.Created) {
+			return o.Seq
 		}
 	}
-	return r
+	return m.st.Relay.Seq
 }
 
 // keepForS2 marks e, just accepted by the relay on tok, for S2's re-deposit

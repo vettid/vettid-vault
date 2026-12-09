@@ -483,9 +483,8 @@ func (m *Manager) revokePassedReconnect(p *Peer, passed []ed25519.PublicKey, now
 	}
 	inflight := func(ts []IssuedToken) {
 		for _, t := range ts {
-			if t.Kind == TokReconnect && subs[t.Sub] {
-				m.revokeIssued(t, p.ID, now)
-				m.revokeHook(p.ID, t.JTI, "follow")
+			if t.Kind == TokReconnect && subs[t.Sub] && m.revokeIssued(t, p.ID, now) {
+				m.revokeHook(p.ID, t.JTI, "follow") // only a token this follow revoked
 			}
 		}
 	}

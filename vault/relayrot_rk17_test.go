@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"fmt"
 	"testing"
@@ -684,4 +685,116 @@ func TestRK17ReconnectS2MoveRetries(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The record a rotation makes or resets pins the number of the key for the
+// peer (KeyForSeq), so a later out-of-order deletion does not lose it: from
+// s1Fx, the peer acknowledges K1 (its record is reset at the next rotation)
+// or has no record (one is made); credRotate makes K1 old and K2 current;
+// K1 is deleted while K0 stays. A K0 token of either kind is refused, and
+// the key for the peer does not move.
+func TestRK17RotationPinsKeyForSeq(t *testing.T) {
+	for _, start := range []string{"acknowledged", "no-record"} {
+		for _, kind := range []string{TokStanding, TokReconnect} {
+			t.Run(start+"/"+kind, func(t *testing.T) {
+				fx, c := s1Fx(t)
+				fx.do(func(m *Manager) {
+					if start == "acknowledged" {
+						fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "ack-k1")
+						if m.inS1(c) {
+							t.Fatal("setup: K1 not acknowledged")
+						}
+					} else {
+						delete(m.st.Relay.Recipients, c)
+					}
+				})
+				if err := fx.credRotate(); err != nil {
+					t.Fatal(err)
+				}
+				fx.drain()
+				fx.do(func(m *Manager) {
+					rec := m.st.Relay.Recipients[c]
+					if rec == nil || rec.KeyFor != relayauth.EncodeKey(rk17Key(m, 1)) {
+						t.Fatal("setup: the key for the peer is not K1 after the rotation")
+					}
+					if rec.KeyForSeq != m.st.Relay.Old[1].Seq {
+						t.Fatalf("the record's KeyForSeq is %d, want K1's %d", rec.KeyForSeq, m.st.Relay.Old[1].Seq)
+					}
+					k0 := rk17Key(m, 0)
+					m.deleteOldKey(1, m.now()) // K1; K0 stays
+					before := m.keyForRank(rec)
+					p := m.peer(c)
+					ht := fx.peerTok(m, c, k0, 25*24*time.Hour, "late-k0-"+kind)
+					bad := audits(m, c, "bad_issued_token")
+					m.storeIssuedTo(p, peerwire.TokenIssuedBody(kind, ht.Token), m.now())
+					if audits(m, c, "bad_issued_token") != bad+1 {
+						t.Error("a K0 token was not refused after K1's deletion")
+					}
+					if m.keyForRank(rec) != before {
+						t.Error("the key for the peer moved")
+					}
+					if _, err := m.keyForTokenFrom(ht.Token, p, p.Relay, kind); err == nil {
+						t.Error("keyForTokenFrom kept a K0 token")
+					}
+				})
+			})
+		}
+	}
+}
+
+// After an out-of-order deletion (K1, the key for the peer, deleted while
+// K0 stays), what judges by the key for the peer still sees K1's age:
+// standingBehindKeyFor (a standing token for K0 is behind), rk11Wait (a
+// token for K0 does not hold the wait, one for K2 does), and rekeyAddr
+// toward a device (its key K1 found by key, not by position, after K0's
+// deletion).
+func TestRK17DeletedKeyCases(t *testing.T) {
+	t.Run("standingBehindKeyFor", func(t *testing.T) {
+		fx, c := rk17Fx(t) // held standing token names K0
+		fx.do(func(m *Manager) {
+			fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+			m.deleteOldKey(1, m.now())
+			if !m.standingBehindKeyFor(m.peer(c)) {
+				t.Error("a standing token for K0 is not behind the deleted key for the peer (K1)")
+			}
+		})
+	})
+	t.Run("rk11Wait", func(t *testing.T) {
+		fx, c := rk17Fx(t)
+		fx.do(func(m *Manager) {
+			fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+			p := m.peer(c)
+			k0, k2 := rk17Key(m, 0), rk17Key(m, 2)
+			m.deleteOldKey(1, m.now())
+			p.EarlierRelays = append(p.EarlierRelays, EarlierRelay{}) // the peer rotated (RK11)
+			p.Standing = fx.peerTok(m, c, k0, 20*24*time.Hour, "w-st-k0")
+			p.Reconnect = fx.peerTok(m, c, k0, 20*24*time.Hour, "w-rc-k0")
+			if m.rk11Wait(p, m.now()) {
+				t.Error("tokens for K0, older than the deleted key for the peer, hold RK11's wait")
+			}
+			p.Standing = fx.peerTok(m, c, k2, 20*24*time.Hour, "w-st-k2")
+			if !m.rk11Wait(p, m.now()) {
+				t.Error("a token for K2, newer than the key for the peer, does not hold RK11's wait")
+			}
+		})
+	})
+	t.Run("rekeyAddr", func(t *testing.T) {
+		fx, _ := rk17Fx(t)
+		fx.do(func(m *Manager) {
+			rec := m.st.Relay.Recipients["dev1"]
+			if rec == nil {
+				t.Skip("setup: the app has no record in this fixture")
+			}
+			k1 := rk17Key(m, 1)
+			setKeyFor(rec, relayauth.EncodeKey(k1))
+			rec.KeyForSeq = m.ownKeyRank(rec.KeyFor)
+			m.deleteOldKey(0, m.now()) // K0; K1 is now the first old key
+			if !m.inS1("dev1") {
+				t.Fatal("setup: the app is not in S1")
+			}
+			if a := m.rekeyAddr(m.peer("dev1")); !bytes.Equal(a.PK, k1) {
+				t.Error("rekeyAddr does not announce K1, the app's key for the vault, after K0's deletion")
+			}
+		})
+	})
 }

@@ -364,15 +364,17 @@ func (m *Manager) denySub(p *Peer, now time.Time) {
 
 // revokeIssued revokes a token minted in a handshake that ended before it
 // entered the issued registry: it is recorded there as denied (so it
-// stays classified until it expires) and revoked at the relay.
-func (m *Manager) revokeIssued(t IssuedToken, peerID string, now time.Time) {
+// stays classified until it expires) and revoked at the relay. It reports
+// whether this call denied it (false: it was denied already).
+func (m *Manager) revokeIssued(t IssuedToken, peerID string, now time.Time) bool {
 	for i := range m.st.Issued {
 		if m.st.Issued[i].JTI == t.JTI {
-			if !m.st.Issued[i].Denied {
-				m.st.Issued[i].Denied = true
-				m.queueRevoke("jti", t.JTI, now)
+			if m.st.Issued[i].Denied {
+				return false
 			}
-			return
+			m.st.Issued[i].Denied = true
+			m.queueRevoke("jti", t.JTI, now)
+			return true
 		}
 	}
 	if t.PeerID == "" {
@@ -381,6 +383,7 @@ func (m *Manager) revokeIssued(t IssuedToken, peerID string, now time.Time) {
 	t.Denied = true
 	m.st.Issued = append(m.st.Issued, t)
 	m.queueRevoke("jti", t.JTI, now)
+	return true
 }
 
 // denyPeerTokens revokes, by jti, every token issued to principal p,

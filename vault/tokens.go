@@ -244,6 +244,10 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 	if err != nil {
 		return
 	}
+	if m.relayRotation() && p.Kind == KindConnection {
+		m.storeIssuedRK17(p, kind, tok, now)
+		return
+	}
 	ht, err := m.heldToken(tok, p, kind)
 	if err != nil {
 		m.audit(now, "bad_issued_token", p.ID)
@@ -282,6 +286,68 @@ func (m *Manager) storeIssuedTo(p *Peer, body json.RawMessage, now time.Time) {
 	}
 }
 
+// storeIssuedRK17 is storeIssuedTo between two vaults with relay-key
+// rotation (0.100.2, §3.4.2 RK17). In order:
+//   - §7.1's holder's checks, with a sub naming any relay key the vault
+//     holds; one that fails is refused (bad_issued_token);
+//   - a reconnect token whose jti is the held one's is ignored, without an
+//     audit entry: not kept again, no second S2 move;
+//   - a token naming a key older than the vault's key for p is refused
+//     (bad_issued_token);
+//   - the token is kept: it replaces the held token of its kind by key
+//     order, then exp (replacesHeldTok); a reconnect token that loses is not
+//     held and is audited issued_token_not_newer, but counts for S2;
+//   - S2: the key for p moves to the key the token names, if newer.
+//
+// Either kind moves S2, so the order in which the two arrive does not
+// matter.
+func (m *Manager) storeIssuedRK17(p *Peer, kind, tok string, now time.Time) {
+	ht, n, sub, err := m.heldTokenAnyKey(tok, p, p.Relay, kind)
+	if err != nil {
+		m.audit(now, "bad_issued_token", p.ID)
+		return
+	}
+	if kind == TokReconnect && sameJTI(ht.Token, p.Reconnect.Token, p) {
+		return // the held one offered again: nothing to adopt, refuse or move
+	}
+	if n < m.rk17Floor(p) {
+		m.audit(now, "bad_issued_token", p.ID)
+		return
+	}
+	if kind == TokReconnect {
+		adopt := m.replacesHeldTok(p.Reconnect, ht)
+		if adopt {
+			p.Reconnect = ht
+			p.RelayAwaitRC = time.Time{} // §3.4.2 RK6: the token it waited for
+			m.rk9Held(p)                 // §3.4.2 RK9: no longer without one
+			if h := m.opt.Hooks.Adopt; h != nil {
+				h(p.ID, TokReconnect, ht.Token, "issued")
+			}
+		} else {
+			m.audit(now, "issued_token_not_newer", p.ID)
+		}
+		moved := m.s2AdvanceTo(p, sub, now)
+		if adopt {
+			m.rk6Tick(p, now)         // §3.4.2 RK6: a restart owed for want of this token
+			m.restartOwedTick(p, now) // §3.4.1 S2 (a): likewise
+		}
+		if moved {
+			m.retryPeer(p.ID)
+		}
+		return
+	}
+	adopt := m.replacesHeldTok(p.Standing, ht)
+	if adopt {
+		p.Standing = ht
+		if h := m.opt.Hooks.Adopt; h != nil {
+			h(p.ID, TokStanding, ht.Token, "issued")
+		}
+	}
+	if moved := m.s2AdvanceTo(p, sub, now); adopt || moved {
+		m.retryPeer(p.ID)
+	}
+}
+
 // denySub revokes every token issued to p's relay key (§7.4).
 func (m *Manager) denySub(p *Peer, now time.Time) {
 	sub := relayauth.EncodeKey(p.Relay.PK)
@@ -298,15 +364,17 @@ func (m *Manager) denySub(p *Peer, now time.Time) {
 
 // revokeIssued revokes a token minted in a handshake that ended before it
 // entered the issued registry: it is recorded there as denied (so it
-// stays classified until it expires) and revoked at the relay.
-func (m *Manager) revokeIssued(t IssuedToken, peerID string, now time.Time) {
+// stays classified until it expires) and revoked at the relay. It reports
+// whether this call denied it (false: it was denied already).
+func (m *Manager) revokeIssued(t IssuedToken, peerID string, now time.Time) bool {
 	for i := range m.st.Issued {
 		if m.st.Issued[i].JTI == t.JTI {
-			if !m.st.Issued[i].Denied {
-				m.st.Issued[i].Denied = true
-				m.queueRevoke("jti", t.JTI, now)
+			if m.st.Issued[i].Denied {
+				return false
 			}
-			return
+			m.st.Issued[i].Denied = true
+			m.queueRevoke("jti", t.JTI, now)
+			return true
 		}
 	}
 	if t.PeerID == "" {
@@ -315,6 +383,7 @@ func (m *Manager) revokeIssued(t IssuedToken, peerID string, now time.Time) {
 	t.Denied = true
 	m.st.Issued = append(m.st.Issued, t)
 	m.queueRevoke("jti", t.JTI, now)
+	return true
 }
 
 // denyPeerTokens revokes, by jti, every token issued to principal p,

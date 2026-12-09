@@ -561,7 +561,7 @@ func TestRK11NoReconnectTokenWaits(t *testing.T) {
 		p := m.peer(c)
 		p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{Mailbox: "passed", PK: rkPub(rkKey(0x55))}}}
 		p.Standing = fx.peerTok(m, c, curKey(m), 5*24*time.Hour, "st-newer")
-		m.st.Relay.Recipients[c].KeyFor = encodeRelayKey(oldKey0(m)) // kept under rule T, S2 not run
+		setKeyFor(m.st.Relay.Recipients[c], encodeRelayKey(oldKey0(m))) // kept under rule T, S2 not run
 		p.Reconnect = HeldToken{}
 		if len(p.LastEpochID) == 0 {
 			id := m.sessions[c].Current().ID()
@@ -1049,7 +1049,7 @@ func TestS9OnlyForTheKeyForThePeer(t *testing.T) {
 	c := fx.connID()
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
-		m.st.Relay.Recipients[c].KeyFor = "some-other-earlier-key"
+		setKeyFor(m.st.Relay.Recipients[c], "some-other-earlier-key")
 		tok := fx.peerTok(m, c, oldKey0(m), time.Hour, "st-other")
 		if m.s9Start(p, &OutboxEntry{ID: "x"}, tok.Token, m.now()) {
 			t.Fatal("S9 for a token naming another key than the key for the peer")
@@ -1346,7 +1346,7 @@ func TestRK9WaitEndsAtAnUpdatesToken(t *testing.T) {
 	d, td, p, k := rkConnU(t)
 	k1 := rkKey(0x61)
 	old := rkKey(0x6a) // an earlier relay key of the vault's, its key for the peer
-	d.m.keys.oldRelay = append(d.m.keys.oldRelay, old)
+	addOldKeys(d.m, old)
 	if d.m.st.Relay.Recipients == nil {
 		d.m.st.Relay.Recipients = map[string]*RelayRecipient{}
 	}

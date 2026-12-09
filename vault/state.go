@@ -240,6 +240,24 @@ type RelayState struct {
 	// the app the desktops' feed item last named (§3.4.1 "What the member
 	// sees", syncRelayWaiting).
 	Waiting RelayWaiting `json:"waiting,omitzero"`
+	// Seq is the current key's rotation number, and OldRelayKey.Seq each
+	// earlier key's (§3.4.2 RK17's order by key): it does not change when
+	// an older key is deleted, as old keys are deleted each on its own, not
+	// oldest first. Zero in a state from before it was stored (seqs).
+	Seq int `json:"seq,omitempty"`
+}
+
+// seqs numbers a state's relay keys from before Seq was stored, by
+// position: with Options.RelayKeyRotation off in every release, no key of
+// such a state was deleted out of order.
+func (r *RelayState) seqs() {
+	if r.Seq != 0 {
+		return
+	}
+	for i := range r.Old {
+		r.Old[i].Seq = i + 1
+	}
+	r.Seq = len(r.Old) + 1
 }
 
 // RelayWaiting is RelayState.Waiting.
@@ -359,6 +377,7 @@ type OldRelayKey struct {
 	MadeOld time.Time      `json:"made_old"`
 	Anchor  time.Time      `json:"anchor,omitzero"`
 	Collect MailboxCollect `json:"collect,omitzero"`
+	Seq     int            `json:"seq,omitempty"`
 }
 
 // RelayRecipient is one recipient's record of the vault's relay-key
@@ -371,7 +390,10 @@ type OldRelayKey struct {
 // was refused for good (a token expired or revoked, a mailbox gone), which
 // ends the resends to that recipient.
 type RelayRecipient struct {
-	KeyFor    string    `json:"key_for"`
+	KeyFor string `json:"key_for"`
+	// KeyForSeq is KeyFor's rotation number (RelayState.Seq), kept when
+	// that key is deleted; zero in a record from before it was stored.
+	KeyForSeq int       `json:"key_for_seq,omitempty"`
 	S1Since   time.Time `json:"s1_since"`
 	Standing  string    `json:"standing,omitempty"`
 	Reconnect string    `json:"reconnect,omitempty"`

@@ -28,18 +28,42 @@ func (m *Manager) ownRelaySub() string {
 }
 
 // ownKeyRank is the age order of the vault's relay key whose sub is sub:
-// the old keys by index, then the current key; -1 for a key the vault does
-// not hold.
+// its rotation number (RelayState.Seq), which an older key's deletion does
+// not change; -1 for a key the vault does not hold.
 func (m *Manager) ownKeyRank(sub string) int {
+	m.st.Relay.seqs()
 	if sub == m.ownRelaySub() {
-		return len(m.keys.oldRelay)
+		return m.st.Relay.Seq
 	}
+	if i := m.ownKeyIndex(sub); i >= 0 && i < len(m.st.Relay.Old) {
+		return m.st.Relay.Old[i].Seq
+	}
+	return -1
+}
+
+// ownKeyIndex is the index in keys.oldRelay (and RelayState.Old) of the
+// vault's old relay key whose sub is sub, or -1.
+func (m *Manager) ownKeyIndex(sub string) int {
 	for i, k := range m.keys.oldRelay {
 		if relayauth.EncodeKey(pubOf(k)) == sub {
 			return i
 		}
 	}
 	return -1
+}
+
+// keyForRank is the age order of the vault's key for the recipient of rec
+// (§3.4.1 S1), held or deleted since: §3.4.2 RK17 judges a token's key
+// against it. A record from before KeyForSeq whose key is gone counts it as
+// older than every key held, as such a state deleted no key out of order.
+func (m *Manager) keyForRank(rec *RelayRecipient) int {
+	if rec.KeyForSeq > 0 {
+		return rec.KeyForSeq
+	}
+	if n := m.ownKeyRank(rec.KeyFor); n >= 0 {
+		return n
+	}
+	return 0
 }
 
 // inS1 reports whether the vault's key for the recipient id is not its
@@ -112,25 +136,67 @@ func (m *Manager) reconnectMessage(e *OutboxEntry) bool {
 // the old key's deletion. Not toward a device under rule C or a suspended
 // connection: nothing more is sent to them.
 func (m *Manager) s2Advance(p *Peer, tok string, now time.Time) {
+	if sub, ok := tokenSub(tok); ok && sub == m.ownRelaySub() {
+		m.s2AdvanceTo(p, sub, now)
+	}
+}
+
+// s2AdvanceTo is S2 moving the vault's key for p to its held key sub
+// (0.100.2, §3.4.1 S2, §3.4.2 RK17): only forward, to a key newer than the
+// key for p. When sub is the current key, S1 toward p is over; when it is
+// a key between, S1 goes on (p has not yet acknowledged the current key)
+// on its own clock and cap, and its updates in the outbox, whose links run
+// from the key p no longer holds, end: §3.4 (b)'s resend carries the links
+// from the new key. The restarts and re-deposits are by sub's age order.
+// It reports whether the key for p moved.
+func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 	if !m.relayRotation() || m.st.Relay.Recipients == nil {
-		return
+		return false
 	}
 	rec := m.st.Relay.Recipients[p.ID]
 	if rec == nil || m.relayBlocked(p.ID) || p.suspended() {
-		return
+		return false
 	}
-	cur := m.ownRelaySub()
-	if sub, ok := tokenSub(tok); !ok || sub != cur || rec.KeyFor == cur {
-		return
+	n := m.ownKeyRank(sub)
+	if n < 0 || m.keyForRank(rec) >= n {
+		return false
 	}
-	n := m.ownKeyRank(cur)
-	rec.KeyFor, rec.Stale, m.dirty = cur, false, true
-	rec.RCRevoked, rec.RCWait, rec.S9At, rec.S9Short, rec.S9Done = false, false, time.Time{}, time.Time{}, false // RK9, S9: that S1 is over
+	cur := sub == m.ownRelaySub()
+	rec.KeyFor, rec.KeyForSeq, m.dirty = sub, n, true
+	if cur {
+		// S1 is over; at a key between it goes on, and a stale S1 stays stale.
+		rec.Stale = false
+		rec.RCRevoked, rec.RCWait, rec.S9At, rec.S9Short, rec.S9Done = false, false, time.Time{}, time.Time{}, false // RK9, S9: that S1 is over
+	}
 	m.restartOldReconnects(p, n, now)
 	m.restartOldRekeys(p, n, now)
 	m.redepositKept(p, n)
 	m.endUpdates(p.ID)
-	rec.UpdateDue = false
+	if cur {
+		rec.UpdateDue = false
+	}
+	return true
+}
+
+// standingBehindKeyFor reports whether p is a connection whose held
+// standing token names a relay key of the vault's older than the vault's
+// key for p (both held): S2 moved at p's reconnect token in
+// relay.token.issued, and p's standing token for that key has not arrived
+// yet (§3.4.2 RK17). Deposits on the standing token wait for it.
+func (m *Manager) standingBehindKeyFor(p *Peer) bool {
+	if p == nil || p.Kind != KindConnection || !m.relayRotation() || m.st.Relay.Recipients == nil {
+		return false
+	}
+	rec := m.st.Relay.Recipients[p.ID]
+	if rec == nil {
+		return false
+	}
+	sub, ok := tokenSub(p.Standing.Token)
+	if !ok {
+		return false
+	}
+	have := m.ownKeyRank(sub)
+	return have >= 0 && have < m.keyForRank(rec)
 }
 
 // offerStanding is the adoption of p's valid standing token ht (from:
@@ -146,7 +212,9 @@ func (m *Manager) offerStanding(p *Peer, ht HeldToken, from string, now time.Tim
 			h(p.ID, TokStanding, ht.Token, from) // the unlock token was never reported (unchanged)
 		}
 	}
-	m.s2Advance(p, ht.Token, now)
+	if from != "carried" || p.Kind != KindConnection {
+		m.s2Advance(p, ht.Token, now) // between two vaults only relay.token.issued moves it (§3.4.2 RK3, RK17)
+	}
 	return adopt
 }
 
@@ -154,17 +222,25 @@ func (m *Manager) offerStanding(p *Peer, ht HeldToken, from string, now time.Tim
 // of its kind: its exp is later or, with rotation on, the held one names
 // an older key of the vault and ht the current key (S2: a token for the
 // new key is taken whatever its exp).
+//
+// (0.100.2, §3.4.2 RK17) With rotation on, between two tokens naming keys
+// the vault holds, one naming a newer key replaces one naming an older key
+// whatever their exp, and never the other way; exp decides only between
+// tokens naming the same key.
 func (m *Manager) replacesHeld(held, ht HeldToken) bool {
-	if ht.Exp.After(held.Exp) {
-		return true
+	if m.relayRotation() {
+		sub, ok := tokenSub(held.Token)
+		nsub, nok := tokenSub(ht.Token)
+		if ok && nok {
+			if a, b := m.ownKeyRank(sub), m.ownKeyRank(nsub); a >= 0 && b >= 0 && a != b {
+				return b > a
+			}
+			if cur := m.ownRelaySub(); sub != cur && nsub == cur {
+				return true
+			}
+		}
 	}
-	if !m.relayRotation() {
-		return false
-	}
-	cur := m.ownRelaySub()
-	sub, ok := tokenSub(held.Token)
-	nsub, nok := tokenSub(ht.Token)
-	return ok && nok && sub != cur && nsub == cur
+	return ht.Exp.After(held.Exp)
 }
 
 // replacesHeldTok is replacesHeld that, with rotation on, never lets a token
@@ -210,7 +286,7 @@ func (m *Manager) restartReconnects(p *Peer, n int, waitToken bool, now time.Tim
 		}
 	}
 	if rec != nil && waitToken && m.hasOldReconnect(p, n) {
-		if sub, ok := tokenSub(p.Reconnect.Token); !ok || sub != m.ownRelaySub() {
+		if sub, ok := tokenSub(p.Reconnect.Token); !ok || m.ownKeyRank(sub) < n {
 			// The reconnect token held names the earlier key, which Q's
 			// follow revokes: a restart on it would be refused, a counted
 			// try. It waits for Q's reconnect token for the current key.
@@ -252,18 +328,21 @@ func (m *Manager) restartReconnects(p *Peer, n int, waitToken bool, now time.Tim
 
 // announcedRank is the age order (ownKeyRank) of the relay key og's hs.init
 // announced: its RelaySub, or for a record without one the key current when
-// it was made (each old key was current until its MadeOld).
+// it was made, by its rotation number: each old key was current until its
+// MadeOld, so it is the oldest key kept made old after og.Created, else the
+// current key. (Such a record is from before RelaySub was stored; a key
+// deleted since is not among those kept, and the next kept one stands in.)
 func (m *Manager) announcedRank(og *OutgoingHS) int {
 	if og.RelaySub != "" {
 		return m.ownKeyRank(og.RelaySub)
 	}
-	r := 0
-	for _, o := range m.st.Relay.Old {
-		if !o.MadeOld.After(og.Created) {
-			r++
+	m.st.Relay.seqs()
+	for _, o := range m.st.Relay.Old { // oldest first
+		if o.MadeOld.After(og.Created) {
+			return o.Seq
 		}
 	}
-	return r
+	return m.st.Relay.Seq
 }
 
 // keepForS2 marks e, just accepted by the relay on tok, for S2's re-deposit
@@ -390,9 +469,10 @@ func (m *Manager) endUpdates(id string) {
 }
 
 // updateKeyWrong is the guard of an update's deposit on tok: an update goes
-// only on a token naming p's key for the vault (§3.4.1 S1). A token naming
-// the current key while that is not yet p's key for the vault is S2's
-// arrival, which ends the update. It reports whether e is not to go.
+// only on a token naming p's key for the vault (§3.4.1 S1). Toward a device a
+// token naming the current key while that is not yet its key for the vault
+// is S2's arrival, which ends the update; toward a connection the update
+// ends and S2 waits for its relay.token.issued (§3.4.2 RK17). It reports whether e is not to go.
 func (m *Manager) updateKeyWrong(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
 	if !m.relayRotation() || p == nil || e.Type != peerwire.TypeRelayAddressUpdate || m.st.Relay.Recipients == nil {
 		return false
@@ -402,7 +482,12 @@ func (m *Manager) updateKeyWrong(p *Peer, e *OutboxEntry, tok string, now time.T
 	if rec == nil || !ok || sub == rec.KeyFor {
 		return false
 	}
-	m.s2Advance(p, tok, now)
+	if p.Kind != KindConnection {
+		// Toward a device a token for the current key is S2's arrival. Between two vaults only p's
+		// relay.token.issued moves the key for p (§3.4.2 RK3, RK17): a held token naming another key, from an
+		// update or a carried adoption, only ends the update, which could not go with the key for p.
+		m.s2Advance(p, tok, now)
+	}
 	if !e.Done {
 		e.Done, m.dirty = true, true // a token for another key: not deposited
 	}
@@ -418,7 +503,7 @@ func (m *Manager) rekeyAddr(p *Peer) handshake.RelayAddr {
 	if p.Kind == KindConnection || !m.inS1(p.ID) {
 		return m.ownAddr()
 	}
-	i := m.ownKeyRank(m.st.Relay.Recipients[p.ID].KeyFor)
+	i := m.ownKeyIndex(m.st.Relay.Recipients[p.ID].KeyFor)
 	if i < 0 || i >= len(m.keys.oldRelay) || i >= len(m.st.Relay.Old) {
 		return m.ownAddr()
 	}
@@ -481,7 +566,8 @@ func (m *Manager) restartOwedTick(p *Peer, now time.Time) {
 		return
 	}
 	if rec := m.st.Relay.Recipients[p.ID]; rec != nil && rec.RestartOwed {
-		m.restartOldReconnects(p, m.ownKeyRank(m.ownRelaySub()), now)
+		// (§3.4.2 RK17) S2 may have moved it to a key between.
+		m.restartOldReconnects(p, m.keyForRank(rec), now)
 	}
 }
 

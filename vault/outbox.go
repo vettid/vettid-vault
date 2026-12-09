@@ -934,6 +934,15 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		}
 		e.QuotaWait = false // under a fresh token (or the exp): the wait is over
 	}
+	if e.Token == "" && m.standingBehindKeyFor(p) {
+		// (0.100.2 §3.4.2 RK17) S2 moved at a reconnect token while the
+		// standing token for that key is still outstanding: the held one
+		// names an older key, and S1 deposits to p only with the key for
+		// p. The entry waits for the standing token (its adoption retries
+		// it); "no valid standing token" is not judged on that alone.
+		e.NotBefore, e.AwaitToken = now.Add(time.Hour), true
+		return errStandingBehind
+	}
 	if m.updateKeyWrong(p, e, tok, now) {
 		return nil // §3.4.1 S1: an update only on a token naming the key for the recipient
 	}
@@ -1256,6 +1265,11 @@ func (m *Manager) tickFeatures(now time.Time) {
 // errNoStandingToken: a deposit to a connection waits, the vault holding
 // no standing token for it.
 var errNoStandingToken = errors.New("vault: no standing token held for the peer")
+
+// errStandingBehind: a deposit to a connection waits, the held standing
+// token naming a relay key of the vault's older than its key for the peer
+// (§3.4.2 RK17: S2 moved at the reconnect token first).
+var errStandingBehind = errors.New("vault: the held standing token names a key older than the key for the peer")
 
 // errQuotaWait: a deposit refused for its standing token's quota waits for
 // a fresh token (QuotaWait), not sent again under that one.

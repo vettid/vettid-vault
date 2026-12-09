@@ -115,8 +115,11 @@ func TestOldKeyTwoKeysTheNewerKept(t *testing.T) {
 		if len(m.st.Relay.Old) != 1 || len(m.keys.oldRelay) != 1 {
 			t.Fatalf("%d old keys left, want the newer one", len(m.st.Relay.Old))
 		}
-		if encodeRelayKey(pubOf(m.keys.oldRelay[0])) != newer || m.ownKeyRank(newer) != 0 {
+		if encodeRelayKey(pubOf(m.keys.oldRelay[0])) != newer {
 			t.Fatal("the key kept is not the newer one")
+		}
+		if m.ownKeyRank(newer) != 2 || m.ownKeyRank(m.ownRelaySub()) != 3 {
+			t.Fatal("the keys left lost their rotation numbers at the older key's deletion")
 		}
 	})
 }

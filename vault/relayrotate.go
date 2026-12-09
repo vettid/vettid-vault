@@ -1270,8 +1270,12 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 	// here, and a timed stop already due is made in this write.
 	kept := m.st.Relay.Collect
 	kept.TellingDue = !kept.Stopped.IsZero()
+	// The old key keeps its rotation number; the new one takes the next.
+	m.st.Relay.seqs()
+	oldSeq := m.st.Relay.Seq
 	m.st.Relay.Old = append(m.st.Relay.Old, OldRelayKey{Seed: m.st.Relay.Seed, Mailbox: m.st.Relay.Mailbox, MadeOld: now.UTC(),
-		Anchor: m.st.Relay.Anchor, Collect: kept})
+		Anchor: m.st.Relay.Anchor, Collect: kept, Seq: oldSeq})
+	m.st.Relay.Seq = oldSeq + 1
 	m.st.Relay.Collect = MailboxCollect{}
 	m.keys.oldRelay = append(m.keys.oldRelay, oldKey)
 	for len(m.rk.old) < len(m.keys.oldRelay)-1 {
@@ -1340,12 +1344,12 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 			// RestartOwed is not carried: this second write's restart
 			// (rk8AtSecondWrite, restartReconnects) restarts an old
 			// reconnect still open, or sets it owed again.
-			*rec = RelayRecipient{KeyFor: oldSub, S1Since: now.UTC(), LastAuth: last}
+			*rec = RelayRecipient{KeyFor: oldSub, KeyForSeq: oldSeq, S1Since: now.UTC(), LastAuth: last}
 		}
 		if rec == nil {
 			// RK13: a message accepted before the second write within the
 			// quiet window counts (LastActiveAt, to the minute).
-			rec = &RelayRecipient{KeyFor: oldSub, S1Since: now.UTC(), LastAuth: p.LastActiveAt}
+			rec = &RelayRecipient{KeyFor: oldSub, KeyForSeq: oldSeq, S1Since: now.UTC(), LastAuth: p.LastActiveAt}
 			m.st.Relay.Recipients[p.ID] = rec
 		}
 		// A new update is owed: an earlier one's refusal (Ended) does not

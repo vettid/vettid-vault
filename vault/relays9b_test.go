@@ -1678,3 +1678,186 @@ func TestFlappingHoldIsBackedOff(t *testing.T) {
 		t.Fatalf("backed off without an upload: %+v", a)
 	}
 }
+
+// A peer held during its upload past the first hour: the
+// retry is backed off (at most 30 s), not the hour's 10 minutes.
+func TestFlappingHoldPastTheHour(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].SentAt = m.now().Add(-2 * time.Hour) })
+	fx.w.mu.Lock()
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	fx.do(func(m *Manager) {
+		if a := m.st.Attach.Entries[att9bID]; a.NotBefore.After(m.now().Add(outboxMaxBackoff)) || a.NotBefore.IsZero() || a.DeliverID != "" {
+			t.Fatalf("not the backoff: %+v", a)
+		}
+	})
+}
+
+// A peer held during an upload the relay refused for good (mailbox_unknown)
+// past the first hour: anything but a transient refusal keeps the backoff (at
+// most 30 s), not the hour's 10 minutes.
+func TestFlappingHoldPastTheHourRefused(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.do(func(m *Manager) { m.st.Attach.Entries[att9bID].SentAt = m.now().Add(-2 * time.Hour) })
+	fx.w.mu.Lock()
+	fx.w.blobErr = &relayclient.Error{Status: 404, Code: CodeMailboxUnknown}
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	fx.do(func(m *Manager) {
+		if a := m.st.Attach.Entries[att9bID]; a.NotBefore.After(m.now().Add(outboxMaxBackoff)) || a.NotBefore.IsZero() || a.DeliverID != "" {
+			t.Fatalf("not the backoff: %+v", a)
+		}
+	})
+}
+
+// A peer held during an upload the relay refused for now: the relay's retry_after is kept, and the attempt counted.
+func TestFlappingHoldTransientKeepsRetryAfter(t *testing.T) {
+	fx, c := firstDeliveryFx(t)
+	fx.w.mu.Lock()
+	fx.w.blobErr = &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 120}
+	fx.w.onBlob = func() { fx.do(func(m *Manager) { m.peer(c).RelayConflict = &RelayConflict{} }) }
+	fx.w.mu.Unlock()
+	var before time.Time
+	fx.do(func(m *Manager) { before = m.now() })
+	deliverOnce(t, fx, testAttRunner(t), []byte("0123456789"), false)
+	if a := att9b(fx); a.Attempts != 1 || a.NotBefore.Before(before.Add(120*time.Second)) || a.DeliverID != "" {
+		t.Fatalf("retry_after not kept: %+v", a)
+	}
+}
+
+// heldDuringRedeposit runs one re-deposit upload of att9bFx's attachment with
+// hold applied to the peer during it (nil: two relay successors), and edit
+// there too, the relay answering blobErr; it returns the entry before and
+// after, and the audits of undelivered_cutoff and redeposit_upload_gone made
+// by it.
+func heldDuringRedeposit(t *testing.T, hold func(p *Peer), blobErr error, edit func(m *Manager, a *AttEntry)) (before, after AttEntry, told []string) {
+	t.Helper()
+	fx, c := att9bFx(t, nil)
+	fx.w.mu.Lock()
+	fx.w.blobErr = blobErr
+	fx.w.onBlob = func() {
+		fx.do(func(m *Manager) {
+			if hold == nil {
+				m.peer(c).RelayConflict = &RelayConflict{}
+			} else {
+				hold(m.peer(c))
+			}
+			if edit != nil {
+				edit(m, m.st.Attach.Entries[att9bID])
+			}
+		})
+	}
+	fx.w.mu.Unlock()
+	r := testAttRunner(t)
+	var n0 int
+	fx.do(func(m *Manager) {
+		before = *m.st.Attach.Entries[att9bID]
+		n0 = len(m.st.Audit)
+		m.att = r
+	})
+	if before.Redeposit == "" {
+		t.Fatal("no re-deposit to begin with")
+	}
+	fx.m.deliver(context.Background(), r, att9bID, []byte("0123456789"), true, false)
+	fx.do(func(m *Manager) {
+		m.att = nil
+		after = *m.st.Attach.Entries[att9bID]
+		for _, a := range m.st.Audit[n0:] {
+			if a.Event == "undelivered_cutoff" || a.Event == "redeposit_upload_gone" {
+				told = append(told, a.Event+":"+a.Ref)
+			}
+		}
+	})
+	if n := uploads(fx); n != 1 {
+		t.Fatalf("%d uploads", n)
+	}
+	return before, after, told
+}
+
+// A re-deposit whose peer became held during its upload (a rotation
+// conflict, fork evidence, two relay successors) ends without an upload, as
+// before one: its kept message is told or audited (undelivered_cutoff), and
+// the upload made counts as spent.
+func TestRedepositHeldDuringItsUpload(t *testing.T) {
+	holds := map[string]func(p *Peer){
+		"conflict":       func(p *Peer) { p.Conflict = &RotationConflict{} },
+		"fork":           func(p *Peer) { p.Fork = &ForkSuspension{} },
+		"relay conflict": func(p *Peer) { p.RelayConflict = &RelayConflict{} },
+	}
+	for name, hold := range holds {
+		t.Run(name, func(t *testing.T) {
+			before, after, told := heldDuringRedeposit(t, hold, nil, nil)
+			if after.Redeposit != "" || after.Reoffers != before.Reoffers+1 {
+				t.Fatalf("the re-deposit did not end, or the upload was not spent: %+v", after)
+			}
+			if len(told) != 1 || told[0] != "undelivered_cutoff:"+before.Redeposit {
+				t.Fatalf("not ended as it is before an upload: %v", told)
+			}
+		})
+	}
+}
+
+// Only a held peer ends it: a peer that lost its standing token, or is no
+// longer active, during the upload keeps the re-deposit, nothing told, and
+// the next try is backed off (at most 30 s).
+func TestRedepositNotReadyDuringItsUploadIsKept(t *testing.T) {
+	notReady := map[string]func(p *Peer){
+		"no standing token": func(p *Peer) { p.Standing.Token = "" },
+		"not active":        func(p *Peer) { p.State = PeerPending },
+	}
+	for name, hold := range notReady {
+		t.Run(name, func(t *testing.T) {
+			var now time.Time
+			before, after, told := heldDuringRedeposit(t, hold, nil, func(m *Manager, _ *AttEntry) { now = m.now() })
+			if after.Redeposit == "" || after.Redeposit != before.Redeposit || len(told) != 0 ||
+				after.Reoffers != before.Reoffers {
+				t.Fatalf("the re-deposit did not stay: %+v, told %v", after, told)
+			}
+			if !after.NotBefore.After(now) || after.NotBefore.After(now.Add(outboxMaxBackoff)) {
+				t.Fatalf("next try not backed off: %v (now %v)", after.NotBefore, now)
+			}
+		})
+	}
+}
+
+// The same with the upload refused for now: no upload made, so none spent;
+// the re-deposit still ends, and nothing is backed off.
+func TestRedepositHeldDuringATransientRefusal(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, nil, &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 120}, nil)
+	if after.Redeposit != "" || after.Reoffers != before.Reoffers || !after.NotBefore.Equal(before.NotBefore) ||
+		len(told) != 1 || told[0] != "undelivered_cutoff:"+before.Redeposit {
+		t.Fatalf("after %+v, told %v", after, told)
+	}
+}
+
+// A re-deposit that ended while its upload was in flight, the peer held by
+// then, no missing owed: nothing more is told for it, the upload made is
+// spent (no next try makes it again), and the next try is backed off as any
+// other.
+func TestRedepositEndedDuringItsHeldUpload(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, nil, nil, func(_ *Manager, a *AttEntry) {
+		// ended meanwhile, as its own path ends it (told there)
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+	})
+	if before.OwedMissing || before.Reoffers != 0 {
+		t.Fatalf("fixture: %+v", before)
+	}
+	if len(told) != 0 || after.Reoffers != 1 || after.Owed || after.NotBefore.IsZero() || after.DeliverID != before.DeliverID {
+		t.Fatalf("after %+v, told %v", after, told)
+	}
+}
+
+// The same with P's missing owed: the next try makes the upload again for
+// it, so this one is not counted.
+func TestRedepositEndedDuringItsHeldUploadMissingOwed(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, nil, nil, func(_ *Manager, a *AttEntry) {
+		a.OwedMissing = true
+		a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+	})
+	if len(told) != 0 || after.Reoffers != before.Reoffers || !after.Owed || after.NotBefore.IsZero() {
+		t.Fatalf("after %+v, told %v", after, told)
+	}
+}

@@ -804,3 +804,36 @@ func FuzzParseUpdate(f *testing.F) {
 		}
 	})
 }
+
+// 0.100.0, owner decision of 2026-12-04 (a): an ask rule of the agent that
+// matches an item, its inclusion there pending, makes every use of the
+// item referred, though an auto rule includes it.
+func TestAgentAskRuleCoversPending(t *testing.T) {
+	e := newEnv(t)
+	e.createCredential()
+	doc := e.put("data", "Doc", []string{"agent ok"}, field{Label: "Token", Kind: "password", Value: "tok"})
+	other := e.put("data", "Other", []string{"elsewhere"}, field{Label: "Token", Kind: "password", Value: "tok2"})
+	e.unlock()
+	decide := func(item string) vault.AgentDecision {
+		b := js(map[string]any{"op": "item.use", "item_id": item, "field_id": "f1", "action": "hmac-sha256", "data": "aGk="})
+		s := vault.NewSession(context.TODO(), e.h, vault.PeerInfo{ID: "dev-agent", Kind: vault.KindAgent}, e.clk.T, nil)
+		return e.set.Leash.AgentDecision(s, "agent.request", json.RawMessage(b))
+	}
+	e.ok(e.call("app", "share.rule.set", js(map[string]any{"subject": map[string]any{"agent_id": "dev-agent"},
+		"tags": []string{"agent ok", "elsewhere"}, "mode": "auto"})))
+	if d := decide(doc); d != vault.AgentAllow {
+		t.Fatalf("auto rule alone: %v", d)
+	}
+	o := e.ok(e.call("app", "share.rule.set", js(map[string]any{"subject": map[string]any{"agent_id": "dev-agent"},
+		"tags": []string{"agent ok"}, "mode": "ask", "include_existing": true})))
+	rid, _ := o.String("rule_id")
+	if included, pending, _ := ruleState(t, e, rid); len(included) != 0 || len(pending) != 1 || pending[0] != doc {
+		t.Fatalf("ask rule: included %v, pending %v", included, pending)
+	}
+	if d := decide(doc); d != vault.AgentAsk {
+		t.Fatalf("ask rule covering, item pending: %v", d)
+	}
+	if d := decide(other); d != vault.AgentAllow {
+		t.Fatalf("an item the ask rule does not cover: %v", d)
+	}
+}

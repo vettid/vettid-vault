@@ -119,7 +119,7 @@ func (m *Manager) rk11Wait(p *Peer, now time.Time) bool {
 	if !ok || !now.Before(c) {
 		return false
 	}
-	floor := m.ownKeyRank(m.st.Relay.Recipients[p.ID].KeyFor)
+	floor := m.keyForRank(m.st.Relay.Recipients[p.ID])
 	for _, ht := range []HeldToken{p.Standing, p.Reconnect} {
 		if ht.Token == "" || !now.Before(ht.Exp) {
 			continue

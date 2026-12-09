@@ -35,23 +35,32 @@ func (f *fakeRelayRoutes) start() (*ClientRelay, func()) {
 	return r, srv.Close
 }
 
-// After the relay module's bump the rotation behaves as before: the
-// successor's mailbox id, whether or not the relay reports a tombstone
-// (the report is not read yet).
+// The rotate answer as the vault reads it: the successor's mailbox id, and
+// the tombstone time the relay reported for it (RELAY-PROTOCOL 0.13.0 §6.7),
+// none when it reported none or nothing it can read.
 func TestClientRelayRotateAsBefore(t *testing.T) {
-	for _, answer := range []string{
-		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}`,
-		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"2026-11-25T12:00:00Z"}`,
+	at := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	for answer, want := range map[string]time.Time{
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}`: {},
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"2026-11-25T12:00:00Z"}`: at,
+		// A fractional second as received: the vault bounds it, then rounds it up (RELAY-PROTOCOL 0.14.2).
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"2026-11-25T11:59:59.2Z"}`: at.Add(-800 * time.Millisecond),
+		// The marker without the field, the field without the marker, a
+		// marker that isn't true, a field that can't be read: no time.
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true}`:                                              {},
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","tokens_not_before":"2026-11-25T12:00:00Z"}`:                                         {},
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":"true","tokens_not_before":"2026-11-25T12:00:00Z"}`: {},
+		`{"mailbox_id":"bbbbbbbbbbbbbbbbbbbbbbbbbb","reports_tombstones_at_rotation":true,"tokens_not_before":"soon"}`:                   {},
 	} {
 		f := &fakeRelayRoutes{answer: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, answer)
 		}}
 		r, done := f.start()
-		id, err := r.Rotate(context.Background(), ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)))
+		ans, err := r.Rotate(context.Background(), ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)))
 		done()
-		if err != nil || id != "bbbbbbbbbbbbbbbbbbbbbbbbbb" || f.method != "POST" || f.path != "/v1/mailbox/rotate" {
-			t.Fatalf("%s: %q %v (%s %s)", answer, id, err, f.method, f.path)
+		if err != nil || ans.Mailbox != "bbbbbbbbbbbbbbbbbbbbbbbbbb" || !ans.TokensNotBefore.Equal(want) || f.method != "POST" || f.path != "/v1/mailbox/rotate" {
+			t.Fatalf("%s: %+v %v (%s %s)", answer, ans, err, f.method, f.path)
 		}
 	}
 }

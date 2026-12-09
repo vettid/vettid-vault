@@ -279,7 +279,7 @@ func TestRelayRotUpdateCarriesTheChainFromTheRecipientsKey(t *testing.T) {
 	// last link only.
 	fx.do(func(m *Manager) {
 		mid := relayauth.EncodeKey(u.Links[1].Old)
-		m.st.Relay.Recipients["c1"].KeyFor = mid
+		setKeyFor(m.st.Relay.Recipients["c1"], mid)
 		b := m.addressUpdateBody(m.st.Connections["c1"], m.now())
 		v, err := peerwire.ParseAddressUpdate(b)
 		if err != nil || len(v.Links) != 1 || v.Verify(u.Links[1].Old) != nil {
@@ -970,7 +970,7 @@ func TestRelayRotNoResendOnceAcknowledged(t *testing.T) {
 	got := fx.captureUpdates()
 	fx.setClk(fx.clk.Add(2 * time.Hour))
 	fx.do(func(m *Manager) {
-		m.st.Relay.Recipients["c1"].KeyFor = relayauth.EncodeKey(pubOf(m.keys.relay))
+		setKeyFor(m.st.Relay.Recipients["c1"], relayauth.EncodeKey(pubOf(m.keys.relay)))
 		m.resendAddressUpdates(m.now())
 		m.flushThenDrain(context.Background())
 	})

@@ -217,6 +217,7 @@ func (m *Manager) oldKeyKept(i int, now time.Time) bool {
 // with its relay client (its key copy wiped, Release), from the state and
 // from memory.
 func (m *Manager) deleteOldKey(i int, now time.Time) {
+	m.st.Relay.seqs() // the keys left keep their numbers
 	o := m.st.Relay.Old[i]
 	if i < len(m.rk.old) {
 		m.release(m.rk.old[i])

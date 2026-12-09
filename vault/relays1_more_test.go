@@ -319,11 +319,11 @@ func TestRelayS2KeepsACurrentReconnect(t *testing.T) {
 	}
 	fx.do(func(m *Manager) {
 		og := &OutgoingHS{Created: m.st.Relay.Old[0].MadeOld.Add(-time.Second)}
-		if m.announcedRank(og) != 0 {
+		if m.announcedRank(og) != m.ownKeyRank(encodeRelayKey(pubOf(m.keys.oldRelay[0]))) {
 			t.Error("a record made before the second write is not judged the old key's")
 		}
 		og.Created = m.st.Relay.Old[0].MadeOld
-		if m.announcedRank(og) != 1 {
+		if m.announcedRank(og) != m.ownKeyRank(m.ownRelaySub()) {
 			t.Error("a record made at the second write is not judged the current key's")
 		}
 	})

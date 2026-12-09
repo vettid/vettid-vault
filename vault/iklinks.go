@@ -99,9 +99,10 @@ func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
 // hs.init from p whose from.ik is from and whose carried links are links:
 // rejected_ik (the Rejected row, rejectedLinks), then ancestor_ik when from
 // is an ancestor of p's current ik, with or without links leading back to
-// it; "" else. It is judged before anything is minted, sent or recorded
-// (features, an epoch, an awaiting answer): an old copy at an ancestor ik
-// is answered nothing. Its backward links otherwise are judged at its
+// it; "" else. It is judged after the init's links are recorded as seen
+// (§3.4.1 rule C) and before features are noted or anything is minted or
+// sent (tokens, an epoch, an awaiting answer, the hs.resp): an old copy at
+// an ancestor ik is answered nothing. Its backward links otherwise are judged at its
 // hs.fin, or by §6.6 "The links of a refused reconnect".
 func (p *Peer) initRefused(from []byte, links []*handshake.Rotation) string {
 	if r := p.rejectedLinks(from, links); r != "" {

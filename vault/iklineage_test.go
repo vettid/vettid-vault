@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"testing"
 	"time"
 
@@ -601,67 +602,71 @@ func (f *ikl) hasFeature(name string) bool {
 	return false
 }
 
-// The answer side of the back-link rollback: the peer is at ik1, and an old
-// copy at ik0 starts a reconnect or a rekey whose hs.init links back from
-// ik1 to ik0. The vault answers it (the hs.init is judged elsewhere), but
-// its hs.fin, signed with ik0, is refused ancestor_ik: on main it took the
-// connection back to ik0. Nothing of the refused hs.fin is taken: its
-// features are not recorded.
+// §3.4.1 Table B, the hs.init column's Ancestor row: the peer is at ik1, and
+// an old copy at ik0 starts a reconnect or a rekey, with no links or with
+// links leading back from ik1 to ik0. The hs.init is refused ancestor_ik
+// (a reconnect also reconnect_refused, §6.6) before anything is minted or
+// sent: no hs.resp is deposited, no token is issued, nothing of it is
+// recorded (features, an epoch, an awaiting answer), and the connection
+// stays at ik1. (Before, it was answered with fresh tokens and only its
+// hs.fin was refused.)
 func TestAnInitLinkingBackToAnAncestorIKNeverFinishes(t *testing.T) {
 	for _, purpose := range []handshake.Purpose{handshake.PurposeReconnect, handshake.PurposeRekey} {
-		t.Run(string(purpose), func(t *testing.T) {
-			f := newIKL(t, "")
-			f.rotate(f.cur)
-			last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
-			// The initiator does not copy its features: the hs.fin is built
-			// at HandleResp from the same slice, so changing it after the
-			// hs.init went tells the hs.fin's features from the hs.init's.
-			feats := []string{"zz_init"}
-			cfg := handshake.InitiatorConfig{
-				Purpose: purpose, Identity: f.k0.ik, StaticKEM: f.k0.kem.Public(), Relay: f.n.addr,
-				Rotations:   []*handshake.Rotation{rcLink(t, f.k1, f.k0)},
-				ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
-				Policy: policyFor(KindConnection), Now: f.now(), Features: feats,
-			}
-			jti := f.stJTI
-			if purpose == handshake.PurposeReconnect {
-				id, _ := envelope.NewULID(f.now())
-				cfg.Ctx, cfg.ID = handshake.EpochCtx(epochIDOf(f.p.LastEpochID)), id
-				cfg.Token, cfg.ReconnectToken = f.mint(), f.mintReconnect()
-				cfg.ResponderEK = f.d.m.keys.kem.Public()
-				jti = ""
-			} else {
-				cfg.Current = f.cur
-			}
-			ini, err := handshake.NewInitiator(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.deliver(ini.Envelope(), jti)
-			resp := f.takeFor(func(env *envelope.Envelope) bool {
-				return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+		for _, backLink := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/back-link=%v", purpose, backLink), func(t *testing.T) {
+				f := newIKL(t, "")
+				f.rotate(f.cur)
+				last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
+				f.d.m.mu.Lock()
+				issued := len(f.d.m.st.Issued)
+				f.d.m.mu.Unlock()
+				cfg := handshake.InitiatorConfig{
+					Purpose: purpose, Identity: f.k0.ik, StaticKEM: f.k0.kem.Public(), Relay: f.n.addr,
+					ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
+					Policy: policyFor(KindConnection), Now: f.now(), Features: []string{"zz_init"},
+				}
+				if backLink {
+					cfg.Rotations = []*handshake.Rotation{rcLink(t, f.k1, f.k0)}
+				}
+				jti := f.stJTI
+				if purpose == handshake.PurposeReconnect {
+					id, _ := envelope.NewULID(f.now())
+					cfg.Ctx, cfg.ID = handshake.EpochCtx(epochIDOf(f.p.LastEpochID)), id
+					cfg.Token, cfg.ReconnectToken = f.mint(), f.mintReconnect()
+					cfg.ResponderEK = f.d.m.keys.kem.Public()
+					jti = ""
+				} else {
+					cfg.Current = f.cur
+				}
+				ini, err := handshake.NewInitiator(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.deliver(ini.Envelope(), jti)
+				if !f.refusedAncestor() {
+					t.Fatal("the old copy's hs.init was not refused ancestor_ik")
+				}
+				if purpose == handshake.PurposeReconnect && !f.d.audited("reconnect_refused") {
+					t.Fatal("the old copy's reconnect was not also reconnect_refused")
+				}
+				if resp := f.takeFor(func(env *envelope.Envelope) bool {
+					return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
+				}); resp != nil {
+					t.Fatal("the old copy's hs.init was answered")
+				}
+				f.d.m.mu.Lock()
+				now := len(f.d.m.st.Issued)
+				f.d.m.mu.Unlock()
+				if now != issued {
+					t.Fatalf("tokens were issued for the old copy: %d, then %d", issued, now)
+				}
+				if f.awaiting() != 0 || f.hasFeature("zz_init") {
+					t.Fatal("the refused hs.init left an awaiting answer or its features")
+				}
+				if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || len(f.p.Epochs) != epochs || f.p.Pending != nil {
+					t.Fatal("the old copy's hs.init moved the identity or an epoch")
+				}
 			})
-			if resp == nil {
-				t.Fatal("setup: the old copy's hs.init was not answered")
-			}
-			feats[0] = "zz_fin"
-			res, err := ini.HandleResp(resp, f.vaultPK(), f.now())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if res.Resp.Token != "" { // a reconnect's answer carries a new standing token; a rekey keeps it
-				jti = f.jtiOf(res.Resp.Token, f.vaultPK())
-			}
-			f.deliver(res.Fin, jti)
-			if !bytes.Equal(f.p.IK, f.ik1()) || !bytes.Equal(f.p.LastEpochID, last) || len(f.p.Epochs) != epochs || f.p.Pending != nil {
-				t.Fatal("the old copy's hs.fin rolled the identity back or opened an epoch")
-			}
-			if !f.refusedAncestor() || f.awaiting() != 0 {
-				t.Fatal("the hs.fin was not refused ancestor_ik")
-			}
-			if f.hasFeature("zz_fin") {
-				t.Fatal("features were taken from the refused hs.fin")
-			}
-		})
+		}
 	}
 }

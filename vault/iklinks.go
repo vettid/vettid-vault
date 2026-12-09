@@ -95,10 +95,27 @@ func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
 	return ""
 }
 
-// rejectedLinks is linksRefused's Rejected row alone, for an hs.init (whose
-// ancestor and backward links are judged at its hs.fin, or by §6.6 "The
-// links of a refused reconnect"): rejected_ik when final is a key the
-// member rejected or a link passes through one; "" else.
+// initRefused is §3.4.1 Table B's hs.init column for a rekey or reconnect
+// hs.init from p whose from.ik is from and whose carried links are links:
+// rejected_ik (the Rejected row, rejectedLinks), then ancestor_ik when from
+// is an ancestor of p's current ik, with or without links leading back to
+// it; "" else. It is judged before anything is minted, sent or recorded
+// (features, an epoch, an awaiting answer): an old copy at an ancestor ik
+// is answered nothing. Its backward links otherwise are judged at its
+// hs.fin, or by §6.6 "The links of a refused reconnect".
+func (p *Peer) initRefused(from []byte, links []*handshake.Rotation) string {
+	if r := p.rejectedLinks(from, links); r != "" {
+		return r
+	}
+	if p.ancestor(from) {
+		return "ancestor_ik"
+	}
+	return ""
+}
+
+// rejectedLinks is linksRefused's Rejected row alone (initRefused's first
+// check): rejected_ik when final is a key the member rejected or a link
+// passes through one; "" else.
 func (p *Peer) rejectedLinks(final []byte, links []*handshake.Rotation) string {
 	if p.rejected(final) {
 		return "rejected_ik"
@@ -1077,12 +1094,14 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 	if !bytes.Equal(sender, m.recordRelayKey(p, sender)) || !bytes.Equal(sender, body.From.Relay.PK) {
 		return handshake.ErrSender
 	}
-	// §3.4.1 Table B, the Rejected row: from a key the member rejected, or
-	// one its carried links reach only through a rejected key, whatever
-	// those links (none, or ones that do not resolve from p.IK, as the
-	// rejected copy's own rekeys carry), before the identity checks below
-	// would refuse it unnamed.
-	if reason := p.rejectedLinks(body.From.IK, body.Rotations); reason != "" {
+	// §3.4.1 Table B, the hs.init column (initRefused): the Rejected row,
+	// from a key the member rejected, or one its carried links reach only
+	// through a rejected key, whatever those links (none, or ones that do
+	// not resolve from p.IK, as the rejected copy's own rekeys carry); then
+	// the Ancestor row, from.ik an ancestor, also with links leading back
+	// to it. Both before the identity checks below would refuse it unnamed
+	// or (with a back-link) accept it, and before its features are noted.
+	if reason := p.initRefused(body.From.IK, body.Rotations); reason != "" {
 		m.refusePeerKey(p, reason, now)
 		return errPeerKeyRefused
 	}

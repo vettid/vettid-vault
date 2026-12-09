@@ -30,13 +30,16 @@ jobs:
         run: make check-tcb
       - name: the App Attest verifier against a real iPhone (must run, never skip)
         run: make real-attest
+      # -race on the vault package takes about 6 minutes on a usual runner
+      # and over 9 on a slow one, too close to go test's 10-minute default:
+      # an explicit timeout, so a slow runner isn't taken for a hang.
       - name: go test -race (incl. vector regeneration)
         run: |
-          go test -race -count=1 ./...
-          go test -race -count=1 -tags vettid_testcost ./vault/... ./features/... ./enclave/...
-          go test -race -count=1 -tags vmsvectors ./...
+          go test -race -count=1 -timeout 30m ./...
+          go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/... ./features/... ./enclave/...
+          go test -race -count=1 -timeout 30m -tags vmsvectors ./...
       - name: go test -race, the release-28 stand-in (VAULT-MESSAGING 0.86 mixed scenarios)
-        run: go test -race -count=1 -tags vettid_testcost ./vault/
+        run: go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/
       - name: release channels (embedded constants, both channel builds)
         run: make channels
       - name: fuzz (short, execution-count budgets)

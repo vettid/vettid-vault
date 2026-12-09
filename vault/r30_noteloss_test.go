@@ -55,8 +55,14 @@ var r30NoteSeeds = []struct {
 	{8495705468849050258, false, true, true, ""},
 	{14452917345793243350, false, true, true, ""}, // was the lock-wait residual: #6875's re-stamp delivers it
 	// The late window (#7898, lead a #7901): Tried by three 503s, deposited
-	// 3 days late as it is, collected after 16 days: lost, and now told.
-	{14731834898612197969, false, true, false, rpToldResidual},
+	// 3 days late as it is (unconfirmed_late). It was collected after 16
+	// days only because a crash ended the receiver's 15-day lock with no
+	// collect; a crash now collects as an unlock does (GC #24465), so the
+	// note arrives within the window and the run converges. The late
+	// window's notice is tested in r30_age_test.go (TestNoticeKinds).
+	{14731834898612197969, false, true, false, ""},
+	// Told after 5xx: Tried by a 503, ended undelivered_window and told.
+	{6156956849457703004, false, true, false, rpToldResidual},
 }
 
 func TestR30NoteLossSeeds(t *testing.T) {

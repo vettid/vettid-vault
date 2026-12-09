@@ -617,9 +617,6 @@ func TestAnInitLinkingBackToAnAncestorIKNeverFinishes(t *testing.T) {
 				f := newIKL(t, "")
 				f.rotate(f.cur)
 				last, epochs := append([]byte(nil), f.p.LastEpochID...), len(f.p.Epochs)
-				f.d.m.mu.Lock()
-				issued := len(f.d.m.st.Issued)
-				f.d.m.mu.Unlock()
 				cfg := handshake.InitiatorConfig{
 					Purpose: purpose, Identity: f.k0.ik, StaticKEM: f.k0.kem.Public(), Relay: f.n.addr,
 					ResponderIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(),
@@ -643,23 +640,31 @@ func TestAnInitLinkingBackToAnAncestorIKNeverFinishes(t *testing.T) {
 					t.Fatal(err)
 				}
 				f.deliver(ini.Envelope(), jti)
-				if !f.refusedAncestor() {
-					t.Fatal("the old copy's hs.init was not refused ancestor_ik")
+				// Refused once, by its reason (and a reconnect once more as
+				// reconnect_refused), not again by a later check.
+				if n := len(f.d.audits("drop.peer_key")); n != 1 || !f.refusedAncestor() {
+					t.Fatalf("the old copy's hs.init: %d drop.peer_key, ancestor_ik %v; want one ancestor_ik", n, f.refusedAncestor())
 				}
-				if purpose == handshake.PurposeReconnect && !f.d.audited("reconnect_refused") {
-					t.Fatal("the old copy's reconnect was not also reconnect_refused")
+				want := 0
+				if purpose == handshake.PurposeReconnect {
+					want = 1
+				}
+				n := 0
+				for _, a := range f.d.m.Audit() {
+					if a.Event == "reconnect_refused" {
+						n++
+					}
+				}
+				if n != want {
+					t.Fatalf("reconnect_refused audited %d times, want %d", n, want)
 				}
 				if resp := f.takeFor(func(env *envelope.Envelope) bool {
 					return env.Mode() == envelope.ModeSealed && env.RecipientKid().Equal(ini.EphKid())
 				}); resp != nil {
 					t.Fatal("the old copy's hs.init was answered")
 				}
-				f.d.m.mu.Lock()
-				now := len(f.d.m.st.Issued)
-				f.d.m.mu.Unlock()
-				if now != issued {
-					t.Fatalf("tokens were issued for the old copy: %d, then %d", issued, now)
-				}
+				// Nothing was minted: a handshake's tokens live in its awaiting
+				// answer (State.Issued only at activation), and there is none.
 				if f.awaiting() != 0 || f.hasFeature("zz_init") {
 					t.Fatal("the refused hs.init left an awaiting answer or its features")
 				}

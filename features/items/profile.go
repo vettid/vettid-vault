@@ -70,6 +70,14 @@ func (f *Feature) ProfileCoreChanged(s *vault.Session) {
 	f.syncCore(s)
 }
 
+// The vault's retry after a ConnectionRotated that reports false goes
+// through AppFeaturesChanged (vault.ProfileObserver's contract): the feature
+// implements both.
+var _ interface {
+	vault.ProfileObserver
+	vault.AppFeaturesObserver
+} = (*Feature)(nil)
+
 // ConnectionRotated implements vault.ProfileObserver: the update with
 // the vault's new ik goes to the peer in the epoch under it (§10.8). It
 // reports whether the peer now has the names it should: advertise skipped

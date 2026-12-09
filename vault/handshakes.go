@@ -429,8 +429,15 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// Every carried link is judged, followed or not: a key reached only
 	// through a rejected one is Rejected (§3.4.1 Terms) also when its
 	// links do not resolve from the stored ik (the rejected copy's own).
-	if reason := p.rejectedLinks(body.From.IK, body.Rotations); reason != "" {
+	// The Ancestor row (initRefused): from.ik an ancestor of the current ik,
+	// with or without links leading back to it, is refused (ancestor_ik)
+	// and the reconnect also reconnect_refused (§6.6), here, before its
+	// features are noted and before any token is minted or answer sent.
+	if reason := p.initRefused(body.From.IK, body.Rotations); reason != "" {
 		m.refusePeerKey(p, reason, now)
+		if reason == "ancestor_ik" {
+			m.audit(now, "reconnect_refused", p.ID)
+		}
 		pi.Discard()
 		return
 	}

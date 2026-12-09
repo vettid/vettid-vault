@@ -163,7 +163,7 @@ func TestRelayS1KeepsAMemoryOnlyDeposit(t *testing.T) {
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		m.volatile = append(m.volatile, &OutboxEntry{ID: "vol1", Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL,
-			Mailbox: p.Relay.Mailbox, Payload: []byte("x"), BestEffort: true, Created: m.now()})
+			Mailbox: p.Relay.Mailbox, Payload: []byte("x"), BestEffort: true, Created: m.now(), SealedUnder: curID(m.sessions[c])})
 	})
 	n := fx.depositCount()
 	fx.drain()

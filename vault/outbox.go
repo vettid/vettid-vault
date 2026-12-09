@@ -1467,12 +1467,12 @@ func (m *Manager) dropOldestDepositTimes() {
 // sealed under a rejected or unseated epoch is sent; a demoted one alike),
 // whatever epoch is current by now.
 func (m *Manager) volatileHeld(e *OutboxEntry) bool {
-	if len(e.SealedUnder) == 0 {
-		return false
-	}
 	p := m.peer(e.PeerID)
 	if p == nil {
 		return false
+	}
+	if len(e.SealedUnder) == 0 {
+		return p.Kind == KindConnection // fail closed: a connection's is always recorded
 	}
 	meta := p.epochMeta(e.SealedUnder)
 	return meta != nil && meta.held()

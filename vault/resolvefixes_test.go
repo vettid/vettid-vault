@@ -449,3 +449,159 @@ func TestResolveOfSeenLinksKeepsTheChain(t *testing.T) {
 		t.Fatalf("the epoch from before the split was not unseated: %+v", e)
 	}
 }
+
+// rotateUnder has the peer send identity.rotate carrying link under ep.
+func (f *ikl) rotateUnder(ep *handshake.Epoch, link *handshake.Rotation) {
+	f.t.Helper()
+	f.off += time.Minute
+	id, _ := envelope.NewULID(f.now())
+	body := strictjson.NewBuilder().Raw("rotation", link.Marshal()).Bytes()
+	raw, err := ep.Seal(&envelope.Inner{ID: id, Type: "identity.rotate", TS: f.now(), Body: body})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.deliver(raw, f.stJTI)
+}
+
+// The dropped copy cannot come back through a link it showed while the
+// connection was suspended: Q follows ik0 -> kr (the copy), the real
+// ik0 -> ik1 shows the conflict, and while suspended the copy sends kr -> y,
+// which rule C keeps as seen. At the resolve (ik1 kept) y is rejected too
+// and the link leaves the seen links; two successors of y the copy sends
+// later are refused rejected_ik, never a new conflict whose resolve could
+// hand the connection to the copy.
+func TestResolveRejectsTheSeenDroppedLine(t *testing.T) {
+	f := newIKL(t, "")
+	kr, y, z1, z2 := rcKey(t, 0x30), rcKey(t, 0x50), rcKey(t, 0x60), rcKey(t, 0x90)
+	og, env := f.ownReconnect()
+	fr := f.finOf(f.answer(og, env, kr, []*handshake.Rotation{rcLink(t, f.k0, kr)}))
+	if fr == nil {
+		t.Fatal("setup: the reconnect to kr was not followed")
+	}
+	f.sendUnder(fr.Epoch, handshake.TypeConfirm, f.now())
+	m := f.d.m
+	m.mu.Lock()
+	if !m.rotationConflict(f.p, f.r1, f.now()) || f.p.Conflict == nil {
+		m.mu.Unlock()
+		t.Fatal("setup: no conflict")
+	}
+	m.mu.Unlock()
+	f.rotateUnder(fr.Epoch, rcLink(t, kr, y))
+	yik := y.ik.Public().(ed25519.PublicKey)
+	m.mu.Lock()
+	f.p.Seen = append(f.p.Seen, rcLink(t, kr, f.k1).Marshal()) // back to the kept line (an honest P never signs it)
+	seen := len(f.p.Seen)
+	s := m.session(f.now())
+	s.from = PeerInfo{ID: "app1", Kind: KindApp}
+	if _, err := m.hRotationResolve(context.Background(), s, testInner(`{"connection_id":"`+f.p.ID+`","new_ik":"`+b64(f.ik1())+`"}`)); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	rejected, left := f.p.rejected(yik), len(f.p.Seen)
+	m.mu.Unlock()
+	if f.p.rejected(f.ik1()) {
+		t.Fatal("a seen link back to the kept line rejected a kept key")
+	}
+	if seen == 0 || !rejected || left >= seen {
+		t.Fatalf("the seen link kr -> y was not rejected at the resolve: seen %d -> %d, y rejected %v", seen, left, rejected)
+	}
+	f.rotateUnder(fr.Epoch, rcLink(t, y, z1))
+	f.rotateUnder(fr.Epoch, rcLink(t, y, z2))
+	if f.p.Conflict != nil || !bytes.Equal(f.p.IK, f.ik1()) || !f.refusedWith("rejected_ik") {
+		t.Fatal("two successors of a rejected seen key made a new conflict")
+	}
+}
+
+// The resolve of a conflict on a key the vault has only seen: chain
+// ik0 -> ik1 (the current epoch signed by ik1), seen ik1 -> x and x -> a,
+// then x -> b. Keeping a splices ik1 -> x in before x -> a, so ik1 stays an
+// ancestor and its epoch (whose keys the copy holding x has) is unseated.
+// With no seen path from ik1 to x, the resolve is refused and the
+// suspension kept.
+func TestResolveSplicesTheSeenPath(t *testing.T) {
+	for _, c := range []string{"path", "gap", "fork"} {
+		gap := c != "path"
+		f := newIKL(t, "")
+		x, a, b := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90)
+		f.rotate(f.cur)
+		m := f.d.m
+		m.mu.Lock()
+		cur := f.p.epochMeta(f.p.LastEpochID)
+		cur.Signer = append([]byte(nil), f.ik1()...)
+		if c == "fork" {
+			f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, rcKey(t, 0xa0)).Marshal()) // first: a fork on the way to x
+		}
+		if c != "gap" {
+			f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, x).Marshal())
+		}
+		f.p.Seen = append(f.p.Seen, rcLink(t, x, a).Marshal())
+		if !m.rotationConflict(f.p, rcLink(t, x, b), f.now()) || f.p.Conflict == nil {
+			m.mu.Unlock()
+			t.Fatal("setup: no conflict")
+		}
+		s := m.session(f.now())
+		s.from = PeerInfo{ID: "app1", Kind: KindApp}
+		aik := a.ik.Public().(ed25519.PublicKey)
+		seenBefore, rejBefore := len(f.p.Seen), len(f.p.Rejected)+len(f.p.RejectedLine)
+		_, err := m.hRotationResolve(context.Background(), s, testInner(`{"connection_id":"`+f.p.ID+`","new_ik":"`+b64(aik)+`"}`))
+		chain, ik, conflict, anc := len(f.p.Chain), f.p.IK, f.p.Conflict, f.p.ancestor(f.ik1())
+		seenAfter, rejAfter := len(f.p.Seen), len(f.p.Rejected)+len(f.p.RejectedLine)
+		unseated := f.p.epochMeta(f.p.LastEpochID).Unseated
+		m.mu.Unlock()
+		if gap {
+			if err == nil || conflict == nil || chain != 1 || !bytes.Equal(ik, f.ik1()) || seenAfter != seenBefore || rejAfter != rejBefore {
+				t.Fatalf("a resolve with a gap was not refused: %v", err)
+			}
+			continue
+		}
+		if err != nil || chain != 3 || !bytes.Equal(ik, aik) || !anc || !unseated || seenAfter >= seenBefore {
+			t.Fatalf("the seen path was not spliced: chain %d, ancestor %v, unseated %v, %v", chain, anc, unseated, err)
+		}
+	}
+}
+
+// A memory-only send records the epoch it was sealed under, at both
+// producers: deposited while that epoch is usable, not once it is held. An
+// entry for a connection with no epoch recorded is never deposited.
+func TestMemoryOnlySendsRecordTheirEpoch(t *testing.T) {
+	for _, via := range []string{"sendWith", "depositOnce", "response"} {
+		for _, held := range []bool{false, true} {
+			f := newIKL(t, "")
+			m := f.d.m
+			m.mu.Lock()
+			var id string
+			if via == "sendWith" {
+				id = m.sendWith(f.p, "test.note", []byte(`{}`), SendOptions{MemoryOnly: true}, f.now())
+			} else if via == "depositOnce" {
+				in := &envelope.Inner{ID: m.newID(f.now()), Type: "test.note", TS: f.now(), Body: []byte(`{}`)}
+				id = in.ID
+				m.depositOnce(f.p, in)
+			} else {
+				req := &envelope.Inner{ID: m.newID(f.now()), Type: "test.note", TS: f.now(), Body: []byte(`{}`)}
+				out := &envelope.Inner{Type: "test.note", Re: req.ID, Status: envelope.StatusOK, Body: []byte(`{}`)}
+				m.sendResponse(f.p, req, volatileKey, out, f.now())
+				id = out.ID
+			}
+			if id == "" || len(m.volatile) != 1 {
+				m.mu.Unlock()
+				t.Fatalf("%s: setup: nothing queued (%d)", via, len(m.volatile))
+			}
+			if held {
+				kr := m.sessions[f.p.ID]
+				f.p.epochMeta(curID(kr)).Unseated = true
+			}
+			m.flushThenDrain(context.Background())
+			m.mu.Unlock()
+			if got := f.sentUnder(f.cur, id); got == held {
+				t.Fatalf("%s held %v: deposited %v", via, held, got)
+			}
+		}
+	}
+	f := newIKL(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.volatileHeld(&OutboxEntry{PeerID: f.p.ID}) {
+		t.Fatal("a connection's memory-only entry with no epoch recorded is not held")
+	}
+}

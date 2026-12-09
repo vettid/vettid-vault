@@ -162,6 +162,15 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		if err != nil || !suite.EqualPublic(r.NewIK, want) {
 			continue
 		}
+		// The kept chain first, before anything changes: when the vault
+		// has not followed up to the conflict's old_ik, the seen links from
+		// p.IK to it are spliced in; with no such path the resolve is
+		// refused and the suspension kept (fail closed).
+		chain, tip, spliced, ok := keptChain(p, p.Conflict.OldIK, raw, r)
+		if !ok {
+			m.audit(s.now, "rotation_resolve_gap", p.ID)
+			return nil, errNotFound
+		}
 		for _, c := range p.Conflict.Statements {
 			if o, err := handshake.ParseRotation(c); err == nil && !suite.EqualPublic(o.NewIK, want) {
 				p.Rejected = append(p.Rejected, RejectedSuccessor{OldIK: o.OldIK, NewIK: o.NewIK})
@@ -171,7 +180,12 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		// rejected too. Q reached such keys only by following links on from
 		// the dropped successor: the chain's links after it.
 		p.RejectedLine = append(p.RejectedLine, droppedLine(p, p.Conflict.OldIK, want)...)
-		keepSuccessor(p, p.Conflict.OldIK, raw, r)
+		p.Chain = chain
+		if tip != nil {
+			p.IK, p.KEM = append([]byte(nil), tip.NewIK...), tip.NewKEM.Bytes()
+		}
+		dropSeen(p, spliced)
+		rejectSeenLine(p) // the seen links on from a rejected key: rejected too
 		split := p.Conflict.OldIK
 		p.Conflict = nil
 		m.dirty = true
@@ -223,47 +237,142 @@ func droppedLine(p *Peer, oldIK, want []byte) []RejectedSuccessor {
 	return out
 }
 
-// keepSuccessor makes the chain follow the kept statement raw (r) for oldIK.
-// When the chain already follows it, nothing changes: the chain, p.IK and
-// p.KEM stay where Q had followed them, its later links included. When the
+// keptChain is the chain that follows the kept statement raw (r) for
+// oldIK, its tip (nil: p.IK and p.KEM stay), and the seen links it splices in; ok false when it cannot
+// be built. When the chain already follows the kept statement, it is the
+// chain as it is (its later links included, nothing rolled back). When the
 // chain had followed the dropped successor, it is cut at that link and the
 // kept one appended, with any later links of the chain that go on from the
-// kept key (the kept line's suffix); p.IK and p.KEM are the new tip. When
-// no link of the chain is for oldIK (the conflict was of seen links), the
-// whole chain is kept and the kept link appended.
-func keepSuccessor(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotation) {
+// kept key. When no link of the chain is for oldIK (the conflict was of
+// seen links), the whole chain is kept, the seen links from p.IK to oldIK
+// are appended (the one path the vault has seen; none, or a fork on it,
+// and ok is false), then the kept link: the chain stays continuous, so
+// that every key before the split stays an ancestor.
+func keptChain(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotation) (chain []json.RawMessage, tip *handshake.Rotation, spliced []json.RawMessage, ok bool) {
 	i := -1
 	for j, c := range p.Chain {
 		if prev, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(prev.OldIK, oldIK) {
 			if suite.EqualPublic(prev.NewIK, r.NewIK) {
-				return // already followed: keep the chain and its tip
+				return p.Chain, nil, nil, true // already followed: the chain, p.IK and p.KEM stay (tip nil)
 			}
 			i = j
 			break
 		}
 	}
-	rest := []json.RawMessage(nil)
-	if i >= 0 {
-		for j := i + 1; j < len(p.Chain); j++ {
-			if next, err := handshake.ParseRotation(p.Chain[j]); err == nil && suite.EqualPublic(next.OldIK, r.NewIK) {
-				rest = append(rest, p.Chain[j:]...)
-				break
-			}
+	if i < 0 {
+		path, found := seenPath(p, p.IK, oldIK)
+		if !found {
+			return nil, nil, nil, false
+		}
+		chain = append(append(append([]json.RawMessage(nil), p.Chain...), path...), raw)
+		return chain, r, path, true
+	}
+	var rest []json.RawMessage
+	for j := i + 1; j < len(p.Chain); j++ {
+		if next, err := handshake.ParseRotation(p.Chain[j]); err == nil && suite.EqualPublic(next.OldIK, r.NewIK) {
+			rest = append(rest, p.Chain[j:]...)
+			break
 		}
 	}
-	kept := p.Chain // no followed link for oldIK (a conflict of seen links): the whole chain stays
-	if i >= 0 {
-		kept = p.Chain[:i]
-	}
-	chain := append(append(append([]json.RawMessage(nil), kept...), raw), rest...)
-	tip := r
+	chain = append(append(append([]json.RawMessage(nil), p.Chain[:i]...), raw), rest...)
+	tip = r
 	if len(rest) > 0 {
 		if last, err := handshake.ParseRotation(rest[len(rest)-1]); err == nil {
 			tip = last
 		}
 	}
-	p.Chain = chain
-	p.IK, p.KEM = append([]byte(nil), tip.NewIK...), tip.NewKEM.Bytes()
+	return chain, tip, nil, true
+}
+
+// seenPath is the path of seen links from ik from to ik to: at each key one
+// seen successor, not rejected; found false when there is none, or more
+// than one (a fork the vault cannot choose in).
+func seenPath(p *Peer, from, to []byte) ([]json.RawMessage, bool) {
+	var path []json.RawMessage
+	cur := from
+	for steps := 0; !suite.EqualPublic(cur, to); steps++ {
+		if steps > len(p.Seen) {
+			return nil, false
+		}
+		var next json.RawMessage
+		var nr *handshake.Rotation
+		for _, raw := range p.Seen {
+			s, err := handshake.ParseRotation(raw)
+			if err != nil || !suite.EqualPublic(s.OldIK, cur) || p.rejected(s.NewIK) {
+				continue
+			}
+			if nr != nil && !suite.EqualPublic(nr.NewIK, s.NewIK) {
+				return nil, false // a fork on the path
+			}
+			next, nr = raw, s
+		}
+		if nr == nil {
+			return nil, false
+		}
+		path = append(path, next)
+		cur = nr.NewIK
+	}
+	return path, true
+}
+
+// dropSeen removes the links now followed from p.Seen.
+func dropSeen(p *Peer, links []json.RawMessage) {
+	if len(links) == 0 {
+		return
+	}
+	keep := p.Seen[:0]
+	for _, s := range p.Seen {
+		gone := false
+		for _, l := range links {
+			gone = gone || bytes.Equal(s, l)
+		}
+		if !gone {
+			keep = append(keep, s)
+		}
+	}
+	for i := len(keep); i < len(p.Seen); i++ {
+		p.Seen[i] = nil
+	}
+	p.Seen = keep
+}
+
+// rejectSeenLine is the seen half of 0.100.3 Terms ("an ik reached only
+// through the dropped key"), in the resolve's write once the chain holds
+// the kept line: every seen link on from a rejected key, transitively,
+// joins the dropped line (RejectedLine) and leaves p.Seen, so that its
+// keys are refused rejected_ik and can never make a conflict of their own.
+// It stops at a key on the kept line: no key the member kept is rejected.
+func rejectSeenLine(p *Peer) {
+	kept := [][]byte{p.IK}
+	for _, raw := range p.Chain {
+		if r, err := handshake.ParseRotation(raw); err == nil {
+			kept = append(kept, r.OldIK, r.NewIK)
+		}
+	}
+	isKept := func(ik []byte) bool {
+		for _, k := range kept {
+			if suite.EqualPublic(k, ik) {
+				return true
+			}
+		}
+		return false
+	}
+	for changed := true; changed; {
+		changed = false
+		var gone []json.RawMessage
+		for _, raw := range p.Seen {
+			s, err := handshake.ParseRotation(raw)
+			if err != nil || !p.rejected(s.OldIK) || isKept(s.NewIK) {
+				continue
+			}
+			gone = append(gone, raw)
+			if !p.rejected(s.NewIK) {
+				p.RejectedLine = append(p.RejectedLine, RejectedSuccessor{OldIK: s.OldIK, NewIK: s.NewIK})
+				changed = true
+			}
+		}
+		dropSeen(p, gone)
+	}
 }
 
 // epochsAtResolve is §3.4.1 "Epochs at a resolve" (0.100.3), in the

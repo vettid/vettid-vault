@@ -364,7 +364,7 @@ func TestQuotaVolatileNotSentPastAWait(t *testing.T) {
 	f.do(0, func(m *Manager, p *Peer) {
 		q["vol"] = "vol"
 		m.volatile = append(m.volatile, &OutboxEntry{ID: "vol", Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL,
-			Mailbox: p.Relay.Mailbox, Payload: []byte("vol"), BestEffort: true, Created: f.clk})
+			Mailbox: p.Relay.Mailbox, Payload: []byte("vol"), BestEffort: true, Created: f.clk, SealedUnder: curID(m.sessions[p.ID])})
 	})
 	f.tick(0)
 	if len(f.quotaEntries(0)) != 1 {

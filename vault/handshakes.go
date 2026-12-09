@@ -2015,9 +2015,9 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 		// beside it would only cross it (and replace its pending epoch).
 		return
 	}
-	if e := p.epochMeta(curID(kr)); p.Kind == KindConnection && e != nil && (e.Rejected || e.Unseated) {
-		// (0.100.3, §3.4.1 "Epochs at a resolve") a rekey hs.init is sealed
-		// under the current epoch; one rejected or unseated at a resolve is
+	if e := p.epochMeta(curID(kr)); p.Kind == KindConnection && e != nil && e.held() {
+		// A rekey hs.init is sealed under the current epoch; one that is
+		// held (demoted, or rejected or unseated at a resolve, §3.4.1) is
 		// never rekeyed: Q reconnects (restartAfterDemotion).
 		return
 	}

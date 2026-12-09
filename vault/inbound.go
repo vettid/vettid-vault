@@ -985,7 +985,7 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 			return
 		}
 		m.volatile = append(m.volatile, &OutboxEntry{ID: id, Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL,
-			Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: now})
+			Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: now, SealedUnder: curID(kr)})
 		return
 	}
 	keep := out
@@ -1036,7 +1036,7 @@ func (m *Manager) depositOnce(p *Peer, out *envelope.Inner) {
 		return
 	}
 	m.volatile = append(m.volatile, &OutboxEntry{ID: out.ID, Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL,
-		Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: m.now()})
+		Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: m.now(), SealedUnder: curID(kr)})
 }
 
 // fits reports whether in, sealed in session mode, stays within §5.5's

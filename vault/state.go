@@ -545,6 +545,11 @@ type Peer struct {
 	Conflict *RotationConflict `json:"rotation_conflict,omitempty"`
 	// Rejected holds the successors the holder dropped at a resolution.
 	Rejected []RejectedSuccessor `json:"rejected_successors,omitempty"`
+	// RejectedLine (0.100.3, §3.4.1 Terms) holds the links Q had followed on
+	// from a dropped successor: their keys, reached only through it, are
+	// rejected too. Kept apart from Rejected, the dropped statements
+	// themselves: only those take rule C's "dropped at a resolution" path.
+	RejectedLine []RejectedSuccessor `json:"rejected_line,omitempty"`
 
 	// PeerKind is what the inviter declared in the invitation bundle
 	// ("service", 0.69.0, §6.4): read at connection.invite.accept, copied
@@ -1310,6 +1315,11 @@ type OutboxEntry struct {
 	// KeepFirst (§3.4.2 RK14 step 3) is a re-deposit's entry's first 201:
 	// kept again at its own 201, the entry keeps it.
 	KeepFirst time.Time `json:"keep_first,omitzero"`
+	// SealedUnder is the epoch a memory-only (volatile) entry's payload was
+	// sealed under: never persisted. Such an entry is not deposited once
+	// that epoch is held (§3.4.1 "Epochs at a resolve"): rejected or
+	// unseated at a resolve, or demoted.
+	SealedUnder []byte `json:"-"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

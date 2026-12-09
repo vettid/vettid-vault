@@ -140,7 +140,7 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 		return ""
 	}
 	m.volatile = append(m.volatile, &OutboxEntry{ID: in.ID, Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL,
-		Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: now})
+		Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: now, SealedUnder: curID(kr)})
 	return in.ID
 }
 
@@ -832,6 +832,10 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 	}
 	var kept []*OutboxEntry
 	for _, e := range vol {
+		if m.volatileHeld(e) {
+			suite.Wipe(e.Payload) // sealed under an epoch now held: never sent
+			continue
+		}
 		if callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) {
 			// Behind a held call message: kept within the bounds, else lost;
 			// never deposited ahead of it, whatever holds the marker (a
@@ -1456,4 +1460,37 @@ func (m *Manager) dropOldestDepositTimes() {
 		}
 	}
 	delete(m.st.DepositTimes, oldest)
+}
+
+// volatileHeld reports whether memory-only entry e was sealed under an epoch
+// of its connection that is now held (§3.4.1 "Epochs at a resolve": nothing
+// sealed under a rejected or unseated epoch is sent; a demoted one alike),
+// whatever epoch is current by now.
+func (m *Manager) volatileHeld(e *OutboxEntry) bool {
+	if len(e.SealedUnder) == 0 {
+		return false
+	}
+	p := m.peer(e.PeerID)
+	if p == nil {
+		return false
+	}
+	meta := p.epochMeta(e.SealedUnder)
+	return meta != nil && meta.held()
+}
+
+// dropHeldVolatile wipes connection p's memory-only entries sealed under an
+// epoch now held (at a resolve, in its write).
+func (m *Manager) dropHeldVolatile(p *Peer) {
+	kept := m.volatile[:0]
+	for _, e := range m.volatile {
+		if e.PeerID == p.ID && m.volatileHeld(e) {
+			suite.Wipe(e.Payload)
+			continue
+		}
+		kept = append(kept, e)
+	}
+	for i := len(kept); i < len(m.volatile); i++ {
+		m.volatile[i] = nil
+	}
+	m.volatile = kept
 }

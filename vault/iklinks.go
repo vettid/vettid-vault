@@ -131,9 +131,11 @@ func (p *Peer) rejectedLinks(final []byte, links []*handshake.Rotation) string {
 
 // rejected reports whether ik was dropped at connection.rotation.resolve.
 func (p *Peer) rejected(ik []byte) bool {
-	for _, x := range p.Rejected {
-		if bytes.Equal(x.NewIK, ik) {
-			return true
+	for _, l := range [][]RejectedSuccessor{p.Rejected, p.RejectedLine} {
+		for _, x := range l {
+			if bytes.Equal(x.NewIK, ik) {
+				return true
+			}
 		}
 	}
 	return false

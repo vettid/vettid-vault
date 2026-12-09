@@ -123,9 +123,11 @@ func pruneSeen(p *Peer) {
 }
 
 func rejectedLink(p *Peer, r *handshake.Rotation) bool {
-	for _, x := range p.Rejected {
-		if suite.EqualPublic(x.OldIK, r.OldIK) && suite.EqualPublic(x.NewIK, r.NewIK) {
-			return true
+	for _, l := range [][]RejectedSuccessor{p.Rejected, p.RejectedLine} {
+		for _, x := range l {
+			if suite.EqualPublic(x.OldIK, r.OldIK) && suite.EqualPublic(x.NewIK, r.NewIK) {
+				return true
+			}
 		}
 	}
 	return false
@@ -168,21 +170,13 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		// (0.100.3) Terms: an ik reached only through the dropped key is
 		// rejected too. Q reached such keys only by following links on from
 		// the dropped successor: the chain's links after it.
-		p.Rejected = append(p.Rejected, droppedLine(p, p.Conflict.OldIK)...)
-		// Keep this successor: the chain's link for old_ik becomes it.
-		kept := p.Chain[:0]
-		for _, c := range p.Chain {
-			if prev, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(prev.OldIK, p.Conflict.OldIK) {
-				break
-			}
-			kept = append(kept, c)
-		}
-		p.Chain = append(kept, raw)
-		p.IK, p.KEM = append([]byte(nil), r.NewIK...), r.NewKEM.Bytes()
+		p.RejectedLine = append(p.RejectedLine, droppedLine(p, p.Conflict.OldIK, want)...)
+		keepSuccessor(p, p.Conflict.OldIK, raw, r)
+		split := p.Conflict.OldIK
 		p.Conflict = nil
 		m.dirty = true
 		m.record(Activity{Kind: "identity.rotate_resolved", ConnectionID: p.ID, Ref: fingerprint(r.NewIK), Audit: true}, s.now)
-		held := m.epochsAtResolve(p, s.now)
+		held := m.epochsAtResolve(p, split, s.now)
 		m.staleAfterSuspendedS1(p, s.now)
 		if held {
 			// Q sends as after a demotion of its current epoch: a reconnect
@@ -196,11 +190,14 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 }
 
 // droppedLine is the rest of the line the holder dropped at a resolve of
-// the conflict on oldIK: when Q had followed the dropped successor, every
-// link of p's chain after it (each reached only through it). It is read
-// before the resolve rewrites the chain, with p.Rejected already holding
-// the dropped successor.
-func droppedLine(p *Peer, oldIK []byte) []RejectedSuccessor {
+// the conflict on oldIK, keeping want: when Q had followed the dropped
+// successor, every link of p's chain after it (each reached only through
+// it), up to a link that comes back to the kept line (to want or to a key
+// before the split; an honest P never signs one, but no key the member
+// kept is ever rejected). It is read before the resolve rewrites the chain,
+// with p.Rejected already holding the dropped successor.
+func droppedLine(p *Peer, oldIK, want []byte) []RejectedSuccessor {
+	kept := [][]byte{want, oldIK}
 	var out []RejectedSuccessor
 	on := false
 	for _, raw := range p.Chain {
@@ -208,15 +205,65 @@ func droppedLine(p *Peer, oldIK []byte) []RejectedSuccessor {
 		if err != nil {
 			continue
 		}
-		if !on && suite.EqualPublic(r.OldIK, oldIK) {
-			on = p.rejected(r.NewIK) // the chain followed the dropped successor
+		if !on {
+			if suite.EqualPublic(r.OldIK, oldIK) {
+				on = !suite.EqualPublic(r.NewIK, want) && p.rejected(r.NewIK) // the chain followed the dropped successor
+			} else {
+				kept = append(kept, r.OldIK) // before the split
+			}
 			continue
 		}
-		if on {
-			out = append(out, RejectedSuccessor{OldIK: r.OldIK, NewIK: r.NewIK})
+		for _, k := range kept {
+			if suite.EqualPublic(r.NewIK, k) {
+				return out // back on the kept line: nothing after it is the dropped line's
+			}
 		}
+		out = append(out, RejectedSuccessor{OldIK: r.OldIK, NewIK: r.NewIK})
 	}
 	return out
+}
+
+// keepSuccessor makes the chain follow the kept statement raw (r) for oldIK.
+// When the chain already follows it, nothing changes: the chain, p.IK and
+// p.KEM stay where Q had followed them, its later links included. When the
+// chain had followed the dropped successor, it is cut at that link and the
+// kept one appended, with any later links of the chain that go on from the
+// kept key (the kept line's suffix); p.IK and p.KEM are the new tip. When
+// no link of the chain is for oldIK (the conflict was of seen links), the
+// whole chain is kept and the kept link appended.
+func keepSuccessor(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotation) {
+	i := -1
+	for j, c := range p.Chain {
+		if prev, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(prev.OldIK, oldIK) {
+			if suite.EqualPublic(prev.NewIK, r.NewIK) {
+				return // already followed: keep the chain and its tip
+			}
+			i = j
+			break
+		}
+	}
+	rest := []json.RawMessage(nil)
+	if i >= 0 {
+		for j := i + 1; j < len(p.Chain); j++ {
+			if next, err := handshake.ParseRotation(p.Chain[j]); err == nil && suite.EqualPublic(next.OldIK, r.NewIK) {
+				rest = append(rest, p.Chain[j:]...)
+				break
+			}
+		}
+	}
+	kept := p.Chain // no followed link for oldIK (a conflict of seen links): the whole chain stays
+	if i >= 0 {
+		kept = p.Chain[:i]
+	}
+	chain := append(append(append([]json.RawMessage(nil), kept...), raw), rest...)
+	tip := r
+	if len(rest) > 0 {
+		if last, err := handshake.ParseRotation(rest[len(rest)-1]); err == nil {
+			tip = last
+		}
+	}
+	p.Chain = chain
+	p.IK, p.KEM = append([]byte(nil), tip.NewIK...), tip.NewKEM.Bytes()
 }
 
 // epochsAtResolve is §3.4.1 "Epochs at a resolve" (0.100.3), in the
@@ -224,12 +271,13 @@ func droppedLine(p *Peer, oldIK []byte) []RejectedSuccessor {
 // choice. Every epoch record of p whose signer is rejected is marked
 // rejected at resolve (whatever else it is: current, earlier, pending,
 // abandoned, demoted, destroyed or history); the current epoch, if it is
-// from before the split (signed by the conflict's old_ik or an ancestor,
-// which the copy holding the dropped key holds too), is unseated. When the
+// from before the split (signed by the conflict's old_ik, split, or an
+// ancestor of it, which the copy holding the dropped key holds too), is
+// unseated. An epoch signed by a kept key after the split is neither. When the
 // current epoch is now either, the outbox entries not yet answered 201
 // are held again, as after a demotion, and it reports true: the caller
 // starts the reconnect after a demotion.
-func (m *Manager) epochsAtResolve(p *Peer, now time.Time) bool {
+func (m *Manager) epochsAtResolve(p *Peer, split []byte, now time.Time) bool {
 	var cur []byte
 	kr := m.sessions[p.ID]
 	if kr != nil && kr.Current() != nil {
@@ -242,11 +290,12 @@ func (m *Manager) epochsAtResolve(p *Peer, now time.Time) bool {
 		case len(e.Signer) == 0:
 		case p.rejected(e.Signer):
 			e.Rejected = true
-		case bytes.Equal(e.ID, cur) && p.ancestor(e.Signer):
+		case bytes.Equal(e.ID, cur) && p.signedAtOrBefore(e.Signer, split):
 			e.Unseated = true
 		}
 	}
 	m.dirty = true
+	m.dropHeldVolatile(p)
 	if e := m.demotedMeta(p); e == nil || (!e.Rejected && !e.Unseated) {
 		return false
 	}

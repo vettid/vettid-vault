@@ -83,14 +83,14 @@ func (p *Peer) carriedFor(id []byte) *CarriedTokens {
 }
 
 // carriedUsable reports whether the responder's record c still waits for
-// adoption: its epoch neither destroyed, demoted nor ended, and within the
+// adoption: its epoch neither destroyed, demoted, rejected nor ended, and within the
 // bound (the carried standing token's exp, capped at B from activation).
 func (p *Peer) carriedUsable(c *CarriedTokens, now time.Time) bool {
 	if c.Discarded {
 		return false
 	}
 	e := p.epochMeta(c.Epoch)
-	if e == nil || e.Destroyed || e.Demoted || e.Ended || e.Pending || e.Abandoned {
+	if e == nil || e.Destroyed || e.Demoted || e.Rejected || e.Ended || e.Pending || e.Abandoned {
 		return false
 	}
 	if c.Standing.Token != "" && !now.Before(c.Standing.Exp) {

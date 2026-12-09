@@ -541,6 +541,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		m.audit(now, "fork_suspended_drop", p.ID)
 		return ackAfterFlush
 	}
+	if m.rejectedEpochMessage(p, ep, in, now) {
+		return ackAfterFlush
+	}
 	if forkEvidence(p, ep, in.TS, now) {
 		// §6.6 "Fork detection": authenticated traffic of a line a restore
 		// replaced, later than the accepted reconnect: two copies of the
@@ -1219,4 +1222,27 @@ func (m *Manager) prune() {
 	for _, kr := range m.sessions {
 		kr.Prune(now)
 	}
+}
+
+// rejectedEpochMessage is §3.4.1 "Epochs at a resolve" (0.100.3) for a
+// session-mode message from p under ep: when ep was rejected at a resolve,
+// the message's identity links are judged by rule C (acceptFrom step 3:
+// a second successor of a key on the kept line still suspends), and it is
+// then refused rejected_ik, whatever its deposit time, before a demoted
+// epoch's, R29-K9's, rule E's and §6.6 "Fork detection"'s checks. It is
+// never fork evidence and suspends nothing: the copy that holds the
+// dropped key is expected to go on sending for a while. It reports whether
+// the message was dealt with here.
+func (m *Manager) rejectedEpochMessage(p *Peer, ep *handshake.Epoch, in *envelope.Inner, now time.Time) bool {
+	if p == nil || p.Kind != KindConnection || ep == nil {
+		return false
+	}
+	id := ep.ID()
+	if e := p.epochMeta(id[:]); e == nil || !e.Rejected {
+		return false
+	}
+	if !m.evidenceFirst(p, in, now) {
+		m.refusePeerKey(p, "rejected_ik", now)
+	}
+	return true
 }

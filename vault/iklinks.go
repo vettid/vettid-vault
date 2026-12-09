@@ -903,13 +903,15 @@ func (m *Manager) tickDemoted(p *Peer, now time.Time) {
 // 0.86.5 (vettid.org #548): the epoch named is the newest of P's that has
 // been current here and is neither demoted nor destroyed (an abandoned
 // pending epoch never was current); with none, the connection goes stale.
+// (0.100.3) Nor rejected at a resolve; one unseated at a resolve (from
+// before the split) may be named.
 func (m *Manager) restartAfterDemotion(p *Peer, now time.Time) {
 	if p.Kind != KindConnection {
 		return
 	}
 	for i := len(p.Epochs) - 1; i >= 0; i-- {
 		e := p.Epochs[i]
-		if !e.Demoted && !e.Pending && !e.Abandoned && !e.Destroyed {
+		if !e.Demoted && !e.Rejected && !e.Pending && !e.Abandoned && !e.Destroyed {
 			m.reconnectNaming(p, e.ID, "demoted", now)
 			return
 		}
@@ -918,14 +920,14 @@ func (m *Manager) restartAfterDemotion(p *Peer, now time.Time) {
 }
 
 // demotedMeta is the record of the epoch current in p's keyring if it is
-// demoted, or nil (the keyring's current epoch, review RR2-1).
+// held (demoted, or rejected or unseated at a resolve), or nil (the keyring's current epoch, review RR2-1).
 func (m *Manager) demotedMeta(p *Peer) *EpochMeta {
 	kr := m.sessions[p.ID]
 	if kr == nil || kr.Current() == nil {
 		return nil
 	}
 	id := kr.Current().ID()
-	if e := p.epochMeta(id[:]); e != nil && e.Demoted {
+	if e := p.epochMeta(id[:]); e != nil && e.held() {
 		return e
 	}
 	return nil
@@ -1018,6 +1020,10 @@ func (p *Peer) forkEpoch(ctx []byte, reached []*handshake.Rotation) bool {
 		return false
 	}
 	for _, e := range p.Epochs[ic+1 : ik+1] {
+		if e.Rejected {
+			// (0.100.3) rejected at a resolve: never fork evidence.
+			continue
+		}
 		if e.Mine && e.Abandoned {
 			// (0.88.2, owner decision a) an epoch the vault began and
 			// abandoned while pending never became current: P may never

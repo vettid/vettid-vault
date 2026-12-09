@@ -2015,6 +2015,12 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 		// beside it would only cross it (and replace its pending epoch).
 		return
 	}
+	if e := p.epochMeta(curID(kr)); p.Kind == KindConnection && e != nil && (e.Rejected || e.Unseated) {
+		// (0.100.3, §3.4.1 "Epochs at a resolve") a rekey hs.init is sealed
+		// under the current epoch; one rejected or unseated at a resolve is
+		// never rekeyed: Q reconnects (restartAfterDemotion).
+		return
+	}
 	cfg := handshake.InitiatorConfig{
 		Purpose: handshake.PurposeRekey, Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.rekeyAddr(p),
 		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderRelayKey: p.Relay.PK, Current: kr.Current(),
@@ -2406,4 +2412,10 @@ func (m *Manager) enrollApp(ctx context.Context, app *EnrollApp, now time.Time) 
 	}
 	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env}, now)
 	return nil
+}
+
+// curID is the id of kr's current epoch.
+func curID(kr *handshake.Keyring) []byte {
+	id := kr.Current().ID()
+	return id[:]
 }

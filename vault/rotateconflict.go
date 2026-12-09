@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -50,6 +51,13 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 			m.audit(now, "rotation_rejected", p.ID)
 			return true
 		}
+	}
+	if p.rejected(r.OldIK) {
+		// (0.100.3, §3.4.1 "Epochs at a resolve") A later link from a key
+		// the holder dropped (or one reached only through it) is no second
+		// successor: it is not a conflict, not kept as seen, and the message
+		// is refused rejected_ik where its links are judged (Table B).
+		return false
 	}
 	followed := false
 	prior := append([]json.RawMessage(nil), p.Chain...)
@@ -157,6 +165,10 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 				p.Rejected = append(p.Rejected, RejectedSuccessor{OldIK: o.OldIK, NewIK: o.NewIK})
 			}
 		}
+		// (0.100.3) Terms: an ik reached only through the dropped key is
+		// rejected too. Q reached such keys only by following links on from
+		// the dropped successor: the chain's links after it.
+		p.Rejected = append(p.Rejected, droppedLine(p, p.Conflict.OldIK)...)
 		// Keep this successor: the chain's link for old_ik becomes it.
 		kept := p.Chain[:0]
 		for _, c := range p.Chain {
@@ -170,8 +182,96 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		p.Conflict = nil
 		m.dirty = true
 		m.record(Activity{Kind: "identity.rotate_resolved", ConnectionID: p.ID, Ref: fingerprint(r.NewIK), Audit: true}, s.now)
+		held := m.epochsAtResolve(p, s.now)
 		m.staleAfterSuspendedS1(p, s.now)
+		if held {
+			// Q sends as after a demotion of its current epoch: a reconnect
+			// naming the newest epoch neither demoted, destroyed nor
+			// rejected (none when the resolve made the connection stale).
+			m.tickDemoted(p, s.now)
+		}
 		return json.RawMessage(`{}`), nil
 	}
 	return nil, errNotFound
+}
+
+// droppedLine is the rest of the line the holder dropped at a resolve of
+// the conflict on oldIK: when Q had followed the dropped successor, every
+// link of p's chain after it (each reached only through it). It is read
+// before the resolve rewrites the chain, with p.Rejected already holding
+// the dropped successor.
+func droppedLine(p *Peer, oldIK []byte) []RejectedSuccessor {
+	var out []RejectedSuccessor
+	on := false
+	for _, raw := range p.Chain {
+		r, err := handshake.ParseRotation(raw)
+		if err != nil {
+			continue
+		}
+		if !on && suite.EqualPublic(r.OldIK, oldIK) {
+			on = p.rejected(r.NewIK) // the chain followed the dropped successor
+			continue
+		}
+		if on {
+			out = append(out, RejectedSuccessor{OldIK: r.OldIK, NewIK: r.NewIK})
+		}
+	}
+	return out
+}
+
+// epochsAtResolve is §3.4.1 "Epochs at a resolve" (0.100.3), in the
+// resolve's write, once p.Rejected, the chain and p.IK hold the member's
+// choice. Every epoch record of p whose signer is rejected is marked
+// rejected at resolve (whatever else it is: current, earlier, pending,
+// abandoned, demoted, destroyed or history); the current epoch, if it is
+// from before the split (signed by the conflict's old_ik or an ancestor,
+// which the copy holding the dropped key holds too), is unseated. When the
+// current epoch is now either, the outbox entries not yet answered 201
+// are held again, as after a demotion, and it reports true: the caller
+// starts the reconnect after a demotion.
+func (m *Manager) epochsAtResolve(p *Peer, now time.Time) bool {
+	var cur []byte
+	kr := m.sessions[p.ID]
+	if kr != nil && kr.Current() != nil {
+		id := kr.Current().ID()
+		cur = id[:]
+	}
+	for i := range p.Epochs {
+		e := &p.Epochs[i]
+		switch {
+		case len(e.Signer) == 0:
+		case p.rejected(e.Signer):
+			e.Rejected = true
+		case bytes.Equal(e.ID, cur) && p.ancestor(e.Signer):
+			e.Unseated = true
+		}
+	}
+	m.dirty = true
+	if e := m.demotedMeta(p); e == nil || (!e.Rejected && !e.Unseated) {
+		return false
+	}
+	m.supersedeConfirms(p, kr.Current())
+	m.rehold(p, kr.Current(), now)
+	m.note(now, "epoch_rejected_at_resolve", p.ID)
+	return true
+}
+
+// supersedeConfirms ends, unsent, p's hs.confirm entries sealed under ep
+// (rejected or unseated at a resolve): ep is never confirmed again, and
+// rehold would otherwise hold one to be sealed under the next epoch with the
+// token of ep's handshake, as a key change supersedes it (reholdOpened).
+func (m *Manager) supersedeConfirms(p *Peer, ep *handshake.Epoch) {
+	for _, e := range m.st.Outbox {
+		if e.Done || !e.Confirm || e.PeerID != p.ID || e.Op != OpDeposit || e.Held != nil || len(e.Payload) == 0 {
+			continue
+		}
+		env, err := envelope.Parse(e.Payload)
+		if err != nil {
+			continue
+		}
+		if in, err := ep.OpenSent(env); err == nil {
+			wipeInner(in)
+			e.Done, m.dirty = true, true
+		}
+	}
 }

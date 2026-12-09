@@ -114,6 +114,13 @@ func TestAReconnectFromAKeyReachedThroughARejectedOneIsRefused(t *testing.T) {
 			if !f.refusedWith("rejected_ik") {
 				t.Fatal("not refused rejected_ik")
 			}
+			// Table B: only the Ancestor cell adds reconnect_refused to a
+			// refused reconnect; a rejected_ik one carries none.
+			for _, a := range m.Audit() {
+				if a.Event == "reconnect_refused" {
+					t.Fatal("a reconnect refused rejected_ik audited reconnect_refused")
+				}
+			}
 		})
 	}
 }

@@ -563,3 +563,54 @@ func TestRekeyFallbackAnswerInTheSameBatchComesFirst(t *testing.T) {
 		t.Fatal("the hs.resp was not processed: no pending epoch")
 	}
 }
+
+// A rekey to a device never falls back: only the vault's own rekey to a
+// peer vault does (pair M21).
+func TestRekeyFallbackNotForDevices(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	for _, d := range m.st.Devices {
+		m.startRekey(d, f.now())
+	}
+	var og *OutgoingHS
+	for _, x := range m.st.Outgoing {
+		if x.Purpose == handshake.PurposeRekey && x.PeerID != f.p.ID {
+			og = x
+		}
+	}
+	if og == nil {
+		m.mu.Unlock()
+		t.Fatal("setup: no rekey to the fixture's device")
+	}
+	og.Accepted = f.now().UTC()
+	dev := m.peer(og.PeerID)
+	m.mu.Unlock()
+	f.off += RekeyFallbackAfter + time.Minute
+	f.housekeep(true)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.st.Outgoing[og.ID]; !ok || dev.Fallback != nil || rf1Audits(m, "rekey_fallback") != 0 {
+		t.Fatal("a device's rekey fell back")
+	}
+}
+
+// With the current epoch demoted, the fallback is recorded for the newest
+// usable epoch, the one its reconnect names (pair M24).
+func TestRekeyFallbackDemotedCtx(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	usable := append([]byte(nil), f.p.Epochs[0].ID...)
+	cur := f.cur.ID()
+	if !bytes.Equal(f.p.Epochs[len(f.p.Epochs)-1].ID, cur[:]) {
+		t.Fatal("setup: the last epoch is not the current one")
+	}
+	f.p.Epochs[len(f.p.Epochs)-1].Demoted = true
+	m.rekeyFallback(f.p, fallbackUnanswered, f.now())
+	if f.p.Fallback == nil || !bytes.Equal(f.p.Fallback.Epoch, usable) {
+		t.Fatalf("the fallback under a demoted epoch: %+v", f.p.Fallback)
+	}
+}

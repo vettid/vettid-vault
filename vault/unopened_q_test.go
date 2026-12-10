@@ -389,3 +389,33 @@ func TestUnopenedResendReaddressed(t *testing.T) {
 		}
 	})
 }
+
+// Rotation off: a local delete leaves a waiting resend to go on until 60
+// days after its first 201, untold, as any re-deposit; and a follow pins
+// nothing (no telling would end the pin).
+func TestUnopenedRotationOff(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.gateShut = true
+	fx.do(func(m *Manager) {
+		m.opt.RelayKeyRotation = false
+		defer func() { m.opt.RelayKeyRotation = true }()
+		p := m.peer(c)
+		qEligible(m, c)
+		p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		p.Relay.Mailbox = "elsewhere" // waits: not deposited in this write
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		if len(qResends(m, c)) != 1 {
+			t.Fatal("no resend")
+		}
+		m.keepDeleted(c, "m-1")
+		if len(qResends(m, c)) != 1 {
+			t.Fatal("a local delete ended a waiting resend at once")
+		}
+		p.Keep.Entries = append(p.Keep.Entries, KeptEntry{InnerID: "x", Type: "message.deliver", Mailbox: "old-mailbox", First: m.now(), At: m.now()})
+		m.keepPin(p, []string{"old-mailbox"}, m.now())
+		if len(p.Keep.Pins) != 0 {
+			t.Fatalf("pinned with rotation off: %v", p.Keep.Pins)
+		}
+	})
+}

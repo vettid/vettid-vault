@@ -243,9 +243,9 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 		m.keepCap(p, now)
 		return
 	}
-	if e.Mailbox != p.Relay.Mailbox {
+	if e.Mailbox != p.Relay.Mailbox && m.holdApplies(p) {
 		// A 201 at a mailbox the vault has since followed the peer away
-		// from: pinned from that follow.
+		// from: pinned from that follow (only with the hold, as keepPin).
 		m.pinMailbox(p, e.Mailbox, m.followedAt(p, e.Mailbox, now))
 	}
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
@@ -450,7 +450,7 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 		now := m.now()
 		for _, o := range m.st.Outbox {
 			if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == messageID &&
-				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) || !m.holdApplies(p)) {
+				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow))) {
 				m.endRedeposit(p, o.InnerID, now)
 			}
 		}
@@ -465,16 +465,16 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 // even with nothing kept for them yet, so that a 201 still to come at one
 // of them joins this pin and never reads the relay's time.
 func (m *Manager) keepPin(p *Peer, passed []string, now time.Time) {
-	if m.holdApplies(p) {
-		if p.Keep == nil {
-			p.Keep = &RelayKeep{}
-		}
-		for _, mb := range passed {
-			m.pinMailbox(p, mb, now)
-		}
+	if !m.holdApplies(p) {
+		// (0.100.4) Kept without rotation too, for §8.3; but a pin is the
+		// follow's, and without the hold no telling ends one: none is made.
+		return
 	}
 	if p.Keep == nil {
-		return
+		p.Keep = &RelayKeep{}
+	}
+	for _, mb := range passed {
+		m.pinMailbox(p, mb, now)
 	}
 	k := p.Keep
 	for _, e := range k.Entries {

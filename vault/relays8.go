@@ -11,10 +11,13 @@ import (
 )
 
 // RK14 step 3: Q keeps its recent deposits (VAULT-MESSAGING §3.4.2 RK14
-// "The telling" step 3, step 6, §8.3 "A local delete"), only with
-// Options.RelayKeyRotation and only toward a peer that advertises
-// relay_follow (as the hold, holdApplies; the lead's reading, GC #20134
-// (C)). The telling itself (steps 2, 4 and 5) is relays9.go.
+// "The telling" step 3, step 6, §8.3 "A local delete"). Since 0.100.4 the
+// keep also serves §8.3 "Told when it cannot be opened", which needs no
+// relay-key rotation, so it covers every connection (keepApplies); what a
+// follow does with it (pins, the telling, re-deposits) stays only with
+// Options.RelayKeyRotation toward a peer that advertises relay_follow (as
+// the hold, holdApplies; the lead's reading, GC #20134 (C)). The telling
+// itself (steps 2, 4 and 5) is relays9.go.
 
 const (
 	// KeepWindow is how long an accepted deposit is kept after its 201,
@@ -137,7 +140,7 @@ func keepTold(k *KeptEntry) bool {
 // key. One kept already (a deposit retried) takes the new msg_id and 201
 // and keeps its first.
 func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Time) {
-	if !m.holdApplies(p) || len(e.Payload) == 0 || !keepableEntry(e) {
+	if !keepApplies(p) || len(e.Payload) == 0 || !keepableEntry(e) {
 		return
 	}
 	if envelope.ValidULID(strings.ToUpper(msgID)) {
@@ -413,7 +416,7 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 	if p == nil || messageID == "" {
 		return
 	}
-	if m.holdApplies(p) {
+	if keepApplies(p) {
 		if p.Keep == nil {
 			p.Keep = &RelayKeep{}
 		}

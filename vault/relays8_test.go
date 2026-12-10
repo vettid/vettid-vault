@@ -96,8 +96,10 @@ func TestKeepNotKept(t *testing.T) {
 	}
 }
 
-// Not kept with rotation off, or toward a peer without relay_follow.
-func TestKeepNotApplied(t *testing.T) {
+// Kept with rotation off and toward a peer without relay_follow too: the
+// keep serves §8.3 "Told when it cannot be opened" (0.100.4), which needs
+// no rotation.
+func TestKeepWithoutRotation(t *testing.T) {
 	for _, how := range []string{"off", "no-follow"} {
 		fx, c := keepFx(t)
 		fx.gateShut = true
@@ -109,8 +111,8 @@ func TestKeepNotApplied(t *testing.T) {
 			}
 		})
 		sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
-		if len(kept(fx, c)) != 0 {
-			t.Fatalf("%s: kept", how)
+		if len(kept(fx, c)) != 1 {
+			t.Fatalf("%s: not kept", how)
 		}
 	}
 }
@@ -663,7 +665,8 @@ func TestKeepDeletedPinnedLeavingAudited(t *testing.T) {
 	})
 }
 
-// keepDeleted marks kept entries whatever the switch says now.
+// keepDeleted marks kept entries, and records a delete for a 201 still to
+// come, whatever the switch says (the keep needs no rotation, 0.100.4).
 func TestKeepDeletedWithRotationOff(t *testing.T) {
 	fx, c := keepFx(t)
 	sendBody(t, fx, c, "message.deliver", `{"message_id":"m-1"}`)
@@ -675,8 +678,8 @@ func TestKeepDeletedWithRotationOff(t *testing.T) {
 		if !m.peer(c).Keep.Entries[0].Deleted {
 			t.Fatal("a kept entry was not marked deleted with rotation off")
 		}
-		if len(m.peer(c).Keep.Deleted) != 0 {
-			t.Fatal("a pre-201 record made with rotation off")
+		if _, ok := m.peer(c).Keep.Deleted["m-1"]; !ok {
+			t.Fatal("no pre-201 record with rotation off")
 		}
 	})
 }

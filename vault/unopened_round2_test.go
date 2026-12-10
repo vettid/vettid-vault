@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"fmt"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -318,18 +319,133 @@ func TestUnopenedReservedEvictedToldOnce(t *testing.T) {
 				settleResend()
 			} else {
 				settleResend()
-				if _, ok := p.Resent["m-b"]; !ok {
-					t.Fatal("the drop record's reserved message lost its Resent record")
+				// m-b was told by its resend: the record forgets it, and keeps only the count.
+				if r := p.Keep.Dropped[0]; len(r.Reserved) != 0 || r.Count != 1 {
+					t.Fatalf("after the resend was told: %+v", r)
 				}
 				settleRecord()
 			}
 		})
+		// Two messages, each told once: the record's notices under its ref (m-a, its first drop), the resend's under m-b.
 		refs := map[string]int{}
 		for _, a := range fx.acts(NoticeUnconfirmed) {
 			refs[a.Ref]++
 		}
-		if len(refs) != 2 || refs["m-a"] != 1 || refs["m-b"] != 1 {
-			t.Fatalf("record first %v: told %v, want m-a and m-b once each", recordFirst, refs)
+		want := map[string]int{"m-a": 1, "m-b": 1}
+		if recordFirst {
+			want = map[string]int{"m-a": 2}
 		}
+		if !maps.Equal(refs, want) {
+			t.Fatalf("record first %v: told %v, want %v", recordFirst, refs, want)
+		}
+	}
+}
+
+// TestUnopenedReservedStateIsReclaimed: a connection held at the cap, whose
+// one drop record is extended by every eviction and never ends, while each
+// reserved message's resend settles (told, or ended without a notice). The
+// record keeps no id whose other copies are gone and the Resent records go
+// with them, so per-id state stays bounded by the live copies; an untold
+// one is taken into the count, a told one is not counted again.
+func TestUnopenedReservedStateIsReclaimed(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		const rounds = 200
+		for i := 0; i < rounds; i++ {
+			id := fmt.Sprintf("m-%03d", i)
+			at := now.Add(time.Duration(i) * time.Minute)
+			m.reserveMark(p, id, at)
+			resend := &OutboxEntry{ID: "o-" + id, Op: OpDeposit, PeerID: c, InnerID: id, Type: "message.deliver"}
+			m.st.Outbox = append(m.st.Outbox, resend)
+			e := KeptEntry{InnerID: id, MsgID: fmt.Sprintf("%04d", i), At: at, First: at, Mailbox: p.Relay.Mailbox, Type: "message.deliver"}
+			m.keepDrop(p, &e, at)
+			if i%2 == 0 {
+				m.notice(resend, "message.deliver", NoticeUnconfirmed, id, at) // told by the resend
+			}
+			resend.Done = true
+			m.resentTicks()
+			r := p.Keep.Dropped[0]
+			if len(r.Reserved) != 0 || len(p.Resent) != 0 {
+				t.Fatalf("round %d: %d reserved ids and %d Resent records kept", i, len(r.Reserved), len(p.Resent))
+			}
+			if r.Ref != "m-000" {
+				t.Fatalf("round %d: the record's ref %q, want its first drop", i, r.Ref)
+			}
+		}
+		if got := p.Keep.Dropped[0].Count; got != rounds/2 {
+			t.Fatalf("count %d, want the %d untold ones", got, rounds/2)
+		}
+		// While a resend waits, its id stays reserved (and its Resent record with it).
+		m.reserveMark(p, "m-live", now)
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "o-live", Op: OpDeposit, PeerID: c, InnerID: "m-live", Type: "message.deliver"})
+		e := KeptEntry{InnerID: "m-live", MsgID: "9999", At: now, First: now, Mailbox: p.Relay.Mailbox, Type: "message.deliver"}
+		m.keepDrop(p, &e, now)
+		m.resentTicks()
+		if r := p.Keep.Dropped[0]; !slices.Equal(r.Reserved, []string{"m-live"}) || r.Count != rounds/2 {
+			t.Fatalf("a live resend's id: %+v", r)
+		}
+		if _, ok := p.Resent["m-live"]; !ok {
+			t.Fatal("a live resend lost its Resent record")
+		}
+	})
+}
+
+// TestUnopenedDropRecordRefIsItsFirstDrop: a record whose first drop was
+// reserved and whose second was not. Both notices carry the record's ref,
+// its first dropped message (§3.4.2 RK14 step 3), and each is told once.
+func TestUnopenedDropRecordRefIsItsFirstDrop(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		p.Resent = map[string]ResentMark{"m-r": {At: now}}
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "o-r", Op: OpDeposit, PeerID: c, InnerID: "m-r", Type: "message.deliver"})
+		for i, id := range []string{"m-r", "m-o"} {
+			e := KeptEntry{InnerID: id, MsgID: fmt.Sprintf("00%d", i+1), At: now, First: now, Mailbox: p.Relay.Mailbox, Type: "message.deliver"}
+			m.keepDrop(p, &e, now)
+		}
+		r := p.Keep.Dropped[0]
+		if r.Ref != "m-r" || r.Count != 1 || !slices.Equal(r.Reserved, []string{"m-r"}) {
+			t.Fatalf("the record: %+v", r)
+		}
+		m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+		if !p.Resent["m-r"].Told {
+			t.Fatal("the reserved message is not marked told")
+		}
+	})
+	acts := fx.acts(NoticeUnconfirmed)
+	if len(acts) != 2 || acts[0].Ref != "m-r" || acts[1].Ref != "m-r" {
+		t.Fatalf("notices %+v, want two under m-r", acts)
+	}
+}
+
+// TestUnopenedDropRecordNothingToTellNoAudit: a record whose only message was
+// reserved and already told by its resend tells nothing and is not audited
+// as keep_unconfirmed.
+func TestUnopenedDropRecordNothingToTellNoAudit(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		p.Resent = map[string]ResentMark{"m-t": {At: now, Told: true}}
+		p.Keep.Dropped = []KeepDropRecord{{Mailbox: p.Relay.Mailbox, Ref: "m-t", Reserved: []string{"m-t"}, Until: now.Add(KeepWindow)}}
+		m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+		if auditedIn(m, "keep_unconfirmed") {
+			t.Fatal("a record with nothing to tell is audited keep_unconfirmed")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+		t.Fatalf("told %d times", n)
 	}
 }

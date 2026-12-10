@@ -413,10 +413,14 @@ func (m *Manager) resentNotice(p *Peer, ref, kind string) (string, bool) {
 	return NoticeUnconfirmed, true
 }
 
-// resentTicks (housekeeping) drops each Resent record no copy of which is
-// left: no kept entry, no drop record naming it, no waiting outbox entry,
-// no attachment re-deposit.
-// None can come back then (a copy is kept only at its own deposit's 201).
+// resentTicks (housekeeping) keeps the told-once state of each inner id
+// only while a copy of it can still tell the member. A drop record names a
+// reserved message only while another copy of it is left (a kept entry, a
+// waiting outbox entry, an attachment re-deposit); once none is, the record
+// takes it into its count if it was not told, and forgets it if it was, so
+// a record that keeps being extended holds no more ids than live copies.
+// Then it drops each Resent record no copy of which is left. None can come
+// back (a copy is kept only at its own deposit's 201).
 func (m *Manager) resentTicks() {
 	for _, p := range m.allPeers() {
 		if len(p.Resent) == 0 {
@@ -426,11 +430,6 @@ func (m *Manager) resentTicks() {
 		if p.Keep != nil {
 			for _, k := range p.Keep.Entries {
 				live[k.InnerID] = true
-			}
-			for _, r := range p.Keep.Dropped {
-				for _, id := range r.Reserved {
-					live[id] = true
-				}
 			}
 		}
 		for _, o := range m.st.Outbox {
@@ -448,6 +447,16 @@ func (m *Manager) resentTicks() {
 				}
 			}
 		}
+		if p.Keep != nil {
+			for i := range p.Keep.Dropped {
+				m.foldReserved(p, &p.Keep.Dropped[i], live)
+			}
+			for _, r := range p.Keep.Dropped {
+				for _, id := range r.Reserved {
+					live[id] = true
+				}
+			}
+		}
 		for id := range p.Resent {
 			if !live[id] {
 				delete(p.Resent, id)
@@ -457,6 +466,28 @@ func (m *Manager) resentTicks() {
 		if len(p.Resent) == 0 {
 			p.Resent = nil
 		}
+	}
+}
+
+// foldReserved takes into r's count each reserved id of r that no other
+// copy (live) can tell any more and that was not told, and forgets the ones
+// that were told.
+func (m *Manager) foldReserved(p *Peer, r *KeepDropRecord, live map[string]bool) {
+	kept := r.Reserved[:0]
+	for _, id := range r.Reserved {
+		if live[id] {
+			kept = append(kept, id)
+			continue
+		}
+		if mk, ok := p.Resent[id]; !ok || !mk.Told {
+			r.Count++
+		}
+		m.dirty = true
+	}
+	clear(r.Reserved[len(kept):])
+	r.Reserved = kept
+	if len(r.Reserved) == 0 {
+		r.Reserved = nil
 	}
 }
 

@@ -368,14 +368,14 @@ func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
 		i = len(k.Dropped) - 1
 	}
 	r := &k.Dropped[i]
+	if r.Ref == "" {
+		r.Ref = e.InnerID // the batch's ref: its first dropped message, whichever kind (§3.4.2 RK14 step 3)
+	}
 	if _, reserved := p.Resent[e.InnerID]; reserved && e.InnerID != "" {
 		if !slices.Contains(r.Reserved, e.InnerID) {
 			r.Reserved = append(r.Reserved, e.InnerID)
 		}
 	} else {
-		if r.Ref == "" {
-			r.Ref = e.InnerID
-		}
 		r.Count++
 	}
 	if e.MsgID > r.MaxMsgID {
@@ -633,19 +633,26 @@ func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 // messages are told message.delivery_unconfirmed, with their count (the
 // notice's batch) and the record's ref.
 func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Time) {
-	if r.Count > 0 {
+	// A message whose resend was reserved and not yet told by another copy
+	// is told here; one told already is not counted again.
+	var reserved []string
+	for _, id := range r.Reserved {
+		if mk, ok := p.Resent[id]; !ok || !mk.Told {
+			reserved = append(reserved, id)
+		}
+	}
+	if r.Count+len(reserved) > 0 {
 		m.auditRef(now, "keep_unconfirmed", p.ID, r.Ref)
 	}
-	// r.Ref names the record, not each of its messages: the rule of one
-	// telling per inner id (resentNotice) does not apply to the batch.
+	// Every notice of the record is shown under its ref. The rule of one
+	// telling per inner id (resentNotice) does not apply to the batch's
+	// count, and applies to each reserved message under its own inner id,
+	// so it is told once whichever of its copies settles first.
 	for i := 0; i < r.Count; i++ {
-		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, false, now)
+		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, "", now)
 	}
-	// A message whose resend was reserved is told under its own inner id,
-	// once whichever of its copies settles first.
-	for _, id := range r.Reserved {
-		m.auditRef(now, "keep_unconfirmed", p.ID, id)
-		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, id, true, now)
+	for _, id := range reserved {
+		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, id, now)
 	}
 }
 

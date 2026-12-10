@@ -1345,6 +1345,9 @@ type OutboxEntry struct {
 	Resend      bool   `json:"resend,omitempty"`
 	ResendEpoch []byte `json:"resend_epoch,omitempty"`
 	ResendHeld  bool   `json:"resend_held,omitempty"`
+	// ResendTS is the resend's inner ts, for case 2 at housekeeping while
+	// it waits for a token (sealed, its ts is not read back).
+	ResendTS time.Time `json:"resend_ts,omitzero"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

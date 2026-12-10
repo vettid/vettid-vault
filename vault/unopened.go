@@ -497,7 +497,7 @@ func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.T
 	in.Seq, in.Features = 0, nil
 	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, InnerID: in.ID, Type: in.Type,
 		MessageID: k.MessageID, KeepFirst: k.First, Cutoff: k.Cutoff, Tried: true, Unconfirmed: k.UnoTold,
-		Resend: true, ResendEpoch: slices.Clone(d.Epoch), Wake: m.wakeClass(p, in.Type, in.Body)}
+		Resend: true, ResendEpoch: slices.Clone(d.Epoch), ResendTS: in.TS, Wake: m.wakeClass(p, in.Type, in.Body)}
 	cur := m.currentEpochID(p)
 	var raw []byte
 	if cur != nil && m.unopenedEligible(p, false) && !bytes.Equal(cur, d.Epoch) {
@@ -587,11 +587,15 @@ func (m *Manager) resendEnds(e *OutboxEntry, now time.Time) bool {
 }
 
 // resendTicks is housekeeping's (and the unlock's) case 2 and exp for held
-// resends.
+// resends, and case 2 for one that waits for a token.
 func (m *Manager) resendTicks(now time.Time) {
 	for _, e := range m.st.Outbox {
-		if !e.Done && e.ResendHeld {
+		switch {
+		case e.Done || !e.Resend:
+		case e.ResendHeld:
 			m.resendEnds(e, now)
+		case e.AwaitToken && !e.ResendTS.IsZero() && now.Sub(e.ResendTS) > envelope.MaxDurableAge:
+			m.notDelivered(e, "undelivered_window", now)
 		}
 	}
 }

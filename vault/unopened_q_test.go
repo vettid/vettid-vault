@@ -457,3 +457,31 @@ func TestKeepToldOnce(t *testing.T) {
 		t.Fatalf("told again %d times", n)
 	}
 }
+
+// Case 2 is judged at housekeeping while a resend waits for a token: past
+// 16 days from its ts it ends, told delivery_unconfirmed.
+func TestUnopenedResendWaitingForAToken(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		qEligible(m, c)
+		m.peer(c).Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		rs := qResends(m, c)
+		if len(rs) != 1 || rs[0].ResendTS.IsZero() {
+			t.Fatalf("no resend with its ts: %+v", rs)
+		}
+		rs[0].AwaitToken = true
+		m.resendTicks(rs[0].ResendTS.Add(envelope.MaxDurableAge))
+		if rs[0].Done {
+			t.Fatal("ended at 16 days")
+		}
+		m.resendTicks(rs[0].ResendTS.Add(envelope.MaxDurableAge + time.Second))
+		if !rs[0].Done || !auditedIn(m, "undelivered_window") {
+			t.Fatal("a resend waiting for a token past 16 days did not end (case 2)")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 1 || len(fx.acts(NoticeNotDelivered)) != 0 {
+		t.Fatalf("told unconfirmed %d times", n)
+	}
+}

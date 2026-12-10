@@ -627,3 +627,29 @@ func TestRekeyFallbackDemotedCtx(t *testing.T) {
 		t.Fatalf("the fallback under a demoted epoch: %+v", f.p.Fallback)
 	}
 }
+
+// A relay.address.update whose identity links do not resolve
+// (bad_rotation) counts as refused, so the split's trigger skips it.
+func TestRK5BadRotationCountsAsRefused(t *testing.T) {
+	f := newFixture(t)
+	m := f.m
+	kem := m.keys.kem.Public()
+	rot := func(a, b ed25519.PrivateKey) *handshake.Rotation {
+		r, err := handshake.NewRotation(a, b, kem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	ik0, ik1, ik2, ik3, ikX := rkKey(0x90), rkKey(0x91), rkKey(0x92), rkKey(0x93), rkKey(0x94)
+	p := rkPeer(m, "c-break", rkKey(0x60))
+	p.IK = rkPub(ik1)
+	p.Chain = []json.RawMessage{rot(ik0, ik1).Marshal()}
+	n := m.rotationRefusals
+	if m.rk5(&Session{m: m, peer: p, now: testNow()}, []*handshake.Rotation{rot(ik1, ik2), rot(ikX, ik3)}) {
+		t.Fatal("a chain that does not resolve was let through")
+	}
+	if m.rotationRefusals != n+1 {
+		t.Fatal("bad_rotation in an update did not count as a refusal")
+	}
+}

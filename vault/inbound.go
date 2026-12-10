@@ -302,6 +302,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 			m.s1Drained = true
 		}
 	}
+	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {
 		m.holdAnswers = false
 		if m.drainedOnce {
@@ -570,6 +571,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	if m.beforeAccept(p, ep, in, now) {
 		return ackAfterFlush
+	}
+	if in.Type != handshake.TypeInit {
+		m.splitProof(p, ep, in, now) // 0.100.4 §6.3.1 "The rekey fallback", at once (a rekey hs.init: after Table B)
 	}
 	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" && p.Keep != nil {
 		// §3.4.2 RK14 step 3: a delivered or read receipt ends the keep of

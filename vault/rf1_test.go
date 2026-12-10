@@ -1,0 +1,329 @@
+package vault
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/handshake"
+)
+
+// rf1Rekey has the vault start its own rekey to the fixture's connection
+// and deposit it; it returns the rekey, its relay 201 recorded. A reconnect
+// token is held, so that a reconnect could start.
+func (f *ikl) rf1Rekey() *OutgoingHS {
+	f.t.Helper()
+	m := f.d.m
+	m.mu.Lock()
+	f.p.Reconnect = HeldToken{Token: f.mintReconnect(), Exp: f.now().Add(300 * 24 * time.Hour)}
+	m.startRekey(f.p, f.now())
+	m.flushThenDrain(context.Background())
+	m.mu.Unlock()
+	ogs := f.outgoingFor(handshake.PurposeRekey)
+	if len(ogs) != 1 || !ogs[0].Accepted.Equal(f.now().UTC()) {
+		f.t.Fatalf("setup: %d rekeys, the 201 not recorded", len(ogs))
+	}
+	return ogs[0]
+}
+
+func (f *ikl) housekeep(drained bool) {
+	f.t.Helper()
+	m := f.d.m
+	m.mu.Lock()
+	m.drainedOnce = drained
+	m.housekeeping(f.now())
+	m.judgeRekeyFallbacks(f.now()) // as at a batch's end
+	m.mu.Unlock()
+}
+
+// 0.100.4 §6.3.1 "The rekey fallback": an own rekey with no hs.resp 48
+// hours after the relay's 201 is abandoned, and the vault reconnects
+// naming its current epoch; judged only after the first short collect
+// since the unlock; at most once per current epoch, and no rekey under it.
+func TestRekeyFallbackAfter48Hours(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	cur := append([]byte(nil), f.p.LastEpochID...)
+	f.off += RekeyFallbackAfter - time.Minute
+	f.housekeep(true)
+	if len(f.outgoingFor(handshake.PurposeRekey)) != 1 || len(f.outgoingFor(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("the fallback came before 48 hours")
+	}
+	f.off += 2 * time.Minute
+	f.housekeep(false)
+	if len(f.outgoingFor(handshake.PurposeRekey)) != 1 || len(f.outgoingFor(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("the fallback was judged before the first short collect")
+	}
+	f.housekeep(true)
+	rc := f.outgoingFor(handshake.PurposeReconnect)
+	if len(f.outgoingFor(handshake.PurposeRekey)) != 0 || len(rc) != 1 || !bytes.Equal(rc[0].Named, cur) {
+		t.Fatalf("no fallback reconnect naming the current epoch: %d", len(rc))
+	}
+	if f.p.Fallback == nil || !bytes.Equal(f.p.Fallback.Epoch, cur) || f.p.Fallback.Deferred || rf1Audits(f.d.m, "rekey_fallback") != 1 {
+		t.Fatalf("the fallback is not recorded: %+v", f.p.Fallback)
+	}
+	m := f.d.m
+	m.mu.Lock()
+	m.abandonOutgoing(rc[0].ID, f.now()) // so that only the record holds a rekey back
+	m.startRekey(f.p, f.now())
+	m.rekeyFallback(f.p, f.now())
+	pt, _ := json.Marshal(f.p)
+	m.mu.Unlock()
+	if len(f.outgoingFor(handshake.PurposeRekey)) != 0 {
+		t.Fatal("a rekey started under the epoch the fallback was for")
+	}
+	if len(f.outgoingFor(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("a second fallback for the same epoch")
+	}
+	var back Peer
+	if err := json.Unmarshal(pt, &back); err != nil || back.Fallback == nil || !bytes.Equal(back.Fallback.Epoch, cur) {
+		t.Fatalf("the record is not kept in the state: %v", err)
+	}
+}
+
+// The record ends when another epoch becomes the one a reconnect would
+// name; an hs.init the relay has not accepted is not judged.
+func TestRekeyFallbackRecordEndsAndUnacceptedNotJudged(t *testing.T) {
+	f := newIKL(t, "")
+	og := f.rf1Rekey()
+	og.Accepted = time.Time{}
+	f.off += RekeyFallbackAfter + time.Hour
+	f.housekeep(true)
+	if len(f.outgoingFor(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("a rekey not accepted by the relay was judged")
+	}
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f.p.Fallback = &RekeyFallback{Epoch: []byte("an older epoch..")}
+	m.tickFallback(f.p, f.now())
+	if f.p.Fallback != nil {
+		t.Fatal("the record outlived its epoch")
+	}
+}
+
+// A fallback a hold keeps back (here, between persons, an answer of the
+// vault's awaiting hs.fin) is deferred with its ctx, starts no rekey, and
+// starts when the hold ends.
+func TestRekeyFallbackDeferred(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	m := f.d.m
+	m.mu.Lock()
+	m.st.Awaiting["held"] = &AwaitingHS{ID: "held", PeerID: f.p.ID, Purpose: handshake.PurposeReconnect, Created: f.now()}
+	m.mu.Unlock()
+	f.off += RekeyFallbackAfter + time.Minute
+	f.housekeep(true)
+	if f.p.Fallback == nil || !f.p.Fallback.Deferred || len(f.outgoingFor(handshake.PurposeReconnect)) != 0 || f.p.State != PeerActive {
+		t.Fatalf("not deferred: %+v", f.p.Fallback)
+	}
+	m.mu.Lock()
+	m.startRekey(f.p, f.now())
+	delete(m.st.Awaiting, "held")
+	m.mu.Unlock()
+	if len(f.outgoingFor(handshake.PurposeRekey)) != 0 {
+		t.Fatal("a rekey started while the fallback was deferred")
+	}
+	f.housekeep(true)
+	if len(f.outgoingFor(handshake.PurposeReconnect)) != 1 || f.p.Fallback.Deferred {
+		t.Fatal("the deferred fallback did not start when the hold ended")
+	}
+}
+
+// "At once, on proof of a split": a message from the peer under a later
+// epoch the vault began and abandoned while pending starts the reconnect
+// at once and abandons the vault's own rekey; hs.fin, a pending epoch, or
+// an epoch demoted from the start do not.
+func TestRekeyFallbackOnProofOfSplit(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		typ  string
+		set  func(f *ikl, e *EpochMeta)
+		want bool
+	}{
+		{"message", "x.test", nil, true},
+		{"rekey hs.init", handshake.TypeInit, nil, true},
+		{"hs.fin", handshake.TypeFin, nil, false},
+		{"pending", "x.test", func(f *ikl, e *EpochMeta) { f.p.Pending = &PendingEpoch{ID: []byte("a pending one...")} }, false},
+		{"demoted", "x.test", func(f *ikl, e *EpochMeta) { e.Demoted = true }, false},
+		{"not mine", "x.test", func(f *ikl, e *EpochMeta) { e.Mine = false }, false},
+		{"earlier", "x.test", func(f *ikl, e *EpochMeta) {
+			n := len(f.p.Epochs)
+			f.p.Epochs[n-1], f.p.Epochs[n-2] = f.p.Epochs[n-2], f.p.Epochs[n-1] // E before the current epoch
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newIKL(t, "")
+			f.rf1Rekey()
+			m := f.d.m
+			m.mu.Lock()
+			// f.cur plays E: the vault began it and abandoned it while
+			// pending, after the current epoch e0.
+			eid := f.cur.ID()
+			e0 := []byte("the current one.")
+			var eps []EpochMeta
+			for _, x := range f.p.Epochs {
+				if !bytes.Equal(x.ID, eid[:]) {
+					eps = append(eps, x)
+				}
+			}
+			eps = append(eps, EpochMeta{ID: e0}, EpochMeta{ID: append([]byte(nil), eid[:]...), Mine: true, Abandoned: true})
+			f.p.Epochs = eps
+			e := &f.p.Epochs[len(eps)-1]
+			f.p.LastEpochID, f.p.Confirmed = e0, e0
+			if c.set != nil {
+				c.set(f, e)
+			}
+			if c.typ == handshake.TypeInit {
+				m.mu.Unlock()
+				ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
+					Purpose: handshake.PurposeRekey, Identity: f.n.ik, StaticKEM: f.n.kem.Public(), Relay: f.n.addr,
+					ResponderIK: m.keys.ik.Public().(ed25519.PublicKey), ResponderRelayKey: f.vaultPK(), Current: f.cur,
+					Policy: policyFor(KindConnection), Now: f.now(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.deliver(ini.Envelope(), f.stJTI) // through dispatch and handleRekeyInit
+				m.mu.Lock()
+				c.typ = ""
+			}
+			if c.typ != "" {
+				in := testInner(`{}`)
+				in.Type = c.typ
+				m.splitProof(f.p, f.cur, in, f.now())
+			}
+			started := rf1Audits(m, "rekey_fallback") == 1
+			m.mu.Unlock()
+			// Started: audited, and the vault's own rekey abandoned (in this
+			// fixture the peer's rekey can cross the reconnect it starts).
+			got := started && len(f.outgoingFor(handshake.PurposeRekey)) == 0
+			if got != c.want {
+				t.Fatalf("fallback %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func rf1Audits(m *Manager, event string) int {
+	n := 0
+	for _, a := range m.st.Audit {
+		if a.Event == event {
+			n++
+		}
+	}
+	return n
+}
+
+// The 48 hours run from the first 201: a redeposit of the hs.init does not
+// move them.
+func TestRekeyFallbackCountsFromTheFirst201(t *testing.T) {
+	f := newIKL(t, "")
+	og := f.rf1Rekey()
+	first := og.Accepted
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.initAccepted(&OutboxEntry{ID: og.InitOutbox, Handshake: true}, first.Add(time.Hour))
+	if !og.Accepted.Equal(first) {
+		t.Fatal("a redeposit moved the 201")
+	}
+}
+
+// With no reconnect token, the fallback is deferred, not stale, while the
+// carried tokens wait (§6.3.1 "No reconnect while carried tokens wait"
+// does not judge "no reconnect token"); outside that wait the missing
+// token makes the connection stale ("The reconnect bound").
+func TestRekeyFallbackNoTokenInTheCarriedWait(t *testing.T) {
+	for _, wait := range []bool{true, false} {
+		f := newIKL(t, "")
+		m := f.d.m
+		m.mu.Lock()
+		f.p.Reconnect = HeldToken{}
+		if wait {
+			cur := f.p.epochMeta(f.p.LastEpochID)
+			cur.Mine = false
+			f.p.Confirmed = []byte("an earlier one..")
+			f.p.Carried = []CarriedTokens{{Epoch: append([]byte(nil), f.p.LastEpochID...),
+				Standing: HeldToken{Token: "t", Exp: f.now().Add(24 * time.Hour)}, Since: f.now()}}
+			if !m.carriedWait(f.p, f.now()) {
+				m.mu.Unlock()
+				t.Fatal("setup: no carried-tokens wait")
+			}
+		} else {
+			f.p.Carried = nil
+			if m.carriedWait(f.p, f.now()) {
+				m.mu.Unlock()
+				t.Fatal("setup: still a carried-tokens wait")
+			}
+		}
+		m.rekeyFallback(f.p, f.now())
+		deferred, state := f.p.Fallback != nil && f.p.Fallback.Deferred, f.p.State
+		m.mu.Unlock()
+		if wait && (!deferred || state != PeerActive) {
+			t.Fatalf("in the carried-tokens wait: deferred %v, state %v", deferred, state)
+		}
+		if !wait && (deferred || state != PeerStale) {
+			t.Fatalf("outside the wait: deferred %v, state %v", deferred, state)
+		}
+	}
+}
+
+// The fallback's try that expires unanswered is followed by the next,
+// naming the same epoch, under "The reconnect bound": the third failed try
+// makes the connection stale (no stuck connection with rekeys blocked).
+func TestRekeyFallbackRetriesUnderTheReconnectBound(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	f.off += RekeyFallbackAfter + time.Minute
+	f.housekeep(true)
+	cur := append([]byte(nil), f.p.LastEpochID...)
+	tries := 0
+	for i := 0; i < ReconnectTries+1 && f.p.State == PeerActive; i++ {
+		rc := f.outgoingFor(handshake.PurposeReconnect)
+		if len(rc) != 1 || !bytes.Equal(rc[0].Named, cur) {
+			t.Fatalf("try %d: %d reconnects", i+1, len(rc))
+		}
+		tries++
+		f.off += HandshakeTTL + time.Hour
+		f.housekeep(true)
+	}
+	if f.p.State != PeerStale || tries != ReconnectTries || f.p.RC == nil || f.p.RC.Tries != ReconnectTries {
+		t.Fatalf("after %d tries the connection is %v", tries, f.p.State)
+	}
+}
+
+// A replaced line's rekey, kept as fork evidence, is not judged at 48 hours.
+func TestRekeyFallbackSkipsAReplacedRekey(t *testing.T) {
+	f := newIKL(t, "")
+	og := f.rf1Rekey()
+	f.d.m.mu.Lock()
+	og.Replaced = true
+	f.d.m.mu.Unlock()
+	f.off += RekeyFallbackAfter + time.Minute
+	f.housekeep(true)
+	if f.p.Fallback != nil || len(f.outgoingFor(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("a replaced line's rekey started a fallback")
+	}
+}
+
+// A suspension cancels a deferred fallback only: the per-epoch record
+// stands while its epoch is current.
+func TestRekeyFallbackRecordOutlivesASuspension(t *testing.T) {
+	for _, deferred := range []bool{false, true} {
+		f := newIKL(t, "")
+		m := f.d.m
+		m.mu.Lock()
+		f.p.Fallback = &RekeyFallback{Epoch: append([]byte(nil), f.p.LastEpochID...), Deferred: deferred}
+		f.p.Conflict = &RotationConflict{OldIK: f.ik0()}
+		m.tickFallback(f.p, f.now())
+		kept := f.p.Fallback != nil
+		m.mu.Unlock()
+		if kept == deferred {
+			t.Fatalf("deferred %v: the record kept %v at a suspension", deferred, kept)
+		}
+	}
+}

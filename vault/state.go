@@ -672,6 +672,10 @@ type Peer struct {
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`
+	// Unopened (0.100.4 §8.3 "Told when it cannot be opened"): the ids
+	// of the peer's deposits this vault could not open, owed or told, and
+	// the eligibility evidence (unopened.go).
+	Unopened *Unopened `json:"unopened,omitempty"`
 	// TellDedupe (§3.4.2 RK14 step 2) are this vault's dedupes after its
 	// tellings to the peer: per ended mailbox, the peer's inner ids
 	// processed from it above its last_msg_id, kept 76 days after the
@@ -1329,6 +1333,9 @@ type OutboxEntry struct {
 	// that epoch is held (§3.4.1 "Epochs at a resolve"): rejected or
 	// unseated at a resolve, or demoted.
 	SealedUnder []byte `json:"-"`
+	// Unopened marks P's relay.deposit.unopened notice (0.100.4 §8.3 "Told
+	// when it cannot be opened"): never sealed again at a key change.
+	Unopened *UnopenedNotice `json:"unopened,omitempty"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

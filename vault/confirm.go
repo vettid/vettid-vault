@@ -575,6 +575,7 @@ func (m *Manager) beforeAccept(p *Peer, ep *handshake.Epoch, in *envelope.Inner,
 			m.reconfirm[p.ID] = true
 		}
 		m.dropStaleReconnectAnswers(p, id[:], in.TS, now)
+		m.unopenedEvidence(p, id[:], now) // 0.100.4 §8.3 "Eligible epoch"
 	}
 	return false
 }

@@ -580,6 +580,9 @@ func (m *Manager) reholdAt(p *Peer, ep *handshake.Epoch, keyChange bool, now tim
 		if e.Done || e.PeerID != p.ID || e.Op != OpDeposit || e.Held != nil || e.Handshake || len(e.Payload) == 0 {
 			continue
 		}
+		if e.Unopened != nil {
+			continue // 0.100.4 §8.3: a queued notice is not sealed again (its check at deposit drops it)
+		}
 		if keyChange && e.Ephemeral {
 			// 0.88.7: an ephemeral entry (§8.5) ends silently at a key change:
 			// it is never told, and the peer may not open it later.

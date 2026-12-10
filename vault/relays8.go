@@ -96,6 +96,7 @@ var notKeptTypes = map[string]bool{
 	peerwire.TypeConnectionRemoved:  true,
 	"connection.declined":           true,
 	"sync.since":                    true,
+	unopenedType:                    true, // 0.100.4 §8.3: not kept for the telling
 }
 
 // keepReceiptTypes are kept for re-deposit but audited only, never told,

@@ -466,6 +466,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	if id := m.requestByKids(env, sender); id != "" {
 		return m.handleRequestMessage(id, env, now)
 	}
+	m.oweUnopened(p, sender, now) // 0.100.4 §8.3 "Told when it cannot be opened"
 	m.audit(now, "unknown_kid", peerID(p))
 	return ackAfterFlush
 }

@@ -220,8 +220,7 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	if err != nil {
 		m.mu.Lock()
 		if m.collector == c {
-			_ = c.Close()
-			m.collector = nil
+			m.dropCollector()
 		}
 		m.mu.Unlock()
 		return 0, err
@@ -233,8 +232,7 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 		// (getCollector opens it at the next step).
 		m.toStream = false
 		if m.collector == c {
-			_ = c.Close()
-			m.collector = nil
+			m.dropCollector()
 		}
 	}
 	m.mu.Unlock()
@@ -342,7 +340,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	}
 	if !m.unlockDrain && m.drainComplete(c, msgs, now) {
 		m.unlockDrain = true // 0.100.6 §12.2: until the vault locks
-		m.toStream = m.opt.WebSocket
+		// A stream only where getCollector would open one (not while old
+		// mailboxes are collected).
+		m.toStream = m.opt.WebSocket && !(m.relayRotation() && m.collectsOld())
 	}
 	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {

@@ -72,3 +72,35 @@ func (m *Manager) drainComplete(c Collector, msgs []Message, now time.Time) bool
 	}
 	return !heldByT && len(m.drainOwed) == 0
 }
+
+// dropCollector closes and clears the collector (a failed collect, a new
+// set of mailboxes, the stream's turn). While the drain is open, what it
+// had collected and still held back, deposited by t, stays owed: it comes
+// back once its lease ends (§12.2: "the messages already collected ...
+// stay to be processed"); and the drain points its mailboxes reached are
+// kept. With m.mu held.
+func (m *Manager) dropCollector() {
+	c := m.collector
+	if c == nil {
+		return
+	}
+	if mc, ok := c.(*multiCollector); ok && !m.unlockDrain {
+		if m.drainPoints == nil {
+			m.drainPoints = map[string]bool{}
+		}
+		set, _ := mc.drainState(m.drainT())
+		for mb, ok := range set {
+			if ok {
+				m.drainPoints[mb] = true
+			}
+		}
+		for _, id := range mc.heldBy(m.drainT()) {
+			if m.drainOwed == nil {
+				m.drainOwed = map[string]bool{}
+			}
+			m.drainOwed[id] = true
+		}
+	}
+	_ = c.Close()
+	m.collector = nil
+}

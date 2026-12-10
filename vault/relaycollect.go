@@ -498,6 +498,19 @@ func (c *multiCollector) drainState(t time.Time) (set map[string]bool, heldByT b
 	return set, heldByT
 }
 
+// heldBy is the ids of the messages held here deposited by t.
+func (c *multiCollector) heldBy(t time.Time) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ids []string
+	for _, h := range c.held {
+		if !depositedAfter(h.msg, t) {
+			ids = append(ids, h.msg.MsgID)
+		}
+	}
+	return ids
+}
+
 // depositedAfter reports whether msg's deposited_at is later than t; one
 // the relay gave none counts as deposited by t (fail closed).
 func depositedAfter(msg Message, t time.Time) bool {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -858,5 +859,54 @@ func TestCollectReports(t *testing.T) {
 	}
 	if _, short := (&wsCollector{}).lastCollect(); short {
 		t.Fatal("a stream's batch reads as a short collect")
+	}
+}
+
+// failNext is a collector whose collects fail.
+type failNext struct{ fakeCollector }
+
+func (*failNext) Next(context.Context) ([]Message, error) { return nil, errors.New("collect failed") }
+
+// A collector of several mailboxes dropped while the drain is open (a
+// failed collect, a new set of mailboxes) leaves what it held back,
+// deposited by t, owed: the drain waits for it to come back and be
+// processed (review of item 2, M1).
+func TestRekeyFallbackDrainKeepsADroppedCollectorsHeld(t *testing.T) {
+	for _, how := range []string{"failed collect", "new set"} {
+		t.Run(how, func(t *testing.T) {
+			f := newIKL(t, "")
+			m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+			u := m.openedAt
+			resp := Message{MsgID: "held-resp", DepositedAt: u.Add(-time.Second).Format(time.RFC3339Nano)}
+			a := &collectPart{mailbox: m.st.Relay.Mailbox, c: &failNext{}, main: true, to: f.now(), drained: true}
+			b := &collectPart{mailbox: "old", c: &fakeCollector{}} // its collected-to lags: resp is held
+			mc := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now,
+				stopped: func(string) bool { return false }, given: func(string, []string) {},
+				held: []heldMsg{{msg: resp, at: u.Add(-time.Second), part: a}}}
+			m.mu.Lock()
+			m.collector = mc
+			if how == "new set" {
+				m.resetCollector()
+			}
+			m.mu.Unlock()
+			if how == "failed collect" {
+				if _, err := m.Step(context.Background()); err == nil {
+					t.Fatal("no error")
+				}
+			}
+			m.mu.Lock()
+			owed, kept := m.drainOwed["held-resp"], m.drainPoints[m.st.Relay.Mailbox]
+			m.mu.Unlock()
+			if !owed || !kept {
+				t.Fatalf("dropped: the held hs.resp owed %v, the drain point kept %v", owed, kept)
+			}
+			short := &pollFake{start: u.Add(DrainPointAfter), short: true}
+			if f.rf1Batch(m, short) {
+				t.Fatal("judged while a held hs.resp of a dropped collector was unprocessed")
+			}
+			if !f.rf1Batch(m, short, resp) {
+				t.Fatal("not judged once it came back and was processed")
+			}
+		})
 	}
 }

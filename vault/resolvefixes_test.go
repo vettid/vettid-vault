@@ -490,6 +490,9 @@ func TestResolveRejectsTheSeenDroppedLine(t *testing.T) {
 	yik := y.ik.Public().(ed25519.PublicKey)
 	m.mu.Lock()
 	f.p.Seen = append(f.p.Seen, rcLink(t, kr, f.k1).Marshal()) // back to the kept line (an honest P never signs it)
+	f.p.Seen = append(f.p.Seen, rcLink(t, kr, f.k0).Marshal()) // back below the kept tip
+	w := rcKey(t, 0xb0)
+	f.p.Seen = append([]json.RawMessage{rcLink(t, y, w).Marshal()}, f.p.Seen...) // two hops on, listed before kr -> y
 	seen := len(f.p.Seen)
 	s := m.session(f.now())
 	s.from = PeerInfo{ID: "app1", Kind: KindApp}
@@ -499,8 +502,11 @@ func TestResolveRejectsTheSeenDroppedLine(t *testing.T) {
 	}
 	rejected, left := f.p.rejected(yik), len(f.p.Seen)
 	m.mu.Unlock()
-	if f.p.rejected(f.ik1()) {
+	if f.p.rejected(f.ik1()) || f.p.rejected(f.ik0()) {
 		t.Fatal("a seen link back to the kept line rejected a kept key")
+	}
+	if !f.p.rejected(w.ik.Public().(ed25519.PublicKey)) {
+		t.Fatal("a seen key two hops past the dropped key was not rejected")
 	}
 	if seen == 0 || !rejected || left >= seen {
 		t.Fatalf("the seen link kr -> y was not rejected at the resolve: seen %d -> %d, y rejected %v", seen, left, rejected)
@@ -554,7 +560,7 @@ func TestResolveSplicesTheSeenPath(t *testing.T) {
 			}
 			continue
 		}
-		if err != nil || chain != 3 || !bytes.Equal(ik, aik) || !anc || !unseated || seenAfter >= seenBefore {
+		if err != nil || chain != 3 || !bytes.Equal(ik, aik) || !anc || !unseated || seenAfter != seenBefore-2 {
 			t.Fatalf("the seen path was not spliced: chain %d, ancestor %v, unseated %v, %v", chain, anc, unseated, err)
 		}
 	}
@@ -603,5 +609,79 @@ func TestMemoryOnlySendsRecordTheirEpoch(t *testing.T) {
 	defer m.mu.Unlock()
 	if !m.volatileHeld(&OutboxEntry{PeerID: f.p.ID}) {
 		t.Fatal("a connection's memory-only entry with no epoch recorded is not held")
+	}
+	if !m.volatileHeld(&OutboxEntry{PeerID: f.p.ID, SealedUnder: []byte("an epoch gone...")}) {
+		t.Fatal("a connection's memory-only entry sealed under an epoch with no record is not held")
+	}
+	kr := m.sessions[f.p.ID]
+	id := curID(kr)
+	var keep []EpochMeta
+	for _, e := range f.p.Epochs {
+		if !bytes.Equal(e.ID, id) {
+			keep = append(keep, e)
+		}
+	}
+	f.p.Epochs = keep
+	if m.volatileHeld(&OutboxEntry{PeerID: f.p.ID, SealedUnder: id}) {
+		t.Fatal("the current epoch with no record (a state from before records) held its memory-only sends")
+	}
+}
+
+// The kept chain is checked before anything is written: a resolve whose
+// kept chain comes back to a key it passed (a rollback), or reaches a key
+// already rejected, is refused (not_found), the suspension kept and
+// nothing changed.
+func TestResolveRefusesAnUnsoundKeptChain(t *testing.T) {
+	for _, c := range []string{"rollback by a seen path", "kept key rejected", "rollback in the suffix"} {
+		t.Run(c, func(t *testing.T) {
+			f := newIKL(t, "")
+			x, b, kr := rcKey(t, 0x30), rcKey(t, 0x90), rcKey(t, 0x50)
+			m := f.d.m
+			var link *handshake.Rotation
+			var want []byte
+			switch c {
+			case "rollback by a seen path":
+				f.rotate(f.cur)
+				m.mu.Lock()
+				f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, x).Marshal(), rcLink(t, x, f.k0).Marshal())
+				link, want = rcLink(t, x, b), f.ik0()
+			case "kept key rejected":
+				f.rotate(f.cur)
+				m.mu.Lock()
+				a := rcKey(t, 0x60)
+				f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, x).Marshal(), rcLink(t, x, a).Marshal())
+				f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: a.ik.Public().(ed25519.PublicKey)})
+				link, want = rcLink(t, x, b), a.ik.Public().(ed25519.PublicKey)
+			default:
+				m.mu.Lock()
+				f.p.Chain = rawLinks(rcLink(t, f.k0, kr), rcLink(t, kr, f.k1), rcLink(t, f.k1, f.k0))
+				link, want = f.r1, f.ik1()
+			}
+			if !m.rotationConflict(f.p, link, f.now()) || f.p.Conflict == nil {
+				m.mu.Unlock()
+				t.Fatal("setup: no conflict")
+			}
+			chain, rej, seen, ik := len(f.p.Chain), len(f.p.Rejected)+len(f.p.RejectedLine), len(f.p.Seen), append([]byte(nil), f.p.IK...)
+			s := m.session(f.now())
+			s.from = PeerInfo{ID: "app1", Kind: KindApp}
+			_, err := m.hRotationResolve(context.Background(), s, testInner(`{"connection_id":"`+f.p.ID+`","new_ik":"`+b64(want)+`"}`))
+			same := len(f.p.Chain) == chain && len(f.p.Rejected)+len(f.p.RejectedLine) == rej && len(f.p.Seen) == seen && bytes.Equal(f.p.IK, ik)
+			conflict := f.p.Conflict != nil
+			m.mu.Unlock()
+			if err == nil || !conflict || !same {
+				t.Fatalf("not refused with nothing changed: err %v, conflict %v, unchanged %v", err, conflict, same)
+			}
+		})
+	}
+}
+
+// chainSound refuses a chain with a gap (defensive: keptChain builds none).
+func TestChainSoundRefusesAGap(t *testing.T) {
+	k0, k1, k2, k3 := rcKey(t, 0x70), rcKey(t, 0x20), rcKey(t, 0x30), rcKey(t, 0x60)
+	if !chainSound(rawLinks(rcLink(t, k0, k1), rcLink(t, k1, k2))) {
+		t.Fatal("a continuous chain refused")
+	}
+	if chainSound(rawLinks(rcLink(t, k0, k1), rcLink(t, k2, k3))) {
+		t.Fatal("a chain with a gap accepted")
 	}
 }

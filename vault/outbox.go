@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1475,7 +1476,14 @@ func (m *Manager) volatileHeld(e *OutboxEntry) bool {
 		return p.Kind == KindConnection // fail closed: a connection's is always recorded
 	}
 	meta := p.epochMeta(e.SealedUnder)
-	return meta != nil && meta.held()
+	if meta == nil {
+		// Fail closed for a connection: an epoch with no record is no
+		// usable one, unless it is still the keyring's current epoch (a
+		// state from before epoch records).
+		kr := m.sessions[p.ID]
+		return p.Kind == KindConnection && (kr == nil || kr.Current() == nil || !bytes.Equal(curID(kr), e.SealedUnder))
+	}
+	return meta.held()
 }
 
 // dropHeldVolatile wipes connection p's memory-only entries sealed under an

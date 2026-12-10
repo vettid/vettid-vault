@@ -167,25 +167,36 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		// p.IK to it are spliced in; with no such path the resolve is
 		// refused and the suspension kept (fail closed).
 		chain, tip, spliced, ok := keptChain(p, p.Conflict.OldIK, raw, r)
-		if !ok {
-			m.audit(s.now, "rotation_resolve_gap", p.ID)
-			return nil, errNotFound
-		}
+		var dropped []RejectedSuccessor
 		for _, c := range p.Conflict.Statements {
 			if o, err := handshake.ParseRotation(c); err == nil && !suite.EqualPublic(o.NewIK, want) {
-				p.Rejected = append(p.Rejected, RejectedSuccessor{OldIK: o.OldIK, NewIK: o.NewIK})
+				dropped = append(dropped, RejectedSuccessor{OldIK: o.OldIK, NewIK: o.NewIK})
 			}
 		}
 		// (0.100.3) Terms: an ik reached only through the dropped key is
 		// rejected too. Q reached such keys only by following links on from
-		// the dropped successor: the chain's links after it.
-		p.RejectedLine = append(p.RejectedLine, droppedLine(p, p.Conflict.OldIK, want)...)
+		// the dropped successor: the chain's links after it (read with the
+		// dropped successor counted as rejected, before anything is written).
+		saved := p.Rejected
+		p.Rejected = append(append([]RejectedSuccessor(nil), saved...), dropped...)
+		line := droppedLine(p, p.Conflict.OldIK, want)
+		p.Rejected = saved
+		// Only what the resolve adds is checked: keeping the successor Q
+		// already followed (tip nil) changes no link, and always resolves.
+		if !ok || tip != nil && !chainSound(chain, p.Rejected, p.RejectedLine, dropped, line) {
+			// No continuous kept chain, a rollback, or a rejected key on it:
+			// refused, the suspension kept, nothing changed (fail closed).
+			m.audit(s.now, "rotation_resolve_gap", p.ID)
+			return nil, errNotFound
+		}
+		p.Rejected = append(p.Rejected, dropped...)
+		p.RejectedLine = append(p.RejectedLine, line...)
 		p.Chain = chain
 		if tip != nil {
 			p.IK, p.KEM = append([]byte(nil), tip.NewIK...), tip.NewKEM.Bytes()
 		}
-		dropSeen(p, spliced)
-		rejectSeenLine(p) // the seen links on from a rejected key: rejected too
+		dropSeen(p, append(spliced, raw)) // now followed
+		rejectSeenLine(p)                 // the seen links on from a rejected key: rejected too
 		split := p.Conflict.OldIK
 		p.Conflict = nil
 		m.dirty = true
@@ -282,6 +293,43 @@ func keptChain(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotation
 		}
 	}
 	return chain, tip, nil, true
+}
+
+// chainSound reports whether chain, the chain a resolve would keep, is
+// continuous (each link from the key the one before it reached), never
+// comes back to a key it already passed (a rollback), and reaches no key in
+// any of the rejected lists (those already recorded and the ones this
+// resolve records).
+func chainSound(chain []json.RawMessage, lists ...[]RejectedSuccessor) bool {
+	var seen [][]byte
+	var prev []byte
+	for _, raw := range chain {
+		r, err := handshake.ParseRotation(raw)
+		if err != nil {
+			return false
+		}
+		if prev != nil && !suite.EqualPublic(r.OldIK, prev) {
+			return false
+		}
+		if prev == nil {
+			seen = append(seen, r.OldIK)
+		}
+		for _, k := range seen {
+			if suite.EqualPublic(k, r.NewIK) {
+				return false
+			}
+		}
+		for _, l := range lists {
+			for _, x := range l {
+				if suite.EqualPublic(x.NewIK, r.NewIK) {
+					return false
+				}
+			}
+		}
+		seen = append(seen, r.NewIK)
+		prev = r.NewIK
+	}
+	return true
 }
 
 // seenPath is the path of seen links from ik from to ik to: at each key one

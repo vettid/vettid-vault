@@ -73,6 +73,13 @@ type KeptEntry struct {
 	// Cutoff is the cutoff of the first telling that covered the entry
 	// (step 5): a re-deposit keeps it, and a later telling does not move it.
 	Cutoff time.Time `json:"cutoff,omitzero"`
+	// (0.100.4 §8.3 "Told when it cannot be opened") Deposits are the
+	// entry's deposits the relay accepted, each with its mailbox and epoch;
+	// ResendUsed: its one notice resend is used; UnoTold: the member was
+	// told it may not have been delivered.
+	Deposits   []KeptDeposit `json:"deposits,omitempty"`
+	ResendUsed bool          `json:"resend_used,omitempty"`
+	UnoTold    bool          `json:"uno_told,omitempty"`
 }
 
 // KeepDropRecord is the record of a mailbox's member messages dropped at
@@ -163,7 +170,8 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 		}
 		if e.Type != "" && keepable(e, e.Type) {
 			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: e.Type,
-				MessageID: e.MessageID, Cutoff: e.Cutoff}, e, now)
+				MessageID: e.MessageID, Cutoff: e.Cutoff, Deposits: []KeptDeposit{{MsgID: msgID, Mailbox: e.Mailbox, Resend: e.Resend}},
+				ResendUsed: e.Resend, UnoTold: e.Resend && e.Unconfirmed}, e, now)
 		}
 		return
 	}
@@ -178,7 +186,10 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	if err != nil {
 		return
 	}
-	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff}
+	ep := kr.Current().ID()
+	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff,
+		Deposits:   []KeptDeposit{{MsgID: msgID, Mailbox: e.Mailbox, Epoch: slices.Clone(ep[:]), Resend: e.Resend}},
+		ResendUsed: e.Resend, UnoTold: e.Resend && e.Unconfirmed}
 	if keptDeliver(in.Type) {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
 			k.MessageID, _ = o.String("message_id")
@@ -248,6 +259,8 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 // readable entry (GC #21857 item 5). The inner not kept is wiped.
 func keepReplacing(old, k KeptEntry) KeptEntry {
 	k.First, k.Deleted = old.First, old.Deleted || k.Deleted
+	k.ResendUsed, k.UnoTold = old.ResendUsed || k.ResendUsed, old.UnoTold || k.UnoTold // (0.100.4) the entry's marks
+	k.Deposits = append(slices.Clone(keptDeposits(&old)), k.Deposits...)
 	if !old.Cutoff.IsZero() {
 		k.Cutoff = old.Cutoff
 	}
@@ -360,7 +373,7 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	// waiting ends too, silently (audited), never told at its cutoff.
 	now := m.now()
 	for _, o := range m.st.Outbox {
-		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == id {
+		if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == id {
 			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
 		}
 	}
@@ -431,7 +444,7 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 		// delete").
 		now := m.now()
 		for _, o := range m.st.Outbox {
-			if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == messageID &&
+			if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == messageID &&
 				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) || !m.holdApplies(p)) {
 				m.endRedeposit(p, o.InnerID, now)
 			}

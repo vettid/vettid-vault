@@ -1336,6 +1336,15 @@ type OutboxEntry struct {
 	// Unopened marks P's relay.deposit.unopened notice (0.100.4 §8.3 "Told
 	// when it cannot be opened"): never sealed again at a key change.
 	Unopened *UnopenedNotice `json:"unopened,omitempty"`
+	// Resend (0.100.4 §8.3) marks an entry sent back by the peer's
+	// relay.deposit.unopened (or a re-deposit of it): told only
+	// message.delivery_unconfirmed, once. ResendEpoch is the epoch the
+	// deposit the notice named was sealed under; ResendHeld: held, released
+	// only when a current epoch other than ResendEpoch becomes eligible,
+	// not sealed again at an ordinary key change.
+	Resend      bool   `json:"resend,omitempty"`
+	ResendEpoch []byte `json:"resend_epoch,omitempty"`
+	ResendHeld  bool   `json:"resend_held,omitempty"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

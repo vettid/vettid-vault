@@ -627,6 +627,7 @@ func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange boo
 		return
 	}
 	e.Payload, e.Held, e.HeldExp = nil, j, in.Exp
+	e.ResendHeld = e.Resend // 0.100.4 §8.3: a resend is not sealed again at a key change
 	if e.InnerID == "" {
 		e.InnerID = in.ID
 	}
@@ -654,6 +655,9 @@ func (m *Manager) sealHeld(p *Peer) {
 	for _, e := range m.st.Outbox {
 		if e.Done || e.PeerID != p.ID || e.Held == nil {
 			continue
+		}
+		if e.ResendHeld {
+			continue // 0.100.4 §8.3: released only when an epoch becomes eligible (releaseHeldResends)
 		}
 		if !e.HeldExp.IsZero() && !now.Before(e.HeldExp) {
 			if e.InnerID == "" {
@@ -817,7 +821,9 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 		return
 	}
 	kind := NoticeNotDelivered
-	if reason == "undelivered_window" {
+	if reason == "undelivered_window" || e.Resend {
+		// (0.100.4 §8.3) An entry sent back by the peer's notice is told
+		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
 	}
 	m.notice(e, typ, kind, ref, now)

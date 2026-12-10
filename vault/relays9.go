@@ -523,7 +523,7 @@ func (m *Manager) endRedepositAs(p *Peer, id, event string, now time.Time) {
 		return // (GC #21924 item 3) never every re-deposit of the peer
 	}
 	for _, o := range m.st.Outbox {
-		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && (o.InnerID == id || heldID(o.Held) == id) {
+		if !o.Done && o.PeerID == p.ID && redepositEntry(o) && (o.InnerID == id || heldID(o.Held) == id) {
 			suite.Wipe(o.Held)
 			o.Done, o.Held, o.Payload = true, nil, nil
 			m.auditRef(now, event, p.ID, id)
@@ -537,7 +537,7 @@ func (m *Manager) endRedepositAs(p *Peer, id, event string, now time.Time) {
 // "A local delete"), audited only.
 func (m *Manager) deletedRedepositTicks(now time.Time) {
 	for _, o := range m.st.Outbox {
-		if o.Done || o.Cutoff.IsZero() || o.KeepFirst.IsZero() || now.Before(o.KeepFirst.Add(KeepWindow)) {
+		if o.Done || !redepositEntry(o) || o.KeepFirst.IsZero() || now.Before(o.KeepFirst.Add(KeepWindow)) {
 			continue
 		}
 		if p := m.peer(o.PeerID); p != nil && m.deletedRedeposit(p, o) {
@@ -569,7 +569,7 @@ func deliverMessageID(in *envelope.Inner) string {
 // the member deleted locally: it stays out of the member's notice however
 // it ends (§3.4.2 RK14 step 3, §8.3 "A local delete").
 func (m *Manager) deletedRedeposit(p *Peer, e *OutboxEntry) bool {
-	if e.Cutoff.IsZero() || p == nil || p.Keep == nil {
+	if !redepositEntry(e) || p == nil || p.Keep == nil {
 		return false
 	}
 	if _, ok := p.Keep.Deleted[e.MessageID]; ok && e.MessageID != "" {

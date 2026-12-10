@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/vettid/vettid-vault/vms/suite"
 	"slices"
 	"strings"
 	"time"
@@ -329,11 +331,271 @@ func (m *Manager) unopenedTicks(now time.Time) {
 	}
 }
 
-// releaseHeldResends releases Q's held resends ("Held or sealed again")
-// once the current epoch becomes eligible.
-func (m *Manager) releaseHeldResends(p *Peer, now time.Time) {}
+// --- Q: the vault that made the deposit ---
 
-// hDepositUnopened is Q's handling of P's notice ("Q acts on a notice").
+// KeptDeposit is one deposit of a kept entry (0.100.4 §3.4.2 RK14 step 3):
+// its relay msg_id, the mailbox it went to, the epoch it was sealed under
+// and whether it is a deposit of the entry's notice resend (or a later
+// re-deposit of it).
+type KeptDeposit struct {
+	MsgID   string `json:"msg_id"`
+	Mailbox string `json:"mailbox"`
+	Epoch   []byte `json:"epoch,omitempty"`
+	Resend  bool   `json:"resend,omitempty"`
+}
+
+// keptDeposits is k's deposits; an entry kept before 0.100.4 has its one
+// latest deposit only.
+func keptDeposits(k *KeptEntry) []KeptDeposit {
+	if len(k.Deposits) > 0 || k.MsgID == "" || k.Mailbox == "" {
+		return k.Deposits
+	}
+	return []KeptDeposit{{MsgID: k.MsgID, Mailbox: k.Mailbox}}
+}
+
+// parseUnopened reads relay.deposit.unopened's body: mailbox and 1 to 64
+// distinct msg_ids, all required.
+func parseUnopened(body []byte) (string, []string, bool) {
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return "", nil, false
+	}
+	mb, err := o.String("mailbox")
+	if err != nil || mb == "" {
+		return "", nil, false
+	}
+	arr, err := o.Array("msg_ids")
+	if err != nil || len(arr) == 0 || len(arr) > UnopenedNoticeIDs {
+		return "", nil, false
+	}
+	ids := make([]string, 0, len(arr))
+	for _, a := range arr {
+		var s string
+		if json.Unmarshal(a, &s) != nil || s == "" || slices.Contains(ids, s) {
+			return "", nil, false
+		}
+		ids = append(ids, s)
+	}
+	return mb, ids, true
+}
+
+// hDepositUnopened is "Q acts on a notice": P could not open the deposits
+// it names. Each that Q keeps for this connection, made to that mailbox,
+// leaves the keep and is sent back once; any other id is ignored.
 func (m *Manager) hDepositUnopened(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
+	p := s.peer
+	if p == nil || p.Kind != KindConnection || p.isService() {
+		return nil, nil
+	}
+	mb, ids, ok := parseUnopened(in.Body)
+	if !ok {
+		m.auditRef(s.now, "unopened_malformed", p.ID, in.ID)
+		return nil, nil
+	}
+	for _, id := range ids {
+		if envelope.ValidULID(strings.ToUpper(id)) {
+			id = strings.ToUpper(id) // as keepDeposit records it
+		}
+		m.unopenedDeposit(p, mb, id, s.now)
+	}
 	return nil, nil
 }
+
+// unopenedDeposit acts on one id of P's notice.
+func (m *Manager) unopenedDeposit(p *Peer, mb, msgID string, now time.Time) {
+	k := p.Keep
+	if k == nil {
+		return
+	}
+	for i := range k.Entries {
+		e := &k.Entries[i]
+		deps := keptDeposits(e)
+		j := slices.IndexFunc(deps, func(d KeptDeposit) bool { return d.MsgID == msgID && d.Mailbox == mb })
+		if j < 0 {
+			continue
+		}
+		d := deps[j]
+		// The deposit leaves the keep: a replayed notice finds nothing.
+		e.Deposits = slices.Delete(slices.Clone(deps), j, j+1)
+		if n := len(e.Deposits); n > 0 {
+			e.MsgID, e.Mailbox = e.Deposits[n-1].MsgID, e.Deposits[n-1].Mailbox
+		} else {
+			e.MsgID, e.Mailbox = "", ""
+		}
+		m.dirty = true
+		switch {
+		case e.ResendUsed && d.Resend:
+			// Case 10: the resend itself could not be opened.
+			m.unopenedEnded(p, e, "undelivered_unopened", now)
+			m.keepRemoveAt(p, i)
+		case e.ResendUsed:
+			// A deposit made before the resend was reserved: ignored; the
+			// entry goes on as it is.
+			if len(e.Deposits) == 0 {
+				m.keepRemoveAt(p, i)
+			}
+		default:
+			e.ResendUsed = true
+			m.reserveResend(p, e, d, now)
+			if len(e.Deposits) == 0 {
+				m.keepRemoveAt(p, i)
+			}
+		}
+		return
+	}
+}
+
+// keepRemoveAt removes p's kept entry i, wiping its inner.
+func (m *Manager) keepRemoveAt(p *Peer, i int) {
+	k := p.Keep
+	wipeBytes(k.Entries[i].Inner)
+	k.Entries = slices.Delete(k.Entries, i, i+1)
+	m.dirty = true
+}
+
+// unopenedEnded ends a sent-back entry kept in p's keep: audited
+// drop.<reason>, and told message.delivery_unconfirmed once per inner id
+// (never not_delivered: the notice proves one deposit failed, not all).
+func (m *Manager) unopenedEnded(p *Peer, e *KeptEntry, reason string, now time.Time) {
+	m.auditRef(now, reason, p.ID, e.InnerID)
+	if e.UnoTold || !keepTold(e) {
+		return
+	}
+	e.UnoTold = true
+	m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}, e.Type, NoticeUnconfirmed, e.InnerID, now)
+}
+
+// reserveResend is "the one resend is reserved": kept entry k goes back
+// into the outbox to P as a waiting durable entry marked resend, with the
+// same inner id and ts, tried (At deposit judges it as one), its first
+// 201, its cutoff and its told mark; held when Q has no eligible current
+// epoch with P or the current epoch is the one deposit d was sealed under,
+// otherwise sealed under the current epoch now.
+func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.Time) {
+	if len(k.Inner) == 0 {
+		m.unopenedEnded(p, k, "undelivered_unopened", now) // a marker: it cannot be sealed again
+		return
+	}
+	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+	if err != nil {
+		m.unopenedEnded(p, k, "held_unsealable", now)
+		return
+	}
+	defer wipeInner(in)
+	if !in.Exp.IsZero() && !now.Before(in.Exp) {
+		m.auditRef(now, "held_expired", p.ID, k.InnerID)
+		return
+	}
+	if now.Sub(in.TS) > envelope.MaxDurableAge {
+		m.unopenedEnded(p, k, "undelivered_window", now) // case 2
+		return
+	}
+	if p.suspended() || p.RelayConflict != nil || p.State != PeerActive && p.State != PeerStale {
+		m.unopenedEnded(p, k, "undelivered_suspended", now)
+		return
+	}
+	in.Seq, in.Features = 0, nil
+	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, InnerID: in.ID, Type: in.Type,
+		MessageID: k.MessageID, KeepFirst: k.First, Cutoff: k.Cutoff, Tried: true, Unconfirmed: k.UnoTold,
+		Resend: true, ResendEpoch: slices.Clone(d.Epoch), Wake: m.wakeClass(p, in.Type, in.Body)}
+	cur := m.currentEpochID(p)
+	var raw []byte
+	if cur != nil && m.unopenedEligible(p, false) && !bytes.Equal(cur, d.Epoch) {
+		raw, err = m.sealFor(p, m.sessions[p.ID].Current(), in)
+		if err != nil && !errors.Is(err, errDemoted) {
+			m.unopenedEnded(p, k, "held_unsealable", now)
+			return
+		}
+	}
+	if raw == nil {
+		j, err := marshalHeld(in)
+		if err != nil {
+			m.unopenedEnded(p, k, "held_unsealable", now)
+			return
+		}
+		e.Held, e.HeldExp, e.ResendHeld = j, in.Exp, true
+	} else {
+		e.Payload = raw
+	}
+	m.queueDeposit(e, now)
+	m.auditRef(now, "unopened_resend", p.ID, k.InnerID)
+}
+
+// releaseHeldResends is "Held or sealed again": in the write that makes
+// p's current epoch eligible, each held resend not sealed under that epoch
+// before is sealed under it and judged by At deposit (as a tried entry).
+func (m *Manager) releaseHeldResends(p *Peer, now time.Time) {
+	cur := m.currentEpochID(p)
+	if cur == nil || !m.unopenedEligible(p, false) {
+		return
+	}
+	kr := m.sessions[p.ID]
+	for _, e := range m.st.Outbox {
+		if e.Done || e.PeerID != p.ID || !e.ResendHeld || bytes.Equal(e.ResendEpoch, cur) {
+			continue
+		}
+		if m.resendEnds(e, now) {
+			continue
+		}
+		in, err := envelope.ParseInner(e.Held, envelope.ModeSealed)
+		if err != nil {
+			m.notDelivered(e, "held_unsealable", now)
+			continue
+		}
+		raw, err := m.sealFor(p, kr.Current(), in)
+		wipeInner(in)
+		if errors.Is(err, errDemoted) {
+			return
+		}
+		if err != nil {
+			m.notDelivered(e, "held_unsealable", now)
+			continue
+		}
+		suite.Wipe(e.Held)
+		e.Payload, e.Held, e.HeldExp, e.ResendHeld = raw, nil, time.Time{}, false
+		e.RelayURL, e.Mailbox = p.Relay.URL, p.Relay.Mailbox
+		m.markUnstored(e)
+		m.dirty = true
+	}
+}
+
+// resendEnds judges a held resend's exp (drop.held_expired, not told) and
+// case 2 (its ts past 16 days: told delivery_unconfirmed). It reports
+// whether e ended.
+func (m *Manager) resendEnds(e *OutboxEntry, now time.Time) bool {
+	if !e.HeldExp.IsZero() && !now.Before(e.HeldExp) {
+		if e.InnerID == "" {
+			e.InnerID = heldID(e.Held)
+		}
+		suite.Wipe(e.Held)
+		e.Done, e.Held = true, nil
+		m.auditRef(now, "held_expired", e.PeerID, e.InnerID)
+		m.dirty = true
+		return true
+	}
+	in, err := envelope.ParseInner(e.Held, envelope.ModeSealed)
+	if err != nil {
+		return false
+	}
+	ts := in.TS
+	wipeInner(in)
+	if now.Sub(ts) > envelope.MaxDurableAge {
+		m.notDelivered(e, "undelivered_window", now)
+		return true
+	}
+	return false
+}
+
+// resendTicks is housekeeping's (and the unlock's) case 2 and exp for held
+// resends.
+func (m *Manager) resendTicks(now time.Time) {
+	for _, e := range m.st.Outbox {
+		if !e.Done && e.ResendHeld {
+			m.resendEnds(e, now)
+		}
+	}
+}
+
+// redepositEntry reports whether outbox entry o is a re-deposit from the
+// keep: a telling's (its cutoff) or a notice's resend.
+func redepositEntry(o *OutboxEntry) bool { return !o.Cutoff.IsZero() || o.Resend }

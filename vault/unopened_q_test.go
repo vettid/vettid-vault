@@ -1,0 +1,251 @@
+package vault
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
+)
+
+// Q's side of 0.100.4 §8.3 "Told when it cannot be opened": the vault made
+// the deposits, the peer (P) tells it with relay.deposit.unopened.
+
+// qKept sends a member message to c, drained (the relay keeps it), and
+// returns its kept entry.
+func qKept(t *testing.T, fx *rotFx, c, mid string) KeptEntry {
+	t.Helper()
+	sendBody(t, fx, c, "message.deliver", `{"message_id":"`+mid+`"}`)
+	for _, k := range kept(fx, c) {
+		if k.MessageID == mid {
+			return k
+		}
+	}
+	t.Fatalf("%s not kept", mid)
+	return KeptEntry{}
+}
+
+// qEligible makes c's current epoch eligible at the vault (the peer sent
+// under it while current).
+func qEligible(m *Manager, c string) {
+	p := m.peer(c)
+	p.Unopened = &Unopened{Evid: m.currentEpochID(p)}
+}
+
+// qNotice dispatches P's notice naming ids in mailbox mb.
+func qNotice(m *Manager, c, mb string, ids ...string) {
+	l, _ := json.Marshal(ids)
+	body := []byte(`{"mailbox":` + string(mustJSON(mb)) + `,"msg_ids":` + string(l) + `}`)
+	in := &envelope.Inner{ID: m.newID(m.now()), Type: unopenedType, TS: m.now(), Body: body}
+	m.dispatch(context.Background(), m.peer(c), in, nil, nil, nil, m.now())
+}
+
+func mustJSON(s string) []byte {
+	b, _ := json.Marshal(s)
+	return b
+}
+
+func qResends(m *Manager, c string) []*OutboxEntry {
+	var out []*OutboxEntry
+	for _, e := range m.st.Outbox {
+		if !e.Done && e.PeerID == c && e.Resend {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// A notice naming a kept deposit sends it back once: the same inner id and
+// ts, tried, sealed under the current epoch (eligible, and not the one the
+// deposit was sealed under); a replayed notice finds nothing; the resend
+// is kept again with its marks, and a notice naming the resend itself ends
+// the entry, case 10, told delivery_unconfirmed once.
+func TestUnopenedResendOnce(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	if len(k.Deposits) != 1 || k.Deposits[0].MsgID != k.MsgID || k.Deposits[0].Mailbox != k.Mailbox || len(k.Deposits[0].Epoch) == 0 || k.Deposits[0].Resend {
+		t.Fatalf("the deposit's record: %+v", k.Deposits)
+	}
+	var ts time.Time
+	fx.do(func(m *Manager) {
+		in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts = in.TS
+		p := m.peer(c)
+		qEligible(m, c)
+		p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...") // sealed under an earlier epoch
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		if p.Keep != nil && len(p.Keep.Entries) != 0 {
+			t.Fatal("the deposit did not leave the keep")
+		}
+		rs := qResends(m, c)
+		if len(rs) != 1 || rs[0].InnerID != k.InnerID || !rs[0].Tried || rs[0].Held != nil || len(rs[0].Payload) == 0 || !auditedIn(m, "unopened_resend") {
+			t.Fatalf("no resend sealed now: %+v", rs)
+		}
+		env, _ := envelope.Parse(rs[0].Payload)
+		in2, err := m.sessions[c].Current().OpenSent(env)
+		if err != nil || in2.ID != k.InnerID || !in2.TS.Equal(ts) {
+			t.Fatalf("not the same inner id and ts: %v", err)
+		}
+		qNotice(m, c, k.Mailbox, k.MsgID) // replayed
+		if len(qResends(m, c)) != 1 {
+			t.Fatal("a replayed notice sent it back again")
+		}
+	})
+	fx.drain()
+	ks := kept(fx, c)
+	if len(ks) != 1 || !ks[0].ResendUsed || len(ks[0].Deposits) != 1 || !ks[0].Deposits[0].Resend || ks[0].MsgID == k.MsgID {
+		t.Fatalf("the resend's keep: %+v", ks)
+	}
+	fx.do(func(m *Manager) {
+		qNotice(m, c, ks[0].Mailbox, ks[0].MsgID)
+		if !auditedIn(m, "undelivered_unopened") || len(qResends(m, c)) != 0 {
+			t.Fatal("the resend's own failure did not end the entry (case 10)")
+		}
+		if p := m.peer(c); p.Keep != nil && len(p.Keep.Entries) != 0 {
+			t.Fatal("case 10 left the entry kept")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 1 || len(fx.acts(NoticeNotDelivered)) != 0 {
+		t.Fatalf("told %d times unconfirmed", n)
+	}
+}
+
+// Held when the vault has no eligible current epoch, or when its current
+// epoch is the one the deposit was sealed under; never sealed at an
+// ordinary key change (sealHeld); released when an epoch other than that
+// one becomes eligible.
+func TestUnopenedResendHeld(t *testing.T) {
+	for _, eligible := range []bool{true, false} {
+		t.Run(fmt.Sprint("eligible=", eligible), func(t *testing.T) {
+			fx, c := keepFx(t)
+			k := qKept(t, fx, c, "m-1")
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				if eligible {
+					qEligible(m, c) // the current epoch is the deposit's: held
+				} else {
+					p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+				}
+				qNotice(m, c, k.Mailbox, k.MsgID)
+				rs := qResends(m, c)
+				if len(rs) != 1 || !rs[0].ResendHeld || rs[0].Held == nil || len(rs[0].Payload) != 0 {
+					t.Fatalf("not held: %+v", rs)
+				}
+				m.sealHeld(p)
+				if !rs[0].ResendHeld || rs[0].Held == nil {
+					t.Fatal("an ordinary key change sealed a held resend")
+				}
+				m.releaseHeldResends(p, m.now())
+				if eligible && !rs[0].ResendHeld {
+					t.Fatal("released under the epoch the deposit was sealed under")
+				}
+				if !eligible && !rs[0].ResendHeld {
+					t.Fatal("released under an ineligible epoch")
+				}
+				rs[0].ResendEpoch = []byte("another epoch...")
+				qEligible(m, c)
+				m.releaseHeldResends(p, m.now())
+				if rs[0].ResendHeld || rs[0].Held != nil || len(rs[0].Payload) == 0 {
+					t.Fatal("not released when another epoch is eligible")
+				}
+			})
+		})
+	}
+}
+
+// What a notice names that the vault does not keep, for that mailbox, is
+// ignored; a malformed notice is audited and changes nothing.
+func TestUnopenedIgnoredAndMalformed(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		qEligible(m, c)
+		qNotice(m, c, "another-mailbox", k.MsgID)
+		qNotice(m, c, k.Mailbox, "01JNOTKEPT0000000000000000")
+		if len(qResends(m, c)) != 0 || len(m.peer(c).Keep.Entries) != 1 {
+			t.Fatal("a deposit not kept for that mailbox was acted on")
+		}
+		var many []string
+		for i := 0; i < UnopenedNoticeIDs+1; i++ {
+			many = append(many, fmt.Sprintf("x-%d", i))
+		}
+		for _, body := range []string{
+			`{"msg_ids":["` + k.MsgID + `"]}`,
+			`{"mailbox":"` + k.Mailbox + `"}`,
+			`{"mailbox":"` + k.Mailbox + `","msg_ids":[]}`,
+			`{"mailbox":"` + k.Mailbox + `","msg_ids":["` + k.MsgID + `","` + k.MsgID + `"]}`,
+			`{"mailbox":"` + k.Mailbox + `","msg_ids":` + string(must(json.Marshal(append(many, k.MsgID)))) + `}`,
+		} {
+			n := 0
+			for _, a := range m.st.Audit {
+				if a.Event == "unopened_malformed" {
+					n++
+				}
+			}
+			in := &envelope.Inner{ID: m.newID(m.now()), Type: unopenedType, TS: m.now(), Body: []byte(body)}
+			m.dispatch(context.Background(), m.peer(c), in, nil, nil, nil, m.now())
+			after := 0
+			for _, a := range m.st.Audit {
+				if a.Event == "unopened_malformed" {
+					after++
+				}
+			}
+			if after != n+1 || len(qResends(m, c)) != 0 {
+				t.Fatalf("%s: not refused as malformed", body)
+			}
+		}
+	})
+}
+
+func must(b []byte, _ error) []byte { return b }
+
+// A held resend past 16 days is not delivered (case 2), told
+// delivery_unconfirmed; a delivered receipt ends one untold; any other end
+// of a resend is told delivery_unconfirmed, never not_delivered.
+func TestUnopenedResendEnds(t *testing.T) {
+	t.Run("case 2", func(t *testing.T) {
+		fx, c := keepFx(t)
+		k := qKept(t, fx, c, "m-1")
+		fx.do(func(m *Manager) { qNotice(m, c, k.Mailbox, k.MsgID) }) // no eligible epoch: held
+		fx.setClk(fx.clk.Add(envelope.MaxDurableAge + time.Hour))
+		fx.do(func(m *Manager) {
+			m.resendTicks(m.now())
+			if len(qResends(m, c)) != 0 || !auditedIn(m, "undelivered_window") {
+				t.Fatal("a held resend past 16 days was not ended")
+			}
+		})
+		if len(fx.acts(NoticeUnconfirmed)) != 1 {
+			t.Fatal("not told delivery_unconfirmed")
+		}
+	})
+	t.Run("receipt", func(t *testing.T) {
+		fx, c := keepFx(t)
+		k := qKept(t, fx, c, "m-1")
+		fx.do(func(m *Manager) {
+			qNotice(m, c, k.Mailbox, k.MsgID)
+			m.keepReceipt(m.peer(c), []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`))
+			if len(qResends(m, c)) != 0 {
+				t.Fatal("a receipt did not end the waiting resend")
+			}
+		})
+		if len(fx.acts(NoticeUnconfirmed))+len(fx.acts(NoticeNotDelivered)) != 0 {
+			t.Fatal("a resend ended by a receipt was told")
+		}
+	})
+	t.Run("removed", func(t *testing.T) {
+		fx, c := keepFx(t)
+		k := qKept(t, fx, c, "m-1")
+		fx.do(func(m *Manager) {
+			qNotice(m, c, k.Mailbox, k.MsgID)
+			m.notDelivered(qResends(m, c)[0], "undelivered_mailbox_gone", m.now())
+		})
+		if len(fx.acts(NoticeUnconfirmed)) != 1 || len(fx.acts(NoticeNotDelivered)) != 0 {
+			t.Fatal("a resend's end was told not_delivered")
+		}
+	})
+}

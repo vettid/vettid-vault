@@ -676,6 +676,12 @@ type Peer struct {
 	// of the peer's deposits this vault could not open, owed or told, and
 	// the eligibility evidence (unopened.go).
 	Unopened *Unopened `json:"unopened,omitempty"`
+	// Resent (0.100.4 §8.3, Q): per inner id, the notice resend reserved
+	// for that message and whether the member was told it may not have
+	// been delivered: one record for all of its copies (kept deposits,
+	// re-deposits, the resend), apart from each copy's own marks, kept
+	// while any copy is (unopened.go).
+	Resent map[string]ResentMark `json:"resent,omitempty"`
 	// TellDedupe (§3.4.2 RK14 step 2) are this vault's dedupes after its
 	// tellings to the peer: per ended mailbox, the peer's inner ids
 	// processed from it above its last_msg_id, kept 76 days after the
@@ -1346,8 +1352,12 @@ type OutboxEntry struct {
 	ResendEpoch []byte `json:"resend_epoch,omitempty"`
 	ResendHeld  bool   `json:"resend_held,omitempty"`
 	// ResendTS is the resend's inner ts, for case 2 at housekeeping while
-	// it waits for a token (sealed, its ts is not read back).
-	ResendTS time.Time `json:"resend_ts,omitzero"`
+	// it waits for a token (sealed, its ts is not read back); set again
+	// whenever it is sealed with a fresh ts. ResendExp is its inner exp
+	// (zero: none), kept until it ends, sealed or held: past it, it ends
+	// held_expired, untold, and is never deposited.
+	ResendTS  time.Time `json:"resend_ts,omitzero"`
+	ResendExp time.Time `json:"resend_exp,omitzero"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

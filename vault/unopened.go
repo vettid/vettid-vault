@@ -151,7 +151,12 @@ func (m *Manager) oweUnopened(p *Peer, sender []byte, now time.Time) {
 	if s := m.relayStateOf(p, sender); s != relayCurrent && s != relayEarlierBefore {
 		return // §3.4.1 Table A refuses the deposit
 	}
-	mb := m.collectedFrom()
+	// The mailbox polled, not the one current now: a poll of A handled
+	// after the move to B came from A, and P names A (Q ignores the rest).
+	mb := m.msgPolled
+	if mb == "" {
+		mb = m.collectedFrom()
+	}
 	if p.Unopened == nil {
 		p.Unopened = &Unopened{}
 	}
@@ -299,6 +304,20 @@ func (m *Manager) unopenedUnsent(p *Peer, e *OutboxEntry, now time.Time) bool {
 		}
 		return 0
 	})
+	// Back within the owed list's bounds, in this write: past 58 days
+	// from its deposited_at an id is dropped untold, and past 2,000 the
+	// oldest, each audited.
+	u.Owed = slices.DeleteFunc(u.Owed, func(o UnopenedID) bool {
+		if now.Sub(o.At) >= UnopenedOwedFor {
+			m.note(now, "unopened_untold", p.ID)
+			return true
+		}
+		return false
+	})
+	for len(u.Owed) > UnopenedOwedMax {
+		u.Owed = u.Owed[1:]
+		m.note(now, "unopened_untold", p.ID)
+	}
 	m.note(now, "unopened_unsent", p.ID)
 	m.judgeUnopened(p, now)
 	return true
@@ -342,6 +361,110 @@ type KeptDeposit struct {
 	Mailbox string `json:"mailbox"`
 	Epoch   []byte `json:"epoch,omitempty"`
 	Resend  bool   `json:"resend,omitempty"`
+}
+
+// ResentMark is Peer.Resent's record of one inner id: when its resend
+// was reserved, and whether the member was told.
+type ResentMark struct {
+	At   time.Time `json:"at"`
+	Told bool      `json:"told,omitempty"`
+}
+
+// resendReserved reports whether inner id id's one resend is used, by
+// this copy (used) or any other.
+func resendReserved(p *Peer, id string, used bool) bool {
+	if used {
+		return true
+	}
+	_, ok := p.Resent[id]
+	return ok && id != ""
+}
+
+// reserveMark records that inner id id's one resend is reserved.
+func (m *Manager) reserveMark(p *Peer, id string, now time.Time) {
+	if id == "" {
+		return
+	}
+	if p.Resent == nil {
+		p.Resent = map[string]ResentMark{}
+	}
+	if _, ok := p.Resent[id]; !ok {
+		p.Resent[id] = ResentMark{At: now.UTC()}
+		m.dirty = true
+	}
+}
+
+// resentNotice is the told-once rule of §8.3 ("once per inner id") across
+// every copy of a message whose resend was reserved: it reports whether
+// the member may be told of ref now, and kind is what they are told (only
+// that it may not have been delivered). Once told, the record and each
+// copy carry the mark in this write: the kept entry its UnoTold, each
+// waiting outbox entry its Unconfirmed.
+func (m *Manager) resentNotice(p *Peer, ref, kind string) (string, bool) {
+	mk, ok := p.Resent[ref]
+	if !ok || ref == "" {
+		return kind, true
+	}
+	if mk.Told {
+		return kind, false
+	}
+	mk.Told = true
+	p.Resent[ref] = mk
+	if p.Keep != nil {
+		for i := range p.Keep.Entries {
+			if p.Keep.Entries[i].InnerID == ref {
+				p.Keep.Entries[i].UnoTold = true
+			}
+		}
+	}
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && (o.InnerID == ref || heldID(o.Held) == ref) {
+			o.Unconfirmed = true
+		}
+	}
+	m.dirty = true
+	return NoticeUnconfirmed, true
+}
+
+// resentTicks (housekeeping) drops each Resent record no copy of which is
+// left: no kept entry, no waiting outbox entry, no attachment re-deposit.
+// None can come back then (a copy is kept only at its own deposit's 201).
+func (m *Manager) resentTicks() {
+	for _, p := range m.allPeers() {
+		if len(p.Resent) == 0 {
+			continue
+		}
+		live := map[string]bool{}
+		if p.Keep != nil {
+			for _, k := range p.Keep.Entries {
+				live[k.InnerID] = true
+			}
+		}
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.PeerID == p.ID {
+				live[o.InnerID] = true
+				if o.Held != nil {
+					live[heldID(o.Held)] = true
+				}
+			}
+		}
+		if m.st.Attach != nil {
+			for _, a := range m.st.Attach.Entries {
+				if a.Conn == p.ID && a.Redeposit != "" {
+					live[a.Redeposit] = true
+				}
+			}
+		}
+		for id := range p.Resent {
+			if !live[id] {
+				delete(p.Resent, id)
+				m.dirty = true
+			}
+		}
+		if len(p.Resent) == 0 {
+			p.Resent = nil
+		}
+	}
 }
 
 // keptDeposits is k's deposits; an entry kept before 0.100.4 has its one
@@ -423,12 +546,20 @@ func (m *Manager) unopenedDeposit(p *Peer, mb, msgID string, now time.Time) {
 			e.MsgID, e.Mailbox = "", ""
 		}
 		m.dirty = true
+		// The reservation is the inner id's, whichever copy carries it: a
+		// telling's re-deposit kept again after the resend was reserved
+		// took no part in it.
+		used := resendReserved(p, e.InnerID, e.ResendUsed)
 		switch {
-		case e.ResendUsed && d.Resend:
-			// Case 10: the resend itself could not be opened.
+		case used && d.Resend:
+			// Case 10: the resend itself could not be opened. Its queued
+			// work ends in this write (a waiting re-deposit, an upload owed
+			// for one), so that no later 201 keeps the entry again.
 			m.unopenedEnded(p, e, "undelivered_unopened", now)
+			m.endRedepositAs(p, e.InnerID, "unopened_ended", now)
+			m.endAttRedeposit(p, e.InnerID, now)
 			m.keepRemoveAt(p, i)
-		case e.ResendUsed:
+		case used:
 			// A deposit made before the resend was reserved: ignored; the
 			// entry goes on as it is.
 			if len(e.Deposits) == 0 {
@@ -436,12 +567,28 @@ func (m *Manager) unopenedDeposit(p *Peer, mb, msgID string, now time.Time) {
 			}
 		default:
 			e.ResendUsed = true
+			m.reserveMark(p, e.InnerID, now)
 			m.reserveResend(p, e, d, now)
 			if len(e.Deposits) == 0 {
 				m.keepRemoveAt(p, i)
 			}
 		}
 		return
+	}
+}
+
+// endAttRedeposit ends an attachment upload still owed for the
+// re-deposit of p's inner id id, audited only: nothing is deposited.
+func (m *Manager) endAttRedeposit(p *Peer, id string, now time.Time) {
+	if m.st.Attach == nil || id == "" {
+		return
+	}
+	for _, a := range m.st.Attach.Entries {
+		if a.Conn == p.ID && a.Redeposit == id {
+			m.auditRef(now, "redeposit_upload_ended", p.ID, id)
+			a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
+			m.dirty = true
+		}
 	}
 }
 
@@ -470,10 +617,12 @@ func (m *Manager) unopenedEnded(p *Peer, e *KeptEntry, reason string, now time.T
 // same inner id and ts, tried (At deposit judges it as one), its first
 // 201, its cutoff and its told mark; held when Q has no eligible current
 // epoch with P or the current epoch is the one deposit d was sealed under,
-// otherwise sealed under the current epoch now.
+// otherwise sealed under the current epoch now. A held resend holds the
+// deposits to P queued after it, as any held entry does ("held as after a
+// demotion"): in a real split those could not be opened either.
 func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.Time) {
 	if len(k.Inner) == 0 {
-		m.unopenedEnded(p, k, "undelivered_unopened", now) // a marker: it cannot be sealed again
+		m.unopenedEnded(p, k, "held_unsealable", now) // a marker: it cannot be sealed again (case 3)
 		return
 	}
 	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
@@ -497,7 +646,7 @@ func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.T
 	in.Seq, in.Features = 0, nil
 	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, InnerID: in.ID, Type: in.Type,
 		MessageID: k.MessageID, KeepFirst: k.First, Cutoff: k.Cutoff, Tried: true, Unconfirmed: k.UnoTold,
-		Resend: true, ResendEpoch: slices.Clone(d.Epoch), ResendTS: in.TS, Wake: m.wakeClass(p, in.Type, in.Body)}
+		Resend: true, ResendEpoch: slices.Clone(d.Epoch), ResendTS: in.TS, ResendExp: in.Exp, Wake: m.wakeClass(p, in.Type, in.Body)}
 	cur := m.currentEpochID(p)
 	var raw []byte
 	if cur != nil && m.unopenedEligible(p, false) && !bytes.Equal(cur, d.Epoch) {
@@ -563,14 +712,7 @@ func (m *Manager) releaseHeldResends(p *Peer, now time.Time) {
 // case 2 (its ts past 16 days: told delivery_unconfirmed). It reports
 // whether e ended.
 func (m *Manager) resendEnds(e *OutboxEntry, now time.Time) bool {
-	if !e.HeldExp.IsZero() && !now.Before(e.HeldExp) {
-		if e.InnerID == "" {
-			e.InnerID = heldID(e.Held)
-		}
-		suite.Wipe(e.Held)
-		e.Done, e.Held = true, nil
-		m.auditRef(now, "held_expired", e.PeerID, e.InnerID)
-		m.dirty = true
+	if m.resendExpired(e, now) {
 		return true
 	}
 	in, err := envelope.ParseInner(e.Held, envelope.ModeSealed)
@@ -586,12 +728,33 @@ func (m *Manager) resendEnds(e *OutboxEntry, now time.Time) bool {
 	return false
 }
 
+// resendExpired ends resend e once its exp has passed, held or sealed:
+// drop.held_expired, not told, never deposited. It reports whether e ended.
+func (m *Manager) resendExpired(e *OutboxEntry, now time.Time) bool {
+	exp := e.ResendExp
+	if exp.IsZero() {
+		exp = e.HeldExp
+	}
+	if !e.Resend || exp.IsZero() || now.Before(exp) {
+		return false
+	}
+	if e.InnerID == "" {
+		e.InnerID = heldID(e.Held)
+	}
+	suite.Wipe(e.Held)
+	e.Done, e.Held, e.Payload = true, nil, nil
+	m.auditRef(now, "held_expired", e.PeerID, e.InnerID)
+	m.dirty = true
+	return true
+}
+
 // resendTicks is housekeeping's (and the unlock's) case 2 and exp for held
-// resends, and case 2 for one that waits for a token.
+// resends, and exp and case 2 for one that waits sealed.
 func (m *Manager) resendTicks(now time.Time) {
 	for _, e := range m.st.Outbox {
 		switch {
 		case e.Done || !e.Resend:
+		case m.resendExpired(e, now):
 		case e.ResendHeld:
 			m.resendEnds(e, now)
 		case e.AwaitToken && !e.ResendTS.IsZero() && now.Sub(e.ResendTS) > envelope.MaxDurableAge:

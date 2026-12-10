@@ -959,6 +959,9 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if m.unopenedUnsent(p, e, now) {
 		return nil // 0.100.4 §8.3: a notice's check before its first deposit
 	}
+	if m.resendExpired(e, now) {
+		return nil // 0.100.4 §8.3: a resend past its exp is not deposited
+	}
 	if h := m.opt.Hooks.DropDeposit; h != nil && h(e) {
 		e.Done = true
 		return nil
@@ -1229,6 +1232,7 @@ func (m *Manager) housekeeping(now time.Time) {
 	m.cutoffTicks(now) // §3.4.2 RK14 step 5: a re-deposit still waiting at its cutoff ends
 	m.redepositUploadTicks(now)
 	m.resendTicks(now)   // 0.100.4 §8.3: held resends' case 2 and exp
+	m.resentTicks()      // 0.100.4 §8.3: an inner id's record goes with its last copy
 	m.unopenedTicks(now) // 0.100.4 §8.3 "Told when it cannot be opened": bounds, the window, judged again
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {

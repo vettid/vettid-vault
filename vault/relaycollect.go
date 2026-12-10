@@ -299,6 +299,15 @@ func (m *Manager) collectedFrom() string {
 	return m.st.Relay.Mailbox
 }
 
+// polledMailbox is the mailbox a collector of one mailbox polls: the one
+// current when it was made, else the current one.
+func (m *Manager) polledMailbox() string {
+	if m.collectorMailbox != "" {
+		return m.collectorMailbox
+	}
+	return m.st.Relay.Mailbox
+}
+
 // mailboxCollector reports the vault mailbox each collected message came
 // from.
 type mailboxCollector interface {

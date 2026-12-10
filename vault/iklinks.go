@@ -693,6 +693,9 @@ func (m *Manager) sealHeld(p *Peer) {
 		}
 		if !e.Tried {
 			in.TS = now
+			if e.Resend {
+				e.ResendTS = now.UTC() // (0.100.4 §8.3) case 2 is judged from the ts it goes with
+			}
 		} else if now.Sub(in.TS) > envelope.MaxDurableAge {
 			wipeInner(in)
 			m.notDelivered(e, "undelivered_window", now) // 0.88.7 §8.3: kept ts, past §8.4's window
@@ -870,6 +873,12 @@ func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
 	}
 	if m.deletedRedeposit(p, e) {
 		return // §3.4.2 RK14 step 3, §8.3: a deleted message's re-deposit stays out of the notice, however it ends
+	}
+	if p != nil {
+		var ok bool
+		if kind, ok = m.resentNotice(p, ref, kind); !ok {
+			return // (0.100.4 §8.3) told already, by another copy of the same inner id
+		}
 	}
 	// The connection's name as the vault has it now (its display name, else
 	// its first and last name: noticeName), so that the app can name a

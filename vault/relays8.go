@@ -210,6 +210,10 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if p.Keep == nil {
 		p.Keep = &RelayKeep{}
 	}
+	if mk, ok := p.Resent[k.InnerID]; ok && k.InnerID != "" {
+		// (0.100.4 §8.3) The inner id's marks, whichever copy this is.
+		k.ResendUsed, k.UnoTold = true, k.UnoTold || mk.Told
+	}
 	if _, ok := p.Keep.Deleted[k.MessageID]; ok && k.MessageID != "" {
 		k.Deleted = true // deleted locally before its 201
 	}
@@ -309,7 +313,7 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 	k := p.Keep
 	size := 0
 	for _, e := range k.Entries {
-		size += len(e.Inner)
+		size += keptSize(&e)
 	}
 	for len(k.Entries) > KeepEntries || size > KeepBytes {
 		i := slices.IndexFunc(k.Entries, func(x KeptEntry) bool { return keepReceiptType(x.Type) })
@@ -317,12 +321,22 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 			i = 0
 		}
 		e := k.Entries[i]
-		size -= len(e.Inner)
+		size -= keptSize(&e)
 		m.keepDrop(p, &e, now)
 		wipeBytes(e.Inner)
 		k.Entries = slices.Delete(k.Entries, i, i+1)
 		m.dirty = true
 	}
+}
+
+// keptSize is what kept entry e counts toward keep_bytes: its inner, and
+// (0.100.4 §8.3) the record of its deposits.
+func keptSize(e *KeptEntry) int {
+	n := len(e.Inner)
+	for _, d := range e.Deposits {
+		n += len(d.MsgID) + len(d.Mailbox) + len(d.Epoch)
+	}
+	return n
 }
 
 // keepDrop records or audits a kept entry dropped at the cap.

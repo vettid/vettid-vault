@@ -414,6 +414,9 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
 			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = e.Cutoff, false, e.MessageID, e.First
 			redepositMarks(o, e)
+			if o.Resend {
+				o.ResendTS, o.ResendExp = in.TS, in.Exp // (0.100.4 §8.3) a re-deposit of the resend: its fresh ts, its exp
+			}
 		}
 	}
 	m.auditRef(now, "redeposit", p.ID, e.InnerID)

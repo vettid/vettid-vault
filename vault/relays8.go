@@ -450,7 +450,8 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 		now := m.now()
 		for _, o := range m.st.Outbox {
 			if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == messageID &&
-				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow))) {
+				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) ||
+					!m.holdApplies(p) && !o.Resend) { // (0.100.4) a resend needs no hold: it goes on
 				m.endRedeposit(p, o.InnerID, now)
 			}
 		}

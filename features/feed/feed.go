@@ -164,6 +164,9 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	if key != "" && f.batched(s, key, a.Ref) {
 		return
 	}
+	if a.Replace != "" && a.ConnectionID != "" && f.replaced(s, a, p) {
+		return
+	}
 	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref}
 	f.add(s, it)
 	if key != "" {
@@ -213,6 +216,35 @@ func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
 	it.Seq = f.st.Seq
 	s.NotifyAllDevices("sync.event", strictjson.NewBuilder().String("kind", "feed.updated").String("item_id", it.ID).
 		Uint("seq", it.Seq).Bytes())
+	return true
+}
+
+// replaced replaces in place the connection's latest item (not deleted,
+// made at or after a.Since) of kind a.Replace or a.Kind: the same item id,
+// active again, with a's kind, priority and ref, the time now and a new
+// seq, moved to the end (the items stay in time order) and sent again as a
+// feed.event, so the member is shown it as a new item would be. It reports
+// false when there is none.
+func (f *Feature) replaced(s *vault.Session, a vault.Activity, priority string) bool {
+	at := -1
+	for i, x := range f.st.Items {
+		if x.ConnectionID != a.ConnectionID || x.Status == StatusDeleted || x.At.Before(a.Since) || x.Kind != a.Replace && x.Kind != a.Kind {
+			continue
+		}
+		if at < 0 || x.Seq > f.st.Items[at].Seq {
+			at = i
+		}
+	}
+	if at < 0 {
+		return false
+	}
+	it := f.st.Items[at]
+	f.st.Items = append(append(f.st.Items[:at:at], f.st.Items[at+1:]...), it)
+	f.endWhileActive(it.ID)
+	f.st.Seq++
+	it.Kind, it.Priority, it.Ref = a.Kind, priority, a.Ref
+	it.Seq, it.At, it.Status = f.st.Seq, s.Now().UTC().Truncate(time.Millisecond), StatusActive
+	s.NotifyAllDevices("feed.event", ItemJSON(it))
 	return true
 }
 

@@ -311,3 +311,46 @@ func TestBatchRefAndReactivated(t *testing.T) {
 		t.Fatalf("after read and active again: %+v", its)
 	}
 }
+
+// A refused resolve's item replaces the conflict's in place (0.100.5 §3.4
+// "Order"), and a later refusal replaces it again: one item, the same id,
+// active again (the member had read the conflict's), the time of the
+// refusal, a new seq, last in the list. Another connection's item, a
+// deleted one, or one from before the conflict (Since) is not replaced.
+func TestReplaceInPlace(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	conflict := func(conn string, at time.Time) {
+		rec(f, h, at, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: conn, Ref: "A/B", Feed: true, Priority: "high"})
+	}
+	refuse := func(conn string, at, since time.Time) {
+		rec(f, h, at, vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: conn, Ref: "A/B", Feed: true, Priority: "high",
+			Replace: "identity.rotate_conflict", Since: since})
+	}
+	conflict("c1", t0)
+	conflict("c2", t0)
+	rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c3", Feed: true})
+	f.st.Items[0].Status = StatusRead
+	id, seq := f.st.Items[0].ID, f.st.Items[0].Seq
+	refuse("c1", t0.Add(time.Minute), t0)
+	refuse("c1", t0.Add(2*time.Minute), t0)
+	its := f.Items()
+	last := its[len(its)-1]
+	if len(its) != 3 || last.ID != id || last.Kind != "identity.rotate_resolve_refused" || last.Status != StatusActive ||
+		!last.At.Equal(t0.Add(2*time.Minute)) || last.Seq <= seq+1 {
+		t.Fatalf("not replaced in place: %+v", its)
+	}
+	if its[0].Kind != "identity.rotate_conflict" || its[0].ConnectionID != "c2" {
+		t.Fatal("another connection's item replaced")
+	}
+	// c2: its conflict item deleted, a refusal adds an item.
+	f.st.Items[0].Status = StatusDeleted
+	refuse("c2", t0.Add(3*time.Minute), t0)
+	if its := f.Items(); len(its) != 4 || its[3].Kind != "identity.rotate_resolve_refused" || its[3].ConnectionID != "c2" {
+		t.Fatalf("a deleted item replaced: %d items", len(its))
+	}
+	// A later conflict of c1: its refusal never takes the earlier one's item.
+	refuse("c1", t0.Add(4*time.Minute), t0.Add(4*time.Minute))
+	if its := f.Items(); len(its) != 5 || its[4].ID == id {
+		t.Fatalf("an earlier conflict's item replaced: %d items", len(its))
+	}
+}

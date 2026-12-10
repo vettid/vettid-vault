@@ -827,6 +827,15 @@ type Activity struct {
 	// stands for updates the item's ref to its own (§10.10 "Missed calls
 	// merge", C2 V5).
 	BatchWhileActive bool
+	// Replace, if set, names a kind whose latest feed item of this
+	// connection (not deleted, made at or after Since), or the latest of
+	// the new item's own kind, the new item replaces in place: the same
+	// item id, active again with the new time, kind, priority and ref
+	// (0.100.5 §3.4 "Order": a refused resolve replaces the conflict's item
+	// or an earlier refusal's; Since is the conflict's time, so an earlier
+	// conflict's item is never taken).
+	Replace string
+	Since   time.Time
 }
 
 // ActivitySink is implemented by features that keep activity (the audit

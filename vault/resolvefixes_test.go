@@ -191,16 +191,23 @@ func TestResolveKeepsTheFollowedKeptLine(t *testing.T) {
 	f.rotateBy(f.cur, rcLink(t, k2, k3), k3, 3)
 }
 
-// The defensive rule of droppedLine: a link of the dropped line that comes
-// back to the kept line (an honest P never signs one) ends it; no key the
-// member kept is ever rejected.
+// A dropped line that comes back to the kept line (an honest P never signs
+// one): no key the member keeps is rejected, and a followed key equal to
+// the chosen new_ik fails repeat (0.100.5 §3.4 "The proposed kept chain").
 func TestDroppedLineNeverRejectsTheKeptLine(t *testing.T) {
 	f := newIKL(t, "")
 	kr, k2 := rcKey(t, 0x30), rcKey(t, 0x60)
-	p := &Peer{Chain: rawLinks(rcLink(t, f.k0, kr), rcLink(t, kr, f.k1), rcLink(t, f.k1, k2)),
-		Rejected: []RejectedSuccessor{{OldIK: f.ik0(), NewIK: kr.ik.Public().(ed25519.PublicKey)}}}
-	if got := droppedLine(p, f.ik0(), f.ik1()); len(got) != 0 {
-		t.Fatalf("droppedLine marked %d links back on the kept line", len(got))
+	chosen := rcLink(t, f.k0, f.k1)
+	p := &Peer{IK: k2.ik.Public().(ed25519.PublicKey), Chain: rawLinks(rcLink(t, f.k0, kr), rcLink(t, kr, f.k1), rcLink(t, f.k1, k2)),
+		Conflict: &RotationConflict{OldIK: f.ik0(), Statements: rawLinks(rcLink(t, f.k0, kr), chosen)}}
+	pl := proposeKept(p, f.ik0(), chosen.Marshal(), chosen)
+	if pl.reason != "repeat" {
+		t.Fatalf("reason %q, want repeat", pl.reason)
+	}
+	for _, l := range pl.line {
+		if bytes.Equal(l.NewIK, f.ik1()) || bytes.Equal(l.NewIK, f.ik0()) {
+			t.Fatal("a kept key was classified rejected")
+		}
 	}
 }
 
@@ -675,13 +682,26 @@ func TestResolveRefusesAnUnsoundKeptChain(t *testing.T) {
 	}
 }
 
-// chainSound refuses a chain with a gap (defensive: keptChain builds none).
-func TestChainSoundRefusesAGap(t *testing.T) {
+// admissible names the first failing step: a gap no_path, a key twice
+// repeat, a rejected key rejected.
+func TestAdmissibleReasons(t *testing.T) {
 	k0, k1, k2, k3 := rcKey(t, 0x70), rcKey(t, 0x20), rcKey(t, 0x30), rcKey(t, 0x60)
-	if !chainSound(rawLinks(rcLink(t, k0, k1), rcLink(t, k1, k2))) {
-		t.Fatal("a continuous chain refused")
-	}
-	if chainSound(rawLinks(rcLink(t, k0, k1), rcLink(t, k2, k3))) {
-		t.Fatal("a chain with a gap accepted")
+	pub := func(k rcKeys) []byte { return k.ik.Public().(ed25519.PublicKey) }
+	for _, c := range []struct {
+		name  string
+		chain []json.RawMessage
+		rej   keySet
+		want  string
+	}{
+		{"sound", rawLinks(rcLink(t, k0, k1), rcLink(t, k1, k2)), nil, ""},
+		{"gap", rawLinks(rcLink(t, k0, k1), rcLink(t, k2, k3)), nil, "no_path"},
+		{"repeat", rawLinks(rcLink(t, k0, k1), rcLink(t, k1, k0)), nil, "repeat"},
+		{"rejected", rawLinks(rcLink(t, k0, k1), rcLink(t, k1, k2)), keySet{pub(k2)}, "rejected"},
+		{"rejected first", rawLinks(rcLink(t, k0, k1)), keySet{pub(k0)}, "rejected"},
+		{"gap before rejected", rawLinks(rcLink(t, k0, k1), rcLink(t, k2, k3)), keySet{pub(k3)}, "no_path"},
+	} {
+		if got := admissible(c.chain, c.rej); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }

@@ -622,8 +622,10 @@ func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Tim
 		return
 	}
 	m.auditRef(now, "keep_unconfirmed", p.ID, r.Ref)
+	// r.Ref names the record, not each of its messages: the rule of one
+	// telling per inner id (resentNotice) does not apply to the batch.
 	for i := 0; i < r.Count; i++ {
-		m.notice(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, now)
+		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, false, now)
 	}
 }
 

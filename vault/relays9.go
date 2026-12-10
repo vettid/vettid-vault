@@ -758,6 +758,9 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
 			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = k.Cutoff, false, k.MessageID, k.First
 			redepositMarks(o, k)
+			if o.Resend {
+				o.ResendTS, o.ResendExp = in.TS, in.Exp // (0.100.4 §8.3) a re-deposit of the resend: its fresh ts, its exp
+			}
 		}
 	}
 	m.auditRef(now, "redeposit", p.ID, k.InnerID)

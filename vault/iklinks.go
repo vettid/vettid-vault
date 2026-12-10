@@ -867,6 +867,13 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 // notice records the member's feed item for e, if it is the member's own
 // message to a connection (or one gone).
 func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
+	m.noticeAs(e, typ, kind, ref, true, now)
+}
+
+// noticeAs is notice; innerRef says that ref is the message's inner id, to
+// which the rule of one telling per inner id applies (a drop record's ref
+// names a batch, not one message).
+func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref string, innerRef bool, now time.Time) {
 	p := m.peer(e.PeerID)
 	if (p != nil && p.Kind != KindConnection) || !memberMessage(e, typ) {
 		return
@@ -874,7 +881,7 @@ func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
 	if m.deletedRedeposit(p, e) {
 		return // §3.4.2 RK14 step 3, §8.3: a deleted message's re-deposit stays out of the notice, however it ends
 	}
-	if p != nil {
+	if p != nil && innerRef {
 		var ok bool
 		if kind, ok = m.resentNotice(p, ref, kind); !ok {
 			return // (0.100.4 §8.3) told already, by another copy of the same inner id

@@ -364,6 +364,9 @@ func (m *Manager) ageCheck(e *OutboxEntry, now time.Time) bool {
 			e.InnerID = in.ID
 		}
 		e.Payload = raw
+		if e.Resend {
+			e.ResendTS = in.TS // (0.100.4 §8.3) case 2 is judged from the ts it goes with
+		}
 		m.markUnstored(e) // sealed in place: deposited only once stored
 		m.dirty = true
 		return true
@@ -731,6 +734,13 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			}
 			continue
 		}
+		if e.Op == OpDeposit && m.resendExpired(e, m.now()) {
+			// (0.100.4 §8.3) A resend past its exp ends untold, before
+			// any age rule could tell it: judged at this entry's turn, not
+			// at the drain's start (an earlier deposit may have taken a
+			// while).
+			continue
+		}
 		if e.Op == OpDeposit && m.ageCheck(e, now) {
 			// Re-stamped (not stored yet: the mailbox's later deposits wait
 			// behind it, in order), or ended (not delivered).
@@ -959,8 +969,8 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if m.unopenedUnsent(p, e, now) {
 		return nil // 0.100.4 §8.3: a notice's check before its first deposit
 	}
-	if m.resendExpired(e, now) {
-		return nil // 0.100.4 §8.3: a resend past its exp is not deposited
+	if m.resendExpired(e, m.now()) {
+		return nil // 0.100.4 §8.3: a resend past its exp is not deposited (the time now, not the drain's start)
 	}
 	if h := m.opt.Hooks.DropDeposit; h != nil && h(e) {
 		e.Done = true

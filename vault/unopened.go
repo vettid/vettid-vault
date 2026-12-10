@@ -153,10 +153,7 @@ func (m *Manager) oweUnopened(p *Peer, sender []byte, now time.Time) {
 	}
 	// The mailbox polled, not the one current now: a poll of A handled
 	// after the move to B came from A, and P names A (Q ignores the rest).
-	mb := m.msgPolled
-	if mb == "" {
-		mb = m.collectedFrom()
-	}
+	mb := m.collectedFrom()
 	if p.Unopened == nil {
 		p.Unopened = &Unopened{}
 	}

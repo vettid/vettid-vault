@@ -366,3 +366,26 @@ func TestUnopenedRedepositOfTheResend(t *testing.T) {
 		t.Fatalf("told unconfirmed %d times after the late tell", n)
 	}
 }
+
+// A sealed resend re-addressed fresh at a follow (not a key change) is
+// sealed again as any held entry, not held for an epoch to become
+// eligible.
+func TestUnopenedResendReaddressed(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		qEligible(m, c)
+		p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		rs := qResends(m, c)
+		if len(rs) != 1 || rs[0].ResendHeld || len(rs[0].Payload) == 0 {
+			t.Fatalf("not sealed: %+v", rs)
+		}
+		m.readdress(p, rs[0], true, m.now())
+		m.sealHeld(p)
+		if rs[0].ResendHeld || len(rs[0].Payload) == 0 {
+			t.Fatal("a resend re-addressed at a follow stayed held")
+		}
+	})
+}

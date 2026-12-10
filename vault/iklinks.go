@@ -627,7 +627,10 @@ func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange boo
 		return
 	}
 	e.Payload, e.Held, e.HeldExp = nil, j, in.Exp
-	e.ResendHeld = e.Resend // 0.100.4 §8.3: a resend is not sealed again at a key change
+	// 0.100.4 §8.3: a resend is not sealed again at a key change (held until
+	// an epoch becomes eligible); reheld otherwise (a follow's re-address,
+	// fresh), it is sealed as any held entry.
+	e.ResendHeld = e.ResendHeld || keyChange && e.Resend
 	if e.InnerID == "" {
 		e.InnerID = in.ID
 	}

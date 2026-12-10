@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -570,4 +571,114 @@ func TestUnopenedResendHeldAcrossADemotion(t *testing.T) {
 			t.Fatal("sealed under an epoch not yet eligible")
 		}
 	})
+}
+
+// A notice naming, in lower case, a ULID msg_id the vault keeps (upper
+// case, as the relay gave it) finds it.
+func TestUnopenedULIDCase(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		u, err := envelope.NewULID(m.now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := strings.ToUpper(u) // as keepDeposit records a ULID msg_id
+		if !envelope.ValidULID(id) || strings.ToLower(id) == id {
+			t.Fatalf("setup: %q", id)
+		}
+		e := &m.peer(c).Keep.Entries[0]
+		e.MsgID, e.Deposits[0].MsgID = id, id
+		qNotice(m, c, k.Mailbox, strings.ToLower(id))
+		if len(qResends(m, c)) != 1 {
+			t.Fatal("a lower-case ULID did not find the kept deposit")
+		}
+	})
+}
+
+// A service connection's notice is ignored (§6.4: neither sends it).
+func TestUnopenedIgnoredFromAService(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		m.peer(c).PeerKind = "service"
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		if len(qResends(m, c)) != 0 {
+			t.Fatal("a service's notice sent a deposit back")
+		}
+	})
+}
+
+// A notice naming an earlier deposit of an entry whose resend is already
+// reserved (not the resend itself) is ignored: no case 10, nothing told.
+func TestUnopenedEarlierDepositAfterTheResend(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		e := &m.peer(c).Keep.Entries[0]
+		first := keptDeposits(e)[0]
+		e.Deposits = []KeptDeposit{first, {MsgID: "dep-later", Mailbox: k.Mailbox, Epoch: first.Epoch}}
+		qNotice(m, c, k.Mailbox, "dep-later") // the resend is reserved
+		if len(qResends(m, c)) != 1 {
+			t.Fatal("setup: no resend")
+		}
+		qNotice(m, c, k.Mailbox, first.MsgID) // an earlier deposit: ignored
+		if auditedIn(m, "undelivered_unopened") || len(qResends(m, c)) != 1 {
+			t.Fatal("a notice naming an earlier deposit ended the entry")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+		t.Fatalf("told %d times", n)
+	}
+}
+
+// When the notice comes, a deposit past the 16-day window ends at once,
+// told delivery_unconfirmed (case 2); one whose exp has passed ends
+// silently (held_expired).
+func TestUnopenedOldOrExpiredWhenTheNoticeComes(t *testing.T) {
+	t.Run("window", func(t *testing.T) {
+		fx, c := keepFx(t)
+		k := qKept(t, fx, c, "m-1")
+		fx.setClk(fx.clk.Add(envelope.MaxDurableAge + time.Hour))
+		fx.do(func(m *Manager) {
+			qNotice(m, c, k.Mailbox, k.MsgID)
+			if len(qResends(m, c)) != 0 || !auditedIn(m, "undelivered_window") {
+				t.Fatal("a deposit past the window was sent back")
+			}
+		})
+		if len(fx.acts(NoticeUnconfirmed)) != 1 {
+			t.Fatal("not told delivery_unconfirmed")
+		}
+	})
+	t.Run("exp", func(t *testing.T) {
+		fx, c := keepFx(t)
+		k := qKept(t, fx, c, "m-1")
+		fx.do(func(m *Manager) {
+			e := &m.peer(c).Keep.Entries[0]
+			in, err := envelope.ParseInner(e.Inner, envelope.ModeSealed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.Exp = m.now().Add(-time.Second)
+			if e.Inner, err = in.Marshal(envelope.ModeSealed); err != nil {
+				t.Fatal(err)
+			}
+			qNotice(m, c, k.Mailbox, k.MsgID)
+			if len(qResends(m, c)) != 0 || !auditedIn(m, "held_expired") {
+				t.Fatal("an expired deposit was sent back")
+			}
+		})
+		if n := len(fx.acts(NoticeUnconfirmed)) + len(fx.acts(NoticeNotDelivered)); n != 0 {
+			t.Fatalf("an expired deposit was told %d times", n)
+		}
+	})
+}
+
+// A re-deposit's 201 keeps the entry's marks: its resend reserved, its
+// told mark ("each entry sent back at most once").
+func TestKeepReplacingKeepsTheMarks(t *testing.T) {
+	got := keepReplacing(KeptEntry{InnerID: "i", ResendUsed: true, UnoTold: true}, KeptEntry{InnerID: "i"})
+	if !got.ResendUsed || !got.UnoTold {
+		t.Fatalf("marks lost: %+v", got)
+	}
 }

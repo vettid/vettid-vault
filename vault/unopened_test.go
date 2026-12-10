@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"slices"
 	"testing"
@@ -431,5 +432,52 @@ func TestUnopenedNoticeNotResealed(t *testing.T) {
 	m.mu.Unlock()
 	if e.Held != nil || !bytes.Equal(e.Payload, before) {
 		t.Fatal("a queued notice was held or sealed again at a key change")
+	}
+}
+
+// A deposit whose collect sender §3.4.1 Table A refuses (not the peer's
+// current relay key, nor an earlier one before its change) is not owed.
+func TestUnopenedNotOwedForASenderTableARefuses(t *testing.T) {
+	f := newRF2(t, "")
+	stranger := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x7e}, 32)).Public().(ed25519.PublicKey)
+	in, _ := envelope.NewULID(f.now())
+	raw, err := f.foreign.Seal(&envelope.Inner{ID: in, Type: "message.deliver", TS: f.now(), Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.d.m.ProcessBatch(context.Background(), &mbCollector{mb: map[string]string{}}, []Message{{MsgID: "dep-stranger",
+		DepositedAt: f.now().UTC().Format(time.RFC3339Nano), Sender: relayauth.EncodeKey(stranger), JTI: f.stJTI, Payload: raw}})
+	if u := f.unopened(); len(u.Owed) != 0 {
+		t.Fatalf("owed for a sender Table A refuses: %v", msgIDsOf(u.Owed))
+	}
+}
+
+// The check before a notice's first deposit drops it while the vault's own
+// reconnect with the peer is open or pending (not only at a key change):
+// its ids go back to owed.
+func TestUnopenedUnsentDuringOwnReconnect(t *testing.T) {
+	f := newRF2(t, "")
+	id := f.drop(f.now(), "")
+	f.d.m.mu.Lock()
+	defer f.d.m.mu.Unlock()
+	f.p.Unopened.Evid, f.p.Unopened.EvidDrops = f.d.m.currentEpochID(f.p), f.p.Unopened.Drops // eligible
+	if !f.d.m.queueUnopened(f.p, f.now()) {
+		t.Fatal("setup: not queued")
+	}
+	var e *OutboxEntry
+	for _, o := range f.d.m.st.Outbox {
+		if !o.Done && o.PeerID == f.p.ID && o.Unopened != nil {
+			e = o
+		}
+	}
+	if e == nil {
+		t.Fatal("setup: no queued notice")
+	}
+	f.p.Pending = &PendingEpoch{ID: []byte("a pending one..."), Purpose: handshake.PurposeReconnect}
+	if !f.d.m.unopenedUnsent(f.p, e, f.now()) || !e.Done {
+		t.Fatal("deposited while the vault's own reconnect was pending")
+	}
+	if !slices.Equal(msgIDsOf(f.p.Unopened.Owed), []string{id}) {
+		t.Fatalf("ids not owed again: %v", msgIDsOf(f.p.Unopened.Owed))
 	}
 }

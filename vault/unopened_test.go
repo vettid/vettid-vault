@@ -436,19 +436,44 @@ func TestUnopenedNoticeNotResealed(t *testing.T) {
 }
 
 // A deposit whose collect sender §3.4.1 Table A refuses (not the peer's
-// current relay key, nor an earlier one before its change) is not owed.
-func TestUnopenedNotOwedForASenderTableARefuses(t *testing.T) {
-	f := newRF2(t, "")
-	stranger := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x7e}, 32)).Public().(ed25519.PublicKey)
-	in, _ := envelope.NewULID(f.now())
-	raw, err := f.foreign.Seal(&envelope.Inner{ID: in, Type: "message.deliver", TS: f.now(), Body: []byte(`{}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = f.d.m.ProcessBatch(context.Background(), &mbCollector{mb: map[string]string{}}, []Message{{MsgID: "dep-stranger",
-		DepositedAt: f.now().UTC().Format(time.RFC3339Nano), Sender: relayauth.EncodeKey(stranger), JTI: f.stJTI, Payload: raw}})
-	if u := f.unopened(); len(u.Owed) != 0 {
-		t.Fatalf("owed for a sender Table A refuses: %v", msgIDsOf(u.Owed))
+// current relay key, nor an earlier one before its cut-off) is not owed;
+// one from an earlier key before its cut-off is.
+func TestUnopenedTableAOnTheSender(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		cut  time.Duration // the cut-off, from the deposit
+		owed bool
+	}{
+		{"earlier key after its cut-off", -time.Hour, false},
+		{"earlier key before its cut-off", time.Hour, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newRF2(t, "")
+			earlier := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x7e}, 32)).Public().(ed25519.PublicKey)
+			f.d.m.mu.Lock()
+			f.d.m.opt.RelayKeyRotation = true
+			f.p.EarlierRelays = append(f.p.EarlierRelays, EarlierRelay{Relay: PeerRelay{PK: earlier},
+				CutAt: f.now().Add(c.cut), CutMailbox: "another mailbox"})
+			// A standing token the vault issued to the earlier key (it stays
+			// earlier while one can deposit).
+			f.d.m.st.Issued = append(f.d.m.st.Issued, IssuedToken{JTI: "st-earlier", Kind: TokStanding,
+				Sub: relayauth.EncodeKey(earlier), PeerID: f.p.ID, Exp: f.now().Add(24 * time.Hour)})
+			f.d.m.mu.Unlock()
+			in, _ := envelope.NewULID(f.now())
+			raw, err := f.foreign.Seal(&envelope.Inner{ID: in, Type: "message.deliver", TS: f.now(), Body: []byte(`{}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = f.d.m.ProcessBatch(context.Background(), &mbCollector{mb: map[string]string{}}, []Message{{MsgID: "dep-earlier",
+				DepositedAt: f.now().UTC().Format(time.RFC3339Nano), Sender: relayauth.EncodeKey(earlier), JTI: "st-earlier", Payload: raw}})
+			if u := f.unopened(); (len(u.Owed) == 1) != c.owed {
+				var ev []string
+				for _, a := range f.d.m.st.Audit {
+					ev = append(ev, a.Event)
+				}
+				t.Fatalf("owed: %v told %v, want owed %v; audits %v; unopened %+v", msgIDsOf(u.Owed), msgIDsOf(u.Told), c.owed, ev, f.p.Unopened)
+			}
+		})
 	}
 }
 

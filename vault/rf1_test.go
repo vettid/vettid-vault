@@ -982,9 +982,13 @@ func TestRekeyFallbackDrainPointIsThePolledMailbox(t *testing.T) {
 func TestRekeyFallbackDrainNotFromADroppedCollector(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
-	c := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	// Every mailbox it collected reached its drain point, nothing held.
+	c := &multiCollector{parts: []*collectPart{
+		{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}, main: true, to: f.now(), drained: true},
+		{mailbox: "old", c: &fakeCollector{}, to: f.now(), drained: true},
+	}, from: map[string]*collectPart{}, now: f.now}
 	m.mu.Lock()
-	m.collector, m.collectorMailbox = nil, m.st.Relay.Mailbox
+	m.collector = nil
 	m.mu.Unlock()
 	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
 		t.Fatal(err)
@@ -994,6 +998,9 @@ func TestRekeyFallbackDrainNotFromADroppedCollector(t *testing.T) {
 	m.mu.Unlock()
 	if done {
 		t.Fatal("a dropped collector's batch completed the drain")
+	}
+	if !f.rf1Batch(m, c) {
+		t.Fatal("not judged once that collector is the vault's")
 	}
 }
 
@@ -1099,7 +1106,7 @@ func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T
 			}
 			mc := &multiCollector{parts: []*collectPart{
 				{mailbox: "old-a", c: &mbResetter{m: m, msgs: []Message{resp}}}, // the drop, then its message
-				{mailbox: "old-b", c: &failNext{}},                               // fails: holds back what is later
+				{mailbox: "old-b", c: &failNext{}},                              // fails: holds back what is later
 				{mailbox: m.st.Relay.Mailbox, c: main, main: true},
 			}, from: map[string]*collectPart{}, now: f.now, drainAfter: u.Add(DrainPointAfter),
 				stopped: func(string) bool { return false }, given: func(string, []string) {}}

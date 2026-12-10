@@ -274,6 +274,7 @@ type rpWorld struct {
 	hasher  []string // what the run did, for its fingerprint
 	trace   []string
 	verbose bool
+	el      *epochLedger // trace only (r29_epochtrace_test.go)
 	// the relay keys and mailboxes, which never change (A5), kept here
 	// so that a locked side's are known
 	pub  [2]ed25519.PublicKey
@@ -795,6 +796,13 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 		w.rrCollect(s, max, redeliver)
 		return
 	}
+	var noteOf map[string]string
+	if w.verbose {
+		noteOf = map[string]string{}
+		for _, x := range w.q[s] {
+			noteOf[x.m.MsgID] = x.note
+		}
+	}
 	k := min(max, len(w.q[s]))
 	batch := make([]Message, 0, k)
 	if w.md.shuffle && k > 0 {
@@ -834,9 +842,37 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 			w.q[s] = w.q[s][k:]
 		}
 	}
+	var notes []Message
+	audits := 0
+	if w.verbose { // trace only: which collected note a batch did not handle
+		w.epochSnap("before collect")
+		for _, mm := range batch {
+			if noteOf[mm.MsgID] != "" {
+				notes = append(notes, mm)
+			}
+		}
+		if st := w.f.m(s).st; st != nil {
+			audits = len(st.Audit)
+		}
+	}
 	if err := w.f.m(s).ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
 		w.logf("side %d: batch error %v: restart", s, err)
 		w.crash(s)
+	}
+	if w.verbose && len(notes) > 0 {
+		got := w.f.handledIDs(s)
+		var ev []string
+		if st := w.f.m(s).st; st != nil && len(st.Audit) > audits {
+			for _, a := range st.Audit[audits:] {
+				ev = append(ev, a.Event)
+			}
+		}
+		for _, mm := range notes {
+			if n := noteOf[mm.MsgID]; got[n] == 0 {
+				w.logf("side %d collected note %s, not handled; batch audits: %s; %s", s, n, strings.Join(ev, " "), w.droppedNote(s, n, mm.Payload))
+			}
+		}
+		w.epochSnap("collect")
 	}
 	w.pullBoth()
 }
@@ -1044,7 +1080,16 @@ func (w *rpWorld) exec(a rpAction, rng *rand.Rand) {
 			w.unlockCollect(s)
 		}
 	case rpCrash:
+		// A crash ends a locked side's lock (open), so it takes the first
+		// collect as an unlock does: without it, two locks either side of
+		// the crash with no collect between them, longer than T together,
+		// let the relay drop a note at T that a real vault would have taken
+		// (seed 12042912861268708665 with R29RP_REFRESH; GC #24465).
+		wasLocked := w.locked[s]
 		w.crash(s)
+		if wasLocked {
+			w.unlockCollect(s)
+		}
 	case rpFault:
 		w.fail[s], w.fail429[s] = 1+a.N%3, a.B%2 == 0
 	case rpRefresh:
@@ -1415,6 +1460,11 @@ func (w *rpWorld) dumpAudit() {
 			ev = append(ev, a.Event)
 		}
 		w.trace = append(w.trace, fmt.Sprintf("audit %d: %s", s, strings.Join(ev, " ")))
+		for _, a := range w.f.m(s).st.Audit {
+			if a.Event != "crossing_abandoned" {
+				w.trace = append(w.trace, fmt.Sprintf("AUD %d %s %s ref=%s", s, a.At.Format("01-02 15:04:05"), a.Event, a.Ref))
+			}
+		}
 	}
 }
 
@@ -1477,6 +1527,7 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
+		w.epochSnap(a.String())
 	}
 	w.quiesce()
 	v := w.verdict()

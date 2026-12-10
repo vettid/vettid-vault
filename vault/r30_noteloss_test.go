@@ -55,8 +55,15 @@ var r30NoteSeeds = []struct {
 	{8495705468849050258, false, true, true, ""},
 	{14452917345793243350, false, true, true, ""}, // was the lock-wait residual: #6875's re-stamp delivers it
 	// The late window (#7898, lead a #7901): Tried by three 503s, deposited
-	// 3 days late as it is, collected after 16 days: lost, and now told.
-	{14731834898612197969, false, true, false, rpToldResidual},
+	// 3 days late as it is (unconfirmed_late). It was collected after 16
+	// days only because a crash ended the receiver's 15-day lock with no
+	// collect; a crash now collects as an unlock does (GC #24465), so the
+	// note arrives within the window and the run converges. The late
+	// window's notice is tested in r30_age_test.go (TestAgeLateWindowTold,
+	// TestAgeLateThenWindowOneNotice).
+	{14731834898612197969, false, true, false, ""},
+	// Told after 5xx: Tried by a 503, ended undelivered_window and told.
+	{6156956849457703004, false, true, false, rpToldResidual},
 }
 
 func TestR30NoteLossSeeds(t *testing.T) {
@@ -857,6 +864,23 @@ func TestR30NoteOracle(t *testing.T) {
 	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "undelivered_window", p.ID, "a") })
 	if lost, res := w.notesLost(); len(lost) != 0 || res != rpToldResidual {
 		t.Fatalf("told after a 5xx: %v %q, want the residual", lost, res)
+	}
+	// Told late (#7901): the sender's unconfirmed_late counts only with the
+	// peer's stale_or_future for the same note.
+	w = newW()
+	w.sent[0] = []string{"d"}
+	w.fiveNote["d"] = true
+	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "unconfirmed_late", p.ID, "d") })
+	if lost, res := w.notesLost(); len(lost) != 1 || res != "" {
+		t.Fatalf("unconfirmed_late without the peer's stale_or_future: %v %q", lost, res)
+	}
+	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "stale_or_future", p.ID, "d") })
+	if lost, res := w.notesLost(); len(lost) != 1 || res != "" {
+		t.Fatalf("stale_or_future on the sender's side: %v %q", lost, res)
+	}
+	f.do(1, func(m *Manager, p *Peer) { m.auditRef(f.clk, "stale_or_future", p.ID, "d") })
+	if lost, res := w.notesLost(); len(lost) != 0 || res != rpToldResidual {
+		t.Fatalf("told late: %v %q, want the residual", lost, res)
 	}
 	// Told after a crash: only with the sender's undelivered_window.
 	w = newW()

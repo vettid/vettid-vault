@@ -565,6 +565,9 @@ type PeerInfo struct {
 	// the vault's latest ik rotation; the profile.update with the new ik
 	// waits for the epoch under it (§10.8, 0.18.0).
 	RotationPending bool
+	// ForkSuspended: a connection suspended on fork evidence (§6.6). It is
+	// sent nothing, and only a new invitation, which replaces it, ends it.
+	ForkSuspended bool
 	// Alias is a connection's owner alias (connection.update, §10.4).
 	Alias string
 	// PeerKind is a connection's stored peer_kind ("service" or "", §6.4).
@@ -585,6 +588,7 @@ func info(p *Peer) PeerInfo {
 	if p.Meta != nil {
 		i.Alias = p.Meta.Alias
 	}
+	i.ForkSuspended = p.Kind == KindConnection && p.Fork != nil
 	if needsAccess(p.Kind) && p.Access != nil {
 		i.SessionExpires = p.Access.Expires
 	}

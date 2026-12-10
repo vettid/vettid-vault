@@ -105,10 +105,7 @@ func (m *Manager) rekeyFallback(p *Peer, why string, now time.Time) {
 	}
 	f := &RekeyFallback{Epoch: append([]byte(nil), ctx...), Why: why}
 	if old := p.Fallback; old != nil && bytes.Equal(old.Epoch, ctx) {
-		f.Audited = old.Audited // a retry for the same epoch
-		if f.Why == "" {
-			f.Why = old.Why
-		}
+		f.Audited = old.Audited // a retry for the same epoch (tickFallback passes its trigger)
 	}
 	p.Fallback, m.dirty = f, true
 	audit := func() {

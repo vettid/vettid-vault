@@ -40,10 +40,12 @@ import (
 // merged it converges.
 // Since VAULT-MESSAGING 0.100.4 §6.3.1 "The rekey fallback", two of these
 // (8594494249170355390, 15093282355162425551: bursts with refreshes) end in
-// the stated residual "rapid rotations exhaust the reconnect token": the
-// fallback's reconnect tries spend the token's deposits, a try is refused
-// quota_exceeded, and "The reconnect bound" makes the connection stale, a
-// cost §6.3.1 states. No note is lost in either.
+// the stated residual "rapid rotations exhaust the reconnect token",
+// reached on a path the fallback opens (the run changes once the fallback
+// exists; in 8594494249170355390 the token that runs out is the side's
+// that never runs a fallback): a reconnect try is refused quota_exceeded,
+// and "The reconnect bound" makes the connection stale, a cost §6.3.1
+// states. No note is lost in either.
 var r30NoteSeeds = []struct {
 	seed           uint64
 	burst, refresh bool

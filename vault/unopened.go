@@ -414,7 +414,8 @@ func (m *Manager) resentNotice(p *Peer, ref, kind string) (string, bool) {
 }
 
 // resentTicks (housekeeping) drops each Resent record no copy of which is
-// left: no kept entry, no waiting outbox entry, no attachment re-deposit.
+// left: no kept entry, no drop record naming it, no waiting outbox entry,
+// no attachment re-deposit.
 // None can come back then (a copy is kept only at its own deposit's 201).
 func (m *Manager) resentTicks() {
 	for _, p := range m.allPeers() {
@@ -425,6 +426,11 @@ func (m *Manager) resentTicks() {
 		if p.Keep != nil {
 			for _, k := range p.Keep.Entries {
 				live[k.InnerID] = true
+			}
+			for _, r := range p.Keep.Dropped {
+				for _, id := range r.Reserved {
+					live[id] = true
+				}
 			}
 		}
 		for _, o := range m.st.Outbox {

@@ -3,6 +3,8 @@ package vault
 import (
 	"bytes"
 	"crypto/ed25519"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -248,4 +250,86 @@ func TestUnopenedResentRecordKeptForEveryCopy(t *testing.T) {
 			t.Fatal("the record of an attachment's re-deposit went")
 		}
 	})
+}
+
+// TestUnopenedReservedEvictedToldByTheRecord: a message dropped at the cap
+// whose resend then ends untold (held_expired: an audit, no member notice)
+// is told by its mailbox's drop record, once.
+func TestUnopenedReservedEvictedToldByTheRecord(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		p.Resent = map[string]ResentMark{"m-b": {At: now}}
+		resend := &OutboxEntry{ID: "o-b", Op: OpDeposit, PeerID: c, InnerID: "m-b", Type: "message.deliver"}
+		m.st.Outbox = append(m.st.Outbox, resend)
+		e := KeptEntry{InnerID: "m-b", MsgID: "002", At: now, First: now, Mailbox: p.Relay.Mailbox, Type: "message.deliver"}
+		m.keepDrop(p, &e, now)
+		resend.Done = true // ended held_expired: no member notice
+		m.resentTicks()
+		m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+	})
+	n := 0
+	for _, a := range fx.acts(NoticeUnconfirmed) {
+		if a.Ref == "m-b" {
+			n++
+		}
+	}
+	if n != 1 || len(fx.acts(NoticeUnconfirmed)) != 1 {
+		t.Fatalf("told %d times (%d notices)", n, len(fx.acts(NoticeUnconfirmed)))
+	}
+}
+
+// TestUnopenedReservedEvictedToldOnce: two messages dropped at the cap into
+// one mailbox's record, the second with its resend reserved. Whichever of
+// the record and the resend settles first, each message is told
+// delivery_unconfirmed exactly once, also when housekeeping runs between
+// the two (0.100.4 §8.3 "once per inner id").
+func TestUnopenedReservedEvictedToldOnce(t *testing.T) {
+	for _, recordFirst := range []bool{true, false} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			now := m.now()
+			if p.Keep == nil {
+				p.Keep = &RelayKeep{}
+			}
+			p.Resent = map[string]ResentMark{"m-b": {At: now}}
+			resend := &OutboxEntry{ID: "o-b", Op: OpDeposit, PeerID: c, InnerID: "m-b", Type: "message.deliver"}
+			m.st.Outbox = append(m.st.Outbox, resend)
+			for i, id := range []string{"m-a", "m-b"} {
+				e := KeptEntry{InnerID: id, MsgID: fmt.Sprintf("00%d", i+1), At: now, First: now, Mailbox: p.Relay.Mailbox, Type: "message.deliver"}
+				m.keepDrop(p, &e, now)
+			}
+			if len(p.Keep.Dropped) != 1 || p.Keep.Dropped[0].Count != 1 || !slices.Equal(p.Keep.Dropped[0].Reserved, []string{"m-b"}) {
+				t.Fatalf("the record: %+v", p.Keep.Dropped)
+			}
+			settleRecord := func() { m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now) }
+			settleResend := func() {
+				m.notice(resend, "message.deliver", NoticeUnconfirmed, "m-b", now)
+				resend.Done = true
+				m.resentTicks()
+			}
+			if recordFirst {
+				settleRecord()
+				settleResend()
+			} else {
+				settleResend()
+				if _, ok := p.Resent["m-b"]; !ok {
+					t.Fatal("the drop record's reserved message lost its Resent record")
+				}
+				settleRecord()
+			}
+		})
+		refs := map[string]int{}
+		for _, a := range fx.acts(NoticeUnconfirmed) {
+			refs[a.Ref]++
+		}
+		if len(refs) != 2 || refs["m-a"] != 1 || refs["m-b"] != 1 {
+			t.Fatalf("record first %v: told %v, want m-a and m-b once each", recordFirst, refs)
+		}
+	}
 }

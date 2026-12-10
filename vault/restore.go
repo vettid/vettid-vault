@@ -254,7 +254,17 @@ func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
 		}
 	}
 	m.dirty = true
-	m.record(Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: ref, Audit: true, Feed: true, Priority: "high"}, now)
+	m.record(relayForkItem(p, Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: ref, Audit: true, Feed: true, Priority: "high"}), now)
+}
+
+// relayForkItem has a relay fork's feed item replace, in place, the
+// conflict's item or a refused resolve's while a conflict is recorded
+// (0.100.5 rule C "Relay links").
+func relayForkItem(p *Peer, a Activity) Activity {
+	if a.Ref == "relay" && p.Conflict != nil {
+		a.Replace, a.ReplaceRef = "identity.rotate_conflict identity.rotate_resolve_refused", candidates(p.Conflict)
+	}
+	return a
 }
 
 // abandonHandshakes drops the reconnects (and with rekeys, when all is set)

@@ -629,8 +629,8 @@ func TestMemoryOnlySendsRecordTheirEpoch(t *testing.T) {
 		}
 	}
 	f.p.Epochs = keep
-	if m.volatileHeld(&OutboxEntry{PeerID: f.p.ID, SealedUnder: id}) {
-		t.Fatal("the current epoch with no record (a state from before records) held its memory-only sends")
+	if !m.volatileHeld(&OutboxEntry{PeerID: f.p.ID, SealedUnder: id}) {
+		t.Fatal("the current epoch with no record went unheld (fail closed: every epoch is recorded)")
 	}
 }
 

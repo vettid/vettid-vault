@@ -162,6 +162,9 @@ func TestRelayS1KeepsAMemoryOnlyDeposit(t *testing.T) {
 	var calls int
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
+		if cur := curID(m.sessions[c]); p.epochMeta(cur) == nil {
+			p.Epochs = append(p.Epochs, EpochMeta{ID: cur}) // every epoch is recorded (the fixture made none)
+		}
 		m.volatile = append(m.volatile, &OutboxEntry{ID: "vol1", Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL,
 			Mailbox: p.Relay.Mailbox, Payload: []byte("x"), BestEffort: true, Created: m.now(), SealedUnder: curID(m.sessions[c])})
 	})

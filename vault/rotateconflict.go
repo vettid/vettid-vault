@@ -175,7 +175,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 			const refused = "identity.rotate_resolve_refused"
 			m.record(Activity{Kind: refused, ConnectionID: p.ID, Ref: fingerprint(want) + ":" + plan.reason, Audit: true}, s.now)
 			m.record(Activity{Kind: refused, ConnectionID: p.ID, Ref: candidates(p.Conflict), Feed: true, Priority: "high",
-				Replace: "identity.rotate_conflict", Since: p.Conflict.At}, s.now)
+				Replace: "identity.rotate_conflict", ReplaceRef: candidates(p.Conflict)}, s.now)
 			m.dirty = true
 			return nil, errNotFound
 		}
@@ -322,8 +322,10 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 			}
 		}
 	}
+	prefix := p.Chain // Q's links kept before the statement (and the path)
 	switch {
 	case i >= 0:
+		prefix = p.Chain[:i]
 		followed, _ := handshake.ParseRotation(p.Chain[i])
 		addKeys(p.Chain[:i])
 		keptLine = append(keptLine, oldIK)
@@ -377,7 +379,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	edges := edgesOf(p)
 	stop := append(append(keySet(nil), earlier...), droppedKeys...)
 	independent := reach(edges, keptLine, stop)
-	fromDropped := reach(edges, droppedKeys, earlier)
+	fromDropped := reach(edges, droppedKeys, nil) // every retained link: no dependence on what was pruned
 	rejected := append(append(keySet(nil), earlier...), droppedKeys...)
 	for _, k := range fromDropped {
 		if droppedKeys.has(k) || independent.has(k) || earlier.has(k) {
@@ -391,7 +393,12 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 			}
 		}
 	}
-	if pl.reason == "" {
+	// The reason of the first failing step in chain order: Q's own links
+	// before the conflict first, then the path walk or the followed
+	// repeat, then the whole chain.
+	if pre := admissible(prefix, rejected); pre != "" {
+		pl.reason = pre
+	} else if pl.reason == "" {
 		pl.reason = admissible(pl.chain, rejected)
 	}
 	return pl

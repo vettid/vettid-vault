@@ -313,44 +313,57 @@ func TestBatchRefAndReactivated(t *testing.T) {
 }
 
 // A refused resolve's item replaces the conflict's in place (0.100.5 §3.4
-// "Order"), and a later refusal replaces it again: one item, the same id,
-// active again (the member had read the conflict's), the time of the
-// refusal, a new seq, last in the list. Another connection's item, a
-// deleted one, or one from before the conflict (Since) is not replaced.
+// "Order"), matched by the conflict's ref (its two candidates), at any time
+// precision: one item, the same id, active again, the refusal's time, a
+// new seq, last in the list. A later refusal replaces it again, and a relay
+// fork's item replaces it (rule C "Relay links"). Another connection's
+// item, a deleted one, or another conflict's (another ref) is not replaced.
 func TestReplaceInPlace(t *testing.T) {
 	f, h := New(), featuretest.NewHost()
-	conflict := func(conn string, at time.Time) {
-		rec(f, h, at, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: conn, Ref: "A/B", Feed: true, Priority: "high"})
+	tc := t0.Add(123456789 * time.Nanosecond) // a conflict's time, not on a millisecond
+	conflict := func(conn, ref string, at time.Time) {
+		rec(f, h, at, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: conn, Ref: ref, Feed: true, Priority: "high"})
 	}
-	refuse := func(conn string, at, since time.Time) {
-		rec(f, h, at, vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: conn, Ref: "A/B", Feed: true, Priority: "high",
-			Replace: "identity.rotate_conflict", Since: since})
+	refuse := func(conn, ref string, at time.Time) {
+		rec(f, h, at, vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: conn, Ref: ref, Feed: true, Priority: "high",
+			Replace: "identity.rotate_conflict", ReplaceRef: ref})
 	}
-	conflict("c1", t0)
-	conflict("c2", t0)
-	rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c3", Feed: true})
+	conflict("c1", "A/B", tc)
+	conflict("c2", "A/B", tc)
+	conflict("c1", "C/D", tc) // a second conflict of c1 in the same tick
 	f.st.Items[0].Status = StatusRead
 	id, seq := f.st.Items[0].ID, f.st.Items[0].Seq
-	refuse("c1", t0.Add(time.Minute), t0)
-	refuse("c1", t0.Add(2*time.Minute), t0)
+	refuse("c1", "A/B", tc.Add(time.Microsecond))
+	refuse("c1", "A/B", tc.Add(time.Minute))
 	its := f.Items()
 	last := its[len(its)-1]
 	if len(its) != 3 || last.ID != id || last.Kind != "identity.rotate_resolve_refused" || last.Status != StatusActive ||
-		!last.At.Equal(t0.Add(2*time.Minute)) || last.Seq <= seq+1 {
+		!last.At.Equal(tc.Add(time.Minute).Truncate(time.Millisecond)) || last.Seq <= seq+1 {
 		t.Fatalf("not replaced in place: %+v", its)
 	}
-	if its[0].Kind != "identity.rotate_conflict" || its[0].ConnectionID != "c2" {
-		t.Fatal("another connection's item replaced")
+	if its[0].ConnectionID != "c2" || its[0].Kind != "identity.rotate_conflict" || its[1].Ref != "C/D" || its[1].Kind != "identity.rotate_conflict" {
+		t.Fatalf("another connection's or another conflict's item replaced: %+v", its)
 	}
-	// c2: its conflict item deleted, a refusal adds an item.
-	f.st.Items[0].Status = StatusDeleted
-	refuse("c2", t0.Add(3*time.Minute), t0)
-	if its := f.Items(); len(its) != 4 || its[3].Kind != "identity.rotate_resolve_refused" || its[3].ConnectionID != "c2" {
+	// The latest of two items it may replace: a plain refusal item after the
+	// conflict's (c2), then a replacing one takes the refusal's.
+	rec(f, h, tc.Add(2*time.Minute), vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: "c2", Ref: "A/B", Feed: true, Priority: "high"})
+	latest := f.Items()[3].ID
+	refuse("c2", "A/B", tc.Add(3*time.Minute))
+	its = f.Items()
+	if len(its) != 4 || its[3].ID != latest || its[0].Kind != "identity.rotate_conflict" {
+		t.Fatalf("not the latest replaced: %+v", its)
+	}
+	// A relay fork's item replaces the refusal's.
+	rec(f, h, tc.Add(4*time.Minute), vault.Activity{Kind: "connection.fork_suspected", ConnectionID: "c1", Ref: "relay", Feed: true, Priority: "high",
+		Replace: "identity.rotate_conflict identity.rotate_resolve_refused", ReplaceRef: "A/B"})
+	its = f.Items()
+	if len(its) != 4 || its[3].ID != id || its[3].Kind != "connection.fork_suspected" || its[3].Ref != "relay" {
+		t.Fatalf("the relay fork did not replace the refusal: %+v", its)
+	}
+	// Deleted: a refusal adds an item.
+	f.st.Items[1].Status = StatusDeleted // c1's C/D conflict
+	refuse("c1", "C/D", tc.Add(5*time.Minute))
+	if its := f.Items(); len(its) != 5 || its[4].Ref != "C/D" {
 		t.Fatalf("a deleted item replaced: %d items", len(its))
-	}
-	// A later conflict of c1: its refusal never takes the earlier one's item.
-	refuse("c1", t0.Add(4*time.Minute), t0.Add(4*time.Minute))
-	if its := f.Items(); len(its) != 5 || its[4].ID == id {
-		t.Fatalf("an earlier conflict's item replaced: %d items", len(its))
 	}
 }

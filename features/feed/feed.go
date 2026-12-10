@@ -13,7 +13,9 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -219,8 +221,8 @@ func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
 	return true
 }
 
-// replaced replaces in place the connection's latest item (not deleted,
-// made at or after a.Since) of kind a.Replace or a.Kind: the same item id,
+// replaced replaces in place the connection's latest item (not deleted)
+// with ref a.ReplaceRef, of a kind a.Replace names or a.Kind: the same item id,
 // active again, with a's kind, priority and ref, the time now and a new
 // seq, moved to the end (the items stay in time order) and sent again as a
 // feed.event, so the member is shown it as a new item would be. It reports
@@ -228,7 +230,8 @@ func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
 func (f *Feature) replaced(s *vault.Session, a vault.Activity, priority string) bool {
 	at := -1
 	for i, x := range f.st.Items {
-		if x.ConnectionID != a.ConnectionID || x.Status == StatusDeleted || x.At.Before(a.Since) || x.Kind != a.Replace && x.Kind != a.Kind {
+		if x.ConnectionID != a.ConnectionID || x.Status == StatusDeleted || x.Ref != a.ReplaceRef ||
+			x.Kind != a.Kind && !slices.Contains(strings.Fields(a.Replace), x.Kind) {
 			continue
 		}
 		if at < 0 || x.Seq > f.st.Items[at].Seq {

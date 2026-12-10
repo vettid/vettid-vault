@@ -60,6 +60,8 @@ func TestResolveRefusalSaysWhy(t *testing.T) {
 				f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, x).Marshal())
 			}
 			f.p.Seen = append(f.p.Seen, rcLink(t, x, a).Marshal())
+			f.p.Seen = append(f.p.Seen, rcLink(t, b, rcKey(t, 0xb0)).Marshal()) // the dropped key's own successor
+			lineBefore := len(f.p.RejectedLine)
 			if !m.rotationConflict(f.p, rcLink(t, x, b), f.now()) || f.p.Conflict == nil {
 				t.Fatal("setup: no conflict")
 			}
@@ -85,7 +87,7 @@ func TestResolveRefusalSaysWhy(t *testing.T) {
 				}
 				return
 			}
-			if err != errNotFound || f.p.Conflict == nil || !bytes.Equal(f.p.IK, f.ik1()) || len(f.p.Chain) != 1 ||
+			if err != errNotFound || f.p.Conflict == nil || !bytes.Equal(f.p.IK, f.ik1()) || len(f.p.Chain) != 1 || len(f.p.RejectedLine) != lineBefore ||
 				len(f.p.Seen) != seen || len(f.p.Rejected)+len(f.p.RejectedLine) != rej {
 				t.Fatalf("not refused with nothing changed: %v", err)
 			}
@@ -96,8 +98,7 @@ func TestResolveRefusalSaysWhy(t *testing.T) {
 			if !au.Audit || au.Feed || au.Ref != fingerprint(rcPub(a))+":"+c.want || au.ConnectionID != f.p.ID {
 				t.Fatalf("the audit: %+v", au)
 			}
-			if fd.Audit || !fd.Feed || fd.Priority != "high" || fd.Ref != want || fd.Replace != "identity.rotate_conflict" ||
-				fd.Since.IsZero() || !fd.Since.Equal(f.p.Conflict.At) {
+			if fd.Audit || !fd.Feed || fd.Priority != "high" || fd.Ref != want || fd.Replace != "identity.rotate_conflict" || fd.ReplaceRef != want {
 				t.Fatalf("the feed item: %+v", fd)
 			}
 		})
@@ -162,13 +163,14 @@ func TestResolveKeepsTheFollowedSuccessor(t *testing.T) {
 // resolve rejected.
 func TestTransitiveRejectionIndependence(t *testing.T) {
 	f := newIKL(t, "")
-	y, z, w, e, v := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90), rcKey(t, 0xa0), rcKey(t, 0xb0)
+	y, z, w, e, v, u := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90), rcKey(t, 0xa0), rcKey(t, 0xb0), rcKey(t, 0xc0)
 	chosen, dropped := rcLink(t, f.k0, f.k1), rcLink(t, f.k0, y)
 	p := &Peer{IK: f.ik1(), Chain: rawLinks(chosen),
 		Seen: rawLinks(
 			rcLink(t, y, z), rcLink(t, f.k1, z), // z: both lines; independent
 			rcLink(t, y, w),                                      // w: the dropped line only
 			rcLink(t, y, v), rcLink(t, f.k1, e), rcLink(t, e, v), // v: kept line only through e, rejected earlier
+			rcLink(t, y, e), rcLink(t, e, u), // u: the dropped line through e (rejected earlier): still reached
 		),
 		Rejected: []RejectedSuccessor{{OldIK: f.ik1(), NewIK: rcPub(e)}},
 		Conflict: &RotationConflict{OldIK: f.ik0(), Statements: rawLinks(dropped, chosen)},
@@ -185,8 +187,8 @@ func TestTransitiveRejectionIndependence(t *testing.T) {
 		}
 		return false
 	}
-	if in(z) || !in(w) || !in(v) || in(e) || len(pl.line) != 2 {
-		t.Fatalf("line: z %v w %v v %v e %v (%d)", in(z), in(w), in(v), in(e), len(pl.line))
+	if in(z) || !in(w) || !in(v) || in(e) || !in(u) || len(pl.line) != 3 {
+		t.Fatalf("line: z %v w %v v %v e %v u %v (%d)", in(z), in(w), in(v), in(e), in(u), len(pl.line))
 	}
 	if len(pl.dropped) != 1 || !bytes.Equal(pl.dropped[0].NewIK, rcPub(y)) {
 		t.Fatal("the dropped statement")
@@ -210,3 +212,81 @@ func TestProposeKeptRejectedKey(t *testing.T) {
 }
 
 func rcPub(k rcKeys) ed25519.PublicKey { return k.ik.Public().(ed25519.PublicKey) }
+
+// The reason is the first failing step in chain order: a rejected key on
+// Q's own links before the conflict comes before the followed repeat (Q
+// followed the other statement) and before the walk's no_path (Q followed
+// neither).
+func TestProposeKeptFirstFailureInChainOrder(t *testing.T) {
+	f := newIKL(t, "")
+	k2, c, x, d := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90), rcKey(t, 0xa0)
+	earlier := []RejectedSuccessor{{OldIK: rcPub(x), NewIK: f.ik1()}} // ik1 on Q's chain, rejected (defensive)
+	chosen := rcLink(t, f.k1, c)
+	p := &Peer{IK: rcPub(c), Chain: rawLinks(rcLink(t, f.k0, f.k1), rcLink(t, f.k1, k2), rcLink(t, k2, c)), Rejected: earlier,
+		Conflict: &RotationConflict{OldIK: f.ik1(), Statements: rawLinks(rcLink(t, f.k1, k2), chosen)}}
+	if pl := proposeKept(p, f.ik1(), chosen.Marshal(), chosen); pl.reason != "rejected" {
+		t.Fatalf("followed the other: %q, want rejected (before repeat)", pl.reason)
+	}
+	far := rcLink(t, x, d) // old_ik x: no seen path to it
+	q := &Peer{IK: f.ik1(), Chain: rawLinks(rcLink(t, f.k0, f.k1)), Rejected: earlier,
+		Conflict: &RotationConflict{OldIK: rcPub(x), Statements: rawLinks(rcLink(t, x, c), far)}}
+	if pl := proposeKept(q, rcPub(x), far.Marshal(), far); pl.reason != "rejected" {
+		t.Fatalf("followed neither: %q, want rejected (before no_path)", pl.reason)
+	}
+}
+
+// A relay fork found while a conflict is recorded: its feed item replaces
+// the conflict's or a refused resolve's (0.100.5 rule C "Relay links"),
+// matched by the conflict's candidates; with no conflict, a plain item.
+func TestRelayForkItemReplacesTheConflicts(t *testing.T) {
+	for _, conflict := range []bool{true, false} {
+		f := newIKL(t, "")
+		x, a, b := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90)
+		f.rotate(f.cur)
+		m := f.d.m
+		m.mu.Lock()
+		f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, x).Marshal(), rcLink(t, x, a).Marshal())
+		if conflict && (!m.rotationConflict(f.p, rcLink(t, x, b), f.now()) || f.p.Conflict == nil) {
+			m.mu.Unlock()
+			t.Fatal("setup: no conflict")
+		}
+		want := ""
+		if conflict {
+			want = candidates(f.p.Conflict)
+		}
+		m.suspendRelayFork(f.p, f.now())
+		m.mu.Unlock()
+		var got []Activity
+		for _, a := range f.d.audits("connection.fork_suspected") {
+			if a.Feed && a.Ref == "relay" {
+				got = append(got, a)
+			}
+		}
+		if len(got) != 1 || got[0].ReplaceRef != want ||
+			conflict != (got[0].Replace == "identity.rotate_conflict identity.rotate_resolve_refused") {
+			t.Fatalf("conflict %v: %+v", conflict, got)
+		}
+	}
+}
+
+// Only a relay fork's item replaces the conflict's: an epoch fork found
+// while a conflict is recorded makes its own item.
+func TestEpochForkItemDuringAConflictIsItsOwn(t *testing.T) {
+	f := newIKL(t, "")
+	x, a, b := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90)
+	f.rotate(f.cur)
+	m := f.d.m
+	m.mu.Lock()
+	f.p.Seen = append(f.p.Seen, rcLink(t, f.k1, x).Marshal(), rcLink(t, x, a).Marshal())
+	if !m.rotationConflict(f.p, rcLink(t, x, b), f.now()) || f.p.Conflict == nil {
+		m.mu.Unlock()
+		t.Fatal("setup: no conflict")
+	}
+	m.suspendForkRef(f.p, "epoch", f.now())
+	m.mu.Unlock()
+	for _, a := range f.d.audits("connection.fork_suspected") {
+		if a.Feed && (a.Replace != "" || a.ReplaceRef != "") {
+			t.Fatalf("an epoch fork's item replaces: %+v", a)
+		}
+	}
+}

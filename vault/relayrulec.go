@@ -176,7 +176,7 @@ func (m *Manager) suspendRelayFork(p *Peer, now time.Time) {
 		m.suspendForkRef(p, "relay", now)
 		return
 	}
-	m.record(Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: "relay", Audit: true, Feed: true, Priority: "high"}, now)
+	m.record(relayForkItem(p, Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: "relay", Audit: true, Feed: true, Priority: "high"}), now)
 }
 
 // relayBlocked reports whether nothing may be sent to the peer with id:

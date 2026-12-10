@@ -333,4 +333,12 @@ func TestProposeKeptChecksTheStartKey(t *testing.T) {
 	if pl := proposeKept(q, f.ik1(), keep.Marshal(), keep); pl.reason != "rejected" {
 		t.Fatalf("chain from old_ik: %q, want rejected", pl.reason)
 	}
+	// Q followed the other statement from the rejected old_ik, and a later
+	// followed link reaches the chosen key: rejected (the start), not
+	// repeat (the followed key equal to the chosen one).
+	r := &Peer{IK: rcPub(c), Rejected: rej, Chain: rawLinks(first, rcLink(t, x, c)),
+		Conflict: &RotationConflict{OldIK: f.ik1(), Statements: rawLinks(first, keep)}}
+	if pl := proposeKept(r, f.ik1(), keep.Marshal(), keep); pl.reason != "rejected" {
+		t.Fatalf("followed the other to the chosen key: %q, want rejected (before repeat)", pl.reason)
+	}
 }

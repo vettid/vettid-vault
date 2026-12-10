@@ -137,7 +137,7 @@ func TestRelayRotInheritedUnansweredAtTheOpenIsNotHeldByThePhone(t *testing.T) {
 	}
 	// One attempt per unlock: Start makes no second one.
 	rot0, reg0 := io.rw.log()
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if rot, reg := io.rw.log(); len(rot) != len(rot0) || len(reg) != len(reg0) {
@@ -215,7 +215,7 @@ func TestRelayRotPhoneUnlockConfirmingAMoveIsAnsweredOK(t *testing.T) {
 	if move != nil || !bundleNames(uo.VaultBundle, io.k) {
 		t.Fatalf("move %+v", move)
 	}
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if rot, _ := io.rw.log(); len(rot) == len(rot0) {
@@ -366,7 +366,7 @@ func TestRelayRotRecoveryOwnKeyWaitNotAudited(t *testing.T) {
 	f.opts.Features = append(f.opts.Features, sink)
 	m, _ = f.phoneUnlock(t)
 	defer m.Crash()
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {

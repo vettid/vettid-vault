@@ -767,7 +767,7 @@ func TestRelayS1DemotedDeviceGetsItsUpdateAfterTheRekey(t *testing.T) {
 	}
 	fx.m = m
 	updates := fx.captureUpdates()
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	fx.drain()

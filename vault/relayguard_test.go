@@ -336,7 +336,7 @@ func TestRunStopsOnRelayClosed(t *testing.T) {
 	f.m.collector = cc
 	f.m.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { done <- f.m.Run(context.Background()) }()
+	go func() { done <- f.m.Run(t.Context()) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, ErrRelayClosed) {

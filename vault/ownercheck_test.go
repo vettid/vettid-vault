@@ -490,7 +490,7 @@ func TestOwnerCheckClockStart(t *testing.T) {
 	d2 := newDevFixture(t)
 	d2.m.addFeature(&ocFeature{})
 	d2.m.st.OwnerCheck = nil
-	if err := d2.m.Start(context.Background()); err != nil {
+	if err := d2.m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if rec := d2.m.st.OwnerCheck; rec == nil || rec.Deadline.Before(time.Now().Add(23*time.Hour)) {

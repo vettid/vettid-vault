@@ -197,7 +197,7 @@ func TestRelayRotCurrentMailboxUnknownWhilePending(t *testing.T) {
 		t.Fatalf("current %+v", c)
 	}
 	fx.w.rotate = []error{relayErr(403, "forbidden")} // the unlock's attempt is refused again
-	if err := fx.m.Start(context.Background()); err != nil {
+	if err := fx.m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	fx.w.mu.Lock()

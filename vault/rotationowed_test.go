@@ -52,7 +52,7 @@ func TestFailedRecoveryRotationIsRetriedAtTheNextUnlock(t *testing.T) {
 	if m2.st.RotationOwed == nil || m2.st.RotationOwed.Recovery != recID || len(m2.st.Rotations) != 0 {
 		t.Fatalf("the stored state lost the mark: %+v, %d rotations", m2.st.RotationOwed, len(m2.st.Rotations))
 	}
-	if err := m2.Start(context.Background()); err != nil {
+	if err := m2.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if len(m2.st.Rotations) != 0 || m2.st.RotationOwed == nil || sink.has("identity.rotated") {
@@ -87,7 +87,7 @@ func TestFailedRecoveryRotationIsRetriedAtTheNextUnlock(t *testing.T) {
 	}
 	m3 := f.mustUnlock(testPIN, f.phoneUS)
 	defer m3.Crash()
-	if err := m3.Start(context.Background()); err != nil {
+	if err := m3.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if len(m3.st.Rotations) != 1 {
@@ -121,7 +121,7 @@ func TestRotationOwedKeptOnRetryFailureAndClearedByAnyRotation(t *testing.T) {
 		}
 	}
 	m2.mu.Unlock()
-	if err := m2.Start(context.Background()); err != nil {
+	if err := m2.Start(t.Context()); err != nil {
 		t.Fatalf("a failed retry failed the unlock: %v", err)
 	}
 	if m2.st.RotationOwed == nil || m2.st.RotationOwed.Recovery != recID {

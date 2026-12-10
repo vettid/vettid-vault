@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1493,8 +1494,32 @@ func rpRun(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, []s
 // rpRunModes is the mode set every run of this process uses (from the env).
 var rpRunModes = rpEnvModes()
 
+// rpNoStrayRunners fails the run while another test's vault still has
+// its attachments runner going. The run's crypto randomness is one seeded
+// stream for the whole process (cryptotest.SetGlobalRandom): a goroutine
+// of another vault that draws from it, as that runner may on its
+// wall-clock tick, shifts every later draw and with it the run, so that a
+// seed no longer replays. A test that starts a vault passes its own
+// t.Context(), which ends the runner when the test ends; the runner exits
+// at once, so it is waited for briefly.
+func rpNoStrayRunners(t *testing.T) {
+	t.Helper()
+	const frame = "vault.(*Manager).attLoop("
+	var n int
+	for wait := 0; wait < 50; wait++ {
+		buf := make([]byte, 1<<22)
+		n = strings.Count(string(buf[:runtime.Stack(buf, true)]), frame)
+		if n == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%d attachments runners of other vaults still running: a seeded run would not replay (start a test's vault with t.Context())", n)
+}
+
 // rpRunFP is rpRun with the run's fingerprint.
 func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, []string, string) {
+	rpNoStrayRunners(t)
 	cryptotest.SetGlobalRandom(t, rs)
 	// A fixed start time from the seed: the fixtures are made at it, and
 	// from then on everything runs on the run's clock.

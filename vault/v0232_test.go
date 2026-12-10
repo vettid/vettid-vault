@@ -50,7 +50,7 @@ func TestUnlockedNamesDevice(t *testing.T) {
 	m := deviceUnlock(t, d, nil)
 	s := &recSink{}
 	m.addFeature(s)
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if a, ok := s.find("vault.unlocked"); !ok || a.DeviceID != d.devPeer.ID {
@@ -70,7 +70,7 @@ func TestUnlockedNamesDeviceOnMoveConfirmation(t *testing.T) {
 	}
 	s := &recSink{}
 	m.addFeature(s)
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if a, ok := s.find("vault.unlocked"); !ok || a.DeviceID != d.devPeer.ID {
@@ -91,7 +91,7 @@ func TestUnlockedPINOnlyNoDevice(t *testing.T) {
 	}
 	s := &recSink{}
 	m.addFeature(s)
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if a, ok := s.find("vault.unlocked"); !ok || a.DeviceID != "" {

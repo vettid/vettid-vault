@@ -95,7 +95,7 @@ func TestActivitySinks(t *testing.T) {
 	if !s.has("drop.forbidden_type") {
 		t.Fatalf("drop not recorded: %+v", s.got)
 	}
-	if err := d.m.Start(context.Background()); err != nil {
+	if err := d.m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if !s.has("vault.unlocked") {

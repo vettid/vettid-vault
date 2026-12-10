@@ -106,7 +106,7 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 					// An owner fetch's transfer (its own cleanup over
 					// transfer's): the admission panics.
 					m.opt.Transfers = gateFunc(plant)
-					m.attStart(context.Background())
+					m.attStart(t.Context())
 					m.att.fetchQ = append(m.att.fetchQ, &attFetch{device: d.devPeer.ID, req: envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T72", Type: "message.attachment.get"},
 						att: id, at: m.now()})
 					return
@@ -115,7 +115,7 @@ func TestAPanicUnderAnInlineLockInTheAttachmentsRunnerEndsTheVault(t *testing.T)
 					a.Entries[id] = &AttEntry{ID: id, Conn: "c1", Dir: DirOut, State: AttPreparing, Key: make([]byte, 32),
 						Blob: &AttBlob{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T71", Key: make([]byte, 32)}}
 				}
-				m.attStart(context.Background())
+				m.attStart(t.Context())
 			})
 			var pe *PanicError
 			select {

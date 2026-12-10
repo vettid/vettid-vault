@@ -128,3 +128,25 @@ func (r *wsAskRelay) Collector(_ context.Context, ws bool) (Collector, error) {
 	*r.asked = append(*r.asked, ws)
 	return &fakeCollector{}, nil
 }
+
+// While an old mailbox is still collected, the drain's completion keeps
+// the long-poll: a stream would not be chosen (§3.4.1 "Order of
+// processing"), so nothing is dropped for it.
+func TestDrainKeepsTheLongPollWithOldMailboxes(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	m.opt.WebSocket, m.opt.RelayKeyRotation, m.unlockDrain = true, true, false
+	m.st.Relay.Old = append(m.st.Relay.Old, OldRelayKey{Mailbox: "old-mb", Anchor: m.now()})
+	c := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	m.collector = c
+	m.mu.Unlock()
+	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.unlockDrain || m.toStream {
+		t.Fatalf("drain %v, handed to a stream %v", m.unlockDrain, m.toStream)
+	}
+}

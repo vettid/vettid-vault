@@ -695,3 +695,22 @@ func TestRekeyFallbackUpdatePassesTableB(t *testing.T) {
 		t.Fatal("a refused update passed")
 	}
 }
+
+// A second trigger on a deferred fallback keeps the first cause: the
+// record's and the audit's ref stay "unanswered" (recheck item 3).
+func TestRekeyFallbackKeepsTheFirstCause(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ctx := m.fallbackCtx(f.p)
+	f.p.Fallback = &RekeyFallback{Epoch: append([]byte(nil), ctx...), Why: fallbackUnanswered, Deferred: true}
+	m.rekeyFallback(f.p, fallbackSplit, f.now())
+	if f.p.Fallback == nil || f.p.Fallback.Why != fallbackUnanswered {
+		t.Fatalf("the first cause was replaced: %+v", f.p.Fallback)
+	}
+	if refs := rf1AuditRefs(m, "rekey_fallback"); len(refs) > 1 || len(refs) == 1 && refs[0] != fallbackUnanswered {
+		t.Fatalf("audited %v", refs)
+	}
+}

@@ -194,7 +194,7 @@ func (m *Manager) hIdentityRotate(_ context.Context, s *Session, in *envelope.In
 		id := s.epoch.ID()
 		ep = id[:]
 	}
-	m.applyIDLinks(s.peer, links, ep, s.now)
+	m.idPassed = m.applyIDLinks(s.peer, links, ep, s.now)
 	return nil, nil
 }
 

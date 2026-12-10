@@ -591,8 +591,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// identity.rotate and relay.address.update, an identity statement's
 		// own refusals) or suspended the record.
 		n := m.peerKeyRefusals + m.rotationRefusals
+		m.idPassed = false
+		idStatement := in.Type == "identity.rotate" || in.Type == "relay.address.update"
 		defer func() {
-			if m.peerKeyRefusals+m.rotationRefusals == n {
+			if m.peerKeyRefusals+m.rotationRefusals == n && (!idStatement || m.idPassed) {
 				m.splitProof(p, ep, in, now)
 			}
 		}()

@@ -130,6 +130,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 			return nil
 		}
 		if m.rk5(s, u.Rotations) {
+			m.idPassed = true
 			m.ruleUDuplicate(p, now)
 		}
 		return nil
@@ -171,6 +172,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 	if !m.rk5(s, u.Rotations) {
 		return nil
 	}
+	m.idPassed = true
 	passed := make([]ed25519.PublicKey, 0, len(links))
 	for _, l := range links {
 		passed = append(passed, l.Old)

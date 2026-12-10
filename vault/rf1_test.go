@@ -393,7 +393,7 @@ func (f *ikl) rf1Split() {
 // no fallback and abandons no rekey; one that is followed does (pair
 // finding 2).
 func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
-	for _, c := range []string{"followed", "dropped at a resolution", "rejected ik", "unknown ik", "bad rotation"} {
+	for _, c := range []string{"followed", "dropped at a resolution", "rejected ik", "unknown ik", "bad rotation", "stale", "duplicate", "rate limited"} {
 		t.Run(c, func(t *testing.T) {
 			f := newIKL(t, "")
 			f.rf1Rekey()
@@ -417,13 +417,28 @@ func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
 			}
 			f.off += time.Minute
 			id, _ := envelope.NewULID(f.now())
+			ts := f.now()
+			// Returned before Table B ran (the identity handler never saw it):
+			// no proof of a split, even with links that would be followed.
+			switch c {
+			case "stale":
+				ts = ts.Add(-30 * 24 * time.Hour)
+			case "duplicate":
+				f.d.m.mu.Lock()
+				f.d.m.st.SeenInner[f.p.ID+"|"+id] = f.now()
+				f.d.m.mu.Unlock()
+			case "rate limited":
+				f.d.m.mu.Lock()
+				f.d.m.rates[f.p.ID] = &rateWindow{start: f.now(), n: PeerRateLimit}
+				f.d.m.mu.Unlock()
+			}
 			var raws []json.RawMessage
 			for _, l := range links {
 				raws = append(raws, l.Marshal())
 			}
 			arr, _ := json.Marshal(raws)
 			body := strictjson.NewBuilder().Raw("rotation", links[len(links)-1].Marshal()).Raw("rotations", arr).Bytes()
-			raw, err := f.cur.Seal(&envelope.Inner{ID: id, Type: "identity.rotate", TS: f.now(), Body: body})
+			raw, err := f.cur.Seal(&envelope.Inner{ID: id, Type: "identity.rotate", TS: ts, Body: body})
 			if err != nil {
 				t.Fatal(err)
 			}

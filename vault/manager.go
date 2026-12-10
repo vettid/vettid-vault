@@ -342,6 +342,12 @@ type Manager struct {
 	// a resolution): 0.100.4 §6.3.1's proof of a split is judged only on a
 	// message nothing refused.
 	rotationRefusals int
+	// idPassed: the identity statement of the message being dispatched (an
+	// identity.rotate's links, a relay.address.update's RK5) passed Table B.
+	// Only then is either judged a proof of a split (0.100.4 §6.3.1): one
+	// that returned early (stale, rate limited, a duplicate) was never
+	// checked.
+	idPassed bool
 	// msgJTI is the collect jti of the message being handled (RELAY-PROTOCOL 0.4.0 §6.3): the token it was deposited
 	// under, "" when the relay gave none.
 	msgJTI string

@@ -835,6 +835,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		}
 		dropParsedInit(b)
 	}
+	m.splitProof(p, ep, in, now) // 0.100.4 §6.3.1: refused rekey_not_current_epoch below or not
 	if kr.Current() != ep {
 		if bytes.Equal(epID[:], p.confirmedID()) && ep.HasRK() {
 			namedConf = true
@@ -2010,6 +2011,7 @@ func (m *Manager) hasOutgoing(peerID string, purpose handshake.Purpose) bool {
 func (m *Manager) startRekey(p *Peer, now time.Time) {
 	kr := m.sessions[p.ID]
 	if kr == nil || kr.Current() == nil || m.hasOutgoing(p.ID, handshake.PurposeRekey) || p.Standing.Token == "" || p.suspended() || m.rekeyHeld(p) ||
+		m.fallbackBlocksRekey(p, kr.Current()) || // 0.100.4 §6.3.1: no rekey under an epoch the fallback is for
 		(m.rekeyBlocked(p) || m.hasOutgoing(p.ID, handshake.PurposeReconnect)) { // 0ee0078 handshakes.go:966: neither
 		// An open reconnect of the vault's own makes the new epoch: a rekey
 		// beside it would only cross it (and replace its pending epoch).

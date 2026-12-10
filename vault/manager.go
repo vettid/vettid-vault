@@ -337,6 +337,17 @@ type Manager struct {
 	// accepted there that a handler then answers with an error (a
 	// request's bad_request, say) still counts as accepted.
 	peerKeyRefusals int
+	// rotationRefusals counts, besides those, the identity statements a
+	// handler refuses without drop.peer_key (bad_rotation, a link dropped at
+	// a resolution): 0.100.4 §6.3.1's proof of a split is judged only on a
+	// message nothing refused.
+	rotationRefusals int
+	// idPassed: the identity statement of the message being dispatched (an
+	// identity.rotate's links, a relay.address.update's RK5) passed Table B.
+	// Only then is either judged a proof of a split (0.100.4 §6.3.1): one
+	// that returned early (stale, rate limited, a duplicate) was never
+	// checked.
+	idPassed bool
 	// msgJTI is the collect jti of the message being handled (RELAY-PROTOCOL 0.4.0 §6.3): the token it was deposited
 	// under, "" when the relay gave none.
 	msgJTI string
@@ -466,6 +477,20 @@ type Manager struct {
 	// holds the batch back, which would read as drained): S1's tick waits
 	// for it (RK13).
 	s1Drained bool
+	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
+	// unlockdrain.go), until the vault locks: the rekey fallback is judged
+	// only from then on. drainPoints: the mailboxes whose drain point is
+	// reached; drainOwed: collected messages deposited by t not yet
+	// processed. toStream: the drain just completed with a WebSocket
+	// wanted: the long-poll collector gives way to a stream.
+	unlockDrain bool
+	drainPoints map[string]bool
+	drainOwed   map[string]bool
+	toStream    bool
+	// collectorMailbox: the current mailbox when the collector was made,
+	// the one a collector of one mailbox polls: its drain point is that
+	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.
+	collectorMailbox string
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.

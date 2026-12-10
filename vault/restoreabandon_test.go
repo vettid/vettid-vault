@@ -125,7 +125,7 @@ func TestRotatedReconnectAbandonedAtUnlock(t *testing.T) {
 	// stays (only a new connection's devices hear that it failed).
 	d.m = m
 	_ = d.appInbox()
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	for _, ev := range d.appInbox() {
@@ -229,7 +229,7 @@ func TestRotatedConnectionRequestAbandonedAtUnlock(t *testing.T) {
 	}
 	m.mu.Unlock()
 	// The next unlock's start: its write, then its drain.
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	failed := false

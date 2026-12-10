@@ -551,6 +551,10 @@ type Peer struct {
 	// rejected too. Kept apart from Rejected, the dropped statements
 	// themselves: only those take rule C's "dropped at a resolution" path.
 	RejectedLine []RejectedSuccessor `json:"rejected_line,omitempty"`
+	// Fallback is 0.100.4 §6.3.1 "The rekey fallback"'s record: the epoch
+	// a fallback reconnect was started (or counted, or deferred) for. No
+	// second fallback and no rekey under that epoch while it is current.
+	Fallback *RekeyFallback `json:"rekey_fallback,omitempty"`
 
 	// PeerKind is what the inviter declared in the invitation bundle
 	// ("service", 0.69.0, §6.4): read at connection.invite.accept, copied
@@ -1114,6 +1118,10 @@ type OutgoingHS struct {
 	// sends nothing.
 	OwnChain   *int   `json:"own_chain,omitempty"`
 	InitOutbox string `json:"init_outbox,omitempty"`
+	// Accepted is when the relay answered 201 to this handshake's hs.init
+	// (0.100.4 §6.3.1 "The rekey fallback": a rekey's 48 hours run from
+	// it); zero while the hs.init is not yet deposited.
+	Accepted time.Time `json:"accepted,omitzero"`
 	// Replaced marks a rekey open when a restore was accepted: it was made
 	// on an epoch of the replaced line (§6.6); it blocks nothing, and its
 	// hs.resp is fork evidence when it carries a later ts.
@@ -1354,4 +1362,18 @@ type Settings struct {
 	// The idle lock (§3.6.8, 0.29.0, release L): seconds past the
 	// owner-check deadline; 0 = the default, 7 days.
 	IdleLockSeconds uint64 `json:"idle_lock_after,omitempty"`
+}
+
+// RekeyFallback is a connection's record of 0.100.4 §6.3.1 "The rekey
+// fallback": Epoch is the epoch the fallback reconnect names (the current
+// one, or after a demotion the one §3.4.1 names); Deferred, that a hold
+// keeps it back, judged again when the hold ends.
+type RekeyFallback struct {
+	Epoch    []byte `json:"epoch"`
+	Deferred bool   `json:"deferred,omitempty"`
+	// Why is the trigger, the audit's ref: "unanswered" (48 hours after
+	// the rekey's 201) or "abandoned_epoch" (proof of a split); Audited:
+	// rekey_fallback is audited once per epoch, not at each retry.
+	Why     string `json:"why,omitempty"`
+	Audited bool   `json:"audited,omitempty"`
 }

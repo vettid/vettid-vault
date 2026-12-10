@@ -276,6 +276,9 @@ func TestPreActivationAndRequestToken(t *testing.T) {
 	if _, seen := d.m.st.SeenMsgIDs[msgID]; seen {
 		t.Fatal("message after our approval was acked before activation")
 	}
+	if !d.m.drainOwed[msgID] {
+		t.Fatal("left for redelivery, yet not owed to the unlock's drain (0.100.6 §12.2: only a rule-T deferral counts as processed)")
+	}
 	// The peer's approval activates the connection.
 	vaultPK := d.m.keys.relay.Public().(ed25519.PublicKey)
 	mint := func(q int64) string {

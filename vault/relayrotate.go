@@ -1389,12 +1389,7 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 
 // resetCollector drops the collect session: the next one collects with
 // the key now current.
-func (m *Manager) resetCollector() {
-	if m.collector != nil {
-		_ = m.collector.Close()
-		m.collector = nil
-	}
-}
+func (m *Manager) resetCollector() { m.dropCollector() }
 
 // relayRefusedState reports the refused state, for vault.status (§10.2,
 // §3.4 "What the member sees").

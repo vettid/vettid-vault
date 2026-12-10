@@ -37,6 +37,16 @@ const (
 	ackAfterFlush disposition = iota // durable: ack once the batch is flushed
 	ackNow                           // ephemeral: ack after handling
 	noAck                            // leave for redelivery (inactive epoch)
+	deferAck                         // as noAck, but processed for the unlock's drain (a rule-T deferral)
+)
+
+// The unlock's drain (0.100.6 §12.2): t is the unlock plus DrainSkew (the
+// skew RELAY-PROTOCOL §4.1 allows); a mailbox's drain point is its first
+// long-poll collect started DrainPointAfter after the unlock or later that
+// returns fewer than max. Both on the vault's clock.
+const (
+	DrainSkew       = 90 * time.Second
+	DrainPointAfter = 180 * time.Second
 )
 
 // Start runs the unlock sequence of §12.2 (re-mint tokens and start
@@ -82,7 +92,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.locked {
 		return ErrLocked
 	}
-	m.attStart(ctx)  // finishes what a lock or crash interrupted, from the index (§10.5.1)
+	m.attStart(ctx) // finishes what a lock or crash interrupted, from the index (§10.5.1)
+	if h := testAfterAttStart; h != nil {
+		h(m)
+	}
 	m.reportAppKey() // a backup bit first recorded by this release (0.16.0)
 	m.drainOutbox(ctx)
 	if err := m.flushIfDirty(ctx); err != nil || !m.relayRotation() {
@@ -98,9 +111,18 @@ func (m *Manager) Start(ctx context.Context) error {
 	return m.flushIfDirty(ctx)
 }
 
+// testAfterAttStart, set only by tests, runs in Start right after the
+// attachments runner starts.
+var testAfterAttStart func(m *Manager)
+
 // Run collects and processes batches until ctx ends or the vault locks.
 func (m *Manager) Run(ctx context.Context) (err error) {
 	defer func() { err = m.withPanic(err) }()
+	// What Run starts (the attachments runner, Start's) lives only as long
+	// as Run: a return while the caller's context is still live (a failed
+	// write, a lock, a closed relay) ends it too.
+	ctx, endRun := context.WithCancel(ctx)
+	defer endRun()
 	if err := m.Start(ctx); err != nil {
 		return err
 	}
@@ -195,16 +217,30 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	}
 	msgs, err := c.Next(ctx)
 	m.collectedCurrent()
+	m.mu.Lock()
+	if m.collector != c {
+		// Dropped while it collected (a new set of mailboxes, a rotation):
+		// what it collected since stays owed to the drain.
+		m.drainKeep(c)
+	} else if err != nil {
+		m.dropCollector()
+	}
+	m.mu.Unlock()
 	if err != nil {
-		m.mu.Lock()
-		if m.collector == c {
-			_ = c.Close()
-			m.collector = nil
-		}
-		m.mu.Unlock()
 		return 0, err
 	}
-	return len(msgs), m.ProcessBatch(ctx, c, msgs)
+	err = m.ProcessBatch(ctx, c, msgs)
+	m.mu.Lock()
+	if m.toStream {
+		// The drain is complete: the long-poll gives way to the stream
+		// (getCollector opens it at the next step).
+		m.toStream = false
+		if m.collector == c {
+			m.dropCollector()
+		}
+	}
+	m.mu.Unlock()
+	return len(msgs), err
 }
 
 func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
@@ -224,7 +260,9 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 		c = cr.NewPollCollector(m.opt.PollWait)
 	} else {
 		var err error
-		ws := m.opt.WebSocket && !(m.relayRotation() && m.collectsOld()) // §3.4.1 "Order of processing"
+		// §3.4.1 "Order of processing"; 0.100.6 §12.2: by long-poll while
+		// the unlock's drain is open (a stream never shows a short collect).
+		ws := m.opt.WebSocket && m.unlockDrain && !(m.relayRotation() && m.collectsOld())
 		if c, err = m.relay.Collector(ctx, ws); err != nil {
 			return nil, err
 		}
@@ -233,6 +271,7 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 		c = m.rotationCollector(ctx, c) // §3.4: and the old mailboxes still collected
 	}
 	m.collector = c
+	m.collectorMailbox = m.st.Relay.Mailbox // what a lone collector polls (0.100.6 §12.2)
 	return c, nil
 }
 
@@ -263,18 +302,20 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	processed := make([]bool, len(msgs))
 	for i, msg := range msgs {
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
-		switch m.handleMessage(ctx, msg, now) {
+		d := m.handleMessage(ctx, msg, now)
+		switch d {
 		case ackAfterFlush:
 			durable = append(durable, msg.MsgID)
 			processed[i] = true
 		case ackNow:
 			ephemeral = append(ephemeral, msg.MsgID)
 			processed[i] = true
-		case noAck:
+		case noAck, deferAck:
 			if m.st != nil {
 				delete(m.st.SeenMsgIDs, msg.MsgID) // process it again on redelivery
 			}
 		}
+		m.drainNote(msg, processed[i] || d == deferAck)
 		if m.locked {
 			m.msgMailbox = ""
 			return ErrSplitBrain
@@ -302,6 +343,13 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 			m.s1Drained = true
 		}
 	}
+	if !m.unlockDrain && m.drainComplete(c, msgs, now) {
+		m.unlockDrain = true // 0.100.6 §12.2: until the vault locks
+		// A stream only where getCollector would open one (not while old
+		// mailboxes are collected).
+		m.toStream = m.opt.WebSocket && !(m.relayRotation() && m.collectsOld())
+	}
+	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {
 		m.holdAnswers = false
 		if m.drainedOnce {
@@ -566,10 +614,25 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush // §3.4.1 acceptFrom step 4, Table A: an earlier key after its cut-off
 	}
 	if m.ruleTDefers(p, in, now) {
-		return noAck // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
+		return deferAck // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
 	}
 	if m.beforeAccept(p, ep, in, now) {
 		return ackAfterFlush
+	}
+	if in.Type != handshake.TypeInit {
+		// 0.100.4 §6.3.1 "The rekey fallback", at once (a rekey hs.init:
+		// after Table B, handleRekeyInit): judged once the handler is done,
+		// and only if nothing refused the message as a peer key (Table B in
+		// identity.rotate and relay.address.update, an identity statement's
+		// own refusals) or suspended the record.
+		n := m.peerKeyRefusals + m.rotationRefusals
+		m.idPassed = false
+		idStatement := in.Type == "identity.rotate" || in.Type == "relay.address.update"
+		defer func() {
+			if m.peerKeyRefusals+m.rotationRefusals == n && (!idStatement || m.idPassed) {
+				m.splitProof(p, ep, in, now)
+			}
+		}()
 	}
 	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" && p.Keep != nil {
 		// §3.4.2 RK14 step 3: a delivered or read receipt ends the keep of

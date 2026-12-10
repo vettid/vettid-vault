@@ -130,6 +130,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 			return nil
 		}
 		if m.rk5(s, u.Rotations) {
+			m.idPassed = true
 			m.ruleUDuplicate(p, now)
 		}
 		return nil
@@ -171,6 +172,7 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 	if !m.rk5(s, u.Rotations) {
 		return nil
 	}
+	m.idPassed = true
 	passed := make([]ed25519.PublicKey, 0, len(links))
 	for _, l := range links {
 		passed = append(passed, l.Old)
@@ -308,6 +310,7 @@ func (m *Manager) rk5(s *Session, rots []*handshake.Rotation) bool {
 		return false // the record is suspended (acceptFrom step 1 refused it)
 	case "bad_rotation":
 		m.audit(now, "bad_rotation", p.ID) // as applyIDLinks: no drop.peer_key
+		m.rotationRefusals++
 		return false
 	default:
 		m.refusePeerKey(p, reason, now) // Table B refuses a link: none is followed

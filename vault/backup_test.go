@@ -25,7 +25,7 @@ func TestCredentialBackupBit(t *testing.T) {
 	d.m.addFeature(bf)
 	var evs []LifecycleEvent
 	d.m.opt.Lifecycle = func(ev LifecycleEvent) { evs = append(evs, ev) }
-	if err := d.m.Start(context.Background()); err != nil {
+	if err := d.m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if b := d.m.CredentialBackup(); b == nil || !*b {

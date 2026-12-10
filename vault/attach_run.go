@@ -140,11 +140,17 @@ func (m *Manager) attDropBlob(id string) {
 
 // attStart starts the runner (Start, with the vault's lock held). It
 // lives as long as ctx, the run loop's: a vault whose loop ended (a lock,
-// a shutdown) moves no blob.
+// a shutdown) moves no blob. A runner still live is kept, even one started
+// by an earlier Start under another context: no production path does that
+// (only Run calls Start, enclave/host.go and vaultctl; tests that drive
+// Step call Start once).
 func (m *Manager) attStart(parent context.Context) {
-	if m.att != nil {
+	if m.att != nil && m.att.ctx.Err() == nil {
 		return
 	}
+	// None, or one whose context has ended (an earlier Run returned) and
+	// whose loop has not yet cleared it: a new one takes its place (the old
+	// loop clears m.att only while it is still its own).
 	ctx, cancel := context.WithCancel(parent)
 	m.att = &attRunner{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), running: map[string]bool{}, fetching: map[string]int{}, lastRun: map[string]time.Time{}}
 	r := m.att

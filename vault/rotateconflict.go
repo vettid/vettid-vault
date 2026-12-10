@@ -50,6 +50,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 			// The copy the holder dropped at a resolution: refused, no
 			// new suspension.
 			m.audit(now, "rotation_rejected", p.ID)
+			m.rotationRefusals++
 			return true
 		}
 	}

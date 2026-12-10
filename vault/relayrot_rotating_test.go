@@ -382,7 +382,7 @@ func (fx *rotFx) open() {
 		fx.t.Fatal(err)
 	}
 	fx.m = m
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(fx.t.Context()); err != nil {
 		fx.t.Fatal(err)
 	}
 }

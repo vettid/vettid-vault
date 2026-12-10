@@ -969,6 +969,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	m.tellingAttempt(p, e, err == nil, mayHaveStored(err), now) // §3.4.2 RK14 step 2: the dedupe's 76 days
 	if err == nil {
 		m.recordDepositTime(e, msgID, now)
+		m.initAccepted(e, m.now()) // 0.100.4 §6.3.1: a rekey's 48 hours run from this 201, read when the relay answered (not the drain's start)
 		m.keepForS2(e, tok)
 		m.keepDeposit(p, e, msgID, now) // §3.4.2 RK14 step 3
 		return nil
@@ -1165,7 +1166,7 @@ func (m *Manager) housekeeping(now time.Time) {
 		if !sortedOK {
 			continue // removed earlier in this loop
 		}
-		if og.New == nil && now.Sub(og.Created) > HandshakeTTL {
+		if og.New == nil && now.Sub(og.Created) > HandshakeTTL && !m.fallbackOwns(og) {
 			m.abandonOutgoing(id, now) // its tokens are revoked too (§6.6, review M3)
 			p := m.peer(og.PeerID)
 			switch {
@@ -1177,6 +1178,7 @@ func (m *Manager) housekeeping(now time.Time) {
 	}
 	for _, p := range m.allPeers() {
 		m.tickDemoted(p, now)
+		m.tickFallback(p, now) // 0.100.4 §6.3.1: a deferred fallback, once its hold ends
 		m.tickStale(p, now)
 		if m.bWaitsFor(p, now) {
 			// B waits for the batch's messages (tickPendingB): nothing

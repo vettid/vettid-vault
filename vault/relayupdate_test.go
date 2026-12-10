@@ -303,7 +303,7 @@ func TestRelayRotUnlockResendsTheAddressUpdate(t *testing.T) {
 	}
 	fx.m = m
 	got := fx.captureUpdates()
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })
@@ -787,7 +787,7 @@ func TestRelayRotOwedUpdateSentAtUnlock(t *testing.T) {
 	}
 	fx.m = m
 	got := fx.captureUpdates()
-	if err := m.Start(context.Background()); err != nil {
+	if err := m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) { m.flushThenDrain(context.Background()) })

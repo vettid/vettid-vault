@@ -73,7 +73,7 @@ func (w *trWorld) reopen() {
 // write, the outbox.
 func (w *trWorld) start() {
 	w.t.Helper()
-	if err := w.m.Start(context.Background()); err != nil {
+	if err := w.m.Start(w.t.Context()); err != nil {
 		w.t.Fatal(err)
 	}
 }
@@ -738,7 +738,7 @@ func TestTransferSettledWriteSplitBrain(t *testing.T) {
 	w.reopen()
 	// Start's own write passes; the settled write after the 201 conflicts.
 	w.m.opt.Store = &conflictStateStore{Store: w.fs, pass: 1}
-	err := w.m.Start(context.Background())
+	err := w.m.Start(t.Context())
 	if !errors.Is(err, ErrSplitBrain) {
 		t.Fatalf("Start: %v, want ErrSplitBrain", err)
 	}

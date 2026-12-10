@@ -194,7 +194,7 @@ func (m *Manager) hIdentityRotate(_ context.Context, s *Session, in *envelope.In
 		id := s.epoch.ID()
 		ep = id[:]
 	}
-	m.applyIDLinks(s.peer, links, ep, s.now)
+	m.idPassed = m.applyIDLinks(s.peer, links, ep, s.now)
 	return nil, nil
 }
 
@@ -236,6 +236,7 @@ func (m *Manager) applyIDLinks(p *Peer, links []*handshake.Rotation, ep []byte, 
 	app := links[i:]
 	if _, _, err := handshake.ResolveChain(p.IK, app); err != nil {
 		m.audit(now, "bad_rotation", p.ID)
+		m.rotationRefusals++
 		return false
 	}
 	for _, r := range app {

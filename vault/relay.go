@@ -710,13 +710,31 @@ type pollCollector struct {
 	c      *relayclient.Client
 	wait   time.Duration
 	spread time.Duration // 0: every poll waits the same
+	// start, short: the last collect (Next's caller reads them after it).
+	start time.Time
+	short bool
+}
+
+// collectReporter is a collector that says when its last collect started
+// and whether it was a long-poll collect that returned fewer than max (a
+// stream's never is).
+type collectReporter interface {
+	lastCollect() (start time.Time, short bool)
 }
 
 func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
-	return guarded(p.r, ctx, func(c context.Context) ([]Message, error) {
+	start := p.r.now()
+	msgs, err := guarded(p.r, ctx, func(c context.Context) ([]Message, error) {
 		return p.c.Collect(c, pollWait(p.wait, p.spread), MaxBatch)
 	})
+	// A failed collect is no drain point (0.100.6 §12.2).
+	p.start, p.short = start, err == nil && len(msgs) < MaxBatch
+	return msgs, err
 }
+
+// lastCollect: when the last long-poll collect started, and whether it
+// returned fewer than max (0.100.6 §12.2 "A mailbox's drain point").
+func (p *pollCollector) lastCollect() (time.Time, bool) { return p.start, p.short }
 
 // pollWait is one poll's wait: whole seconds, evenly from wait - spread
 // to wait (not secret: math/rand).
@@ -803,6 +821,10 @@ func (w *wsCollector) Next(ctx context.Context) ([]Message, error) {
 	}
 	return batch, nil
 }
+
+// lastCollect: a stream's batch ends on a time window, never showing a
+// short collect (0.100.6 §12.2).
+func (w *wsCollector) lastCollect() (time.Time, bool) { return time.Time{}, false }
 
 func (w *wsCollector) Ack(ctx context.Context, id string) error {
 	w.mu.Lock()

@@ -82,7 +82,9 @@ func (m *Manager) fallbackCtx(p *Peer) []byte {
 	}
 	for i := len(p.Epochs) - 1; i >= 0; i-- {
 		e := p.Epochs[i]
-		if !e.Demoted && !e.Pending && !e.Abandoned && !e.Destroyed {
+		// (0.100.3) Nor one rejected at a resolve; one unseated may be
+		// named (as restartAfterDemotion).
+		if !e.Demoted && !e.Rejected && !e.Pending && !e.Abandoned && !e.Destroyed {
 			return e.ID
 		}
 	}

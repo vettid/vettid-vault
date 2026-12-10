@@ -487,6 +487,9 @@ func (f *ikl) rf1Drain(age, u time.Duration) *Manager {
 
 func (f *ikl) rf1Batch(m *Manager, c Collector, msgs ...Message) bool {
 	f.t.Helper()
+	m.mu.Lock()
+	m.collector, m.collectorMailbox = c, m.st.Relay.Mailbox // the vault's live collector
+	m.mu.Unlock()
 	if err := m.ProcessBatch(context.Background(), c, msgs); err != nil {
 		f.t.Fatal(err)
 	}
@@ -740,6 +743,42 @@ func TestRekeyFallbackDemotedCtx(t *testing.T) {
 	}
 }
 
+// With the current epoch rejected at a resolve, the fallback names the
+// newest epoch neither demoted nor rejected; one unseated at a resolve
+// may still be named (0.100.3, as restartAfterDemotion).
+func TestRekeyFallbackRejectedCtx(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		mark    func(e *EpochMeta)
+		skipped bool
+	}{
+		{"rejected", func(e *EpochMeta) { e.Rejected = true }, true},
+		{"unseated", func(e *EpochMeta) { e.Unseated = true }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newIKL(t, "")
+			f.rf1Rekey()
+			m := f.d.m
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			older := append([]byte(nil), f.p.Epochs[0].ID...)
+			last := &f.p.Epochs[len(f.p.Epochs)-1]
+			cur := f.cur.ID()
+			if !bytes.Equal(last.ID, cur[:]) || bytes.Equal(older, cur[:]) {
+				t.Fatal("setup: not two epochs, the last current")
+			}
+			c.mark(last)
+			want := cur[:]
+			if c.skipped {
+				want = older
+			}
+			if got := m.fallbackCtx(f.p); !bytes.Equal(got, want) {
+				t.Fatalf("the fallback's ctx under a %s epoch: %x, want %x", c.name, got, want)
+			}
+		})
+	}
+}
+
 // A relay.address.update whose identity links do not resolve
 // (bad_rotation) counts as refused, so the split's trigger skips it.
 func TestRK5BadRotationCountsAsRefused(t *testing.T) {
@@ -906,6 +945,176 @@ func TestRekeyFallbackDrainKeepsADroppedCollectorsHeld(t *testing.T) {
 			}
 			if !f.rf1Batch(m, short, resp) {
 				t.Fatal("not judged once it came back and was processed")
+			}
+		})
+	}
+}
+
+// A lone collector's drain point is the mailbox it polls: one made before
+// the current mailbox changed (a rotation while it collected) credits its
+// own mailbox, not the new current one, which still needs its own short
+// collect (review of item 2, H1).
+func TestRekeyFallbackDrainPointIsThePolledMailbox(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	c := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	m.mu.Lock()
+	cur := m.st.Relay.Mailbox
+	m.collector, m.collectorMailbox = c, "polled-before"
+	m.mu.Unlock()
+	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	credited, wrong := m.drainPoints["polled-before"], m.drainPoints[cur]
+	done := m.unlockDrain
+	m.mu.Unlock()
+	if !credited || wrong || done {
+		t.Fatalf("polled mailbox credited %v, current credited %v, drain complete %v", credited, wrong, done)
+	}
+	if !f.rf1Batch(m, c) {
+		t.Fatal("not judged once the current mailbox's own collect was short")
+	}
+}
+
+// A batch from a collector the vault no longer uses (dropped during it)
+// completes nothing: the set is the live collector's.
+func TestRekeyFallbackDrainNotFromADroppedCollector(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	c := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	m.mu.Lock()
+	m.collector, m.collectorMailbox = nil, m.st.Relay.Mailbox
+	m.mu.Unlock()
+	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	done := m.unlockDrain
+	m.mu.Unlock()
+	if done {
+		t.Fatal("a dropped collector's batch completed the drain")
+	}
+}
+
+// A lone collector that does not say when its collect started gives no
+// drain point (review of item 2, codex low).
+func TestRekeyFallbackDrainNeedsACollectReport(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	if f.rf1Batch(m, &fakeCollector{}) {
+		t.Fatal("judged on a collector that reports no collect")
+	}
+}
+
+// The 180 s is 180 s after the unlock: a short collect started at 179 s
+// is no drain point, one at 180 s is.
+func TestRekeyFallbackDrainPointAt180s(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	if f.rf1Batch(m, &pollFake{start: m.openedAt.Add(179 * time.Second), short: true}) {
+		t.Fatal("a short collect at 179 s was a drain point")
+	}
+	if !f.rf1Batch(m, &pollFake{start: m.openedAt.Add(180 * time.Second), short: true}) {
+		t.Fatal("a short collect at 180 s was not a drain point")
+	}
+}
+
+// A rotation's collector of several mailboxes takes its drain points from
+// 180 s after the unlock, as a lone collector does.
+func TestRotationCollectorDrainAfter(t *testing.T) {
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		mc, ok := m.rotationCollector(context.Background(), &fakeCollector{}).(*multiCollector)
+		if !ok {
+			t.Fatal("setup: no collector of several mailboxes")
+		}
+		if want := m.openedAt.Add(180 * time.Second); !mc.drainAfter.Equal(want) {
+			t.Fatalf("drain points from %v, want %v", mc.drainAfter, want)
+		}
+	})
+}
+
+// With several mailboxes, every one still collected needs its drain point,
+// not only the current one.
+func TestRekeyFallbackDrainNeedsEveryMailbox(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	a := &collectPart{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}, main: true, to: f.now(), drained: true}
+	b := &collectPart{mailbox: "old", c: &fakeCollector{}, to: f.now()}
+	c := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now}
+	if f.rf1Batch(m, c) {
+		t.Fatal("judged with an old mailbox short of its drain point")
+	}
+	b.drained = true
+	if !f.rf1Batch(m, c) {
+		t.Fatal("not judged once every mailbox reached its drain point")
+	}
+}
+
+// Once RK14 ended the current mailbox's collects and no old mailbox is
+// collected (the idle collector), the set is empty: only the owed
+// messages count.
+func TestRekeyFallbackDrainWithNoMailboxLeft(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	if !f.rf1Batch(m, idleCollector{}) {
+		t.Fatal("not judged with no mailbox left in the set and nothing owed")
+	}
+}
+
+// mbResetter is a collector whose collect sees the vault drop the
+// collector it is part of (a rotation, a new set of mailboxes) and then
+// brings msgs.
+type mbResetter struct {
+	fakeCollector
+	m    *Manager
+	msgs []Message
+	err  error
+}
+
+func (c *mbResetter) Next(context.Context) ([]Message, error) {
+	c.m.mu.Lock()
+	c.m.resetCollector()
+	c.m.mu.Unlock()
+	return c.msgs, c.err
+}
+
+// A collector dropped while it collects: what it collected after the drop
+// and holds back stays owed, whether its main collect then succeeds or
+// fails (review of item 2, F1).
+func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "collect ok", true: "collect failed"}[fail], func(t *testing.T) {
+			f := newIKL(t, "")
+			m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+			u := m.openedAt
+			resp := Message{MsgID: "late-held", DepositedAt: u.Add(85 * time.Second).Format(time.RFC3339Nano)}
+			var main Collector = &pollNext{}
+			if fail {
+				main = &failNext{}
+			}
+			mc := &multiCollector{parts: []*collectPart{
+				{mailbox: "old-a", c: &mbResetter{m: m, msgs: []Message{resp}}}, // the drop, then its message
+				{mailbox: "old-b", c: &failNext{}},                               // fails: holds back what is later
+				{mailbox: m.st.Relay.Mailbox, c: main, main: true},
+			}, from: map[string]*collectPart{}, now: f.now, drainAfter: u.Add(DrainPointAfter),
+				stopped: func(string) bool { return false }, given: func(string, []string) {}}
+			m.mu.Lock()
+			m.collector = mc
+			m.mu.Unlock()
+			_, err := m.Step(context.Background())
+			if (err != nil) != fail {
+				t.Fatalf("setup: Step error %v", err)
+			}
+			m.mu.Lock()
+			owed := m.drainOwed["late-held"]
+			m.mu.Unlock()
+			if !owed {
+				t.Fatal("collected after the drop and held: not owed")
 			}
 		})
 	}

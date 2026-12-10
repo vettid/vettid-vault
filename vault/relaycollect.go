@@ -394,13 +394,13 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			continue
 		}
 		if !p.main && c.stopped(p.mailbox) {
-			p.gone = true // RK14 step 1: no collect after the stop
+			c.setPart(p, func() { p.gone = true }) // RK14 step 1: no collect after the stop
 			continue
 		}
 		start := c.now()
 		msgs, err := p.c.Next(ctx)
 		if RelayCode(err) == CodeMailboxUnknown && !p.main {
-			p.gone = true
+			c.setPart(p, func() { p.gone = true })
 			c.gone(p.mailbox)
 			continue
 		}
@@ -421,7 +421,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			p.to = start.Add(-collectedToWindow)
 		}
 		if at, short := partCollect(p, start, msgs); short && !at.Before(c.drainAfter) {
-			p.drained = true // 0.100.6 §12.2: its drain point
+			c.setPart(p, func() { p.drained = true }) // 0.100.6 §12.2: its drain point
 		}
 		ids := make([]string, 0, len(msgs))
 		for _, msg := range msgs {
@@ -483,19 +483,27 @@ func partCollect(p *collectPart, start time.Time, msgs []Message) (time.Time, bo
 // not yet given to a batch.
 func (c *multiCollector) drainState(t time.Time) (set map[string]bool, heldByT bool) {
 	set = map[string]bool{}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, p := range c.parts {
 		if !p.gone {
 			set[p.mailbox] = p.drained
 		}
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	for _, h := range c.held {
 		if !depositedAfter(h.msg, t) {
 			heldByT = true
 		}
 	}
 	return set, heldByT
+}
+
+// setPart changes a part's gone or drained under c.mu: the vault reads
+// them (drainState) while Next runs.
+func (c *multiCollector) setPart(p *collectPart, f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f()
 }
 
 // heldBy is the ids of the messages held here deposited by t.

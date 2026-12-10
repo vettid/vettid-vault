@@ -217,12 +217,16 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	}
 	msgs, err := c.Next(ctx)
 	m.collectedCurrent()
+	m.mu.Lock()
+	if m.collector != c {
+		// Dropped while it collected (a new set of mailboxes, a rotation):
+		// what it collected since stays owed to the drain.
+		m.drainKeep(c)
+	} else if err != nil {
+		m.dropCollector()
+	}
+	m.mu.Unlock()
 	if err != nil {
-		m.mu.Lock()
-		if m.collector == c {
-			m.dropCollector()
-		}
-		m.mu.Unlock()
 		return 0, err
 	}
 	err = m.ProcessBatch(ctx, c, msgs)
@@ -267,6 +271,7 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 		c = m.rotationCollector(ctx, c) // §3.4: and the old mailboxes still collected
 	}
 	m.collector = c
+	m.collectorMailbox = m.st.Relay.Mailbox // what a lone collector polls (0.100.6 §12.2)
 	return c, nil
 }
 

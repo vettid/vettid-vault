@@ -260,7 +260,12 @@ func (r *rrRelay) MintOpenToken(ttl time.Duration, jti string) (string, error) {
 type rrCollector struct {
 	w  *rpWorld
 	mb string
+	// start, short: its last collect, as a long-poll's (0.100.6 §12.2).
+	start time.Time
+	short bool
 }
+
+func (c *rrCollector) lastCollect() (time.Time, bool) { return c.start, c.short }
 
 func (c *rrCollector) Next(context.Context) ([]Message, error) {
 	rr := c.w.rr
@@ -272,12 +277,14 @@ func (c *rrCollector) Next(context.Context) ([]Message, error) {
 		return nil, errRRUnknown
 	}
 	rr.collects++
+	c.start, c.short = c.w.f.clk, false
 	var out []Message
 	for _, m := range c.w.q[x.side] {
 		if m.mb == c.mb && len(out) < max(rr.max, 1) {
 			out = append(out, m.m)
 		}
 	}
+	c.short = len(out) < MaxBatch
 	return out, nil
 }
 

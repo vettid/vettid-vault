@@ -856,7 +856,7 @@ func (w *rpWorld) collect(s, max int, redeliver, reorder bool, rng *rand.Rand) {
 			audits = len(st.Audit)
 		}
 	}
-	if err := w.f.m(s).ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
+	if err := w.f.m(s).ProcessBatch(context.Background(), w.pollOf(s, len(batch)), batch); err != nil {
 		w.logf("side %d: batch error %v: restart", s, err)
 		w.crash(s)
 	}
@@ -917,11 +917,25 @@ func (w *rpWorld) unlockCollect(s int) {
 	}
 }
 
+// pollOf is the vault's collector for a batch of n delivered without Step:
+// one long-poll collect started now, short when it brought fewer than max
+// (0.100.6 §12.2 "A mailbox's drain point").
+func (w *rpWorld) pollOf(s, n int) Collector {
+	m := w.f.m(s)
+	c := &pollFake{start: w.f.clk, short: n < MaxBatch}
+	m.mu.Lock()
+	if m.st != nil {
+		m.collector, m.collectorMailbox = c, m.st.Relay.Mailbox
+	}
+	m.mu.Unlock()
+	return c
+}
+
 func (w *rpWorld) tick(s int) {
 	if w.locked[s] {
 		return
 	}
-	if err := w.f.m(s).ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+	if err := w.f.m(s).ProcessBatch(context.Background(), w.pollOf(s, 0), nil); err != nil {
 		w.logf("side %d: tick error %v: restart", s, err)
 		w.crash(s)
 	}

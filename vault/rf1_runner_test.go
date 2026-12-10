@@ -139,7 +139,7 @@ func TestDrainKeepsTheLongPollWithOldMailboxes(t *testing.T) {
 	m.opt.WebSocket, m.opt.RelayKeyRotation, m.unlockDrain = true, true, false
 	m.st.Relay.Old = append(m.st.Relay.Old, OldRelayKey{Mailbox: "old-mb", Anchor: m.now()})
 	c := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
-	m.collector = c
+	m.collector, m.collectorMailbox = c, m.st.Relay.Mailbox
 	m.mu.Unlock()
 	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
 		t.Fatal(err)

@@ -487,6 +487,10 @@ type Manager struct {
 	drainPoints map[string]bool
 	drainOwed   map[string]bool
 	toStream    bool
+	// collectorMailbox: the current mailbox when the collector was made,
+	// the one a collector of one mailbox polls: its drain point is that
+	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.
+	collectorMailbox string
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.

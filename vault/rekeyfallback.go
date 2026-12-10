@@ -14,6 +14,12 @@ import (
 // time_scale (STAGING-TIME-SCALE N18).
 const RekeyFallbackAfter = 48 * time.Hour
 
+// The fallback's triggers, the rekey_fallback audit's ref.
+const (
+	fallbackUnanswered = "unanswered"      // 48 hours after the rekey's 201
+	fallbackSplit      = "abandoned_epoch" // a message under an epoch abandoned while pending
+)
+
 // initAccepted records the relay's 201 for e on the vault's own rekey whose
 // hs.init it is (the first one: a redeposit does not move it).
 func (m *Manager) initAccepted(e *OutboxEntry, now time.Time) {
@@ -62,7 +68,7 @@ func (m *Manager) judgeRekeyFallbacks(now time.Time) {
 		}
 		m.abandonOutgoing(id, now)
 		if p := m.peer(og.PeerID); p != nil {
-			m.rekeyFallback(p, now)
+			m.rekeyFallback(p, fallbackUnanswered, now)
 		}
 	}
 }
@@ -86,7 +92,7 @@ func (m *Manager) fallbackCtx(p *Peer) []byte {
 // rekeyFallback starts the fallback reconnect to p (0.100.4 §6.3.1),
 // once per epoch it names: an open or pending reconnect of the vault's own
 // counts as it; one a hold keeps back is deferred with its ctx.
-func (m *Manager) rekeyFallback(p *Peer, now time.Time) {
+func (m *Manager) rekeyFallback(p *Peer, why string, now time.Time) {
 	if p.Kind != KindConnection || p.suspended() || p.State != PeerActive {
 		return
 	}
@@ -97,14 +103,26 @@ func (m *Manager) rekeyFallback(p *Peer, now time.Time) {
 	if f := p.Fallback; f != nil && bytes.Equal(f.Epoch, ctx) && !f.Deferred {
 		return // at most one per current epoch
 	}
-	f := &RekeyFallback{Epoch: append([]byte(nil), ctx...)}
+	f := &RekeyFallback{Epoch: append([]byte(nil), ctx...), Why: why}
+	if old := p.Fallback; old != nil && bytes.Equal(old.Epoch, ctx) {
+		f.Audited = old.Audited // a retry for the same epoch
+		if f.Why == "" {
+			f.Why = old.Why
+		}
+	}
 	p.Fallback, m.dirty = f, true
+	audit := func() {
+		if !f.Audited {
+			m.auditRef(now, "rekey_fallback", p.ID, f.Why)
+			f.Audited = true
+		}
+	}
 	if m.hasOutgoing(p.ID, handshake.PurposeReconnect) || p.Pending != nil && p.Pending.Purpose == handshake.PurposeReconnect {
-		m.audit(now, "rekey_fallback", p.ID) // the open or pending reconnect is the way on
+		audit() // the open or pending reconnect is the way on
 		return
 	}
 	if m.startReconnectCtx(p, ctx, now) != nil {
-		m.audit(now, "rekey_fallback", p.ID)
+		audit()
 		return
 	}
 	if p.State == PeerActive && !p.suspended() {
@@ -137,7 +155,7 @@ func (m *Manager) tickFallback(p *Peer, now time.Time) {
 	open := m.hasOutgoing(p.ID, handshake.PurposeReconnect) || p.Pending != nil && p.Pending.Purpose == handshake.PurposeReconnect
 	if f.Deferred || !open {
 		f.Deferred = true
-		m.rekeyFallback(p, now)
+		m.rekeyFallback(p, f.Why, now)
 	}
 }
 
@@ -178,9 +196,10 @@ func (m *Manager) splitProof(p *Peer, ep *handshake.Epoch, in *envelope.Inner, n
 		return
 	}
 	for _, oid := range sortedKeys(m.st.Outgoing) {
-		if og := m.st.Outgoing[oid]; og != nil && og.PeerID == p.ID && og.New == nil && og.Purpose == handshake.PurposeRekey {
+		if og := m.st.Outgoing[oid]; og != nil && og.PeerID == p.ID && og.New == nil && og.Purpose == handshake.PurposeRekey && !og.Replaced {
+			// A replaced line's rekey is kept as fork evidence (§6.6).
 			m.abandonOutgoing(oid, now)
 		}
 	}
-	m.rekeyFallback(p, now)
+	m.rekeyFallback(p, fallbackSplit, now)
 }

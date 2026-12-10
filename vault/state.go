@@ -1371,4 +1371,9 @@ type Settings struct {
 type RekeyFallback struct {
 	Epoch    []byte `json:"epoch"`
 	Deferred bool   `json:"deferred,omitempty"`
+	// Why is the trigger, the audit's ref: "unanswered" (48 hours after
+	// the rekey's 201) or "abandoned_epoch" (proof of a split); Audited:
+	// rekey_fallback is audited once per epoch, not at each retry.
+	Why     string `json:"why,omitempty"`
+	Audited bool   `json:"audited,omitempty"`
 }

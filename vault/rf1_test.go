@@ -71,7 +71,7 @@ func TestRekeyFallbackAfter48Hours(t *testing.T) {
 	m.mu.Lock()
 	m.abandonOutgoing(rc[0].ID, f.now()) // so that only the record holds a rekey back
 	m.startRekey(f.p, f.now())
-	m.rekeyFallback(f.p, f.now())
+	m.rekeyFallback(f.p, fallbackUnanswered, f.now())
 	pt, _ := json.Marshal(f.p)
 	m.mu.Unlock()
 	if len(f.outgoingFor(handshake.PurposeRekey)) != 0 {
@@ -132,6 +132,9 @@ func TestRekeyFallbackDeferred(t *testing.T) {
 	f.housekeep(true)
 	if len(f.outgoingFor(handshake.PurposeReconnect)) != 1 || f.p.Fallback.Deferred {
 		t.Fatal("the deferred fallback did not start when the hold ended")
+	}
+	if refs := rf1AuditRefs(m, "rekey_fallback"); len(refs) != 1 || refs[0] != "unanswered" {
+		t.Fatalf("the deferred fallback's audit: %v", refs) // its trigger, carried through the deferral
 	}
 }
 
@@ -262,7 +265,7 @@ func TestRekeyFallbackNoTokenInTheCarriedWait(t *testing.T) {
 				t.Fatal("setup: still a carried-tokens wait")
 			}
 		}
-		m.rekeyFallback(f.p, f.now())
+		m.rekeyFallback(f.p, fallbackUnanswered, f.now())
 		deferred, state := f.p.Fallback != nil && f.p.Fallback.Deferred, f.p.State
 		m.mu.Unlock()
 		if wait && (!deferred || state != PeerActive) {
@@ -295,6 +298,9 @@ func TestRekeyFallbackRetriesUnderTheReconnectBound(t *testing.T) {
 	}
 	if f.p.State != PeerStale || tries != ReconnectTries || f.p.RC == nil || f.p.RC.Tries != ReconnectTries {
 		t.Fatalf("after %d tries the connection is %v", tries, f.p.State)
+	}
+	if refs := rf1AuditRefs(f.d.m, "rekey_fallback"); len(refs) != 1 || refs[0] != "unanswered" {
+		t.Fatalf("audited at each retry, or without its trigger: %v", refs)
 	}
 }
 
@@ -449,4 +455,66 @@ func TestRekeyFallbackWaitsForHeldMessages(t *testing.T) {
 	if len(f.connOutgoing(handshake.PurposeRekey)) != 0 || len(f.connOutgoing(handshake.PurposeReconnect)) != 1 {
 		t.Fatal("no fallback after a full drain")
 	}
+}
+
+// A split abandons the vault's own rekeys but keeps a replaced line's,
+// which is fork evidence (pair finding 5).
+func TestRekeyFallbackSplitKeepsAReplacedRekey(t *testing.T) {
+	f := newIKL(t, "")
+	og := f.rf1Rekey()
+	f.rf1Split()
+	m := f.d.m
+	m.mu.Lock()
+	og.Replaced = true
+	in := testInner(`{}`)
+	in.Type = "x.test"
+	m.splitProof(f.p, f.cur, in, f.now())
+	_, kept := m.st.Outgoing[og.ID]
+	started := rf1Audits(m, "rekey_fallback") == 1
+	m.mu.Unlock()
+	if !kept || !started {
+		t.Fatalf("the replaced rekey kept %v, fallback %v", kept, started)
+	}
+	if refs := rf1AuditRefs(m, "rekey_fallback"); len(refs) != 1 || refs[0] != "abandoned_epoch" {
+		t.Fatalf("the split's audit: %v", refs)
+	}
+}
+
+// The 48 hours run from the relay's answer, read when the deposit returns,
+// not from the drain's start (pair finding 7).
+func TestRekeyFallbackTimesTheRelaysAnswer(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f.p.Reconnect = HeldToken{Token: f.mintReconnect(), Exp: f.now().Add(300 * 24 * time.Hour)}
+	m.startRekey(f.p, f.now())
+	var og *OutgoingHS
+	for _, x := range m.st.Outgoing {
+		if x.PeerID == f.p.ID && x.Purpose == handshake.PurposeRekey {
+			og = x
+		}
+	}
+	var e *OutboxEntry
+	for _, x := range m.st.Outbox {
+		if x.ID == og.InitOutbox {
+			e = x
+		}
+	}
+	if err := m.deposit(context.Background(), e, f.now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if !og.Accepted.Equal(f.now().UTC()) {
+		t.Fatalf("the 201 timed at %v, not %v", og.Accepted, f.now().UTC())
+	}
+}
+
+func rf1AuditRefs(m *Manager, event string) []string {
+	var out []string
+	for _, a := range m.st.Audit {
+		if a.Event == event {
+			out = append(out, a.Ref)
+		}
+	}
+	return out
 }

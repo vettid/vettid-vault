@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -284,8 +285,8 @@ func TestUnopenedWaitsForReconnectAndStale(t *testing.T) {
 	f.p.State = PeerStale
 	f.d.m.mu.Unlock()
 	f.evidence()
-	if len(f.notices()) != 0 {
-		t.Fatal("told while stale")
+	if len(f.notices()) != 0 || len(f.unopened().Window) != 0 {
+		t.Fatal("told, or a slot spent, while stale")
 	}
 	f.d.m.mu.Lock()
 	f.p.State = PeerActive
@@ -366,5 +367,69 @@ func TestUnopenedBounds(t *testing.T) {
 	last := f.drop(f.now(), "")
 	if u := f.unopened(); len(u.Owed) != UnopenedOwedMax || u.Owed[0].MsgID != "x-1" || u.Owed[len(u.Owed)-1].MsgID != last {
 		t.Fatalf("cap: %d, first %s", len(u.Owed), u.Owed[0].MsgID)
+	}
+}
+
+// Not queued while the vault's own reconnect with the peer is pending: no
+// slot is spent, the ids stay owed.
+func TestUnopenedWaitsForOwnReconnect(t *testing.T) {
+	f := newRF2(t, "")
+	id := f.drop(f.now(), "")
+	f.d.m.mu.Lock()
+	f.p.Pending = &PendingEpoch{ID: []byte("a pending one..."), Purpose: handshake.PurposeReconnect}
+	f.d.m.judgeUnopened(f.p, f.now())
+	f.p.Unopened.Evid, f.p.Unopened.EvidDrops = f.d.m.currentEpochID(f.p), f.p.Unopened.Drops // eligible
+	f.d.m.judgeUnopened(f.p, f.now())
+	u := *f.p.Unopened
+	f.d.m.mu.Unlock()
+	if len(u.Window) != 0 || !slices.Equal(msgIDsOf(u.Owed), []string{id}) {
+		t.Fatalf("queued during the vault's own reconnect: %+v", u)
+	}
+}
+
+// An id already told is not owed again (a redelivery past the relay
+// msg_id dedupe).
+func TestUnopenedToldNotOwedAgain(t *testing.T) {
+	f := newRF2(t, "")
+	id := f.drop(f.now(), "")
+	f.evidence()
+	f.notices()
+	f.d.m.mu.Lock()
+	m := f.d.m
+	m.msgID, m.msgJTI, m.relayAt = id, f.stJTI, f.now()
+	m.oweUnopened(f.p, f.n.addr.PK, f.now())
+	m.msgID, m.msgJTI = "", ""
+	u := *f.p.Unopened
+	f.d.m.mu.Unlock()
+	if len(u.Owed) != 0 {
+		t.Fatal("a told id was owed again")
+	}
+}
+
+// A notice already tried (it may have reached the relay) is not sealed
+// again at a key change: its bytes stay as they are.
+func TestUnopenedNoticeNotResealed(t *testing.T) {
+	f := newRF2(t, "")
+	f.drop(f.now(), "")
+	m := f.d.m
+	m.mu.Lock()
+	f.p.Unopened.Evid, f.p.Unopened.EvidDrops = m.currentEpochID(f.p), f.p.Unopened.Drops
+	f.p.Unopened.Drops++ // not judged by the batches below
+	f.p.Unopened.Owed[0].Drop = f.p.Unopened.Drops
+	if !m.queueUnopened(f.p, f.now()) {
+		t.Fatal("not queued")
+	}
+	var e *OutboxEntry
+	for _, x := range m.st.Outbox {
+		if x.Unopened != nil {
+			e = x
+		}
+	}
+	e.Tried = true
+	before := append([]byte(nil), e.Payload...)
+	m.resealAtKeyChange(f.p, m.sessions[f.p.ID])
+	m.mu.Unlock()
+	if e.Held != nil || !bytes.Equal(e.Payload, before) {
+		t.Fatal("a queued notice was held or sealed again at a key change")
 	}
 }

@@ -249,3 +249,23 @@ func TestUnopenedResendEnds(t *testing.T) {
 		}
 	})
 }
+
+// A held resend is released in the write in which the current epoch
+// becomes eligible: the peer's message under it (unopenedEvidence).
+func TestUnopenedResendReleasedByEvidence(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, k.Mailbox, k.MsgID) // no eligible epoch: held
+		rs := qResends(m, c)
+		if len(rs) != 1 || !rs[0].ResendHeld {
+			t.Fatal("not held")
+		}
+		m.unopenedEvidence(p, m.currentEpochID(p), m.now())
+		if rs[0].ResendHeld || len(rs[0].Payload) == 0 {
+			t.Fatal("not released when the current epoch became eligible")
+		}
+	})
+}

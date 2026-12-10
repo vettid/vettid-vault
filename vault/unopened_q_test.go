@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
 // Q's side of 0.100.4 §8.3 "Told when it cannot be opened": the vault made
@@ -313,5 +315,54 @@ func TestCutoffAfterALateTell(t *testing.T) {
 	})
 	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
 		t.Fatalf("told unconfirmed %d times", n)
+	}
+}
+
+// A telling's re-deposit of the resend is the resend too: a notice naming
+// it ends the entry (case 10), and the late tell travels with it.
+func TestUnopenedRedepositOfTheResend(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		qEligible(m, c)
+		m.peer(c).Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, k.Mailbox, k.MsgID)
+	})
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep.Entries[0].UnoTold = true // told late, say
+		old := p.Relay.Mailbox
+		k1 := rkKey(0x6b)
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: relayauth.MailboxID(rkPub(k1)), PK: rkPub(k1)}
+		m.keepPin(p, []string{old}, m.now())
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, m.now(), m.now())
+		var rd *OutboxEntry
+		for _, o := range m.st.Outbox {
+			if !o.Done && o.PeerID == c && redepositEntry(o) {
+				rd = o
+			}
+		}
+		if rd == nil || !rd.Resend || !rd.Unconfirmed {
+			t.Fatalf("the re-deposit lost the resend's marks: %+v", rd)
+		}
+	})
+	fx.drain()
+	ks := kept(fx, c)
+	if len(ks) != 1 {
+		t.Fatalf("kept %d", len(ks))
+	}
+	d := keptDeposits(&ks[0])
+	if len(d) == 0 || !d[len(d)-1].Resend {
+		t.Fatalf("the re-deposit is not kept as the resend: %+v", d)
+	}
+	fx.do(func(m *Manager) {
+		qNotice(m, c, d[len(d)-1].Mailbox, d[len(d)-1].MsgID)
+		if !auditedIn(m, "undelivered_unopened") {
+			t.Fatal("a notice naming the resend's re-deposit did not end the entry (case 10)")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+		t.Fatalf("told unconfirmed %d times after the late tell", n)
 	}
 }

@@ -132,7 +132,9 @@ func keepableEntry(e *OutboxEntry) bool {
 // keepTold reports whether a kept entry is told (a member message, not a
 // receipt or attachment status, not deleted) rather than audited.
 func keepTold(k *KeptEntry) bool {
-	return !k.Deleted && !keepReceiptType(k.Type) && memberMessage(&OutboxEntry{}, k.Type)
+	// (0.100.4 §8.3) An entry already told delivery_unconfirmed (UnoTold)
+	// is not told again, once per inner id.
+	return !k.Deleted && !k.UnoTold && !keepReceiptType(k.Type) && memberMessage(&OutboxEntry{}, k.Type)
 }
 
 // keepDeposit keeps outbox entry e to p after the relay accepted it (201)

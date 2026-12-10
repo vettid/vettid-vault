@@ -832,6 +832,14 @@ func TestMultiCollectorDrainPoint(t *testing.T) {
 	if set["a"] || !set["b"] || set["c"] || len(set) != 3 {
 		t.Fatalf("drain points: %v", set)
 	}
+	// A mailbox that left the set (mailbox_unknown, its collects ended)
+	// waits for no drain point; what it collected still counts.
+	c.parts[2].gone = true
+	c.held = []heldMsg{{msg: Message{MsgID: "from-c"}, at: u, part: c.parts[2]}}
+	set, held := c.drainState(u)
+	if _, in := set["c"]; in || !held {
+		t.Fatalf("a mailbox that left: in the set %v, its message held %v", in, held)
+	}
 }
 
 // A failed long-poll collect is no drain point; a stream never shows one.

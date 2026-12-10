@@ -393,23 +393,36 @@ func (f *ikl) rf1Split() {
 // no fallback and abandons no rekey; one that is followed does (pair
 // finding 2).
 func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
-	for _, c := range []string{"followed", "rejected link", "unknown ik"} {
+	for _, c := range []string{"followed", "dropped at a resolution", "rejected ik", "unknown ik", "bad rotation"} {
 		t.Run(c, func(t *testing.T) {
 			f := newIKL(t, "")
 			f.rf1Rekey()
 			f.rf1Split()
-			link := f.r1
+			links := []*handshake.Rotation{f.r1}
 			switch c {
-			case "rejected link":
+			case "dropped at a resolution": // the exact link a resolve dropped: rotation_rejected
 				f.d.m.mu.Lock()
 				f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: f.ik1()})
 				f.d.m.mu.Unlock()
-			case "unknown ik":
-				link = rcLink(t, rcKey(t, 0x31), rcKey(t, 0x32)) // Table B: drop.peer_key unknown_ik
+			case "rejected ik": // Table B: drop.peer_key rejected_ik (a link from a rejected key)
+				kx := rcKey(t, 0x33)
+				f.d.m.mu.Lock()
+				f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: kx.ik.Public().(ed25519.PublicKey)})
+				f.d.m.mu.Unlock()
+				links = []*handshake.Rotation{rcLink(t, kx, rcKey(t, 0x34))}
+			case "unknown ik": // Table B: drop.peer_key unknown_ik
+				links = []*handshake.Rotation{rcLink(t, rcKey(t, 0x31), rcKey(t, 0x32))}
+			case "bad rotation": // a chain that does not resolve: bad_rotation
+				links = []*handshake.Rotation{f.r1, rcLink(t, rcKey(t, 0x35), rcKey(t, 0x36))}
 			}
 			f.off += time.Minute
 			id, _ := envelope.NewULID(f.now())
-			body := strictjson.NewBuilder().Raw("rotation", link.Marshal()).Bytes()
+			var raws []json.RawMessage
+			for _, l := range links {
+				raws = append(raws, l.Marshal())
+			}
+			arr, _ := json.Marshal(raws)
+			body := strictjson.NewBuilder().Raw("rotation", links[len(links)-1].Marshal()).Raw("rotations", arr).Bytes()
 			raw, err := f.cur.Seal(&envelope.Inner{ID: id, Type: "identity.rotate", TS: f.now(), Body: body})
 			if err != nil {
 				t.Fatal(err)

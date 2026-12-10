@@ -33,13 +33,22 @@ func (m *Manager) initAccepted(e *OutboxEntry, now time.Time) {
 // B is), so that an hs.resp waiting in the vault's own mailbox comes first.
 // An hs.init the relay has not accepted is not judged.
 func (m *Manager) rekeyUnanswered(og *OutgoingHS, now time.Time) bool {
-	if og.New != nil || og.Purpose != handshake.PurposeRekey || og.Replaced || og.Accepted.IsZero() || !m.drainedOnce {
-		// A replaced line's rekey (kept, verify-only, as fork evidence
-		// during the watch, §6.6) is no rekey waiting for an answer (§6.5).
+	// A replaced line's rekey (kept, verify-only, as fork evidence during
+	// the watch, §6.6) is no rekey waiting for an answer (§6.5).
+	return m.drainedOnce && m.fallbackOwns(og) && now.Sub(og.Accepted) >= RekeyFallbackAfter
+}
+
+// fallbackOwns reports whether the rekey fallback, not the handshake
+// lifetime, ends og: the vault's own live rekey to a peer vault whose
+// hs.init the relay accepted. After a lock of 16 days or more the lifetime
+// would end it at the batch's start, before the fallback is judged at its
+// end, and a new rekey under the same epoch would follow (0.100.4 §6.3.1).
+func (m *Manager) fallbackOwns(og *OutgoingHS) bool {
+	if og.New != nil || og.Purpose != handshake.PurposeRekey || og.Replaced || og.Accepted.IsZero() {
 		return false
 	}
 	p := m.peer(og.PeerID)
-	return p != nil && p.Kind == KindConnection && now.Sub(og.Accepted) >= RekeyFallbackAfter
+	return p != nil && p.Kind == KindConnection
 }
 
 // judgeRekeyFallbacks judges the vault's own rekeys at the end of a batch,

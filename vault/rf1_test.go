@@ -327,3 +327,36 @@ func TestRekeyFallbackRecordOutlivesASuspension(t *testing.T) {
 		}
 	}
 }
+
+// A lock of 16 days or more: the handshake lifetime, judged at the batch's
+// start, does not end the accepted rekey before the fallback is judged at
+// its end; no new rekey opens under the same epoch, and the first short
+// collect brings the fallback (pair finding 1).
+func TestRekeyFallbackAfterALongLock(t *testing.T) {
+	f := newIKL(t, "")
+	og := f.rf1Rekey()
+	cur := append([]byte(nil), f.p.LastEpochID...)
+	f.off += 17 * 24 * time.Hour
+	f.housekeep(false) // the unlock's first batch, before any short collect
+	rk := f.connOutgoing(handshake.PurposeRekey)
+	if len(rk) != 1 || rk[0].ID != og.ID || len(f.connOutgoing(handshake.PurposeReconnect)) != 0 {
+		t.Fatalf("the accepted rekey was ended by its lifetime, or replaced: %d rekeys", len(rk))
+	}
+	f.housekeep(true)
+	rc := f.connOutgoing(handshake.PurposeReconnect)
+	if len(f.connOutgoing(handshake.PurposeRekey)) != 0 || len(rc) != 1 || !bytes.Equal(rc[0].Named, cur) {
+		t.Fatalf("no fallback after the long lock: %d reconnects", len(rc))
+	}
+}
+
+// connOutgoing is outgoingFor limited to the fixture's connection (the
+// fixture's own device rekeys too after a long lock).
+func (f *ikl) connOutgoing(purpose handshake.Purpose) []*OutgoingHS {
+	var out []*OutgoingHS
+	for _, og := range f.outgoingFor(purpose) {
+		if og.PeerID == f.p.ID {
+			out = append(out, og)
+		}
+	}
+	return out
+}

@@ -1166,7 +1166,7 @@ func (m *Manager) housekeeping(now time.Time) {
 		if !sortedOK {
 			continue // removed earlier in this loop
 		}
-		if og.New == nil && now.Sub(og.Created) > HandshakeTTL {
+		if og.New == nil && now.Sub(og.Created) > HandshakeTTL && !m.fallbackOwns(og) {
 			m.abandonOutgoing(id, now) // its tokens are revoked too (§6.6, review M3)
 			p := m.peer(og.PeerID)
 			switch {

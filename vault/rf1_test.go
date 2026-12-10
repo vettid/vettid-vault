@@ -497,7 +497,7 @@ func (f *ikl) rf1Batch(m *Manager, c Collector, msgs ...Message) bool {
 }
 
 // The rekey fallback is judged only once the unlock's drain is complete
-// (0.100.6 §12.2; recheck item 2): a stream's timer batch, an hs.resp
+// (0.100.6 §12.2): a stream's timer batch, an hs.resp
 // perhaps still queued, is no drain point; nor is a short collect started
 // within 180 s of the unlock; a mailbox that is always full keeps the drain
 // open; a short collect after 180 s completes it.
@@ -648,7 +648,7 @@ func rf1AuditRefs(m *Manager, event string) []string {
 }
 
 // An hs.resp to the rekey that comes in the batch that is past the 48
-// hours is processed first: the rekey goes on, no fallback (pair M4).
+// hours is processed first: the rekey goes on, no fallback.
 func TestRekeyFallbackAnswerInTheSameBatchComesFirst(t *testing.T) {
 	f := newIKL(t, "")
 	f.rf1Rekey()
@@ -693,7 +693,7 @@ func TestRekeyFallbackAnswerInTheSameBatchComesFirst(t *testing.T) {
 }
 
 // A rekey to a device never falls back: only the vault's own rekey to a
-// peer vault does (pair M21).
+// peer vault does.
 func TestRekeyFallbackNotForDevices(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.d.m
@@ -724,7 +724,7 @@ func TestRekeyFallbackNotForDevices(t *testing.T) {
 }
 
 // With the current epoch demoted, the fallback is recorded for the newest
-// usable epoch, the one its reconnect names (pair M24).
+// usable epoch, the one its reconnect names.
 func TestRekeyFallbackDemotedCtx(t *testing.T) {
 	f := newIKL(t, "")
 	f.rf1Rekey()
@@ -832,7 +832,7 @@ func TestRekeyFallbackUpdatePassesTableB(t *testing.T) {
 }
 
 // A second trigger on a deferred fallback keeps the first cause: the
-// record's and the audit's ref stay "unanswered" (recheck item 3).
+// record's and the audit's ref stay "unanswered".
 func TestRekeyFallbackKeepsTheFirstCause(t *testing.T) {
 	f := newIKL(t, "")
 	f.rf1Rekey()
@@ -920,7 +920,7 @@ func (*failNext) Next(context.Context) ([]Message, error) { return nil, errors.N
 // A collector of several mailboxes dropped while the drain is open (a
 // failed collect, a new set of mailboxes) leaves what it held back,
 // deposited by t, owed: the drain waits for it to come back and be
-// processed (review of item 2, M1).
+// processed.
 func TestRekeyFallbackDrainKeepsADroppedCollectorsHeld(t *testing.T) {
 	for _, how := range []string{"failed collect", "new set"} {
 		t.Run(how, func(t *testing.T) {
@@ -964,7 +964,7 @@ func TestRekeyFallbackDrainKeepsADroppedCollectorsHeld(t *testing.T) {
 // A lone collector's drain point is the mailbox it polls: one made before
 // the current mailbox changed (a rotation while it collected) credits its
 // own mailbox, not the new current one, which still needs its own short
-// collect (review of item 2, H1).
+// collect.
 func TestRekeyFallbackDrainPointIsThePolledMailbox(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
@@ -1040,7 +1040,7 @@ func TestRekeyFallbackDrainNotFromADroppedCollector(t *testing.T) {
 }
 
 // A lone collector that does not say when its collect started gives no
-// drain point (review of item 2, codex low).
+// drain point.
 func TestRekeyFallbackDrainNeedsACollectReport(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
@@ -1127,7 +1127,7 @@ func (c *mbResetter) Next(context.Context) ([]Message, error) {
 
 // A collector dropped while it collects: what it collected after the drop
 // and holds back stays owed, whether its main collect then succeeds or
-// fails (review of item 2, F1).
+// fails.
 func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "collect ok", true: "collect failed"}[fail], func(t *testing.T) {

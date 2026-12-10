@@ -53,7 +53,7 @@ func TestRunnerEndsWithRun(t *testing.T) {
 
 // A run loop after an earlier one ended gets a runner of its own: the
 // earlier runner, its context ended, may still be recorded until its loop
-// clears it (review of finding 4's fix).
+// clears it.
 func TestRunnerRestartsAfterRun(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		fx := newRotFx(t)

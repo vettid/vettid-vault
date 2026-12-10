@@ -518,3 +518,48 @@ func rf1AuditRefs(m *Manager, event string) []string {
 	}
 	return out
 }
+
+// An hs.resp to the rekey that comes in the batch that is past the 48
+// hours is processed first: the rekey goes on, no fallback (pair M4).
+func TestRekeyFallbackAnswerInTheSameBatchComesFirst(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	var kr handshake.Keyring
+	kr.Activate(f.cur, f.now())
+	var in *envelope.Inner
+	raw := f.takeFor(func(env *envelope.Envelope) bool {
+		x, _, err := kr.Open(env, f.now())
+		if err == nil && x.Type == handshake.TypeInit {
+			in = x
+			return true
+		}
+		return false
+	})
+	if raw == nil {
+		t.Fatal("no rekey hs.init")
+	}
+	f.off += RekeyFallbackAfter + time.Minute
+	pi, err := handshake.AcceptRekey(raw, in, f.cur, f.now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, renv, err := pi.Respond(handshake.ResponderConfig{Identity: f.n.ik, Token: f.mint(), ReconnectToken: f.mintReconnect(),
+		Policy: policyFor(KindConnection), CollectSender: f.vaultPK(), RecordRelayKey: f.vaultPK(),
+		KnownInitiatorIK: f.d.m.keys.ik.Public().(ed25519.PublicKey), Now: f.now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.deliver(renv, f.stJTI) // one message: a short batch, past the 48 hours
+	f.d.m.mu.Lock()
+	audited := rf1Audits(f.d.m, "rekey_fallback")
+	f.d.m.mu.Unlock()
+	if audited != 0 || len(f.connOutgoing(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("the fallback was judged before the batch's hs.resp")
+	}
+	f.d.m.mu.Lock()
+	pending := f.p.Pending != nil && f.p.Pending.Purpose == handshake.PurposeRekey
+	f.d.m.mu.Unlock()
+	if !pending {
+		t.Fatal("the hs.resp was not processed: no pending epoch")
+	}
+}

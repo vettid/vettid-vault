@@ -299,7 +299,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		m.drainedOnce = true
 		m.s9Short(now) // §3.4.1 S9: its 24 hours run from a short collect
 		if partsDrained(c) {
-			m.s1Drained = true
+			m.s1Drained, m.fullyDrained = true, true
 		}
 	}
 	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first

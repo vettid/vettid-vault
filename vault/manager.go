@@ -471,6 +471,11 @@ type Manager struct {
 	// holds the batch back, which would read as drained): S1's tick waits
 	// for it (RK13).
 	s1Drained bool
+	// fullyDrained: as s1Drained, but never cleared until the next unlock
+	// (a new set of mailboxes does not undo it): the rekey fallback is
+	// judged only after it, so that an hs.resp a collector of several
+	// mailboxes still holds back comes first (0.100.4 §6.3.1).
+	fullyDrained bool
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.

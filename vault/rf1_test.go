@@ -35,7 +35,7 @@ func (f *ikl) housekeep(drained bool) {
 	f.t.Helper()
 	m := f.d.m
 	m.mu.Lock()
-	m.drainedOnce = drained
+	m.drainedOnce, m.fullyDrained = drained, drained
 	m.housekeeping(f.now())
 	m.judgeRekeyFallbacks(f.now()) // as at a batch's end
 	m.mu.Unlock()
@@ -420,5 +420,33 @@ func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
 				t.Fatalf("a followed identity.rotate under E: fallback %v, followed %v", started, followed)
 			}
 		})
+	}
+}
+
+// A short batch from a collector of several mailboxes that still holds a
+// collected message back (an hs.resp, perhaps) does not open the
+// fallback's post-unlock gate; a full drain does (pair finding 3).
+func TestRekeyFallbackWaitsForHeldMessages(t *testing.T) {
+	f := newIKL(t, "")
+	f.rf1Rekey()
+	f.off += RekeyFallbackAfter + time.Minute
+	m := f.d.m
+	m.mu.Lock()
+	m.drainedOnce, m.fullyDrained, m.s1Drained = false, false, false // a fresh unlock
+	m.mu.Unlock()
+	part := &collectPart{mailbox: "cur", c: &fakeCollector{}, main: true, to: f.now()}
+	held := &multiCollector{parts: []*collectPart{part}, from: map[string]*collectPart{}, now: f.now, idle: time.Millisecond,
+		held: []heldMsg{{msg: Message{MsgID: "held-resp"}, at: f.now(), part: part}}}
+	if err := m.ProcessBatch(context.Background(), held, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.connOutgoing(handshake.PurposeRekey)) != 1 || len(f.connOutgoing(handshake.PurposeReconnect)) != 0 {
+		t.Fatal("the fallback was judged while a collected message was still held back")
+	}
+	if err := m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.connOutgoing(handshake.PurposeRekey)) != 0 || len(f.connOutgoing(handshake.PurposeReconnect)) != 1 {
+		t.Fatal("no fallback after a full drain")
 	}
 }

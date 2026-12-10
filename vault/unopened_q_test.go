@@ -419,3 +419,41 @@ func TestUnopenedRotationOff(t *testing.T) {
 		}
 	})
 }
+
+// A sealed resend reheld at a key change stays held (not sealed under the
+// new epoch until an epoch becomes eligible).
+func TestUnopenedResendHeldAtAKeyChange(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		qEligible(m, c)
+		p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		rs := qResends(m, c)
+		if len(rs) != 1 || rs[0].ResendHeld {
+			t.Fatal("not sealed")
+		}
+		m.resealAtKeyChange(p, m.sessions[c])
+		m.sealHeld(p)
+		if !rs[0].ResendHeld || len(rs[0].Payload) != 0 {
+			t.Fatal("a resend was sealed again at a key change")
+		}
+	})
+}
+
+// A kept entry already told unconfirmed is only audited, not told again,
+// when step 6 ends it.
+func TestKeepToldOnce(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.keepUnconfirmed(p, &KeptEntry{InnerID: "i-1", Type: "message.deliver", UnoTold: true}, m.now())
+		if !auditedIn(m, "keep_unconfirmed") {
+			t.Fatal("not audited")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+		t.Fatalf("told again %d times", n)
+	}
+}

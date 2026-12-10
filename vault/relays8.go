@@ -174,7 +174,7 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 		if e.Type != "" && keepable(e, e.Type) {
 			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: e.Type,
 				MessageID: e.MessageID, Cutoff: e.Cutoff, Deposits: []KeptDeposit{{MsgID: msgID, Mailbox: e.Mailbox, Resend: e.Resend}},
-				ResendUsed: e.Resend, UnoTold: e.Resend && e.Unconfirmed}, e, now)
+				ResendUsed: e.Resend, UnoTold: e.Unconfirmed}, e, now)
 		}
 		return
 	}
@@ -192,7 +192,7 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	ep := kr.Current().ID()
 	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff,
 		Deposits:   []KeptDeposit{{MsgID: msgID, Mailbox: e.Mailbox, Epoch: slices.Clone(ep[:]), Resend: e.Resend}},
-		ResendUsed: e.Resend, UnoTold: e.Resend && e.Unconfirmed}
+		ResendUsed: e.Resend, UnoTold: e.Unconfirmed}
 	if keptDeliver(in.Type) {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
 			k.MessageID, _ = o.String("message_id")

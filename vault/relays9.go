@@ -488,7 +488,9 @@ func (m *Manager) cutoffEnded(e *OutboxEntry, now time.Time) {
 	if p == nil {
 		return
 	}
-	m.cutoffTold(p, ref, typ, deleted, now)
+	// One told message.delivery_unconfirmed at a late deposit is not told
+	// again (§8.3 "once per inner id").
+	m.cutoffTold(p, ref, typ, deleted || e.Unconfirmed, now)
 }
 
 // cutoffTold tells or audits an entry that cannot be deposited again

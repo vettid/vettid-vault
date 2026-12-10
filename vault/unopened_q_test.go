@@ -269,3 +269,49 @@ func TestUnopenedResendReleasedByEvidence(t *testing.T) {
 		}
 	})
 }
+
+// A message told delivery_unconfirmed at its late deposit is not told
+// again, whatever ends its resend: the mark is the entry's, recorded from
+// any deposit (not only a resend's).
+func TestUnopenedResendAfterALateTell(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		m.sendTo(m.peer(c), "message.deliver", []byte(`{"message_id":"m-1"}`), m.now())
+		e := m.st.Outbox[len(m.st.Outbox)-1]
+		e.Unconfirmed = true // told at a late deposit (unconfirmedLate)
+	})
+	fx.drain()
+	ks := kept(fx, c)
+	if len(ks) != 1 || !ks[0].UnoTold {
+		t.Fatalf("the late tell is not the kept entry's: %+v", ks)
+	}
+	fx.do(func(m *Manager) {
+		qEligible(m, c)
+		m.peer(c).Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, ks[0].Mailbox, ks[0].MsgID)
+		if rs := qResends(m, c); len(rs) != 1 || !rs[0].Unconfirmed {
+			t.Fatalf("the resend lost the late tell: %+v", rs)
+		}
+	})
+	fx.drain()
+	k2 := kept(fx, c)
+	fx.do(func(m *Manager) { qNotice(m, c, k2[0].Mailbox, k2[0].MsgID) }) // case 10
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+		t.Fatalf("told unconfirmed %d more times", n)
+	}
+}
+
+// A cutoff ending an entry already told late does not tell it again.
+func TestCutoffAfterALateTell(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, InnerID: "i-1", Type: "message.deliver", MessageID: "m-1", Unconfirmed: true}
+		m.cutoffEnded(e, m.now())
+		if !auditedIn(m, "undelivered_cutoff") {
+			t.Fatal("not audited")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+		t.Fatalf("told unconfirmed %d times", n)
+	}
+}

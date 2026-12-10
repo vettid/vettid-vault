@@ -363,6 +363,31 @@ func TestUnopenedUnsentWithinTheBounds(t *testing.T) {
 	}
 }
 
+// Under the cap, an id given back past 58 days is still dropped, untold.
+func TestUnopenedUnsentDropsAnOldID(t *testing.T) {
+	f := newRF2(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, now := f.p, f.now()
+	back := []UnopenedID{
+		{Mailbox: "mb", MsgID: "old", At: now.Add(-UnopenedOwedFor), Drop: 1},
+		{Mailbox: "mb", MsgID: "back", At: now.Add(-UnopenedOwedFor + time.Minute), Drop: 2},
+	}
+	p.Unopened = &Unopened{Drops: 2, Told: append([]UnopenedID(nil), back...)}
+	e := &OutboxEntry{PeerID: p.ID, Unopened: &UnopenedNotice{Mailbox: "mb", IDs: back, Epoch: []byte("another epoch...")}}
+	before := rf1Audits(m, "unopened_untold")
+	if !m.unopenedUnsent(p, e, now) {
+		t.Fatal("setup: not dropped unsent")
+	}
+	if u := p.Unopened; len(u.Owed) != 1 || u.Owed[0].MsgID != "back" {
+		t.Fatalf("owed %+v, want only the id within 58 days", u.Owed)
+	}
+	if n := rf1Audits(m, "unopened_untold") - before; n != 1 {
+		t.Fatalf("audited %d, want 1", n)
+	}
+}
+
 // A notice queued while the connection was active is dropped at its
 // deposit once the connection went stale: its ids go back to owed.
 func TestUnopenedUnsentWhenStale(t *testing.T) {

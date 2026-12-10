@@ -82,7 +82,10 @@ func (m *Manager) Start(ctx context.Context) error {
 	if m.locked {
 		return ErrLocked
 	}
-	m.attStart(ctx)  // finishes what a lock or crash interrupted, from the index (§10.5.1)
+	m.attStart(ctx) // finishes what a lock or crash interrupted, from the index (§10.5.1)
+	if h := testAfterAttStart; h != nil {
+		h(m)
+	}
 	m.reportAppKey() // a backup bit first recorded by this release (0.16.0)
 	m.drainOutbox(ctx)
 	if err := m.flushIfDirty(ctx); err != nil || !m.relayRotation() {
@@ -98,9 +101,18 @@ func (m *Manager) Start(ctx context.Context) error {
 	return m.flushIfDirty(ctx)
 }
 
+// testAfterAttStart, set only by tests, runs in Start right after the
+// attachments runner starts.
+var testAfterAttStart func(m *Manager)
+
 // Run collects and processes batches until ctx ends or the vault locks.
 func (m *Manager) Run(ctx context.Context) (err error) {
 	defer func() { err = m.withPanic(err) }()
+	// What Run starts (the attachments runner, Start's) lives only as long
+	// as Run: a return while the caller's context is still live (a failed
+	// write, a lock, a closed relay) ends it too.
+	ctx, endRun := context.WithCancel(ctx)
+	defer endRun()
 	if err := m.Start(ctx); err != nil {
 		return err
 	}

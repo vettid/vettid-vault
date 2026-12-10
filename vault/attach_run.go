@@ -885,17 +885,22 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			if e.Redeposit != "" {
 				// A re-deposit whose peer became held during its upload: as the
 				// first closure, it ends (told or audited) without an upload,
-				// and the upload made is spent.
+				// and the upload made is spent, unless P's missing is owed: a
+				// next try then makes the upload again, for the missing, and
+				// that one counts.
 				if pp := m.peer(e.Conn); pp != nil && attPeerHeld(pp) {
-					reoffered()
+					if !e.OwedMissing {
+						reoffered()
+					}
 					m.redepositWithoutUpload(e, now)
 					return
 				}
 			}
 			if redeposit != "" && e.Redeposit != redeposit && !e.OwedMissing {
 				// The re-deposit ended while its upload was in flight and no
-				// missing is owed: no next try makes the upload again, so it is
-				// spent, as toward a ready peer.
+				// missing is owed: the upload was for it alone, so it is spent,
+				// as toward a ready peer. A re-deposit that replaced it
+				// meanwhile makes its own upload at its next try.
 				reoffered()
 			}
 			// Not offered: the next try makes it again. (GC #22215 item 3) After

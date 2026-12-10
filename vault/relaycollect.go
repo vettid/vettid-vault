@@ -420,7 +420,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
 		}
-		if at, short := partCollect(p, start, msgs); short && !at.Before(c.drainAfter) {
+		if at, short := partCollect(p); short && !at.Before(c.drainAfter) {
 			c.setPart(p, func() { p.drained = true }) // 0.100.6 §12.2: its drain point
 		}
 		ids := make([]string, 0, len(msgs))
@@ -467,14 +467,14 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 	return out, nil
 }
 
-// partCollect is part p's last collect, of msgs, that the multiCollector
-// started at start: its collector's own report, or a batch shorter than
-// max from a part that is not a stream.
-func partCollect(p *collectPart, start time.Time, msgs []Message) (time.Time, bool) {
+// partCollect is part p's last collect: its collector's own report (when
+// it started, whether it was a short long-poll collect); a collector that
+// does not report gives no drain point (0.100.6 §12.2).
+func partCollect(p *collectPart) (time.Time, bool) {
 	if r, ok := p.c.(collectReporter); ok {
 		return r.lastCollect()
 	}
-	return start, len(msgs) < MaxBatch && !p.stream
+	return time.Time{}, false // one that does not say gives no drain point
 }
 
 // drainState reports, for the unlock's drain (0.100.6 §12.2), the

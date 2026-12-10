@@ -872,6 +872,17 @@ func TestMultiCollectorDrainPoint(t *testing.T) {
 	if set["a"] || !set["b"] || set["c"] || len(set) != 3 {
 		t.Fatalf("drain points: %v", set)
 	}
+	// A part whose collector does not say when its collect started gives
+	// no drain point, however short its batch.
+	quiet := &multiCollector{parts: []*collectPart{{mailbox: "q", c: &fakeCollector{}, main: true}},
+		from: map[string]*collectPart{}, now: func() time.Time { return u.Add(time.Hour) }, drainAfter: u.Add(DrainPointAfter),
+		stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	if _, err := quiet.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if qs, _ := quiet.drainState(u); qs["q"] {
+		t.Fatal("a part that does not report gave a drain point")
+	}
 	// A mailbox that left the set (mailbox_unknown, its collects ended)
 	// waits for no drain point; what it collected still counts.
 	c.parts[2].gone = true
@@ -974,6 +985,30 @@ func TestRekeyFallbackDrainPointIsThePolledMailbox(t *testing.T) {
 	}
 	if !f.rf1Batch(m, c) {
 		t.Fatal("not judged once the current mailbox's own collect was short")
+	}
+}
+
+// A lone collector dropped during its collect keeps the drain point it
+// earned, under the mailbox it polled; the drain completes only at a
+// batch of the vault's live collector.
+func TestRekeyFallbackDrainPointOfARetiredCollector(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	c := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	m.mu.Lock()
+	m.collector, m.collectorMailbox = nil, m.st.Relay.Mailbox
+	m.mu.Unlock()
+	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	kept, done := m.drainPoints[m.st.Relay.Mailbox], m.unlockDrain
+	m.mu.Unlock()
+	if !kept || done {
+		t.Fatalf("drain point kept %v, drain complete %v", kept, done)
+	}
+	if !f.rf1Batch(m, &pollFake{start: f.now(), short: false}) { // a full batch: the point stands
+		t.Fatal("not judged at the live collector's batch")
 	}
 }
 

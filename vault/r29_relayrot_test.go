@@ -284,7 +284,7 @@ func (c *rrCollector) Next(context.Context) ([]Message, error) {
 			out = append(out, m.m)
 		}
 	}
-	c.short = len(out) < MaxBatch
+	c.short = len(out) < max(rr.max, 1) // everything queued fit under the limit used
 	return out, nil
 }
 

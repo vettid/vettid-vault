@@ -61,8 +61,10 @@ func (m *Manager) drainComplete(c Collector, msgs []Message, now time.Time) bool
 	default:
 		set = map[string]bool{m.st.Relay.Mailbox: true}
 		// A collector that does not say when its collect started gives
-		// no drain point.
-		if r, ok := c.(collectReporter); ok && live {
+		// no drain point. collectorMailbox is c's even when c was dropped
+		// during its collect: only Step makes a collector, and it is in
+		// this batch's Step (live or not, the point is the polled one's).
+		if r, ok := c.(collectReporter); ok {
 			if start, short := r.lastCollect(); short && !start.Before(m.openedAt.Add(DrainPointAfter)) {
 				m.drainPoints[m.collectorMailbox] = true
 			}

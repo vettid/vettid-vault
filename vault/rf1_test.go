@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -543,7 +545,8 @@ func TestRekeyFallbackDrainWaitsForUnprocessed(t *testing.T) {
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
 	m.mu.Lock()
 	m.drainNote(Message{MsgID: "left", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, false)
-	m.drainNote(Message{MsgID: "later", DepositedAt: m.drainT().Add(time.Second).Format(time.RFC3339Nano)}, false)
+	m.drainNote(Message{MsgID: "later", DepositedAt: m.openedAt.Add(90*time.Second + time.Second).Format(time.RFC3339Nano)}, false)
+	m.drainNote(Message{MsgID: "at-t", DepositedAt: m.openedAt.Add(90 * time.Second).Format(time.RFC3339Nano)}, false)
 	m.mu.Unlock()
 	short := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
 	if f.rf1Batch(m, short) {
@@ -551,6 +554,10 @@ func TestRekeyFallbackDrainWaitsForUnprocessed(t *testing.T) {
 	}
 	m.mu.Lock()
 	m.drainNote(Message{MsgID: "left"}, true)
+	if !m.drainOwed["at-t"] || m.drainOwed["later"] {
+		t.Fatal("t is not the unlock plus 90 s")
+	}
+	m.drainNote(Message{MsgID: "at-t"}, true)
 	m.mu.Unlock()
 	if !f.rf1Batch(m, short) {
 		t.Fatal("not judged once it was processed (one deposited after t does not count)")
@@ -566,6 +573,9 @@ func TestRekeyFallbackAfterTheDrainInALaterBatch(t *testing.T) {
 		t.Fatal("a 47-hour rekey was abandoned at the drain")
 	}
 	f.off += 2 * time.Hour
+	m.mu.Lock()
+	m.drainOwed = map[string]bool{"x": true} // whatever happens later, the drain stays complete
+	m.mu.Unlock()
 	if !f.rf1Batch(m, &pollFake{start: f.now(), short: false}) { // a full batch: the drain stays complete
 		t.Fatal("not judged in a later batch")
 	}
@@ -797,5 +807,48 @@ func TestRekeyFallbackKeepsTheFirstCause(t *testing.T) {
 	}
 	if refs := rf1AuditRefs(m, "rekey_fallback"); len(refs) > 1 || len(refs) == 1 && refs[0] != fallbackUnanswered {
 		t.Fatalf("audited %v", refs)
+	}
+}
+
+// pollNext is a pollFake that collects nothing.
+type pollNext struct{ pollFake }
+
+func (c *pollNext) Next(context.Context) ([]Message, error) { return nil, nil }
+
+// A mailbox's drain point in a collector of several mailboxes: a short
+// collect started 180 s after the unlock or later, not one started before.
+func TestMultiCollectorDrainPoint(t *testing.T) {
+	u := testNow()
+	early := &pollNext{pollFake{start: u.Add(DrainPointAfter - time.Second), short: true}}
+	late := &pollNext{pollFake{start: u.Add(DrainPointAfter), short: true}}
+	full := &pollNext{pollFake{start: u.Add(DrainPointAfter), short: false}}
+	c := &multiCollector{parts: []*collectPart{{mailbox: "a", c: early, main: true}, {mailbox: "b", c: late}, {mailbox: "c", c: full}},
+		from: map[string]*collectPart{}, now: func() time.Time { return u.Add(time.Hour) }, drainAfter: u.Add(DrainPointAfter),
+		stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	if _, err := c.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	set, _ := c.drainState(u)
+	if set["a"] || !set["b"] || set["c"] || len(set) != 3 {
+		t.Fatalf("drain points: %v", set)
+	}
+}
+
+// A failed long-poll collect is no drain point; a stream never shows one.
+func TestCollectReports(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	r := NewClientRelay(srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32)), srv.Client(), nil)
+	c := r.NewPollCollector(0).(*pollCollector)
+	if _, err := c.Next(context.Background()); err == nil {
+		t.Fatal("no error")
+	}
+	if _, short := c.lastCollect(); short {
+		t.Fatal("a failed collect reads as short")
+	}
+	if _, short := (&wsCollector{}).lastCollect(); short {
+		t.Fatal("a stream's batch reads as a short collect")
 	}
 }

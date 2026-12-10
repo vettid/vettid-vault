@@ -8,7 +8,7 @@ import (
 
 // The attachments runner lives only as long as Run: when Run returns while
 // the caller's context is still live (here Start's write fails), the
-// runner it started ends too (pair finding 4).
+// runner it started ends too.
 func TestRunnerEndsWithRun(t *testing.T) {
 	fx := newRotFx(t)
 	_ = fx.m.Lock(context.Background())

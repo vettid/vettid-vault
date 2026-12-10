@@ -343,7 +343,7 @@ func TestRekeyFallbackRecordOutlivesASuspension(t *testing.T) {
 // A lock of 16 days or more: the handshake lifetime, judged at the batch's
 // start, does not end the accepted rekey before the fallback is judged at
 // its end; no new rekey opens under the same epoch, and the first short
-// collect brings the fallback (pair finding 1).
+// collect brings the fallback.
 func TestRekeyFallbackAfterALongLock(t *testing.T) {
 	f := newIKL(t, "")
 	og := f.rf1Rekey()
@@ -394,8 +394,7 @@ func (f *ikl) rf1Split() {
 
 // The split's trigger runs only once the message has passed every check:
 // an identity.rotate under E that Table B refuses (a rolled-back ik) starts
-// no fallback and abandons no rekey; one that is followed does (pair
-// finding 2).
+// no fallback and abandons no rekey; one that is followed does.
 func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
 	for _, c := range []string{"followed", "dropped at a resolution", "rejected ik", "unknown ik", "bad rotation", "stale", "duplicate", "rate limited"} {
 		t.Run(c, func(t *testing.T) {
@@ -586,7 +585,7 @@ func TestRekeyFallbackAfterTheDrainInALaterBatch(t *testing.T) {
 }
 
 // A split abandons the vault's own rekeys but keeps a replaced line's,
-// which is fork evidence (pair finding 5).
+// which is fork evidence.
 func TestRekeyFallbackSplitKeepsAReplacedRekey(t *testing.T) {
 	f := newIKL(t, "")
 	og := f.rf1Rekey()
@@ -609,7 +608,7 @@ func TestRekeyFallbackSplitKeepsAReplacedRekey(t *testing.T) {
 }
 
 // The 48 hours run from the relay's answer, read when the deposit returns,
-// not from the drain's start (pair finding 7).
+// not from the drain's start.
 func TestRekeyFallbackTimesTheRelaysAnswer(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.d.m

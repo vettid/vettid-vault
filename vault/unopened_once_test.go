@@ -411,3 +411,77 @@ func TestKeptSizeCountsTheDeposits(t *testing.T) {
 		t.Fatalf("size %d", n)
 	}
 }
+
+// qKeptResend keeps m-1's resend (case 4 with an eligible epoch, then its
+// 201) and returns the kept entry.
+func qKeptResend(t *testing.T, fx *rotFx, c string) KeptEntry {
+	t.Helper()
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		qEligible(m, c)
+		m.peer(c).Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qNotice(m, c, k.Mailbox, k.MsgID)
+	})
+	fx.drain()
+	ks := kept(fx, c)
+	if len(ks) != 1 || !ks[0].Deposits[len(ks[0].Deposits)-1].Resend {
+		t.Fatalf("setup: the resend is not kept: %+v", ks)
+	}
+	return ks[0]
+}
+
+// Case 10 also ends an upload still owed for the resend's re-deposit,
+// audited, in the same write.
+func TestUnopenedCase10EndsAnOwedUpload(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKeptResend(t, fx, c)
+	d := k.Deposits[len(k.Deposits)-1]
+	fx.do(func(m *Manager) {
+		if m.st.Attach == nil {
+			m.st.Attach = &AttachState{Entries: map[string]*AttEntry{}}
+		}
+		m.st.Attach.Entries["att-1"] = &AttEntry{ID: "att-1", Conn: c, Owed: true, Redeposit: k.InnerID,
+			RedepositCutoff: m.now().Add(time.Hour)}
+		qNotice(m, c, d.Mailbox, d.MsgID) // case 10
+		a := m.st.Attach.Entries["att-1"]
+		if a.Redeposit != "" || !a.RedepositCutoff.IsZero() || !auditedIn(m, "redeposit_upload_ended") {
+			t.Fatalf("the owed upload was not ended: %+v", a)
+		}
+	})
+}
+
+// A telling's re-deposit of the resend carries the fresh ts case 2 is
+// judged from.
+func TestUnopenedResendRedepositRestamped(t *testing.T) {
+	fx, c := keepFx(t)
+	qKeptResend(t, fx, c)
+	fx.setClk(fx.clk.Add(time.Hour))
+	fx.do(func(m *Manager) {
+		qFollow(m, c, 0x64)
+		rs := qRedeposits(m, c)
+		if len(rs) != 1 || !rs[0].Resend {
+			t.Fatalf("setup: %d re-deposits", len(rs))
+		}
+		if !rs[0].ResendTS.Equal(m.now()) {
+			t.Fatalf("resend ts %v, want %v", rs[0].ResendTS, m.now())
+		}
+	})
+}
+
+// An inner id's record goes at housekeeping once no copy is left, and
+// stays while one is.
+func TestUnopenedResentRecordGoesWithItsLastCopy(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Resent = map[string]ResentMark{"gone": {At: m.now()}, k.InnerID: {At: m.now()}}
+		m.housekeeping(m.now())
+		if _, ok := p.Resent["gone"]; ok {
+			t.Fatal("a record with no copy left stayed")
+		}
+		if _, ok := p.Resent[k.InnerID]; !ok {
+			t.Fatal("the kept entry's record went")
+		}
+	})
+}

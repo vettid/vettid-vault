@@ -370,16 +370,6 @@ type ResentMark struct {
 	Told bool      `json:"told,omitempty"`
 }
 
-// resendReserved reports whether inner id id's one resend is used, by
-// this copy (used) or any other.
-func resendReserved(p *Peer, id string, used bool) bool {
-	if used {
-		return true
-	}
-	_, ok := p.Resent[id]
-	return ok && id != ""
-}
-
 // reserveMark records that inner id id's one resend is reserved.
 func (m *Manager) reserveMark(p *Peer, id string, now time.Time) {
 	if id == "" {
@@ -546,10 +536,10 @@ func (m *Manager) unopenedDeposit(p *Peer, mb, msgID string, now time.Time) {
 			e.MsgID, e.Mailbox = "", ""
 		}
 		m.dirty = true
-		// The reservation is the inner id's, whichever copy carries it: a
-		// telling's re-deposit kept again after the resend was reserved
-		// took no part in it.
-		used := resendReserved(p, e.InnerID, e.ResendUsed)
+		// The reservation is the inner id's, whichever copy carries it:
+		// keepAdd gives a copy kept again (a telling's re-deposit that took
+		// no part in it) the record's mark.
+		used := e.ResendUsed
 		switch {
 		case used && d.Resend:
 			// Case 10: the resend itself could not be opened. Its queued

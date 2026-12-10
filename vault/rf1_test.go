@@ -10,6 +10,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
@@ -666,5 +667,31 @@ func TestRK5BadRotationCountsAsRefused(t *testing.T) {
 	}
 	if m.rotationRefusals != n+1 {
 		t.Fatal("bad_rotation in an update did not count as a refusal")
+	}
+}
+
+// A relay.address.update records that its identity statement passed
+// Table B (RK5) when it is followed and when it is a duplicate, so that
+// the split's trigger may judge it; a refused one does not.
+func TestRekeyFallbackUpdatePassesTableB(t *testing.T) {
+	d, td, _, k := rkConnU(t)
+	k1, kx := rkKey(0x61), rkKey(0x69)
+	passed := func() bool {
+		d.m.mu.Lock()
+		defer d.m.mu.Unlock()
+		return d.m.idPassed
+	}
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))))
+	if !passed() {
+		t.Fatal("a followed update did not pass")
+	}
+	d.inbox(td)
+	sendCFrom(d, td, rkPub(k), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1))))
+	if !passed() {
+		t.Fatal("a duplicate update did not pass")
+	}
+	sendCFrom(d, td, rkPub(k1), peerwire.TypeRelayAddressUpdate, rkMarshal(t, rkBody(t, d, kx, rkLink(t, k, kx))))
+	if passed() {
+		t.Fatal("a refused update passed")
 	}
 }

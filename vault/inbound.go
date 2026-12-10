@@ -635,7 +635,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 		}()
 	}
-	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" && p.Keep != nil {
+	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" {
 		// §3.4.2 RK14 step 3: a delivered or read receipt ends the keep of
 		// the message it names, once the checks above have passed (the
 		// suspension and fork drops, Table A) and only if nothing refused it

@@ -485,3 +485,89 @@ func TestUnopenedResendWaitingForAToken(t *testing.T) {
 		t.Fatalf("told unconfirmed %d times", n)
 	}
 }
+
+// qReceipt dispatches the peer's delivered receipt for mid.
+func qReceipt(m *Manager, c, mid string) {
+	body := []byte(`{"message_id":"` + mid + `","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
+	in := &envelope.Inner{ID: m.newID(m.now()), Type: "message.receipt", TS: m.now(), Body: body}
+	m.dispatch(context.Background(), m.peer(c), in, nil, nil, nil, m.now())
+}
+
+// A receipt ends a waiting resend also once the keep is gone: the notice
+// took its last entry, and housekeeping dropped the empty keep.
+func TestUnopenedReceiptEndsAResendWithNoKeep(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		qNotice(m, c, k.Mailbox, k.MsgID) // no eligible epoch: held
+		p := m.peer(c)
+		p.Keep = nil // as housekeeping leaves an empty keep without rotation
+		qReceipt(m, c, "m-1")
+		if len(qResends(m, c)) != 0 {
+			t.Fatal("a receipt did not end the waiting resend with no keep left")
+		}
+	})
+	fx.setClk(fx.clk.Add(envelope.MaxDurableAge + time.Hour))
+	fx.do(func(m *Manager) { m.resendTicks(m.now()) })
+	if len(fx.acts(NoticeUnconfirmed))+len(fx.acts(NoticeNotDelivered)) != 0 {
+		t.Fatal("a message the peer confirmed was told")
+	}
+}
+
+// A receipt sent back by a notice, however it ends, is audited only,
+// never told (§8.3, §3.4.2 RK14 step 3 "Told or audited").
+func TestUnopenedResendOfAReceiptNotTold(t *testing.T) {
+	fx, c := keepFx(t)
+	sendBody(t, fx, c, "message.receipt", `{"message_id":"theirs-1","receipt":"read","at":"2026-11-30T00:00:00Z"}`)
+	var k KeptEntry
+	for _, e := range kept(fx, c) {
+		if e.Type == "message.receipt" {
+			k = e
+		}
+	}
+	if k.MsgID == "" {
+		t.Fatal("setup: the receipt was not kept")
+	}
+	fx.do(func(m *Manager) {
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		if len(qResends(m, c)) != 1 {
+			t.Fatal("setup: the receipt was not sent back")
+		}
+	})
+	fx.setClk(fx.clk.Add(envelope.MaxDurableAge + time.Hour))
+	fx.do(func(m *Manager) {
+		m.resendTicks(m.now())
+		if len(qResends(m, c)) != 0 {
+			t.Fatal("setup: the resend did not end")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)) + len(fx.acts(NoticeNotDelivered)); n != 0 {
+		t.Fatalf("a receipt's resend was told %d times", n)
+	}
+}
+
+// A resend reheld by a demotion (or a resolve) keeps its hold: the next
+// epoch made current seals it only once that epoch is eligible.
+func TestUnopenedResendHeldAcrossADemotion(t *testing.T) {
+	fx, c := keepFx(t)
+	k := qKept(t, fx, c, "m-1")
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
+		qEligible(m, c)
+		qNotice(m, c, k.Mailbox, k.MsgID)
+		rs := qResends(m, c)
+		if len(rs) != 1 || rs[0].ResendHeld || len(rs[0].Payload) == 0 {
+			t.Fatalf("setup: not sealed at once: %+v", rs)
+		}
+		p.Unopened.Evid = nil // the evidence is gone with the epoch
+		m.rehold(p, m.sessions[c].Current(), m.now())
+		if !rs[0].ResendHeld {
+			t.Fatal("a demotion's rehold dropped the resend's hold")
+		}
+		m.sealHeld(p)
+		if rs[0].Held == nil || len(rs[0].Payload) != 0 {
+			t.Fatal("sealed under an epoch not yet eligible")
+		}
+	})
+}

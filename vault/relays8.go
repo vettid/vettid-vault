@@ -361,7 +361,7 @@ func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
 // ends the keep of the message.deliver or message.attachment.deliver it
 // names.
 func (m *Manager) keepReceipt(p *Peer, body []byte) {
-	if p == nil || p.Keep == nil {
+	if p == nil {
 		return
 	}
 	o, err := strictjson.ParseObject(body)
@@ -373,8 +373,12 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	if err1 != nil || err2 != nil || id == "" || kind != "delivered" && kind != "read" {
 		return
 	}
-	m.keepRemove(p, func(e *KeptEntry) bool { return keptDeliver(e.Type) && e.MessageID == id })
-	// (GC #21857 item 1) P has the message: a re-deposit of it still
+	if p.Keep != nil {
+		m.keepRemove(p, func(e *KeptEntry) bool { return keptDeliver(e.Type) && e.MessageID == id })
+	}
+	// A re-deposit or resend still waiting ends whether or not anything is
+	// kept for p any longer (the keep empties at housekeeping once a
+	// notice took its last entry: the resend waits on). (GC #21857 item 1) P has the message: a re-deposit of it still
 	// waiting ends too, silently (audited), never told at its cutoff.
 	now := m.now()
 	for _, o := range m.st.Outbox {

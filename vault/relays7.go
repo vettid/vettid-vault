@@ -209,7 +209,7 @@ func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) 
 		}
 		return
 	}
-	m.reholdOpened(e, in, false, now)
+	m.reholdOpened(e, in, false, false, now) // a follow's re-address: a resend is sealed again
 }
 
 // releaseHeld is the drain's check of a held entry e: with rotation off

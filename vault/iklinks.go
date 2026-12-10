@@ -600,13 +600,15 @@ func (m *Manager) reholdAt(p *Peer, ep *handshake.Epoch, keyChange bool, now tim
 			}
 			continue // sealed under another epoch: as it is
 		}
-		m.reholdOpened(e, in, keyChange, now)
+		m.reholdOpened(e, in, keyChange, true, now)
 	}
 }
 
 // reholdOpened holds an outbox entry reheld under reholdAt once it is
 // opened, and wipes the opened plaintext: what is kept is e.Held, a copy.
-func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange bool, now time.Time) {
+// holdResend: a resend stays held until an epoch is eligible (reholdAt: a
+// key change, a demotion, a resolve); a follow's re-address does not.
+func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange, holdResend bool, now time.Time) {
 	defer wipeInner(in)
 	if te := m.registry[in.Type]; te != nil && te.spec.Ephemeral {
 		e.Done, m.dirty = true, true // ephemeral: not sent (one queued before 0.88.7 recorded Ephemeral)
@@ -627,10 +629,11 @@ func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange boo
 		return
 	}
 	e.Payload, e.Held, e.HeldExp = nil, j, in.Exp
-	// 0.100.4 §8.3: a resend is not sealed again at a key change (held until
-	// an epoch becomes eligible); reheld otherwise (a follow's re-address,
-	// fresh), it is sealed as any held entry.
-	e.ResendHeld = e.ResendHeld || keyChange && e.Resend
+	// 0.100.4 §8.3: a resend reheld at a key change, a demotion or a
+	// resolve is not sealed again until an epoch becomes eligible ("A held
+	// resend is never released under an ineligible epoch"); re-addressed at
+	// a follow (fresh), it is sealed as any held entry.
+	e.ResendHeld = e.ResendHeld || holdResend && e.Resend
 	if e.InnerID == "" {
 		e.InnerID = in.ID
 	}
@@ -761,8 +764,12 @@ var (
 // memberMessage reports whether an entry is the member's own message
 // (sent or answered): not a quota refresh or upkeep. One whose type can't
 // be read is taken as the member's (told rather than silent).
+//
+// A re-deposit or a resend sent back by a notice of a receipt or an
+// attachment status is audited only, never told (§3.4.2 RK14 step 3 "Told
+// or audited", §8.3 "Told when it cannot be opened").
 func memberMessage(e *OutboxEntry, typ string) bool {
-	if e.QuotaRefresh || upkeepTypes[typ] {
+	if e.QuotaRefresh || upkeepTypes[typ] || redepositEntry(e) && keepReceiptType(typ) {
 		return false
 	}
 	for _, p := range upkeepPrefixes {

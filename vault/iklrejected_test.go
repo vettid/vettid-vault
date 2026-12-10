@@ -107,7 +107,18 @@ func TestAnAnswerLinkingToARejectedIKIsRefused(t *testing.T) {
 		kr := rcKey(t, 0x30)
 		f.resolvedTo1(kr)
 		m := f.d.m
+		started := f.outgoingFor(handshake.PurposeReconnect) // the reconnect the resolve started
 		m.mu.Lock()
+		// (0.100.3, §3.4.1 "Epochs at a resolve") The resolve unseated the
+		// current epoch (ik0's, from before the split): nothing is sealed
+		// under it and it is never rekeyed (startRekey), so Q reconnects.
+		// The reconnect the resolve started is abandoned. This case is about
+		// the answer's links, so the epoch is taken as seated again, as one
+		// of the kept line would be once the reconnect lands.
+		f.p.epochMeta(f.p.LastEpochID).Unseated = false
+		for _, og := range started {
+			m.abandonOutgoing(og.ID, f.now())
+		}
 		m.dropRekey(f.p.ID)
 		m.startRekey(f.p, f.now())
 		m.flushThenDrain(context.Background())

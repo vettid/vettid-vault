@@ -546,6 +546,11 @@ type Peer struct {
 	Conflict *RotationConflict `json:"rotation_conflict,omitempty"`
 	// Rejected holds the successors the holder dropped at a resolution.
 	Rejected []RejectedSuccessor `json:"rejected_successors,omitempty"`
+	// RejectedLine (0.100.3, §3.4.1 Terms) holds the links Q had followed on
+	// from a dropped successor: their keys, reached only through it, are
+	// rejected too. Kept apart from Rejected, the dropped statements
+	// themselves: only those take rule C's "dropped at a resolution" path.
+	RejectedLine []RejectedSuccessor `json:"rejected_line,omitempty"`
 
 	// PeerKind is what the inviter declared in the invitation bundle
 	// ("service", 0.69.0, §6.4): read at connection.invite.accept, copied
@@ -734,12 +739,30 @@ type EpochMeta struct {
 	// at P's identity.rotate (§3.4.1 R29-K9): an authenticated message
 	// under it is fork evidence, and a reconnect naming it is refused.
 	Ended bool `json:"ended,omitempty"`
+	// Rejected (0.100.3, §3.4.1 "Epochs at a resolve"): its signer was
+	// rejected at connection.rotation.resolve (the dropped successor, or an
+	// ik reached only through it). Never current again, used for nothing,
+	// never a reconnect's ctx; a message under it is refused rejected_ik
+	// after rule C and before every other check, never fork evidence. Its
+	// rule replaces any demotion, destruction or K9 end.
+	Rejected bool `json:"rejected_at_resolve,omitempty"`
+	// Unseated (0.100.3, the same paragraph): the current epoch at a
+	// resolve, signed by the conflict's old_ik or an ancestor (from before
+	// the split). The copy holding the dropped key holds its keys too, so
+	// nothing more is sealed under it; it is P's, not rejected, and stays a
+	// reconnect's ctx.
+	Unseated bool `json:"unseated_at_resolve,omitempty"`
 	// GotFromPeer is §6.3.1's received flag (owner decision S13 a): a
 	// message from P other than hs.fin (hs.confirm, hs.init and session
 	// messages included) opened under this epoch and passed acceptFrom
 	// steps 1-4.
 	GotFromPeer bool `json:"got_from_peer,omitempty"`
 }
+
+// held reports whether nothing is sealed under e: demoted by an ik link, or
+// rejected or unseated at a resolve (§3.4.1). While p's current epoch is
+// held, Q sends as "After a demotion of the current epoch" says.
+func (e *EpochMeta) held() bool { return e.Demoted || e.Rejected || e.Unseated }
 
 // PendingEpoch is an initiator's pending epoch (§6.3.1).
 type PendingEpoch struct {
@@ -1293,6 +1316,11 @@ type OutboxEntry struct {
 	// KeepFirst (§3.4.2 RK14 step 3) is a re-deposit's entry's first 201:
 	// kept again at its own 201, the entry keeps it.
 	KeepFirst time.Time `json:"keep_first,omitzero"`
+	// SealedUnder is the epoch a memory-only (volatile) entry's payload was
+	// sealed under: never persisted. Such an entry is not deposited once
+	// that epoch is held (§3.4.1 "Epochs at a resolve"): rejected or
+	// unseated at a resolve, or demoted.
+	SealedUnder []byte `json:"-"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

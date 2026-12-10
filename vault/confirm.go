@@ -442,7 +442,7 @@ func (m *Manager) tickConfirm(p *Peer, now time.Time) {
 		return
 	}
 	cur := p.epochMeta(p.LastEpochID)
-	if cur == nil || cur.Mine || cur.Demoted || cur.Destroyed || cur.Pending {
+	if cur == nil || cur.Mine || cur.held() || cur.Destroyed || cur.Pending {
 		return
 	}
 	if ci := p.epochIndex(p.confirmedID()); ci >= p.epochIndex(p.LastEpochID) {
@@ -720,6 +720,13 @@ func (m *Manager) crossingRekeyLoses(p *Peer, theirs [32]byte, now time.Time) bo
 // rules (classifyCtx) decide.
 func (m *Manager) classifyCtx086(p *Peer, ctx string, reached []*handshake.Rotation) (named []byte, namedConf, forkEp, refuse bool) {
 	is := func(id []byte) bool { return len(id) == 16 && ctx == handshake.EpochCtx(epochIDOf(id)) }
+	for _, e := range p.Epochs {
+		if is(e.ID) && e.Rejected {
+			// (0.100.3, §3.4.1 "Epochs at a resolve") never a reconnect's
+			// ctx, and no fork evidence.
+			return nil, false, false, true
+		}
+	}
 	if pe := p.Pending; pe != nil && pe.Purpose == handshake.PurposeReconnect {
 		if is(pe.ID) {
 			return pe.ID, false, false, false

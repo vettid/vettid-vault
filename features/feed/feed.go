@@ -13,7 +13,9 @@ import (
 	"context"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +65,9 @@ type Item struct {
 	// Count is the number of asks a batch's item stands for (§10.4.1,
 	// 0.23.0); 0 or 1 is not sent.
 	Count int `json:"count,omitempty"`
+	// Key is the item's internal match key (vault.Activity.Key): kept in
+	// the state, never sent to a device.
+	Key string `json:"key,omitempty"`
 }
 
 // Batch is a connection's open batch of asks (§10.4.1): the feed item
@@ -164,7 +169,10 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	if key != "" && f.batched(s, key, a.Ref) {
 		return
 	}
-	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref}
+	if a.Replace != "" && a.Key != "" && a.ConnectionID != "" && f.replaced(s, a, p) {
+		return
+	}
+	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref, Key: a.Key}
 	f.add(s, it)
 	if key != "" {
 		if f.st.Batches == nil {
@@ -213,6 +221,36 @@ func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
 	it.Seq = f.st.Seq
 	s.NotifyAllDevices("sync.event", strictjson.NewBuilder().String("kind", "feed.updated").String("item_id", it.ID).
 		Uint("seq", it.Seq).Bytes())
+	return true
+}
+
+// replaced replaces in place the connection's latest item (not deleted)
+// with key a.Key, of a kind a.Replace names or a.Kind: the same item id,
+// active again, with a's kind, priority and ref, the time now and a new
+// seq, moved to the end (the items stay in time order) and sent again as a
+// feed.event, so the member is shown it as a new item would be. It reports
+// false when there is none.
+func (f *Feature) replaced(s *vault.Session, a vault.Activity, priority string) bool {
+	at := -1
+	for i, x := range f.st.Items {
+		if x.ConnectionID != a.ConnectionID || x.Status == StatusDeleted || x.Key != a.Key ||
+			x.Kind != a.Kind && !slices.Contains(strings.Fields(a.Replace), x.Kind) {
+			continue
+		}
+		if at < 0 || x.Seq > f.st.Items[at].Seq {
+			at = i
+		}
+	}
+	if at < 0 {
+		return false
+	}
+	it := f.st.Items[at]
+	f.st.Items = append(append(f.st.Items[:at:at], f.st.Items[at+1:]...), it)
+	f.endWhileActive(it.ID)
+	f.st.Seq++
+	it.Kind, it.Priority, it.Ref = a.Kind, priority, a.Ref
+	it.Seq, it.At, it.Status = f.st.Seq, s.Now().UTC().Truncate(time.Millisecond), StatusActive
+	s.NotifyAllDevices("feed.event", ItemJSON(it))
 	return true
 }
 

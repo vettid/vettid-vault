@@ -110,12 +110,13 @@ func (m *Manager) featuresFor(p *Peer) []string {
 // sealFor seals in for p under ep, with the inner features field.
 //
 // Nothing is sealed under a demoted epoch (§3.4.1 "Epochs after an ik
-// link": Q sends nothing to P until a new epoch is established): such a
+// link": Q sends nothing to P until a new epoch is established), nor under
+// one rejected or unseated at a resolve ("Epochs at a resolve"): such a
 // message is not sent (errDemoted).
 func (m *Manager) sealFor(p *Peer, ep *handshake.Epoch, in *envelope.Inner) ([]byte, error) {
 	if p != nil && ep != nil {
 		id := ep.ID()
-		if e := p.epochMeta(id[:]); e != nil && e.Demoted {
+		if e := p.epochMeta(id[:]); e != nil && e.held() {
 			return nil, errDemoted
 		}
 	}

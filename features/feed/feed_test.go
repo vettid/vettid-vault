@@ -320,13 +320,14 @@ func TestBatchRefAndReactivated(t *testing.T) {
 // item, a deleted one, or another conflict's (another ref) is not replaced.
 func TestReplaceInPlace(t *testing.T) {
 	f, h := New(), featuretest.NewHost()
-	tc := t0.Add(123456789 * time.Nanosecond) // a conflict's time, not on a millisecond
+	tc := t0.Add(123456789 * time.Nanosecond)            // a conflict's time, not on a millisecond
+	key := func(ref string) string { return "X:" + ref } // the conflict's old_ik and candidates
 	conflict := func(conn, ref string, at time.Time) {
-		rec(f, h, at, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: conn, Ref: ref, Feed: true, Priority: "high"})
+		rec(f, h, at, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: conn, Ref: ref, Key: key(ref), Feed: true, Priority: "high"})
 	}
 	refuse := func(conn, ref string, at time.Time) {
 		rec(f, h, at, vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: conn, Ref: ref, Feed: true, Priority: "high",
-			Replace: "identity.rotate_conflict", ReplaceRef: ref})
+			Replace: "identity.rotate_conflict", Key: key(ref)})
 	}
 	conflict("c1", "A/B", tc)
 	conflict("c2", "A/B", tc)
@@ -346,7 +347,7 @@ func TestReplaceInPlace(t *testing.T) {
 	}
 	// The latest of two items it may replace: a plain refusal item after the
 	// conflict's (c2), then a replacing one takes the refusal's.
-	rec(f, h, tc.Add(2*time.Minute), vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: "c2", Ref: "A/B", Feed: true, Priority: "high"})
+	rec(f, h, tc.Add(2*time.Minute), vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: "c2", Ref: "A/B", Key: key("A/B"), Feed: true, Priority: "high"})
 	latest := f.Items()[3].ID
 	refuse("c2", "A/B", tc.Add(3*time.Minute))
 	its = f.Items()
@@ -355,7 +356,7 @@ func TestReplaceInPlace(t *testing.T) {
 	}
 	// A relay fork's item replaces the refusal's.
 	rec(f, h, tc.Add(4*time.Minute), vault.Activity{Kind: "connection.fork_suspected", ConnectionID: "c1", Ref: "relay", Feed: true, Priority: "high",
-		Replace: "identity.rotate_conflict identity.rotate_resolve_refused", ReplaceRef: "A/B"})
+		Replace: "identity.rotate_conflict identity.rotate_resolve_refused", Key: key("A/B")})
 	its = f.Items()
 	if len(its) != 4 || its[3].ID != id || its[3].Kind != "connection.fork_suspected" || its[3].Ref != "relay" {
 		t.Fatalf("the relay fork did not replace the refusal: %+v", its)
@@ -365,5 +366,32 @@ func TestReplaceInPlace(t *testing.T) {
 	refuse("c1", "C/D", tc.Add(5*time.Minute))
 	if its := f.Items(); len(its) != 5 || its[4].Ref != "C/D" {
 		t.Fatalf("a deleted item replaced: %d items", len(its))
+	}
+	// The same pair at another old_ik (a dishonest peer): its own key. With
+	// its item deleted, its refusal adds an item; the older conflict's item,
+	// with the same ref, is left as it was.
+	g := New()
+	rec(g, h, tc, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: "c1", Ref: "A/B", Key: "X:A/B", Feed: true, Priority: "high"})
+	rec(g, h, tc, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: "c1", Ref: "A/B", Key: "Y:A/B", Feed: true, Priority: "high"})
+	g.st.Items[0].Status = StatusRead
+	g.st.Items[1].Status = StatusDeleted
+	old := *g.st.Items[0]
+	rec(g, h, tc.Add(time.Minute), vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: "c1", Ref: "A/B", Key: "Y:A/B", Feed: true,
+		Priority: "high", Replace: "identity.rotate_conflict"})
+	its = g.Items()
+	if len(its) != 3 || its[0] != old || its[2].Kind != "identity.rotate_resolve_refused" || its[2].Key != "Y:A/B" {
+		t.Fatalf("another conflict's item with the same pair taken: %+v", its)
+	}
+}
+
+// Replace without a Key replaces nothing: a new item is added, even beside
+// an unkeyed item of the same kind and connection.
+func TestReplaceNeedsAKey(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	rec(f, h, t0, vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: "c1", Ref: "A/B", Feed: true})
+	rec(f, h, t0.Add(time.Minute), vault.Activity{Kind: "identity.rotate_resolve_refused", ConnectionID: "c1", Ref: "A/B", Feed: true,
+		Replace: "identity.rotate_conflict"})
+	if its := f.Items(); len(its) != 2 || its[0].Kind != "identity.rotate_conflict" {
+		t.Fatalf("replaced without a key: %+v", its)
 	}
 }

@@ -75,7 +75,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 		if p.Conflict == nil {
 			p.Conflict = &RotationConflict{OldIK: append([]byte(nil), r.OldIK...), Statements: []json.RawMessage{raw, r.Marshal()}, At: now.UTC()}
 			m.record(Activity{Kind: "identity.rotate_conflict", ConnectionID: p.ID, Audit: true, Feed: true, Priority: "high",
-				Ref: candidates(p.Conflict)}, now)
+				Ref: candidates(p.Conflict), Key: conflictKey(p.Conflict)}, now)
 			// H5: a conflict suspension abandons every open handshake with
 			// the peer and revokes its tokens (review RR2-4).
 			m.abandonHandshakes(p, true, true, now)
@@ -175,7 +175,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 			const refused = "identity.rotate_resolve_refused"
 			m.record(Activity{Kind: refused, ConnectionID: p.ID, Ref: fingerprint(want) + ":" + plan.reason, Audit: true}, s.now)
 			m.record(Activity{Kind: refused, ConnectionID: p.ID, Ref: candidates(p.Conflict), Feed: true, Priority: "high",
-				Replace: "identity.rotate_conflict", ReplaceRef: candidates(p.Conflict)}, s.now)
+				Replace: "identity.rotate_conflict", Key: conflictKey(p.Conflict)}, s.now)
 			m.dirty = true
 			return nil, errNotFound
 		}
@@ -214,6 +214,12 @@ func candidates(c *RotationConflict) string {
 		}
 	}
 	return strings.Join(fps, "/")
+}
+
+// conflictKey is a conflict's feed match key (Activity.Key): its old_ik
+// and its two candidates, so that it names this conflict alone.
+func conflictKey(c *RotationConflict) string {
+	return fingerprint(c.OldIK) + ":" + candidates(c)
 }
 
 // keptPlan is a resolve's proposed kept chain and its classification of
@@ -396,7 +402,18 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	// The reason of the first failing step in chain order: Q's own links
 	// before the conflict first, then the path walk or the followed
 	// repeat, then the whole chain.
-	if pre := admissible(prefix, rejected); pre != "" {
+	pre := admissible(prefix, rejected)
+	if start := p.IK; pre == "" && len(prefix) == 0 {
+		// No followed link before: the start key itself (Q's ik, or the
+		// conflict's old_ik when the chain starts there) is checked first.
+		if i >= 0 {
+			start = oldIK
+		}
+		if rejected.has(start) {
+			pre = "rejected"
+		}
+	}
+	if pre != "" {
 		pl.reason = pre
 	} else if pl.reason == "" {
 		pl.reason = admissible(pl.chain, rejected)

@@ -262,7 +262,7 @@ func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
 // (0.100.5 rule C "Relay links").
 func relayForkItem(p *Peer, a Activity) Activity {
 	if a.Ref == "relay" && p.Conflict != nil {
-		a.Replace, a.ReplaceRef = "identity.rotate_conflict identity.rotate_resolve_refused", candidates(p.Conflict)
+		a.Replace, a.Key = "identity.rotate_conflict identity.rotate_resolve_refused", conflictKey(p.Conflict)
 	}
 	return a
 }

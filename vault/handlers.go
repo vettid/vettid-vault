@@ -827,16 +827,17 @@ type Activity struct {
 	// stands for updates the item's ref to its own (§10.10 "Missed calls
 	// merge", C2 V5).
 	BatchWhileActive bool
-	// Replace, if set, names kinds (space-separated) whose latest feed
-	// item of this connection with ref ReplaceRef (not deleted), or the
-	// latest of the new item's own kind with that ref, the new item
+	// Key is the feed item's internal match key, stored with it and never
+	// sent (a key conflict's: its old_ik and its two candidates).
+	Key string
+	// Replace, if set (with Key), names kinds (space-separated) whose
+	// latest feed item of this connection with the same Key (not deleted),
+	// or the latest of the new item's own kind with it, the new item
 	// replaces in place: the same item id, active again with the new time,
 	// kind, priority and ref (0.100.5 §3.4 "Order": a refused resolve
 	// replaces the conflict's item or an earlier refusal's; rule C "Relay
-	// links": so does a relay fork). ReplaceRef is the conflict's two
-	// candidates, which a later conflict of the connection never repeats.
-	Replace    string
-	ReplaceRef string
+	// links": so does a relay fork). With none, a new item is added.
+	Replace string
 }
 
 // ActivitySink is implemented by features that keep activity (the audit

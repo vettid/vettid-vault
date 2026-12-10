@@ -36,7 +36,7 @@ func (f *ikl) housekeep(drained bool) {
 	f.t.Helper()
 	m := f.d.m
 	m.mu.Lock()
-	m.drainedOnce, m.fullyDrained = drained, drained
+	m.drainedOnce, m.unlockDrain = drained, drained
 	m.housekeeping(f.now())
 	m.judgeRekeyFallbacks(f.now()) // as at a batch's end
 	m.mu.Unlock()
@@ -458,31 +458,116 @@ func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
 	}
 }
 
-// A short batch from a collector of several mailboxes that still holds a
-// collected message back (an hs.resp, perhaps) does not open the
-// fallback's post-unlock gate; a full drain does (pair finding 3).
-func TestRekeyFallbackWaitsForHeldMessages(t *testing.T) {
-	f := newIKL(t, "")
+// pollFake is a long-poll collector whose collects all started at start
+// and were short or not.
+type pollFake struct {
+	fakeCollector
+	start time.Time
+	short bool
+}
+
+func (c *pollFake) lastCollect() (time.Time, bool) { return c.start, c.short }
+
+// rf1Drain is the RF1 fixture with its rekey age old (its 201 that long
+// ago) and the vault unlocked u ago, its drain not yet complete.
+func (f *ikl) rf1Drain(age, u time.Duration) *Manager {
+	f.t.Helper()
 	f.rf1Rekey()
-	f.off += RekeyFallbackAfter + time.Minute
+	f.off += age
 	m := f.d.m
 	m.mu.Lock()
-	m.drainedOnce, m.fullyDrained, m.s1Drained = false, false, false // a fresh unlock
+	m.openedAt = f.now().Add(-u)
+	m.drainedOnce, m.unlockDrain, m.s1Drained, m.drainPoints, m.drainOwed = false, false, false, nil, nil
 	m.mu.Unlock()
-	part := &collectPart{mailbox: "cur", c: &fakeCollector{}, main: true, to: f.now()}
-	held := &multiCollector{parts: []*collectPart{part}, from: map[string]*collectPart{}, now: f.now, idle: time.Millisecond,
-		held: []heldMsg{{msg: Message{MsgID: "held-resp"}, at: f.now(), part: part}}}
-	if err := m.ProcessBatch(context.Background(), held, nil); err != nil {
-		t.Fatal(err)
+	return m
+}
+
+func (f *ikl) rf1Batch(m *Manager, c Collector, msgs ...Message) bool {
+	f.t.Helper()
+	if err := m.ProcessBatch(context.Background(), c, msgs); err != nil {
+		f.t.Fatal(err)
 	}
-	if len(f.connOutgoing(handshake.PurposeRekey)) != 1 || len(f.connOutgoing(handshake.PurposeReconnect)) != 0 {
-		t.Fatal("the fallback was judged while a collected message was still held back")
+	return len(f.connOutgoing(handshake.PurposeRekey)) == 0 && len(f.connOutgoing(handshake.PurposeReconnect)) == 1
+}
+
+// The rekey fallback is judged only once the unlock's drain is complete
+// (0.100.6 §12.2; recheck item 2): a stream's timer batch, an hs.resp
+// perhaps still queued, is no drain point; nor is a short collect started
+// within 180 s of the unlock; a mailbox that is always full keeps the drain
+// open; a short collect after 180 s completes it.
+func TestRekeyFallbackWaitsForTheUnlocksDrain(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	if f.rf1Batch(m, &pollFake{start: time.Time{}, short: false}) { // a stream's batch, however short
+		t.Fatal("judged at a stream's timer batch")
 	}
-	if err := m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
-		t.Fatal(err)
+	if f.rf1Batch(m, &pollFake{start: m.openedAt.Add(DrainPointAfter - time.Second), short: true}) {
+		t.Fatal("judged at a short collect started within 180 s of the unlock")
 	}
-	if len(f.connOutgoing(handshake.PurposeRekey)) != 0 || len(f.connOutgoing(handshake.PurposeReconnect)) != 1 {
-		t.Fatal("no fallback after a full drain")
+	for range 3 {
+		if f.rf1Batch(m, &pollFake{start: f.now(), short: false}) {
+			t.Fatal("judged while the mailbox is always full")
+		}
+	}
+	if !f.rf1Batch(m, &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}) {
+		t.Fatal("not judged at the drain")
+	}
+}
+
+// With several mailboxes, an hs.resp deposited just before the unlock and
+// still held (collected, not yet given to a batch) keeps the drain open
+// even once every mailbox reached its drain point; the batch that
+// processes it completes the drain, and the fallback is judged after it.
+func TestRekeyFallbackDrainWaitsForHeldMessages(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	u := m.openedAt
+	a := &collectPart{mailbox: "cur", c: &fakeCollector{}, main: true, to: f.now(), drained: true}
+	b := &collectPart{mailbox: "old", c: &fakeCollector{}, to: f.now(), drained: true}
+	resp := Message{MsgID: "held-resp", DepositedAt: u.Add(-time.Second).Format(time.RFC3339Nano)}
+	c := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now,
+		held: []heldMsg{{msg: resp, at: u.Add(-time.Second), part: a}}}
+	if f.rf1Batch(m, c) {
+		t.Fatal("judged while an hs.resp deposited before the unlock was still held")
+	}
+	c.held = nil
+	if !f.rf1Batch(m, c, resp) {
+		t.Fatal("not judged after the batch that processed it")
+	}
+}
+
+// A collected message deposited by t and left for redelivery (not a rule-T
+// deferral) keeps the drain open until it is processed.
+func TestRekeyFallbackDrainWaitsForUnprocessed(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+	m.mu.Lock()
+	m.drainNote(Message{MsgID: "left", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, false)
+	m.drainNote(Message{MsgID: "later", DepositedAt: m.drainT().Add(time.Second).Format(time.RFC3339Nano)}, false)
+	m.mu.Unlock()
+	short := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	if f.rf1Batch(m, short) {
+		t.Fatal("judged while a message deposited by t was unprocessed")
+	}
+	m.mu.Lock()
+	m.drainNote(Message{MsgID: "left"}, true)
+	m.mu.Unlock()
+	if !f.rf1Batch(m, short) {
+		t.Fatal("not judged once it was processed (one deposited after t does not count)")
+	}
+}
+
+// A rekey 47 hours old when the drain completes is not abandoned then, and
+// is in a later batch once its 48 hours have run.
+func TestRekeyFallbackAfterTheDrainInALaterBatch(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.rf1Drain(RekeyFallbackAfter-time.Hour, 10*time.Minute)
+	if f.rf1Batch(m, &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}) {
+		t.Fatal("a 47-hour rekey was abandoned at the drain")
+	}
+	f.off += 2 * time.Hour
+	if !f.rf1Batch(m, &pollFake{start: f.now(), short: false}) { // a full batch: the drain stays complete
+		t.Fatal("not judged in a later batch")
 	}
 }
 

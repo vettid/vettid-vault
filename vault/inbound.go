@@ -37,6 +37,16 @@ const (
 	ackAfterFlush disposition = iota // durable: ack once the batch is flushed
 	ackNow                           // ephemeral: ack after handling
 	noAck                            // leave for redelivery (inactive epoch)
+	deferAck                         // as noAck, but processed for the unlock's drain (a rule-T deferral)
+)
+
+// The unlock's drain (0.100.6 §12.2): t is the unlock plus DrainSkew (the
+// skew RELAY-PROTOCOL §4.1 allows); a mailbox's drain point is its first
+// long-poll collect started DrainPointAfter after the unlock or later that
+// returns fewer than max. Both on the vault's clock.
+const (
+	DrainSkew       = 90 * time.Second
+	DrainPointAfter = 180 * time.Second
 )
 
 // Start runs the unlock sequence of §12.2 (re-mint tokens and start
@@ -216,7 +226,19 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 		m.mu.Unlock()
 		return 0, err
 	}
-	return len(msgs), m.ProcessBatch(ctx, c, msgs)
+	err = m.ProcessBatch(ctx, c, msgs)
+	m.mu.Lock()
+	if m.toStream {
+		// The drain is complete: the long-poll gives way to the stream
+		// (getCollector opens it at the next step).
+		m.toStream = false
+		if m.collector == c {
+			_ = c.Close()
+			m.collector = nil
+		}
+	}
+	m.mu.Unlock()
+	return len(msgs), err
 }
 
 func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
@@ -236,7 +258,9 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 		c = cr.NewPollCollector(m.opt.PollWait)
 	} else {
 		var err error
-		ws := m.opt.WebSocket && !(m.relayRotation() && m.collectsOld()) // §3.4.1 "Order of processing"
+		// §3.4.1 "Order of processing"; 0.100.6 §12.2: by long-poll while
+		// the unlock's drain is open (a stream never shows a short collect).
+		ws := m.opt.WebSocket && m.unlockDrain && !(m.relayRotation() && m.collectsOld())
 		if c, err = m.relay.Collector(ctx, ws); err != nil {
 			return nil, err
 		}
@@ -275,18 +299,20 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	processed := make([]bool, len(msgs))
 	for i, msg := range msgs {
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
-		switch m.handleMessage(ctx, msg, now) {
+		d := m.handleMessage(ctx, msg, now)
+		switch d {
 		case ackAfterFlush:
 			durable = append(durable, msg.MsgID)
 			processed[i] = true
 		case ackNow:
 			ephemeral = append(ephemeral, msg.MsgID)
 			processed[i] = true
-		case noAck:
+		case noAck, deferAck:
 			if m.st != nil {
 				delete(m.st.SeenMsgIDs, msg.MsgID) // process it again on redelivery
 			}
 		}
+		m.drainNote(msg, processed[i] || d == deferAck)
 		if m.locked {
 			m.msgMailbox = ""
 			return ErrSplitBrain
@@ -311,8 +337,12 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		m.drainedOnce = true
 		m.s9Short(now) // §3.4.1 S9: its 24 hours run from a short collect
 		if partsDrained(c) {
-			m.s1Drained, m.fullyDrained = true, true
+			m.s1Drained = true
 		}
+	}
+	if !m.unlockDrain && m.drainComplete(c, msgs, now) {
+		m.unlockDrain = true // 0.100.6 §12.2: until the vault locks
+		m.toStream = m.opt.WebSocket
 	}
 	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {
@@ -579,7 +609,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush // §3.4.1 acceptFrom step 4, Table A: an earlier key after its cut-off
 	}
 	if m.ruleTDefers(p, in, now) {
-		return noAck // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
+		return deferAck // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
 	}
 	if m.beforeAccept(p, ep, in, now) {
 		return ackAfterFlush

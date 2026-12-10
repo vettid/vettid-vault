@@ -329,6 +329,10 @@ type collectPart struct {
 	stream bool
 	to     time.Time // collected-to: zero until a collect returned fewer than max
 	gone   bool      // left the set (mailbox_unknown, or its collects ended)
+	// drained: its drain point is reached (0.100.6 §12.2): a long-poll
+	// collect started at or after the multiCollector's drainAfter
+	// returned fewer than max.
+	drained bool
 }
 
 type heldMsg struct {
@@ -359,6 +363,9 @@ type multiCollector struct {
 	// drained reports a full drain of a mailbox (pruneUnhanded): what it
 	// gave and what is still held here from it. It takes the vault's lock.
 	drained func(mailbox string, got, held map[string]bool, at time.Time)
+	// drainAfter: 180 s after the unlock; a short collect started then or
+	// later is a mailbox's drain point (0.100.6 §12.2).
+	drainAfter time.Time
 }
 
 func (c *multiCollector) mailboxOf(id string) string {
@@ -413,6 +420,9 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
 		}
+		if at, short := partCollect(p, start, msgs); short && !at.Before(c.drainAfter) {
+			p.drained = true // 0.100.6 §12.2: its drain point
+		}
 		ids := make([]string, 0, len(msgs))
 		for _, msg := range msgs {
 			ids = append(ids, msg.MsgID)
@@ -455,6 +465,44 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		}
 	}
 	return out, nil
+}
+
+// partCollect is part p's last collect, of msgs, that the multiCollector
+// started at start: its collector's own report, or a batch shorter than
+// max from a part that is not a stream.
+func partCollect(p *collectPart, start time.Time, msgs []Message) (time.Time, bool) {
+	if r, ok := p.c.(collectReporter); ok {
+		return r.lastCollect()
+	}
+	return start, len(msgs) < MaxBatch && !p.stream
+}
+
+// drainState reports, for the unlock's drain (0.100.6 §12.2), the
+// mailboxes still in the set and whether each has reached its drain point,
+// and whether a message deposited by t is still held here, collected but
+// not yet given to a batch.
+func (c *multiCollector) drainState(t time.Time) (set map[string]bool, heldByT bool) {
+	set = map[string]bool{}
+	for _, p := range c.parts {
+		if !p.gone {
+			set[p.mailbox] = p.drained
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range c.held {
+		if !depositedAfter(h.msg, t) {
+			heldByT = true
+		}
+	}
+	return set, heldByT
+}
+
+// depositedAfter reports whether msg's deposited_at is later than t; one
+// the relay gave none counts as deposited by t (fail closed).
+func depositedAfter(msg Message, t time.Time) bool {
+	at, err := time.Parse(time.RFC3339Nano, msg.DepositedAt)
+	return err == nil && at.After(t)
 }
 
 // isHeld reports whether id is held here, collected and not yet released
@@ -613,6 +661,7 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	// current one's long-poll.
 	sort.SliceStable(parts, func(i, j int) bool { return !parts[i].main && parts[j].main })
 	return &multiCollector{parts: parts, from: map[string]*collectPart{}, now: m.now, idle: wait,
+		drainAfter: m.openedAt.Add(DrainPointAfter),
 		gone: func(mb string) {
 			m.mu.Lock()
 			defer m.unlockOnPanic()

@@ -35,13 +35,13 @@ func (m *Manager) initAccepted(e *OutboxEntry, now time.Time) {
 
 // rekeyUnanswered reports whether og is the vault's own rekey to a peer
 // vault with no hs.resp processed 48 hours after the relay's 201 for its
-// hs.init, judged only after the first short collect since the unlock (as
-// B is), so that an hs.resp waiting in the vault's own mailbox comes first.
+// hs.init, judged only once the unlock's drain is complete (0.100.6 §12.2),
+// so that an hs.resp waiting in the vault's own mailboxes comes first.
 // An hs.init the relay has not accepted is not judged.
 func (m *Manager) rekeyUnanswered(og *OutgoingHS, now time.Time) bool {
 	// A replaced line's rekey (kept, verify-only, as fork evidence during
 	// the watch, §6.6) is no rekey waiting for an answer (§6.5).
-	return m.drainedOnce && m.fullyDrained && m.fallbackOwns(og) && now.Sub(og.Accepted) >= RekeyFallbackAfter
+	return m.unlockDrain && m.fallbackOwns(og) && now.Sub(og.Accepted) >= RekeyFallbackAfter
 }
 
 // fallbackOwns reports whether the rekey fallback, not the handshake

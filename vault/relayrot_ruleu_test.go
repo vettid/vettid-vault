@@ -413,6 +413,9 @@ func TestRuleTDefersUnknownMailbox(t *testing.T) {
 	if c := run(); len(c.acked) != 0 || stAudited(d.m, "bad_issued_token") {
 		t.Fatal("not deferred")
 	}
+	if d.m.drainOwed["defer-1"] {
+		t.Fatal("a rule-T deferral is owed to the unlock's drain (0.100.6 §12.2: it counts as processed)")
+	}
 	clk = clk.Add(RuleTVisibility)
 	if c := run(); len(c.acked) != 0 {
 		t.Fatal("not deferred again within two visibility timeouts")

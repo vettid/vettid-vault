@@ -83,3 +83,48 @@ func TestRunnerRestartsAfterRun(t *testing.T) {
 		_ = m.Lock(context.Background())
 	}
 }
+
+// While the unlock's drain is open the vault collects by long-poll, also
+// when it wants a WebSocket; the batch that completes it hands over to the
+// stream (0.100.6 §12.2 "Collects").
+func TestDrainCollectsByLongPollFirst(t *testing.T) {
+	f := newIKL(t, "")
+	m := f.d.m
+	m.mu.Lock()
+	m.opt.WebSocket, m.unlockDrain, m.collector = true, false, nil
+	var asked []bool
+	m.relay = &wsAskRelay{Relay: m.relay, asked: &asked}
+	m.mu.Unlock()
+	if _, err := m.getCollector(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.collector = &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	m.mu.Unlock()
+	if _, err := m.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	done, c := m.unlockDrain, m.collector
+	m.mu.Unlock()
+	if !done || c != nil {
+		t.Fatalf("the drain did not complete (%v) or the long-poll stayed (%T)", done, c)
+	}
+	if _, err := m.getCollector(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(asked) != 2 || asked[0] || !asked[1] {
+		t.Fatalf("collectors asked for (websocket): %v", asked)
+	}
+}
+
+// wsAskRelay records each Collector's websocket argument.
+type wsAskRelay struct {
+	Relay
+	asked *[]bool
+}
+
+func (r *wsAskRelay) Collector(_ context.Context, ws bool) (Collector, error) {
+	*r.asked = append(*r.asked, ws)
+	return &fakeCollector{}, nil
+}

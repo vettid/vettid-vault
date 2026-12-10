@@ -477,11 +477,16 @@ type Manager struct {
 	// holds the batch back, which would read as drained): S1's tick waits
 	// for it (RK13).
 	s1Drained bool
-	// fullyDrained: as s1Drained, but never cleared until the next unlock
-	// (a new set of mailboxes does not undo it): the rekey fallback is
-	// judged only after it, so that an hs.resp a collector of several
-	// mailboxes still holds back comes first (0.100.4 §6.3.1).
-	fullyDrained bool
+	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
+	// unlockdrain.go), until the vault locks: the rekey fallback is judged
+	// only from then on. drainPoints: the mailboxes whose drain point is
+	// reached; drainOwed: collected messages deposited by t not yet
+	// processed. toStream: the drain just completed with a WebSocket
+	// wanted: the long-poll collector gives way to a stream.
+	unlockDrain bool
+	drainPoints map[string]bool
+	drainOwed   map[string]bool
+	toStream    bool
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.

@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
 // rf1Rekey has the vault start its own rekey to the fixture's connection
@@ -359,4 +361,64 @@ func (f *ikl) connOutgoing(purpose handshake.Purpose) []*OutgoingHS {
 		}
 	}
 	return out
+}
+
+// rf1Split makes f.cur the epoch E the vault began and abandoned while
+// pending, after the current epoch (as TestRekeyFallbackOnProofOfSplit).
+func (f *ikl) rf1Split() {
+	f.t.Helper()
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	eid := f.cur.ID()
+	e0 := []byte("the current one.")
+	var eps []EpochMeta
+	for _, x := range f.p.Epochs {
+		if !bytes.Equal(x.ID, eid[:]) {
+			eps = append(eps, x)
+		}
+	}
+	f.p.Epochs = append(eps, EpochMeta{ID: e0}, EpochMeta{ID: append([]byte(nil), eid[:]...), Mine: true, Abandoned: true})
+	f.p.LastEpochID, f.p.Confirmed = e0, e0
+}
+
+// The split's trigger runs only once the message has passed every check:
+// an identity.rotate under E that Table B refuses (a rolled-back ik) starts
+// no fallback and abandons no rekey; one that is followed does (pair
+// finding 2).
+func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
+	for _, c := range []string{"followed", "rejected link", "unknown ik"} {
+		t.Run(c, func(t *testing.T) {
+			f := newIKL(t, "")
+			f.rf1Rekey()
+			f.rf1Split()
+			link := f.r1
+			switch c {
+			case "rejected link":
+				f.d.m.mu.Lock()
+				f.p.Rejected = append(f.p.Rejected, RejectedSuccessor{OldIK: f.ik0(), NewIK: f.ik1()})
+				f.d.m.mu.Unlock()
+			case "unknown ik":
+				link = rcLink(t, rcKey(t, 0x31), rcKey(t, 0x32)) // Table B: drop.peer_key unknown_ik
+			}
+			f.off += time.Minute
+			id, _ := envelope.NewULID(f.now())
+			body := strictjson.NewBuilder().Raw("rotation", link.Marshal()).Bytes()
+			raw, err := f.cur.Seal(&envelope.Inner{ID: id, Type: "identity.rotate", TS: f.now(), Body: body})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.deliver(raw, f.stJTI)
+			f.d.m.mu.Lock()
+			started := rf1Audits(f.d.m, "rekey_fallback") == 1
+			followed := len(f.p.Chain) == 1
+			f.d.m.mu.Unlock()
+			if c != "followed" && (started || followed || len(f.connOutgoing(handshake.PurposeRekey)) != 1) {
+				t.Fatalf("a refused identity.rotate (followed %v) started the fallback (%v) or abandoned the rekey", followed, started)
+			}
+			if c == "followed" && (!started || !followed) {
+				t.Fatalf("a followed identity.rotate under E: fallback %v, followed %v", started, followed)
+			}
+		})
+	}
 }

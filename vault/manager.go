@@ -337,6 +337,11 @@ type Manager struct {
 	// accepted there that a handler then answers with an error (a
 	// request's bad_request, say) still counts as accepted.
 	peerKeyRefusals int
+	// rotationRefusals counts, besides those, the identity statements a
+	// handler refuses without drop.peer_key (bad_rotation, a link dropped at
+	// a resolution): 0.100.4 §6.3.1's proof of a split is judged only on a
+	// message nothing refused.
+	rotationRefusals int
 	// msgJTI is the collect jti of the message being handled (RELAY-PROTOCOL 0.4.0 §6.3): the token it was deposited
 	// under, "" when the relay gave none.
 	msgJTI string

@@ -308,6 +308,7 @@ func (m *Manager) rk5(s *Session, rots []*handshake.Rotation) bool {
 		return false // the record is suspended (acceptFrom step 1 refused it)
 	case "bad_rotation":
 		m.audit(now, "bad_rotation", p.ID) // as applyIDLinks: no drop.peer_key
+		m.rotationRefusals++
 		return false
 	default:
 		m.refusePeerKey(p, reason, now) // Table B refuses a link: none is followed

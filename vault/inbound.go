@@ -573,7 +573,17 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush
 	}
 	if in.Type != handshake.TypeInit {
-		m.splitProof(p, ep, in, now) // 0.100.4 §6.3.1 "The rekey fallback", at once (a rekey hs.init: after Table B)
+		// 0.100.4 §6.3.1 "The rekey fallback", at once (a rekey hs.init:
+		// after Table B, handleRekeyInit): judged once the handler is done,
+		// and only if nothing refused the message as a peer key (Table B in
+		// identity.rotate and relay.address.update, an identity statement's
+		// own refusals) or suspended the record.
+		n := m.peerKeyRefusals + m.rotationRefusals
+		defer func() {
+			if m.peerKeyRefusals+m.rotationRefusals == n {
+				m.splitProof(p, ep, in, now)
+			}
+		}()
 	}
 	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" && p.Keep != nil {
 		// §3.4.2 RK14 step 3: a delivered or read receipt ends the keep of

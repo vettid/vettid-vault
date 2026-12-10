@@ -236,6 +236,7 @@ func (m *Manager) applyIDLinks(p *Peer, links []*handshake.Rotation, ep []byte, 
 	app := links[i:]
 	if _, _, err := handshake.ResolveChain(p.IK, app); err != nil {
 		m.audit(now, "bad_rotation", p.ID)
+		m.rotationRefusals++
 		return false
 	}
 	for _, r := range app {

@@ -333,6 +333,7 @@ func (m *Manager) tellingReceived(p *Peer, c *peerwire.MailboxClosed, depositedA
 		}
 		if !e.Exp.IsZero() && !now.Before(e.Exp) {
 			m.auditRef(now, "held_expired", p.ID, e.InnerID)
+			m.resentSettled(p, e.InnerID)
 			wipeBytes(e.Inner)
 			return true
 		}
@@ -407,12 +408,16 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	if id == "" {
 		// Nothing could be queued now (no epoch, suspended): told or
 		// audited at once, as at the cutoff (it cannot be deposited).
-		m.cutoffTold(p, e.InnerID, e.Type, e.Deleted, now)
+		m.cutoffTold(p, e.InnerID, e.Type, e.Deleted || e.UnoTold, now)
 		return
 	}
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
 			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = e.Cutoff, false, e.MessageID, e.First
+			redepositMarks(o, e)
+			if o.Resend {
+				o.ResendTS, o.ResendExp = in.TS, in.Exp // (0.100.4 §8.3) a re-deposit of the resend: its fresh ts, its exp
+			}
 		}
 	}
 	m.auditRef(now, "redeposit", p.ID, e.InnerID)
@@ -488,7 +493,9 @@ func (m *Manager) cutoffEnded(e *OutboxEntry, now time.Time) {
 	if p == nil {
 		return
 	}
-	m.cutoffTold(p, ref, typ, deleted, now)
+	// One told message.delivery_unconfirmed at a late deposit is not told
+	// again (§8.3 "once per inner id").
+	m.cutoffTold(p, ref, typ, deleted || e.Unconfirmed, now)
 }
 
 // cutoffTold tells or audits an entry that cannot be deposited again
@@ -515,6 +522,7 @@ func (m *Manager) cutoffTicks(now time.Time) {
 // outbox, audited only (a deleted message leaving the keep).
 func (m *Manager) endRedeposit(p *Peer, id string, now time.Time) {
 	m.endRedepositAs(p, id, "keep_deleted_ended", now)
+	m.resentSettled(p, id) // the member's delete: no copy tells it (§8.3)
 }
 
 // endRedepositAs is endRedeposit audited as event.
@@ -523,7 +531,7 @@ func (m *Manager) endRedepositAs(p *Peer, id, event string, now time.Time) {
 		return // (GC #21924 item 3) never every re-deposit of the peer
 	}
 	for _, o := range m.st.Outbox {
-		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && (o.InnerID == id || heldID(o.Held) == id) {
+		if !o.Done && o.PeerID == p.ID && redepositEntry(o) && (o.InnerID == id || heldID(o.Held) == id) {
 			suite.Wipe(o.Held)
 			o.Done, o.Held, o.Payload = true, nil, nil
 			m.auditRef(now, event, p.ID, id)
@@ -537,7 +545,7 @@ func (m *Manager) endRedepositAs(p *Peer, id, event string, now time.Time) {
 // "A local delete"), audited only.
 func (m *Manager) deletedRedepositTicks(now time.Time) {
 	for _, o := range m.st.Outbox {
-		if o.Done || o.Cutoff.IsZero() || o.KeepFirst.IsZero() || now.Before(o.KeepFirst.Add(KeepWindow)) {
+		if o.Done || !redepositEntry(o) || o.KeepFirst.IsZero() || now.Before(o.KeepFirst.Add(KeepWindow)) {
 			continue
 		}
 		if p := m.peer(o.PeerID); p != nil && m.deletedRedeposit(p, o) {
@@ -569,7 +577,7 @@ func deliverMessageID(in *envelope.Inner) string {
 // the member deleted locally: it stays out of the member's notice however
 // it ends (§3.4.2 RK14 step 3, §8.3 "A local delete").
 func (m *Manager) deletedRedeposit(p *Peer, e *OutboxEntry) bool {
-	if e.Cutoff.IsZero() || p == nil || p.Keep == nil {
+	if !redepositEntry(e) || p == nil || p.Keep == nil {
 		return false
 	}
 	if _, ok := p.Keep.Deleted[e.MessageID]; ok && e.MessageID != "" {
@@ -693,18 +701,18 @@ func (m *Manager) keptLeaving(p *Peer, e *KeptEntry, now time.Time) {
 // redepositKeptAtt is redepositAttachment for kept entry k.
 func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []byte, now time.Time) string {
 	if !a.RedepositCutoff.IsZero() && !now.Before(a.RedepositCutoff) || p.suspended() || p.RelayConflict != nil {
-		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be deposited within its cutoff
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted || k.UnoTold, now) // cannot be deposited within its cutoff
 		return ""
 	}
 	in, err := envelope.ParseInner(k.Inner, envelope.ModeSealed)
 	if err != nil {
-		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now) // cannot be read back: as a marker
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted || k.UnoTold, now) // cannot be read back: as a marker
 		return ""
 	}
 	defer wipeInner(in)
 	var top map[string]json.RawMessage
 	if json.Unmarshal(in.Body, &top) != nil {
-		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted || k.UnoTold, now)
 		return ""
 	}
 	if view == nil {
@@ -716,7 +724,7 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 			// kept inner that reads but whose attachment view does not; the
 			// vault never keeps one (it made the body), so only corruption.
 			wipeBytes(out)
-			m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+			m.cutoffTold(p, k.InnerID, k.Type, k.Deleted || k.UnoTold, now)
 			return ""
 		}
 		wipeBytes(out)
@@ -738,19 +746,23 @@ func (m *Manager) redepositKeptAtt(p *Peer, a *AttEntry, k *KeptEntry, view []by
 	if err != nil {
 		// Not reached by a test: marshalling a map of raw JSON the vault just
 		// read cannot fail short of memory; told all the same.
-		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted || k.UnoTold, now)
 		return ""
 	}
 	wipeBytes(in.Body)
 	in.Body, in.TS, in.Seq = body, now.UTC(), 0
 	id := m.sealAndQueueWake(p, in, m.wakeClass(p, in.Type, in.Body))
 	if id == "" {
-		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted, now)
+		m.cutoffTold(p, k.InnerID, k.Type, k.Deleted || k.UnoTold, now)
 		return ""
 	}
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && (o.InnerID == id || heldID(o.Held) == id) {
 			o.Cutoff, o.Tried, o.MessageID, o.KeepFirst = k.Cutoff, false, k.MessageID, k.First
+			redepositMarks(o, k)
+			if o.Resend {
+				o.ResendTS, o.ResendExp = in.TS, in.Exp // (0.100.4 §8.3) a re-deposit of the resend: its fresh ts, its exp
+			}
 		}
 	}
 	m.auditRef(now, "redeposit", p.ID, k.InnerID)
@@ -784,7 +796,7 @@ func (m *Manager) redepositUploadTicks(now time.Time) {
 				_, deleted = p.Keep.Deleted[a.Msg]
 				// (GC #22011 item 5) Or the kept entry's own mark.
 				for _, k := range p.Keep.Entries {
-					deleted = deleted || k.InnerID == a.Redeposit && k.Deleted
+					deleted = deleted || k.InnerID == a.Redeposit && (k.Deleted || k.UnoTold) // or told already
 				}
 			}
 			m.cutoffTold(p, a.Redeposit, TypeAttDeliver, deleted, now)
@@ -808,4 +820,22 @@ func hasAttachmentBlob(body json.RawMessage) bool {
 	}
 	defer wipeBytes(top.Attachment.Blob)
 	return len(top.Attachment.Blob) > 0 && string(top.Attachment.Blob) != "null"
+}
+
+// redepositMarks gives a re-deposit (step 5) of kept entry k the marks of
+// 0.100.4 §8.3: a re-deposit of the notice resend is one too (a notice
+// naming it ends the entry, case 10, and whatever ends it is told
+// unconfirmed), and an entry already told unconfirmed is not told again.
+func redepositMarks(o *OutboxEntry, k *KeptEntry) {
+	o.Unconfirmed = o.Unconfirmed || k.UnoTold
+	deps := keptDeposits(k)
+	for i := len(deps) - 1; i >= 0; i-- {
+		if deps[i].MsgID == k.MsgID {
+			o.Resend = deps[i].Resend
+			return
+		}
+	}
+	if len(deps) > 0 {
+		o.Resend = deps[len(deps)-1].Resend
+	}
 }

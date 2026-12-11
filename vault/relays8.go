@@ -8,13 +8,17 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // RK14 step 3: Q keeps its recent deposits (VAULT-MESSAGING §3.4.2 RK14
-// "The telling" step 3, step 6, §8.3 "A local delete"), only with
-// Options.RelayKeyRotation and only toward a peer that advertises
-// relay_follow (as the hold, holdApplies; the lead's reading, GC #20134
-// (C)). The telling itself (steps 2, 4 and 5) is relays9.go.
+// "The telling" step 3, step 6, §8.3 "A local delete"). Since 0.100.4 the
+// keep also serves §8.3 "Told when it cannot be opened", which needs no
+// relay-key rotation, so it covers every connection (keepApplies); what a
+// follow does with it (pins, the telling, re-deposits) stays only with
+// Options.RelayKeyRotation toward a peer that advertises relay_follow (as
+// the hold, holdApplies; the lead's reading, GC #20134 (C)). The telling
+// itself (steps 2, 4 and 5) is relays9.go.
 
 const (
 	// KeepWindow is how long an accepted deposit is kept after its 201,
@@ -73,17 +77,30 @@ type KeptEntry struct {
 	// Cutoff is the cutoff of the first telling that covered the entry
 	// (step 5): a re-deposit keeps it, and a later telling does not move it.
 	Cutoff time.Time `json:"cutoff,omitzero"`
+	// (0.100.4 §8.3 "Told when it cannot be opened") Deposits are the
+	// entry's deposits the relay accepted, each with its mailbox and epoch;
+	// ResendUsed: its one notice resend is used; UnoTold: the member was
+	// told it may not have been delivered.
+	Deposits   []KeptDeposit `json:"deposits,omitempty"`
+	ResendUsed bool          `json:"resend_used,omitempty"`
+	UnoTold    bool          `json:"uno_told,omitempty"`
 }
 
 // KeepDropRecord is the record of a mailbox's member messages dropped at
 // the cap: their count, the highest msg_id among them, the inner id of
-// the first (the notice's ref), and the end of the last one's window.
+// the first counted (the notice's ref), and the end of the last one's
+// window.
 type KeepDropRecord struct {
 	Mailbox  string    `json:"mailbox"`
 	Count    int       `json:"count"`
 	MaxMsgID string    `json:"max_msg_id"`
 	Ref      string    `json:"ref"`
 	Until    time.Time `json:"until"`
+	// Reserved (0.100.4 §8.3) are the inner ids of the dropped messages
+	// whose resend was reserved: not in Count, each told under the rule of
+	// one telling per inner id (resentNotice), so that the record and the
+	// resend, settled in either order, tell such a message once.
+	Reserved []string `json:"reserved,omitempty"`
 }
 
 // notKeptTypes are the durable types not kept, each with its own recovery
@@ -96,6 +113,7 @@ var notKeptTypes = map[string]bool{
 	peerwire.TypeConnectionRemoved:  true,
 	"connection.declined":           true,
 	"sync.since":                    true,
+	unopenedType:                    true, // 0.100.4 §8.3: not kept for the telling
 }
 
 // keepReceiptTypes are kept for re-deposit but audited only, never told,
@@ -121,7 +139,9 @@ func keepableEntry(e *OutboxEntry) bool {
 // keepTold reports whether a kept entry is told (a member message, not a
 // receipt or attachment status, not deleted) rather than audited.
 func keepTold(k *KeptEntry) bool {
-	return !k.Deleted && !keepReceiptType(k.Type) && memberMessage(&OutboxEntry{}, k.Type)
+	// (0.100.4 §8.3) An entry already told delivery_unconfirmed (UnoTold)
+	// is not told again, once per inner id.
+	return !k.Deleted && !k.UnoTold && !keepReceiptType(k.Type) && memberMessage(&OutboxEntry{}, k.Type)
 }
 
 // keepDeposit keeps outbox entry e to p after the relay accepted it (201)
@@ -129,7 +149,7 @@ func keepTold(k *KeptEntry) bool {
 // key. One kept already (a deposit retried) takes the new msg_id and 201
 // and keeps its first.
 func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Time) {
-	if !m.holdApplies(p) || len(e.Payload) == 0 || !keepableEntry(e) {
+	if !keepApplies(p) || len(e.Payload) == 0 || !keepableEntry(e) {
 		return
 	}
 	if envelope.ValidULID(strings.ToUpper(msgID)) {
@@ -162,7 +182,8 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 		}
 		if e.Type != "" && keepable(e, e.Type) {
 			m.keepAdd(p, KeptEntry{InnerID: e.InnerID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: e.Type,
-				MessageID: e.MessageID, Cutoff: e.Cutoff}, e, now)
+				MessageID: e.MessageID, Cutoff: e.Cutoff, Deposits: []KeptDeposit{{MsgID: msgID, Mailbox: e.Mailbox, Resend: e.Resend}},
+				ResendUsed: e.Resend, UnoTold: e.Unconfirmed}, e, now)
 		}
 		return
 	}
@@ -177,7 +198,10 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 	if err != nil {
 		return
 	}
-	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff}
+	ep := kr.Current().ID()
+	k := KeptEntry{InnerID: in.ID, MsgID: msgID, At: now.UTC(), First: firstOf(e, now), Mailbox: e.Mailbox, Type: in.Type, Inner: j, Exp: in.Exp, Cutoff: e.Cutoff,
+		Deposits:   []KeptDeposit{{MsgID: msgID, Mailbox: e.Mailbox, Epoch: slices.Clone(ep[:]), Resend: e.Resend}},
+		ResendUsed: e.Resend, UnoTold: e.Unconfirmed}
 	if keptDeliver(in.Type) {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
 			k.MessageID, _ = o.String("message_id")
@@ -192,6 +216,10 @@ func (m *Manager) keepDeposit(p *Peer, e *OutboxEntry, msgID string, now time.Ti
 func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 	if p.Keep == nil {
 		p.Keep = &RelayKeep{}
+	}
+	if mk, ok := p.Resent[k.InnerID]; ok && k.InnerID != "" {
+		// (0.100.4 §8.3) The inner id's marks, whichever copy this is.
+		k.ResendUsed, k.UnoTold = true, k.UnoTold || mk.Told
 	}
 	if _, ok := p.Keep.Deleted[k.MessageID]; ok && k.MessageID != "" {
 		k.Deleted = true // deleted locally before its 201
@@ -226,9 +254,9 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 		m.keepCap(p, now)
 		return
 	}
-	if e.Mailbox != p.Relay.Mailbox {
+	if e.Mailbox != p.Relay.Mailbox && m.holdApplies(p) {
 		// A 201 at a mailbox the vault has since followed the peer away
-		// from: pinned from that follow.
+		// from: pinned from that follow (only with the hold, as keepPin).
 		m.pinMailbox(p, e.Mailbox, m.followedAt(p, e.Mailbox, now))
 	}
 	if i := slices.IndexFunc(p.Keep.Entries, func(x KeptEntry) bool { return x.InnerID == k.InnerID && k.InnerID != "" }); i >= 0 {
@@ -247,6 +275,8 @@ func (m *Manager) keepAdd(p *Peer, k KeptEntry, e *OutboxEntry, now time.Time) {
 // readable entry (GC #21857 item 5). The inner not kept is wiped.
 func keepReplacing(old, k KeptEntry) KeptEntry {
 	k.First, k.Deleted = old.First, old.Deleted || k.Deleted
+	k.ResendUsed, k.UnoTold = old.ResendUsed || k.ResendUsed, old.UnoTold || k.UnoTold // (0.100.4) the entry's marks
+	k.Deposits = append(slices.Clone(keptDeposits(&old)), k.Deposits...)
 	if !old.Cutoff.IsZero() {
 		k.Cutoff = old.Cutoff
 	}
@@ -290,7 +320,7 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 	k := p.Keep
 	size := 0
 	for _, e := range k.Entries {
-		size += len(e.Inner)
+		size += keptSize(&e)
 	}
 	for len(k.Entries) > KeepEntries || size > KeepBytes {
 		i := slices.IndexFunc(k.Entries, func(x KeptEntry) bool { return keepReceiptType(x.Type) })
@@ -298,12 +328,22 @@ func (m *Manager) keepCap(p *Peer, now time.Time) {
 			i = 0
 		}
 		e := k.Entries[i]
-		size -= len(e.Inner)
+		size -= keptSize(&e)
 		m.keepDrop(p, &e, now)
 		wipeBytes(e.Inner)
 		k.Entries = slices.Delete(k.Entries, i, i+1)
 		m.dirty = true
 	}
+}
+
+// keptSize is what kept entry e counts toward keep_bytes: its inner, and
+// (0.100.4 §8.3) the record of its deposits.
+func keptSize(e *KeptEntry) int {
+	n := len(e.Inner)
+	for _, d := range e.Deposits {
+		n += len(d.MsgID) + len(d.Mailbox) + len(d.Epoch)
+	}
+	return n
 }
 
 // keepDrop records or audits a kept entry dropped at the cap.
@@ -325,11 +365,20 @@ func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
 	k := p.Keep
 	i := slices.IndexFunc(k.Dropped, func(r KeepDropRecord) bool { return r.Mailbox == e.Mailbox })
 	if i < 0 {
-		k.Dropped = append(k.Dropped, KeepDropRecord{Mailbox: e.Mailbox, Ref: e.InnerID})
+		k.Dropped = append(k.Dropped, KeepDropRecord{Mailbox: e.Mailbox})
 		i = len(k.Dropped) - 1
 	}
 	r := &k.Dropped[i]
-	r.Count++
+	if r.Ref == "" {
+		r.Ref = e.InnerID // the batch's ref: its first dropped message, whichever kind (§3.4.2 RK14 step 3)
+	}
+	if _, reserved := p.Resent[e.InnerID]; reserved && e.InnerID != "" {
+		if !slices.Contains(r.Reserved, e.InnerID) {
+			r.Reserved = append(r.Reserved, e.InnerID)
+		}
+	} else {
+		r.Count++
+	}
 	if e.MsgID > r.MaxMsgID {
 		r.MaxMsgID = e.MsgID
 	}
@@ -342,7 +391,7 @@ func (m *Manager) keepDrop(p *Peer, e *KeptEntry, now time.Time) {
 // ends the keep of the message.deliver or message.attachment.deliver it
 // names.
 func (m *Manager) keepReceipt(p *Peer, body []byte) {
-	if p == nil || p.Keep == nil {
+	if p == nil {
 		return
 	}
 	o, err := strictjson.ParseObject(body)
@@ -354,13 +403,24 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	if err1 != nil || err2 != nil || id == "" || kind != "delivered" && kind != "read" {
 		return
 	}
-	m.keepRemove(p, func(e *KeptEntry) bool { return keptDeliver(e.Type) && e.MessageID == id })
-	// (GC #21857 item 1) P has the message: a re-deposit of it still
+	if p.Keep != nil {
+		m.keepRemove(p, func(e *KeptEntry) bool {
+			if keptDeliver(e.Type) && e.MessageID == id {
+				m.resentSettled(p, e.InnerID) // delivered or read: no copy tells it (§8.3)
+				return true
+			}
+			return false
+		})
+	}
+	// A re-deposit or resend still waiting ends whether or not anything is
+	// kept for p any longer (the keep empties at housekeeping once a
+	// notice took its last entry: the resend waits on). (GC #21857 item 1) P has the message: a re-deposit of it still
 	// waiting ends too, silently (audited), never told at its cutoff.
 	now := m.now()
 	for _, o := range m.st.Outbox {
-		if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == id {
+		if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == id {
 			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
+			m.resentSettled(p, o.InnerID) // delivered or read: no copy tells it (§8.3)
 		}
 	}
 	// (PR 9b) An upload owed for such a re-deposit is no longer owed.
@@ -391,6 +451,29 @@ func (m *Manager) keepRemove(p *Peer, match func(*KeptEntry) bool) {
 	}
 }
 
+// deletedSettled marks the inner id of each copy of the message message_id
+// the vault still holds for p (a kept entry, a re-deposit or resend still
+// waiting) settled: once deleted, no copy and no drop record tells it,
+// whichever ends last (§8.3 "A local delete").
+func (m *Manager) deletedSettled(p *Peer, messageID string) {
+	if p.Keep != nil {
+		for _, e := range p.Keep.Entries {
+			if keptDeliver(e.Type) && e.MessageID == messageID {
+				m.resentSettled(p, e.InnerID)
+			}
+		}
+	}
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && o.MessageID == messageID {
+			id := o.InnerID
+			if id == "" {
+				id = heldID(o.Held)
+			}
+			m.resentSettled(p, id)
+		}
+	}
+}
+
 // keepDeleted is the member's local delete of the message message_id to
 // connection conn (§8.3 "A local delete"): its kept entries stay, to be
 // deposited again if needed, but are audited only, never told.
@@ -399,7 +482,8 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 	if p == nil || messageID == "" {
 		return
 	}
-	if m.holdApplies(p) {
+	m.deletedSettled(p, messageID)
+	if keepApplies(p) {
 		if p.Keep == nil {
 			p.Keep = &RelayKeep{}
 		}
@@ -430,8 +514,9 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 		// delete").
 		now := m.now()
 		for _, o := range m.st.Outbox {
-			if !o.Done && o.PeerID == p.ID && !o.Cutoff.IsZero() && o.MessageID == messageID &&
-				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) || !m.holdApplies(p)) {
+			if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == messageID &&
+				(o.KeepFirst.IsZero() || !now.Before(o.KeepFirst.Add(KeepWindow)) ||
+					!m.holdApplies(p) && !o.Resend) { // (0.100.4) a resend needs no hold: it goes on
 				m.endRedeposit(p, o.InnerID, now)
 			}
 		}
@@ -446,16 +531,16 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 // even with nothing kept for them yet, so that a 201 still to come at one
 // of them joins this pin and never reads the relay's time.
 func (m *Manager) keepPin(p *Peer, passed []string, now time.Time) {
-	if m.holdApplies(p) {
-		if p.Keep == nil {
-			p.Keep = &RelayKeep{}
-		}
-		for _, mb := range passed {
-			m.pinMailbox(p, mb, now)
-		}
+	if !m.holdApplies(p) {
+		// (0.100.4) Kept without rotation too, for §8.3; but a pin is the
+		// follow's, and without the hold no telling ends one: none is made.
+		return
 	}
 	if p.Keep == nil {
-		return
+		p.Keep = &RelayKeep{}
+	}
+	for _, mb := range passed {
+		m.pinMailbox(p, mb, now)
 	}
 	k := p.Keep
 	for _, e := range k.Entries {
@@ -509,6 +594,7 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 			if pinned {
 				m.auditRef(now, "held_expired", p.ID, e.InnerID)
 			}
+			m.resentSettled(p, e.InnerID) // expired: no copy tells it, pinned or not (§8.3)
 			gone = true
 		case pinned && pinEnded(e.Mailbox):
 			m.keepUnconfirmed(p, &e, now)
@@ -576,16 +662,58 @@ func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 	m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID, now)
 }
 
+// expiredCopiesEnd ends each of p's copies waiting in the outbox whose exp
+// has passed, as housekeeping and the drain would: a resend at its own exp
+// (resendExpired), any other held copy at its held exp; drop.held_expired,
+// never told, its inner id settled.
+func (m *Manager) expiredCopiesEnd(p *Peer, now time.Time) {
+	for _, e := range m.st.Outbox {
+		switch {
+		case e.Done || e.PeerID != p.ID:
+		case e.Resend:
+			m.resendExpired(e, now)
+		case e.Op == OpDeposit && e.Held != nil && !e.HeldExp.IsZero() && !now.Before(e.HeldExp):
+			if e.InnerID == "" {
+				e.InnerID = heldID(e.Held)
+			}
+			suite.Wipe(e.Held)
+			e.Done, e.Held, e.Payload = true, nil, nil
+			m.quotaRefreshEnded(e) // unsent: no answer can come
+			m.auditRef(now, "held_expired", p.ID, e.InnerID)
+			m.resentSettled(p, e.InnerID)
+			m.dirty = true
+		}
+	}
+}
+
 // keepRecordUnconfirmed is step 6 for a mailbox's drop record: its
 // messages are told message.delivery_unconfirmed, with their count (the
 // notice's batch) and the record's ref.
 func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Time) {
-	if r.Count == 0 {
-		return
+	// A copy past its exp that housekeeping has not ended yet (it ends a
+	// record's pin before its resends, and a telling comes at any time)
+	// ends now, untold and settled, so the record does not tell it.
+	m.expiredCopiesEnd(p, now)
+	// A message whose resend was reserved and not yet told by another copy
+	// is told here; one told already, or settled untold (§8.3), is not.
+	var reserved []string
+	for _, id := range r.Reserved {
+		if mk, ok := p.Resent[id]; !ok || !mk.Told && !mk.Settled {
+			reserved = append(reserved, id)
+		}
 	}
-	m.auditRef(now, "keep_unconfirmed", p.ID, r.Ref)
+	if r.Count+len(reserved) > 0 {
+		m.auditRef(now, "keep_unconfirmed", p.ID, r.Ref)
+	}
+	// Every notice of the record is shown under its ref. The rule of one
+	// telling per inner id (resentNotice) does not apply to the batch's
+	// count, and applies to each reserved message under its own inner id,
+	// so it is told once whichever of its copies settles first.
 	for i := 0; i < r.Count; i++ {
-		m.notice(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, now)
+		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, "", now)
+	}
+	for _, id := range reserved {
+		m.noticeAs(&OutboxEntry{PeerID: p.ID, Type: "message.deliver"}, "message.deliver", NoticeUnconfirmed, r.Ref, id, now)
 	}
 }
 

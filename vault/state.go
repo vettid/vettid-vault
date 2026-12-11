@@ -672,6 +672,16 @@ type Peer struct {
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`
+	// Unopened (0.100.4 §8.3 "Told when it cannot be opened"): the ids
+	// of the peer's deposits this vault could not open, owed or told, and
+	// the eligibility evidence (unopened.go).
+	Unopened *Unopened `json:"unopened,omitempty"`
+	// Resent (0.100.4 §8.3, Q): per inner id, the notice resend reserved
+	// for that message and whether the member was told it may not have
+	// been delivered: one record for all of its copies (kept deposits,
+	// re-deposits, the resend), apart from each copy's own marks, kept
+	// while any copy is (unopened.go).
+	Resent map[string]ResentMark `json:"resent,omitempty"`
 	// TellDedupe (§3.4.2 RK14 step 2) are this vault's dedupes after its
 	// tellings to the peer: per ended mailbox, the peer's inner ids
 	// processed from it above its last_msg_id, kept 76 days after the
@@ -1329,6 +1339,25 @@ type OutboxEntry struct {
 	// that epoch is held (§3.4.1 "Epochs at a resolve"): rejected or
 	// unseated at a resolve, or demoted.
 	SealedUnder []byte `json:"-"`
+	// Unopened marks P's relay.deposit.unopened notice (0.100.4 §8.3 "Told
+	// when it cannot be opened"): never sealed again at a key change.
+	Unopened *UnopenedNotice `json:"unopened,omitempty"`
+	// Resend (0.100.4 §8.3) marks an entry sent back by the peer's
+	// relay.deposit.unopened (or a re-deposit of it): told only
+	// message.delivery_unconfirmed, once. ResendEpoch is the epoch the
+	// deposit the notice named was sealed under; ResendHeld: held, released
+	// only when a current epoch other than ResendEpoch becomes eligible,
+	// not sealed again at an ordinary key change.
+	Resend      bool   `json:"resend,omitempty"`
+	ResendEpoch []byte `json:"resend_epoch,omitempty"`
+	ResendHeld  bool   `json:"resend_held,omitempty"`
+	// ResendTS is the resend's inner ts, for case 2 at housekeeping while
+	// it waits for a token (sealed, its ts is not read back); set again
+	// whenever it is sealed with a fresh ts. ResendExp is its inner exp
+	// (zero: none), kept until it ends, sealed or held: past it, it ends
+	// held_expired, untold, and is never deposited.
+	ResendTS  time.Time `json:"resend_ts,omitzero"`
+	ResendExp time.Time `json:"resend_exp,omitzero"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).

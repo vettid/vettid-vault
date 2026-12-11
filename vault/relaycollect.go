@@ -293,8 +293,20 @@ func (m *Manager) noteCollected(c Collector, msgs []Message, processed []bool) {
 // collectedFrom is the vault mailbox the message being handled was
 // collected from.
 func (m *Manager) collectedFrom() string {
+	if m.msgPolled != "" {
+		return m.msgPolled // a collector of one mailbox: the one it polls, not the one current now
+	}
 	if m.msgMailbox != "" {
 		return m.msgMailbox
+	}
+	return m.st.Relay.Mailbox
+}
+
+// polledMailbox is the mailbox a collector of one mailbox polls: the one
+// current when it was made, else the current one.
+func (m *Manager) polledMailbox() string {
+	if m.collectorMailbox != "" {
+		return m.collectorMailbox
 	}
 	return m.st.Relay.Mailbox
 }

@@ -580,6 +580,9 @@ func (m *Manager) reholdAt(p *Peer, ep *handshake.Epoch, keyChange bool, now tim
 		if e.Done || e.PeerID != p.ID || e.Op != OpDeposit || e.Held != nil || e.Handshake || len(e.Payload) == 0 {
 			continue
 		}
+		if e.Unopened != nil {
+			continue // 0.100.4 §8.3: a queued notice is not sealed again (its check at deposit drops it)
+		}
 		if keyChange && e.Ephemeral {
 			// 0.88.7: an ephemeral entry (§8.5) ends silently at a key change:
 			// it is never told, and the peer may not open it later.
@@ -597,13 +600,15 @@ func (m *Manager) reholdAt(p *Peer, ep *handshake.Epoch, keyChange bool, now tim
 			}
 			continue // sealed under another epoch: as it is
 		}
-		m.reholdOpened(e, in, keyChange, now)
+		m.reholdOpened(e, in, keyChange, true, now)
 	}
 }
 
 // reholdOpened holds an outbox entry reheld under reholdAt once it is
 // opened, and wipes the opened plaintext: what is kept is e.Held, a copy.
-func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange bool, now time.Time) {
+// holdResend: a resend stays held until an epoch is eligible (reholdAt: a
+// key change, a demotion, a resolve); a follow's re-address does not.
+func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange, holdResend bool, now time.Time) {
 	defer wipeInner(in)
 	if te := m.registry[in.Type]; te != nil && te.spec.Ephemeral {
 		e.Done, m.dirty = true, true // ephemeral: not sent (one queued before 0.88.7 recorded Ephemeral)
@@ -624,6 +629,11 @@ func (m *Manager) reholdOpened(e *OutboxEntry, in *envelope.Inner, keyChange boo
 		return
 	}
 	e.Payload, e.Held, e.HeldExp = nil, j, in.Exp
+	// 0.100.4 §8.3: a resend reheld at a key change, a demotion or a
+	// resolve is not sealed again until an epoch becomes eligible ("A held
+	// resend is never released under an ineligible epoch"); re-addressed at
+	// a follow (fresh), it is sealed as any held entry.
+	e.ResendHeld = e.ResendHeld || holdResend && e.Resend
 	if e.InnerID == "" {
 		e.InnerID = in.ID
 	}
@@ -652,6 +662,9 @@ func (m *Manager) sealHeld(p *Peer) {
 		if e.Done || e.PeerID != p.ID || e.Held == nil {
 			continue
 		}
+		if e.ResendHeld {
+			continue // 0.100.4 §8.3: released only when an epoch becomes eligible (releaseHeldResends)
+		}
 		if !e.HeldExp.IsZero() && !now.Before(e.HeldExp) {
 			if e.InnerID == "" {
 				e.InnerID = heldID(e.Held)
@@ -660,6 +673,7 @@ func (m *Manager) sealHeld(p *Peer) {
 			e.Done, e.Held = true, nil
 			m.quotaRefreshEnded(e)                           // a quota refresh's: no answer can come
 			m.auditRef(now, "held_expired", p.ID, e.InnerID) // S12 (0.88.7: ref = its inner id)
+			m.resentSettled(p, e.InnerID)
 			m.dirty = true
 			continue
 		}
@@ -680,6 +694,9 @@ func (m *Manager) sealHeld(p *Peer) {
 		}
 		if !e.Tried {
 			in.TS = now
+			if e.Resend {
+				e.ResendTS = now.UTC() // (0.100.4 §8.3) case 2 is judged from the ts it goes with
+			}
 		} else if now.Sub(in.TS) > envelope.MaxDurableAge {
 			wipeInner(in)
 			m.notDelivered(e, "undelivered_window", now) // 0.88.7 §8.3: kept ts, past §8.4's window
@@ -751,8 +768,12 @@ var (
 // memberMessage reports whether an entry is the member's own message
 // (sent or answered): not a quota refresh or upkeep. One whose type can't
 // be read is taken as the member's (told rather than silent).
+//
+// A re-deposit or a resend sent back by a notice of a receipt or an
+// attachment status is audited only, never told (§3.4.2 RK14 step 3 "Told
+// or audited", §8.3 "Told when it cannot be opened").
 func memberMessage(e *OutboxEntry, typ string) bool {
-	if e.QuotaRefresh || upkeepTypes[typ] {
+	if e.QuotaRefresh || upkeepTypes[typ] || redepositEntry(e) && keepReceiptType(typ) {
 		return false
 	}
 	for _, p := range upkeepPrefixes {
@@ -814,7 +835,9 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 		return
 	}
 	kind := NoticeNotDelivered
-	if reason == "undelivered_window" {
+	if reason == "undelivered_window" || e.Resend {
+		// (0.100.4 §8.3) An entry sent back by the peer's notice is told
+		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
 	}
 	m.notice(e, typ, kind, ref, now)
@@ -845,12 +868,28 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 // notice records the member's feed item for e, if it is the member's own
 // message to a connection (or one gone).
 func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
+	m.noticeAs(e, typ, kind, ref, ref, now)
+}
+
+// noticeAs is notice, shown under ref, with the rule of one telling per
+// inner id applied to once (none when once is empty). A drop record's ref
+// names its batch (its first dropped message), not each message in it.
+func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time.Time) {
 	p := m.peer(e.PeerID)
 	if (p != nil && p.Kind != KindConnection) || !memberMessage(e, typ) {
 		return
 	}
 	if m.deletedRedeposit(p, e) {
+		if once != "" {
+			m.resentSettled(p, once) // and so does every other copy of it
+		}
 		return // §3.4.2 RK14 step 3, §8.3: a deleted message's re-deposit stays out of the notice, however it ends
+	}
+	if p != nil && once != "" {
+		var ok bool
+		if kind, ok = m.resentNotice(p, once, kind); !ok {
+			return // (0.100.4 §8.3) told already, by another copy of the same inner id
+		}
 	}
 	// The connection's name as the vault has it now (its display name, else
 	// its first and last name: noticeName), so that the app can name a

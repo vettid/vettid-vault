@@ -40,6 +40,14 @@ func (m *Manager) holdApplies(p *Peer) bool {
 	return m.relayRotation() && p != nil && p.Kind == KindConnection && slices.Contains(p.PeerFeatures, capRelayFollow)
 }
 
+// keepApplies reports whether RK14 step 3's keep covers deposits to p: a
+// connection, whatever the relay-key rotation switch says. The keep also
+// serves §8.3 "Told when it cannot be opened" (0.100.4), which needs no
+// rotation: a kept deposit the peer could not open is sealed again from
+// it. What a follow does with the keep (pins, the telling, re-deposits)
+// stays with holdApplies.
+func keepApplies(p *Peer) bool { return p != nil && p.Kind == KindConnection }
+
 // relayHeldShown reports whether connection p shows relay_held: an
 // episode under way, not past its limit.
 func relayHeldShown(p *Peer) bool { return p.RelayHold != nil && !p.RelayHold.Over }
@@ -201,7 +209,7 @@ func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) 
 		}
 		return
 	}
-	m.reholdOpened(e, in, false, now)
+	m.reholdOpened(e, in, false, false, now) // a follow's re-address: a resend is sealed again
 }
 
 // releaseHeld is the drain's check of a held entry e: with rotation off

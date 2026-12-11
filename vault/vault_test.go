@@ -49,6 +49,9 @@ type stubRelay struct {
 	deposits []stubDeposit
 	revoked  []string
 	failWith error
+	// newID, when set, names each stored deposit: the msg_id its 201 gives
+	// and the one its collect shows (the random pair).
+	newID func() string
 	// failMailbox fails the deposits to one mailbox with its error.
 	failMailbox map[string]error
 	// mailboxDeleted counts DeleteMailbox calls; deleteErr fails them.
@@ -93,6 +96,7 @@ type stubBlob struct {
 type stubDeposit struct {
 	mailbox, token string
 	payload        []byte
+	id             string // the msg_id its 201 gave (newID), if set
 }
 
 func (r *stubRelay) BaseURL() string { return r.base }
@@ -123,12 +127,23 @@ func (r *stubRelay) Deposit(_ context.Context, _, mailbox, token string, payload
 				return "", err
 			}
 			// Stored, then answered err (an answer lost after the commit).
-			r.deposits = append(r.deposits, stubDeposit{mailbox, token, append([]byte(nil), payload...)})
+			r.deposits = append(r.deposits, stubDeposit{mailbox, token, append([]byte(nil), payload...), r.depositID()})
 			return "", se.err
 		}
 	}
-	r.deposits = append(r.deposits, stubDeposit{mailbox, token, append([]byte(nil), payload...)})
-	return fmt.Sprintf("m%d", len(r.deposits)), nil
+	id := r.depositID()
+	r.deposits = append(r.deposits, stubDeposit{mailbox, token, append([]byte(nil), payload...), id})
+	if id == "" {
+		id = fmt.Sprintf("m%d", len(r.deposits))
+	}
+	return id, nil
+}
+
+func (r *stubRelay) depositID() string {
+	if r.newID == nil {
+		return ""
+	}
+	return r.newID()
 }
 
 // storedErr, from checkPayload, makes the stub store the deposit and then

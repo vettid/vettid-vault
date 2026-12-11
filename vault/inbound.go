@@ -302,6 +302,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	processed := make([]bool, len(msgs))
 	for i, msg := range msgs {
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
+		m.msgPolled = collectMailbox(c, msg.MsgID, m.polledMailbox())
 		d := m.handleMessage(ctx, msg, now)
 		switch d {
 		case ackAfterFlush:
@@ -317,11 +318,11 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		}
 		m.drainNote(msg, processed[i] || d == deferAck)
 		if m.locked {
-			m.msgMailbox = ""
+			m.msgMailbox, m.msgPolled = "", ""
 			return ErrSplitBrain
 		}
 	}
-	m.msgMailbox = ""
+	m.msgMailbox, m.msgPolled = "", ""
 	// §3.4.2 RK14 step 1: last_msg_id, in this batch's flush.
 	m.noteCollected(c, msgs, processed)
 	m.noteBatchDrained(c, msgs, now)
@@ -466,6 +467,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	if id := m.requestByKids(env, sender); id != "" {
 		return m.handleRequestMessage(id, env, now)
 	}
+	m.oweUnopened(p, sender, now) // 0.100.4 §8.3 "Told when it cannot be opened"
 	m.audit(now, "unknown_kid", peerID(p))
 	return ackAfterFlush
 }
@@ -634,7 +636,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 		}()
 	}
-	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" && p.Keep != nil {
+	if p != nil && p.Kind == KindConnection && in.Type == "message.receipt" {
 		// §3.4.2 RK14 step 3: a delivered or read receipt ends the keep of
 		// the message it names, once the checks above have passed (the
 		// suspension and fork drops, Table A) and only if nothing refused it

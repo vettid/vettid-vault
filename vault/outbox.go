@@ -364,6 +364,9 @@ func (m *Manager) ageCheck(e *OutboxEntry, now time.Time) bool {
 			e.InnerID = in.ID
 		}
 		e.Payload = raw
+		if e.Resend {
+			e.ResendTS = in.TS // (0.100.4 §8.3) case 2 is judged from the ts it goes with
+		}
 		m.markUnstored(e) // sealed in place: deposited only once stored
 		m.dirty = true
 		return true
@@ -692,6 +695,7 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 				m.quotaRefreshEnded(e) // unsent: no answer can come
 			}
 			m.auditRef(now, "held_expired", e.PeerID, e.InnerID) // S12: counted and audited (0.88.7: ref)
+			m.resentSettled(m.peer(e.PeerID), e.InnerID)
 			continue
 		}
 		if e.Op == OpDeposit && e.Held != nil {
@@ -729,6 +733,13 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			} else if e.Op == OpDeposit {
 				blocked[key] = true
 			}
+			continue
+		}
+		if e.Op == OpDeposit && m.resendExpired(e, m.now()) {
+			// (0.100.4 §8.3) A resend past its exp ends untold, before
+			// any age rule could tell it: judged at this entry's turn, not
+			// at the drain's start (an earlier deposit may have taken a
+			// while).
 			continue
 		}
 		if e.Op == OpDeposit && m.ageCheck(e, now) {
@@ -955,6 +966,12 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	}
 	if m.depositKeyGone(p, e, tok, now) {
 		return nil // fail closed: never signed with another key than the one the token names
+	}
+	if m.unopenedUnsent(p, e, now) {
+		return nil // 0.100.4 §8.3: a notice's check before its first deposit
+	}
+	if m.resendExpired(e, m.now()) {
+		return nil // 0.100.4 §8.3: a resend past its exp is not deposited (the time now, not the drain's start)
 	}
 	if h := m.opt.Hooks.DropDeposit; h != nil && h(e) {
 		e.Done = true
@@ -1221,10 +1238,15 @@ func (m *Manager) housekeeping(now time.Time) {
 	// §3.4.2 RK14 step 3: a deleted message's re-deposit ends 60 days after
 	// its first 201, before the keep's ticks let its delete record go.
 	m.deletedRedepositTicks(now)
-	m.keepTicks(now)   // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
-	m.tellTicks(now)   // §3.4.2 RK14 step 2: the dedupes after the tellings
+	m.keepTicks(now) // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
+	m.tellTicks(now) // §3.4.2 RK14 step 2: the dedupes after the tellings
+	// 0.100.4 §8.3: held resends' case 2 and exp, before their cutoff: a
+	// resend past both ends as expired, never told.
+	m.resendTicks(now)
 	m.cutoffTicks(now) // §3.4.2 RK14 step 5: a re-deposit still waiting at its cutoff ends
 	m.redepositUploadTicks(now)
+	m.resentTicks()      // 0.100.4 §8.3: an inner id's record goes with its last copy
+	m.unopenedTicks(now) // 0.100.4 §8.3 "Told when it cannot be opened": bounds, the window, judged again
 	for id, fr := range m.featureReqs {
 		if now.Sub(fr.at) > featureReqTTL {
 			delete(m.featureReqs, id)

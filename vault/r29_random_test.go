@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/cryptotest"
 	"time"
@@ -272,7 +273,8 @@ type rpWorld struct {
 	expired int            // messages the relay dropped at T
 	drops   []string       // which, for the trace
 	locks   [2][][2]time.Time
-	hasher  []string // what the run did, for its fingerprint
+	hasher  []string     // what the run did, for its fingerprint
+	dn      atomic.Int64 // the relay's msg_ids, named at the deposit (its 201)
 	trace   []string
 	verbose bool
 	el      *epochLedger // trace only (r29_epochtrace_test.go)
@@ -407,6 +409,7 @@ func (w *rpWorld) hook(s int) {
 	r.mu.Lock()
 	r.now = func() time.Time { return w.f.clk }
 	r.checkPayload = func(mailbox, token string, payload []byte) error { return w.check(s, mailbox, token, payload) }
+	r.newID = func() string { return fmt.Sprintf("d%08d", w.dn.Add(1)) }
 	r.mu.Unlock()
 	w.f.m(s).opt.Hooks.Adopt = func(_, kind, tok, from string) { w.judgeAdoption(s, kind, tok, from) }
 	w.f.m(s).opt.Hooks.Revoke = func(_, jti, why string) {
@@ -726,7 +729,11 @@ func (w *rpWorld) pull(s int) {
 		typ := w.typeOf(s, d.payload)
 		note := w.noteAccepted(s, d.payload)
 		w.hasher = append(w.hasher, fmt.Sprintf("dep %d m%08d %s %s", s, w.n, typ, w.f.clk.Format(time.RFC3339)))
-		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: fmt.Sprintf("m%08d", w.n), Sender: relayauth.EncodeKey(sender), JTI: jti,
+		mid := d.id
+		if mid == "" {
+			mid = fmt.Sprintf("m%08d", w.n)
+		}
+		w.q[o] = append(w.q[o], rpMsg{m: Message{MsgID: mid, Sender: relayauth.EncodeKey(sender), JTI: jti,
 			Payload: d.payload, DepositedAt: w.f.clk.UTC().Format(time.RFC3339Nano)}, at: w.f.clk, exp: w.f.clk.Add(rpTTL), from: s, typ: typ, note: note, mb: d.mailbox})
 	}
 }

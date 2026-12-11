@@ -328,6 +328,11 @@ type Manager struct {
 	// collected from (§3.4.1 "Cut-off"; "" outside a batch: the current
 	// one).
 	msgMailbox string
+	// msgPolled is the mailbox the message being handled was polled from:
+	// msgMailbox, except that a collector of one mailbox polls the one
+	// current when it was made (collectorMailbox), whatever is current by
+	// the time its poll is handled (0.100.4 §8.3: the notice's mailbox).
+	msgPolled string
 	// msgSender is the collect sender of the message being dispatched
 	// (rule U's end checks, §3.4.1).
 	msgSender ed25519.PublicKey

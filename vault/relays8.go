@@ -450,6 +450,29 @@ func (m *Manager) keepRemove(p *Peer, match func(*KeptEntry) bool) {
 	}
 }
 
+// deletedSettled marks the inner id of each copy of the message message_id
+// the vault still holds for p (a kept entry, a re-deposit or resend still
+// waiting) settled: once deleted, no copy and no drop record tells it,
+// whichever ends last (§8.3 "A local delete").
+func (m *Manager) deletedSettled(p *Peer, messageID string) {
+	if p.Keep != nil {
+		for _, e := range p.Keep.Entries {
+			if keptDeliver(e.Type) && e.MessageID == messageID {
+				m.resentSettled(p, e.InnerID)
+			}
+		}
+	}
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && o.MessageID == messageID {
+			id := o.InnerID
+			if id == "" {
+				id = heldID(o.Held)
+			}
+			m.resentSettled(p, id)
+		}
+	}
+}
+
 // keepDeleted is the member's local delete of the message message_id to
 // connection conn (§8.3 "A local delete"): its kept entries stay, to be
 // deposited again if needed, but are audited only, never told.
@@ -458,6 +481,7 @@ func (m *Manager) keepDeleted(conn, messageID string) {
 	if p == nil || messageID == "" {
 		return
 	}
+	m.deletedSettled(p, messageID)
 	if keepApplies(p) {
 		if p.Keep == nil {
 			p.Keep = &RelayKeep{}
@@ -568,8 +592,8 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 		case !e.Exp.IsZero() && !now.Before(e.Exp):
 			if pinned {
 				m.auditRef(now, "held_expired", p.ID, e.InnerID)
-				m.resentSettled(p, e.InnerID)
 			}
+			m.resentSettled(p, e.InnerID) // expired: no copy tells it, pinned or not (§8.3)
 			gone = true
 		case pinned && pinEnded(e.Mailbox):
 			m.keepUnconfirmed(p, &e, now)

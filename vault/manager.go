@@ -389,6 +389,10 @@ type Manager struct {
 	relay     Relay
 	limits    Limits
 	collector Collector
+	// runWake, made by Run, is closed by zeroize: a lock the collect loop
+	// did not ask for (the idle lock, a crash) ends its wait after a
+	// failed poll, which a relay's retry_after can make an hour long.
+	runWake chan struct{}
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
 	// destroys the keys.
@@ -492,6 +496,11 @@ type Manager struct {
 	drainPoints map[string]bool
 	drainOwed   map[string]bool
 	toStream    bool
+	// oldWaits: an old mailbox whose relay asked to wait (a 429 or 5xx's
+	// retry_after) is not collected before then. Kept here, not in a
+	// collector, so a collector dropped after a failed collect (Step)
+	// does not forget it.
+	oldWaits map[string]time.Time
 	// collectorMailbox: the current mailbox when the collector was made,
 	// the one a collector of one mailbox polls: its drain point is that
 	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.
@@ -1511,6 +1520,10 @@ func (m *Manager) splitBrain() {
 // its key until it ends.
 func (m *Manager) zeroize() {
 	m.locked = true
+	if m.runWake != nil {
+		close(m.runWake)
+		m.runWake = nil
+	}
 	// The relay cut off first: the collector, then every relay's calls
 	// refused and cancelled. The relays sign with key copies of their own,
 	// so the secrets below are destroyed at once; the wait for the

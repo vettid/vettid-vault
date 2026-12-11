@@ -47,6 +47,7 @@ type rotWorld struct {
 	claimDels   []string         // "mailbox:claim|code:id" per claim deletion (relayrot_claims_test.go)
 	claimErr    map[string]error // a mailbox's answer to claim deletions (nil: deleted)
 	blobErr     error            // every blob upload's answer (nil: stored; relays6_test.go)
+	blobDelErr  map[string]error // a mailbox's answer to blob deletions (nil: deleted)
 	onBlob      func()           // runs during each blob upload, outside the lock (relays9b_test.go)
 	blobTo      []string         // each blob upload's mailbox (relays9b_test.go)
 	deleteErr   map[string]error // a mailbox's answer to its deletion (nil: deleted, then in deleted)
@@ -206,6 +207,9 @@ func (r *rotRelay) DeleteBlob(_ context.Context, id string) error {
 	r.w.mu.Lock()
 	defer r.w.mu.Unlock()
 	r.w.blobDeletes = append(r.w.blobDeletes, mailboxOf(r.key)+"/"+id)
+	if err := r.w.blobDelErr[mailboxOf(r.key)]; err != nil {
+		return err
+	}
 	delete(r.w.blobs[mailboxOf(r.key)], id)
 	return nil
 }

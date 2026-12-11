@@ -378,6 +378,16 @@ type multiCollector struct {
 	// drainAfter: 180 s after the unlock; a short collect started then or
 	// later is a mailbox's drain point (0.100.6 §12.2).
 	drainAfter time.Time
+	// waitUntil is when an old mailbox's relay may be asked again (zero:
+	// now); wait records a relay's retry_after. Both take the vault's
+	// lock; nil: no waits are kept.
+	waitUntil func(mailbox string) time.Time
+	wait      func(mailbox string, until time.Time)
+}
+
+// waiting reports whether mailbox's relay asked to wait past now.
+func (c *multiCollector) waiting(mailbox string) bool {
+	return c.waitUntil != nil && c.now().Before(c.waitUntil(mailbox))
 }
 
 func (c *multiCollector) mailboxOf(id string) string {
@@ -409,6 +419,9 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			c.setPart(p, func() { p.gone = true }) // RK14 step 1: no collect after the stop
 			continue
 		}
+		if !p.main && c.waiting(p.mailbox) {
+			continue // its relay asked to wait: as a failed collect, its collected-to does not move
+		}
 		start := c.now()
 		msgs, err := p.c.Next(ctx)
 		if RelayCode(err) == CodeMailboxUnknown && !p.main {
@@ -426,7 +439,11 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			// a relay.address.update waiting in it must be processed before
 			// a later message from the peer's earlier key, which it
 			// supersedes (§3.4.1 "Order of processing"). Its collects do not
-			// end on failures either: that update would be lost.
+			// end on failures either: that update would be lost. A 429 or
+			// 5xx's retry_after is waited (at most an hour).
+			if ra := relayWait(busyRetryAfter(err)); ra > 0 && c.wait != nil {
+				c.wait(p.mailbox, c.now().Add(ra))
+			}
 			continue
 		}
 		if len(msgs) < MaxBatch && !p.stream {
@@ -711,6 +728,25 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 			m.mu.Lock()
 			defer m.unlockOnPanic()
 			m.noteGiven(mb, ids)
+		},
+		waitUntil: func(mb string) time.Time {
+			m.mu.Lock()
+			defer m.unlockOnPanic()
+			return m.oldWaits[mb]
+		},
+		wait: func(mb string, until time.Time) {
+			m.mu.Lock()
+			defer m.unlockOnPanic()
+			now := m.now()
+			for k, t := range m.oldWaits {
+				if !now.Before(t) {
+					delete(m.oldWaits, k) // run out
+				}
+			}
+			if m.oldWaits == nil {
+				m.oldWaits = map[string]time.Time{}
+			}
+			m.oldWaits[mb] = until
 		},
 		stopped: func(mb string) bool {
 			m.mu.Lock()

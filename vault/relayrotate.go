@@ -347,20 +347,30 @@ func (m *Manager) deleteBlobIn(ctx context.Context, mb, id string) {
 // second write (§3.4 step 3) replaces the current Relay under it. Never
 // called with the lock held.
 func (m *Manager) ownRelays() []Relay {
+	rels, _ := m.ownRelayMailboxes()
+	return rels
+}
+
+// ownRelayMailboxes is ownRelays with each one's mailbox beside it.
+func (m *Manager) ownRelayMailboxes() ([]Relay, []string) {
 	m.mu.Lock()
 	defer m.unlockOnPanic()
-	out := []Relay{m.relay}
-	if m.st == nil || !m.relayRotation() {
-		return out
+	rels, mbs := []Relay{m.relay}, []string{""}
+	if m.st == nil {
+		return rels, mbs
+	}
+	mbs[0] = m.st.Relay.Mailbox
+	if !m.relayRotation() {
+		return rels, mbs
 	}
 	for i := range m.st.Relay.Old {
 		if m.st.Relay.Old[i].Collect.Stopped.IsZero() {
 			if r := m.oldRelayClient(i); r != nil {
-				out = append(out, r)
+				rels, mbs = append(rels, r), append(mbs, m.st.Relay.Old[i].Mailbox)
 			}
 		}
 	}
-	return out
+	return rels, mbs
 }
 
 // revoke sends a revocation to the mailboxes that issued what it names
@@ -721,11 +731,12 @@ func mayHaveBeenCarriedOut(err error) bool {
 	return !ok || st >= 500
 }
 
-// retryAfterOf is a 429 rate_limited answer's retry_after.
+// retryAfterOf is a 429 rate_limited answer's retry_after (a 5xx's, which
+// the relay sends none of but a proxy may, gets relayRetryWait instead).
 func retryAfterOf(err error) time.Duration {
 	var e *relayclient.Error
-	if errors.As(err, &e) && e.Status == 429 && e.RetryAfter > 0 {
-		return time.Duration(e.RetryAfter) * time.Second
+	if errors.As(err, &e) && e.Status == 429 {
+		return relayWait(e.RetryAfter)
 	}
 	return 0
 }

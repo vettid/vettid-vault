@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"net/http"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-relay/relayclient"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
@@ -137,6 +139,10 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	wctx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 	m.Go(func() { m.idleWatch(wctx) })
+	m.mu.Lock()
+	wake := make(chan struct{})
+	m.runWake = wake
+	m.mu.Unlock()
 	refused := 0
 	for {
 		_, err := m.Step(ctx)
@@ -162,10 +168,26 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		if !sleep(ctx, retryWait(refused)) {
+		// A lock meanwhile ends the wait: the next Step reports it.
+		if !sleepUnless(ctx, wake, collectWait(refused, err)) {
 			return ctx.Err()
 		}
 	}
+}
+
+// collectWait is the wait after a failed poll: retryWait, or the
+// retry_after of a 429 or 5xx when it asks for longer (at most an hour,
+// relayWait), spread by up to a second and a half past it, never sooner.
+// Another refusal (mailbox_unknown, a stale timestamp) keeps retryWait's
+// short wait whatever retry_after it carries: only the next poll tells
+// the vault that it is over (§12.2). The relay client itself waits out
+// only a short retry_after and returns a longer one.
+func collectWait(refused int, err error) time.Duration {
+	w := retryWait(refused)
+	if ra := relayWait(busyRetryAfter(err)); ra > 0 {
+		w = max(w, ra+jitter(retryBase, 0.5))
+	}
+	return w
 }
 
 // Waits of the collect loop (VAULT-RELAY-SCALING §4 G): no vault retries
@@ -191,6 +213,29 @@ func retryWait(refused int) time.Duration {
 		d = min(retryBase<<min(refused-1, 16), retryMax)
 	}
 	return jitter(d, 0.5)
+}
+
+// busyRetryAfter is the retry_after of a relay's 429 or 5xx (0 for any
+// other answer or error).
+func busyRetryAfter(err error) int {
+	var e *relayclient.Error
+	if errors.As(err, &e) && (e.Status == http.StatusTooManyRequests || e.Status >= 500) {
+		return e.RetryAfter
+	}
+	return 0
+}
+
+// sleepUnless waits d, or until wake is closed; false if ctx ended first.
+func sleepUnless(ctx context.Context, wake <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-wake:
+	case <-ctx.Done():
+		return false
+	}
+	return true
 }
 
 // sleep waits d; false if ctx ended first.

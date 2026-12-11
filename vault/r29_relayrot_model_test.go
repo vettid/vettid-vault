@@ -26,6 +26,7 @@ func rrModelWorld(t *testing.T) (*rpWorld, *rrRelay) {
 	return w, r
 }
 
+// rrNewKey is a fresh relay key.
 func rrNewKey(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
 	_, k, err := ed25519.GenerateKey(rand.Reader)
@@ -35,14 +36,15 @@ func rrNewKey(t *testing.T) ed25519.PrivateKey {
 	return k
 }
 
-// queue puts message id (note id note) in mailbox mb of side s, deposited
-// at with the relay's T at exp.
+// rrQueue puts message id (note id note) in mailbox mb of side s,
+// deposited at with the relay's T at exp.
 func (w *rpWorld) rrQueue(s int, mb, id, note string, at, exp time.Time) {
 	w.rr.mu.Lock()
 	defer w.rr.mu.Unlock()
 	w.q[s] = append(w.q[s], rpMsg{m: Message{MsgID: id}, at: at, exp: exp, from: 1 - s, typ: "test.note", note: note, mb: mb})
 }
 
+// rrQueued is the ids of what waits in mailbox mb of side s.
 func (w *rpWorld) rrQueued(s int, mb string) []string {
 	w.rr.mu.Lock()
 	defer w.rr.mu.Unlock()
@@ -105,10 +107,11 @@ func TestRRModelDeletePastGraceSweptFirst(t *testing.T) {
 	w, r := rrModelWorld(t)
 	ctx := context.Background()
 	t0 := w.f.clk
-	if _, err := r.Rotate(ctx, rrNewKey(t)); err != nil {
+	k1 := rrNewKey(t)
+	if _, err := r.Rotate(ctx, k1); err != nil {
 		t.Fatal(err)
 	}
-	old := w.mbox[0]
+	old, succ := w.mbox[0], r.WithKey(k1).(*rrRelay).mailbox()
 	end := t0.Add(rrGrace)
 	// T ends a day after the grace: a loss at the grace's end, a TTL drop
 	// had the removal been judged at the deletion's time.
@@ -125,6 +128,40 @@ func TestRRModelDeletePastGraceSweptFirst(t *testing.T) {
 	w.rr.mu.Unlock()
 	if !nb.Equal(end.Add(rrTombstone)) {
 		t.Fatalf("tombstone bound %v, want %v (from the grace's end)", nb, end.Add(rrTombstone))
+	}
+	// Deleting a mailbox already gone ends nothing else: its successor
+	// lives on.
+	if w.rr.live(succ, w.f.clk) == nil {
+		t.Fatal("the successor went with the deletion of its swept predecessor")
+	}
+}
+
+// The cascade follows a chain: deleting the last of three mailboxes
+// (two rotations inside the grace) deletes both predecessors.
+func TestRRModelDeleteCascadesAlongAChain(t *testing.T) {
+	w, r := rrModelWorld(t)
+	ctx := context.Background()
+	k1, k2 := rrNewKey(t), rrNewKey(t)
+	if _, err := r.Rotate(ctx, k1); err != nil {
+		t.Fatal(err)
+	}
+	w.f.clk = w.f.clk.Add(time.Hour)
+	if _, err := r.WithKey(k1).(*rrRelay).Rotate(ctx, k2); err != nil {
+		t.Fatal(err)
+	}
+	mbs := []string{w.mbox[0], r.WithKey(k1).(*rrRelay).mailbox(), r.WithKey(k2).(*rrRelay).mailbox()}
+	w.f.clk = w.f.clk.Add(time.Hour)
+	removals := w.rr.removals
+	if err := r.WithKey(k2).DeleteMailbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := w.rr.removals - removals; n != 3 {
+		t.Fatalf("%d mailboxes removed, want the last and both its predecessors", n)
+	}
+	for _, mb := range mbs {
+		if w.rr.live(mb, w.f.clk) != nil {
+			t.Fatalf("%s still live after the deletion", short(mb))
+		}
 	}
 }
 

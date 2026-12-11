@@ -519,9 +519,13 @@ func TestRelayRotCreatedAnswerLostAtACrashWaits(t *testing.T) {
 		t.Fatalf("no 201 kept in memory: %+v", pr)
 	}
 	fx.w.onRotate = nil
-	fx.fs.setFail(0)
 	rot0, _ := fx.w.log()
-	fx.crash() // the 201's time was never stored
+	// The crash while writes still fail: the attachments runner's flush
+	// cannot store the 201's time in between. Then the next run's writes
+	// go through.
+	fx.m.Crash()
+	fx.fs.setFail(0)
+	fx.open() // the 201's time was never stored
 	if rot, _ := fx.w.log(); len(rot) != len(rot0) || fx.pendingMailbox() != pmb {
 		t.Fatalf("the unlock attempted at once: rotates %v, pending %s", rot, fx.pendingMailbox())
 	}

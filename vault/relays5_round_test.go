@@ -27,7 +27,7 @@ func freeOldKey(t *testing.T, fx *rotFx) {
 		for i := range m.st.Relay.Old {
 			m.st.Relay.Old[i].Collect.Stopped, m.st.Relay.Old[i].Collect.TellingDue = m.now(), false
 		}
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 	})
 }
 

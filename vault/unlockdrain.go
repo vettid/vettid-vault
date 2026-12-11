@@ -16,6 +16,7 @@ func (m *Manager) drainT() time.Time { return m.openedAt.Add(DrainSkew) }
 // is owed until processed (a rule-T deferral counts as processed). With
 // m.mu held.
 func (m *Manager) drainNote(msg Message, processed bool) {
+	m.s9Note(msg, processed)
 	if m.unlockDrain || depositedAfter(msg, m.drainT()) {
 		return
 	}
@@ -102,7 +103,16 @@ func (m *Manager) dropCollector() {
 // while it collected), it adds what it collected since. With m.mu held.
 func (m *Manager) drainKeep(c Collector) {
 	mc, ok := c.(*multiCollector)
-	if !ok || m.unlockDrain {
+	if !ok {
+		return
+	}
+	if m.unlockDrain {
+		for _, msg := range mc.heldMsgs() {
+			m.s9Note(msg, false)
+		}
+		for mb, at := range mc.shortStarts() {
+			m.noteShort(mb, at)
+		}
 		return
 	}
 	if m.drainPoints == nil {
@@ -114,10 +124,78 @@ func (m *Manager) drainKeep(c Collector) {
 			m.drainPoints[mb] = true
 		}
 	}
+	for mb, at := range mc.shortStarts() {
+		m.noteShort(mb, at)
+	}
+	for _, msg := range mc.heldMsgs() {
+		m.s9Note(msg, false) // S9's boundary owes them too, while it waits
+	}
 	for _, id := range mc.heldBy(m.drainT()) {
 		if m.drainOwed == nil {
 			m.drainOwed = map[string]bool{}
 		}
 		m.drainOwed[id] = true
 	}
+}
+
+// noteShorts records, at each batch from c, when each mailbox's latest
+// short long-poll collect started (as drainComplete reads the drain
+// points: a lone collector's under the mailbox it polled). With m.mu held.
+func (m *Manager) noteShorts(c Collector) {
+	switch x := c.(type) {
+	case *multiCollector:
+		for mb, at := range x.shortStarts() {
+			m.noteShort(mb, at)
+		}
+	case collectReporter:
+		if start, short := x.lastCollect(); short {
+			m.noteShort(m.collectorMailbox, start)
+		}
+	}
+}
+
+// noteShort records that mailbox mb's short long-poll collect started at
+// at, keeping the latest. With m.mu held.
+func (m *Manager) noteShort(mb string, at time.Time) {
+	if at.IsZero() || !at.After(m.shortAt[mb]) {
+		return
+	}
+	if m.shortAt == nil {
+		m.shortAt = map[string]time.Time{}
+	}
+	m.shortAt[mb] = at
+}
+
+// collectSet is the set of mailboxes the vault collects from, taken at a
+// batch from c (as drainComplete takes it), and whether c is still the
+// vault's collector. With m.mu held.
+func (m *Manager) collectSet(c Collector) (set map[string]bool, live bool) {
+	set = map[string]bool{}
+	switch x := c.(type) {
+	case *multiCollector:
+		for mb := range x.shortStarts() {
+			set[mb] = true
+		}
+	case idleCollector, *idleCollector:
+	default:
+		set[m.st.Relay.Mailbox] = true
+	}
+	return set, c == m.collector
+}
+
+// heldDeposited reports whether c holds a message deposited by t,
+// collected but not yet given to a batch.
+func heldDeposited(c Collector, t time.Time) bool {
+	mc, ok := c.(*multiCollector)
+	return ok && len(mc.heldBy(t)) > 0
+}
+
+// depositedTime is msg's deposited_at; zero when the relay gave none or
+// it does not parse (counted as deposited by any time: fail closed).
+func depositedTime(msg Message) time.Time {
+	at, err := time.Parse(time.RFC3339Nano, msg.DepositedAt)
+	if err != nil {
+		return time.Time{}
+	}
+	return at
 }

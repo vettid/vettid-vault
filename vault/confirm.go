@@ -320,10 +320,10 @@ func (m *Manager) abandonPending(p *Peer, why string, restart bool, now time.Tim
 }
 
 // bPassed reports whether B is judged and has passed for p's pending
-// epoch (§6.3.1): judged only once a collect since this unlock returned
-// fewer than max messages.
+// epoch (§6.3.1): judged only once the unlock's drain is complete (0.100.6
+// §12.2).
 func (m *Manager) bPassed(p *Peer, now time.Time) bool {
-	return p.Pending != nil && m.drainedOnce && now.Sub(p.Pending.FinAt) > PendingLife
+	return p.Pending != nil && m.unlockDrain && now.Sub(p.Pending.FinAt) > PendingLife
 }
 
 // bWaitsFor reports whether p's pending epoch is past B and the batch
@@ -364,8 +364,8 @@ func (m *Manager) pendingUnderIn(msgs []Message, now time.Time) map[string]bool 
 	return waits
 }
 
-// tickPending applies B (§6.3.1): judged only once a collect since this
-// unlock returned fewer than max messages; (0.90.13) where the batch
+// tickPending applies B (§6.3.1): judged only once the unlock's drain is
+// complete (0.100.6 §12.2); (0.90.13) where the batch
 // carries a message under the pending epoch, after the batch's messages
 // instead (tickPendingB). A pending rekey is also abandoned when the vault
 // holds no valid standing token for the peer (§6.3.1 "Initiator", R29-I6;

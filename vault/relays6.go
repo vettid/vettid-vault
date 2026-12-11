@@ -315,9 +315,9 @@ func (m *Manager) rk10Ticks(now time.Time) {
 
 // s9Start is S9's start: connection p's relay refused a standing token
 // it issued for the vault's earlier key that is still the vault's key for
-// p (in S1 toward p), token_revoked. The 24-hour wait starts at the
-// vault's next collect returning fewer than MaxBatch messages (s9Short),
-// and ends at p's token for the current key (S2). The token is dropped
+// p (in S1 toward p), token_revoked, at r (S9At). The 24-hour wait starts
+// at the end of the first batch at the boundary from r (s9Boundary), and
+// ends at p's token for the current key (S2). The token is dropped
 // (its jti recorded) and the entry waits for a valid one; the "no valid
 // standing token" path is not taken at once (S9's case, as before 0.88.2:
 // a reconnect would meet the same follow); housekeeping's reconnect for a
@@ -334,7 +334,12 @@ func (m *Manager) s9Start(p *Peer, e *OutboxEntry, tok string, now time.Time) bo
 	m.dropHeldToken(p, tok, now)
 	m.audit(now, "standing_token_revoked", p.ID)
 	if rec.S9At.IsZero() {
-		rec.S9At = now.UTC()
+		// r is the refusal's own time, not the outbox drain's start (the
+		// deposits before it may have taken a while).
+		rec.S9At = m.now().UTC()
+		if m.collector != nil && m.collectorStream {
+			m.toPoll = true // 0.100.6 §12.2: by long-poll while S9 waits
+		}
 	}
 	e.Token = ""
 	e.NotBefore, e.AwaitToken = now.Add(time.Hour), true
@@ -343,14 +348,76 @@ func (m *Manager) s9Start(p *Peer, e *OutboxEntry, tok string, now time.Time) bo
 	return true
 }
 
-// s9Short marks the first collect returning fewer than MaxBatch messages
-// after each S9 start: its 24 hours run from it.
-func (m *Manager) s9Short(now time.Time) {
-	if !m.relayRotation() || m.st.Relay.Recipients == nil {
+// s9Waiting reports whether an S9 wait has not started yet: a refusal
+// recorded (S9At) whose 24 hours do not run (S9Short), for a recipient
+// still a peer and not stale. With m.mu held.
+func (m *Manager) s9Waiting() bool {
+	if !m.relayRotation() || m.st == nil {
+		return false
+	}
+	for id, rec := range m.st.Relay.Recipients {
+		if rec != nil && !rec.S9At.IsZero() && rec.S9Short.IsZero() && !rec.S9Done && !rec.Stale && m.peer(id) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// s9Note records a collected message for S9's boundary while a wait has
+// not started: one not processed is owed until it is (a rule-T deferral
+// counts as processed), with its deposited_at. With m.mu held.
+func (m *Manager) s9Note(msg Message, processed bool) {
+	if processed {
+		delete(m.s9Owed, msg.MsgID)
 		return
 	}
+	if !m.s9Waiting() {
+		return
+	}
+	if m.s9Owed == nil {
+		m.s9Owed = map[string]time.Time{}
+	}
+	m.s9Owed[msg.MsgID] = depositedTime(msg)
+}
+
+// s9OwedBy reports whether a collected message deposited by t (or with no
+// deposited_at) is not yet processed. With m.mu held.
+func (m *Manager) s9OwedBy(t time.Time) bool {
+	for _, at := range m.s9Owed {
+		if at.IsZero() || !at.After(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// s9Boundary starts S9's 24 hours (S9Short) for each recipient whose wait
+// has not started, at the end of the batch from c after which (§3.4.1 S9,
+// 0.100.6): the unlock's drain is complete; with r its refusal (S9At),
+// the set of mailboxes is not empty, every mailbox in it has returned a
+// long-poll collect started DrainPointAfter after r or later with fewer
+// than max messages, and every collected message deposited by r +
+// DrainSkew has been processed. A refusal from before this unlock (the
+// vault locked first) is judged the same way, after this unlock's drain.
+// With m.mu held, after the batch's messages.
+func (m *Manager) s9Boundary(c Collector, now time.Time) {
+	if !m.unlockDrain || !m.s9Waiting() {
+		return
+	}
+	set, live := m.collectSet(c)
+	if !live || len(set) == 0 {
+		return // with no mailbox left nothing can arrive: the wait does not start
+	}
 	for _, rec := range m.st.Relay.Recipients {
-		if rec != nil && !rec.S9At.IsZero() && rec.S9Short.IsZero() {
+		if rec == nil || rec.S9At.IsZero() || !rec.S9Short.IsZero() || rec.S9Done || rec.Stale {
+			continue
+		}
+		after, t := rec.S9At.Add(DrainPointAfter), rec.S9At.Add(DrainSkew)
+		ok := !heldDeposited(c, t) && !m.s9OwedBy(t)
+		for mb := range set {
+			ok = ok && !m.shortAt[mb].Before(after)
+		}
+		if ok {
 			rec.S9Short, m.dirty = now.UTC(), true
 		}
 	}
@@ -361,6 +428,12 @@ func (m *Manager) s9Short(now time.Time) {
 // someone else's update: connection.fork_suspected (ref relay_revoked)
 // with its feed item, once.
 func (m *Manager) s9Tick(p *Peer, rec *RelayRecipient, now time.Time) {
+	if !m.unlockDrain {
+		// 0.100.6 §12.2: not judged before the unlock's drain completes;
+		// first at the end of the batch that completes it (S1's tick in
+		// batchEndFeatures follows the drain's check).
+		return
+	}
 	if rec.S9Done || rec.S9Short.IsZero() || now.Sub(rec.S9Short) < S9Wait || p.Kind != KindConnection {
 		return
 	}

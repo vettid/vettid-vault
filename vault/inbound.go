@@ -276,10 +276,12 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	}
 	err = m.ProcessBatch(ctx, c, msgs)
 	m.mu.Lock()
-	if m.toStream {
-		// The drain is complete: the long-poll gives way to the stream
-		// (getCollector opens it at the next step).
-		m.toStream = false
+	if m.toStream || m.toPoll {
+		// The drain is complete (or S9's wait started): the long-poll gives
+		// way to the stream; or an S9 wait began: the stream gives way to
+		// the long-poll (getCollector opens the one it wants at the next
+		// step).
+		m.toStream, m.toPoll = false, false
 		if m.collector == c {
 			m.dropCollector()
 		}
@@ -298,6 +300,7 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 		return m.collector, nil
 	}
 	var c Collector
+	ws := false
 	if m.relayRotation() && !m.st.Relay.Collect.Stopped.IsZero() {
 		// §3.4.2 RK14 step 1: the current mailbox, answered mailbox_unknown
 		// while a key is pending, is not collected again.
@@ -306,8 +309,9 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 	} else {
 		var err error
 		// §3.4.1 "Order of processing"; 0.100.6 §12.2: by long-poll while
-		// the unlock's drain is open (a stream never shows a short collect).
-		ws := m.opt.WebSocket && m.unlockDrain && !(m.relayRotation() && m.collectsOld())
+		// the unlock's drain is open and while S9 waits for short collects
+		// (a stream never shows a short collect).
+		ws = m.wantStream()
 		if c, err = m.relay.Collector(ctx, ws); err != nil {
 			return nil, err
 		}
@@ -317,7 +321,22 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 	}
 	m.collector = c
 	m.collectorMailbox = m.st.Relay.Mailbox // what a lone collector polls (0.100.6 §12.2)
+	// The collector just chosen is the one wanted: a switch asked for the
+	// one before it no longer applies.
+	m.toStream, m.toPoll = false, false
+	m.collectorStream = ws
 	return c, nil
+}
+
+// wantStream reports whether the vault would collect by stream (the
+// development WebSocket option): not while the unlock's drain is open, an
+// S9 wait has not started, old mailboxes are collected, or the current
+// mailbox's collects are stopped (RK14). With m.mu held.
+func (m *Manager) wantStream() bool {
+	if !m.opt.WebSocket || !m.unlockDrain || m.s9Waiting() {
+		return false
+	}
+	return !m.relayRotation() || !m.collectsOld() && m.st.Relay.Collect.Stopped.IsZero()
 }
 
 // HeldAnswerHoldBound is the longest the first batches after an unlock
@@ -372,29 +391,40 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.noteCollected(c, msgs, processed)
 	m.noteBatchDrained(c, msgs, now)
 
-	// §6.3.1 (0.90.13): B waits for the batch's messages where the batch
-	// carries one under the pending epoch (bWaits), so that a confirmation
-	// comes first.
-	for _, p := range m.allPeers() {
-		m.tickPendingB(p, now)
-	}
-	m.bWaits = nil
-	m.batchEndFeatures(now) // after the messages: call liveness sees the batch's keep-alives
-	m.reconfirmAll(now)     // §6.3.1: hs.confirm again, once per batch, unless one is queued
 	if len(msgs) < MaxBatch {
 		m.attDrained()
 		m.drainedOnce = true
-		m.s9Short(now) // §3.4.1 S9: its 24 hours run from a short collect
 		if partsDrained(c) {
 			m.s1Drained = true
 		}
 	}
+	m.noteShorts(c)
+	drainEnds := false
 	if !m.unlockDrain && m.drainComplete(c, msgs, now) {
-		m.unlockDrain = true // 0.100.6 §12.2: until the vault locks
+		m.unlockDrain, drainEnds = true, true // 0.100.6 §12.2: until the vault locks
 		// A stream only where getCollector would open one (not while old
-		// mailboxes are collected).
-		m.toStream = m.opt.WebSocket && !(m.relayRotation() && m.collectsOld())
+		// mailboxes are collected, nor while S9 waits for short collects).
 	}
+	// §6.3.1 (0.90.13): B waits for the batch's messages where the batch
+	// carries one under the pending epoch (bWaits), so that a confirmation
+	// comes first. 0.100.6 §12.2: B is first judged at the end of the batch
+	// that completes the unlock's drain, after its messages.
+	for _, p := range m.allPeers() {
+		if drainEnds && m.bPassed(p, now) {
+			m.abandonPending(p, "b_passed", true, now)
+			continue
+		}
+		m.tickPendingB(p, now)
+	}
+	m.bWaits = nil
+	m.s9Boundary(c, now) // §3.4.1 S9: its 24 hours start at its boundary, after the drain
+	// The stream once the drain is complete and no S9 wait is left (not
+	// while old mailboxes are collected): the long-poll gives way.
+	if c == m.collector && !m.collectorStream && m.wantStream() {
+		m.toStream = true
+	}
+	m.batchEndFeatures(now)    // after the messages: call liveness sees the batch's keep-alives
+	m.reconfirmAll(now)        // §6.3.1: hs.confirm again, once per batch, unless one is queued
 	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {
 		m.holdAnswers = false

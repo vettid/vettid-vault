@@ -345,6 +345,9 @@ type collectPart struct {
 	// collect started at or after the multiCollector's drainAfter
 	// returned fewer than max.
 	drained bool
+	// shortAt: when its latest short long-poll collect started (§3.4.1
+	// S9's boundary from the refusal, as the drain's from the unlock).
+	shortAt time.Time
 }
 
 type heldMsg struct {
@@ -449,8 +452,13 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
 		}
-		if at, short := partCollect(p); short && !at.Before(c.drainAfter) {
-			c.setPart(p, func() { p.drained = true }) // 0.100.6 §12.2: its drain point
+		if at, short := partCollect(p); short {
+			c.setPart(p, func() {
+				p.shortAt = at
+				if !at.Before(c.drainAfter) {
+					p.drained = true // 0.100.6 §12.2: its drain point
+				}
+			})
 		}
 		ids := make([]string, 0, len(msgs))
 		for _, msg := range msgs {
@@ -527,8 +535,22 @@ func (c *multiCollector) drainState(t time.Time) (set map[string]bool, heldByT b
 	return set, heldByT
 }
 
-// setPart changes a part's gone or drained under c.mu: the vault reads
-// them (drainState) while Next runs.
+// shortStarts is, for each mailbox still in the set, when its latest
+// short long-poll collect started (zero: none yet).
+func (c *multiCollector) shortStarts() map[string]time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]time.Time{}
+	for _, p := range c.parts {
+		if !p.gone {
+			out[p.mailbox] = p.shortAt
+		}
+	}
+	return out
+}
+
+// setPart changes a part's gone, drained or shortAt under c.mu: the vault
+// reads them (drainState, shortStarts) while Next runs.
 func (c *multiCollector) setPart(p *collectPart, f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -546,6 +568,18 @@ func (c *multiCollector) heldBy(t time.Time) []string {
 		}
 	}
 	return ids
+}
+
+// heldMsgs is the messages held here, collected and not yet given to a
+// batch.
+func (c *multiCollector) heldMsgs() []Message {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]Message, 0, len(c.held))
+	for _, h := range c.held {
+		out = append(out, Message{MsgID: h.msg.MsgID, DepositedAt: h.msg.DepositedAt})
+	}
+	return out
 }
 
 // depositedAfter reports whether msg's deposited_at is later than t; one

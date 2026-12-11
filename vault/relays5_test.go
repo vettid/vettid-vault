@@ -53,8 +53,8 @@ func s1Rec(t *testing.T, fx *rotFx, id string) (t0 time.Time) {
 			t.Fatalf("setup: no record for %s", id)
 		}
 		t0 = rec.S1Since
-		rec.LastAuth = time.Time{}              // nothing heard before the second write
-		m.drainedOnce, m.s1Drained = true, true // the mailbox collected to its end since the unlock
+		rec.LastAuth = time.Time{}                                   // nothing heard before the second write
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true // the mailbox collected to its end since the unlock
 	})
 	return t0
 }
@@ -180,7 +180,7 @@ func TestOldKeyDeletion(t *testing.T) {
 	}
 	tick := func() {
 		fx.do(func(m *Manager) {
-			m.drainedOnce, m.s1Drained = true, true
+			m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 			m.s1Tick(m.now())
 		})
 	}
@@ -358,7 +358,7 @@ func TestS1NotBeforeTheMailboxIsCollected(t *testing.T) {
 		if m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("stale before the mailbox was collected to its end")
 		}
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 		m.s1Tick(t0.Add(31 * 24 * time.Hour))
 		if !m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("not stale once the mailbox was collected")
@@ -385,7 +385,7 @@ func TestS1RestartsAfterAnAcknowledgedRotation(t *testing.T) {
 		if !rec.S1Since.After(first) || rec.S1Run != 0 {
 			t.Fatalf("the app's S1 did not start again at the second rotation: since %v run %v", rec.S1Since, rec.S1Run)
 		}
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 		m.s1Tick(m.now())
 		if rec.Stale || m.peer("dev1").State == PeerStale {
 			t.Fatal("the app went stale at the second rotation")
@@ -433,7 +433,7 @@ func TestS1RemovedRecipientGoes(t *testing.T) {
 	}
 	fx.do(func(m *Manager) {
 		delete(m.st.Devices, "dev1")
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 		m.s1Tick(m.now())
 		if m.st.Relay.Recipients["dev1"] != nil {
 			t.Fatal("a removed peer's record stays")
@@ -481,7 +481,7 @@ func TestS1StaleRecordKeepsNoKey(t *testing.T) {
 			e.Done = true
 		}
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a stale recipient's record kept the old key")
@@ -535,7 +535,7 @@ func TestS1StaleRecordActiveAgainKeepsNoKey(t *testing.T) {
 		}
 		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "held-to-dev1", Op: OpDeposit, PeerID: "dev1"})
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a stale record's deposit kept the old key")
@@ -659,7 +659,7 @@ func TestS1SuspendedKeepsNoKey(t *testing.T) {
 		}
 		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "held-to-conn", Op: OpDeposit, PeerID: c})
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce, m.s1Drained = true, true
+		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a suspended connection's held deposit kept the old key")

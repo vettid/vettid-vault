@@ -496,6 +496,11 @@ type Manager struct {
 	drainPoints map[string]bool
 	drainOwed   map[string]bool
 	toStream    bool
+	// oldWaits: an old mailbox whose relay asked to wait (a 429 or 5xx's
+	// retry_after) is not collected before then. Kept here, not in a
+	// collector, so a collector dropped after a failed collect (Step)
+	// does not forget it.
+	oldWaits map[string]time.Time
 	// collectorMailbox: the current mailbox when the collector was made,
 	// the one a collector of one mailbox polls: its drain point is that
 	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.

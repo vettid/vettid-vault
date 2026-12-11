@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"math/rand/v2"
+	"net/http"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-relay/relayclient"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
@@ -173,13 +175,16 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	}
 }
 
-// collectWait is the wait after a failed poll: retryWait, or the relay's
-// retry_after when it asks for longer (at most an hour, relayWait), spread
-// by up to a second and a half past it, never sooner. The relay client
-// itself waits out only a short retry_after and returns a longer one.
+// collectWait is the wait after a failed poll: retryWait, or the
+// retry_after of a 429 or 5xx when it asks for longer (at most an hour,
+// relayWait), spread by up to a second and a half past it, never sooner.
+// Another refusal (mailbox_unknown, a stale timestamp) keeps retryWait's
+// short wait whatever retry_after it carries: only the next poll tells
+// the vault that it is over (§12.2). The relay client itself waits out
+// only a short retry_after and returns a longer one.
 func collectWait(refused int, err error) time.Duration {
 	w := retryWait(refused)
-	if ra := relayWait(relayRetryAfter(err)); ra > 0 {
+	if ra := relayWait(busyRetryAfter(err)); ra > 0 {
 		w = max(w, ra+jitter(retryBase, 0.5))
 	}
 	return w
@@ -208,6 +213,16 @@ func retryWait(refused int) time.Duration {
 		d = min(retryBase<<min(refused-1, 16), retryMax)
 	}
 	return jitter(d, 0.5)
+}
+
+// busyRetryAfter is the retry_after of a relay's 429 or 5xx (0 for any
+// other answer or error).
+func busyRetryAfter(err error) int {
+	var e *relayclient.Error
+	if errors.As(err, &e) && (e.Status == http.StatusTooManyRequests || e.Status >= 500) {
+		return e.RetryAfter
+	}
+	return 0
 }
 
 // sleepUnless waits d, or until wake is closed; false if ctx ended first.

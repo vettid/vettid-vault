@@ -503,3 +503,48 @@ func TestPollLoopsWaitTheRelaysRetryAfter(t *testing.T) {
 		})
 	}
 }
+
+// Without Run, a waiter in its backoff after a refused collect returns as
+// soon as another caller's Poll handles what it waits for, not when the
+// backoff (here the relay's 60 s) ends.
+func TestWaiterInItsBackoffTakesAnotherPollsEvent(t *testing.T) {
+	r, v, d := pair(t)
+	r.mu.Lock()
+	r.collectRetryAfter = 60
+	r.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	got := make(chan error, 1)
+	go func() {
+		_, err := d.WaitEvent(ctx, "test.ping", nil)
+		got <- err
+	}()
+	for {
+		r.mu.Lock()
+		n := r.retryAfterCalls
+		r.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.mu.Lock()
+	r.collectRetryAfter = 0
+	r.mu.Unlock()
+	v.send("test.ping", []byte(`{}`))
+	start := time.Now()
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatalf("the waiter returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiter slept on through its backoff after another Poll handled its event")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("the waiter returned %v after the Poll", d)
+	}
+}

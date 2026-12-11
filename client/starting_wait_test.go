@@ -36,9 +36,14 @@ func TestStartingWaitBounded(t *testing.T) {
 	}
 }
 
-// A failed poll waits the relay's retry_after (up to maxRetryAfter) when
-// it asks for longer than the backoff, also through a joined error.
+// A failed poll waits the retry_after of its collect's 429 or 5xx (up to
+// maxRetryAfter) when it is longer than the backoff, joined with an
+// outbox error or not. A retry_after on an outbox deposit's refusal, or
+// on a collect refusal other than a 429 or 5xx, does not set the wait.
 func TestPollBackoffHonoursRetryAfter(t *testing.T) {
+	collect := func(st, s int) error {
+		return &collectError{&relayclient.Error{Status: st, Code: "x", RetryAfter: s}}
+	}
 	for _, c := range []struct {
 		s    int
 		want time.Duration
@@ -50,30 +55,32 @@ func TestPollBackoffHonoursRetryAfter(t *testing.T) {
 		{31, 31 * time.Second},
 	} {
 		for _, err := range []error{
-			&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: c.s},
-			errors.Join(errors.New("persist"), &relayclient.Error{Status: 503, Code: "unavailable", RetryAfter: c.s}),
+			collect(429, c.s),
+			collect(503, c.s),
+			errors.Join(errors.New("persist"), collect(503, c.s)),
+			errors.Join(&relayclient.Error{Status: 403, Code: "token_revoked"}, collect(429, c.s)),
+			fmt.Errorf("poll: %w", errors.Join(&relayclient.Error{Status: 429, RetryAfter: 3600}, collect(429, c.s))),
 		} {
 			if got := PollBackoff(1, err); got != c.want {
-				t.Fatalf("PollBackoff(%d) = %v, want %v", c.s, got, c.want)
+				t.Fatalf("PollBackoff(%v) = %v, want %v", err, got, c.want)
 			}
 		}
 	}
-	// A poll's joined error: the outbox's refusal (no retry_after) first
-	// does not hide the collect's retry_after, wrapped or not.
+	// The backoff alone (full jitter, at most 30 s): no retry_after, a
+	// zero or negative one, one on a collect refusal other than 429 or
+	// 5xx, one on an outbox deposit's refusal, or none of a collect.
 	for _, err := range []error{
-		errors.Join(&relayclient.Error{Status: 403, Code: "token_revoked"}, &relayclient.Error{Status: 429, RetryAfter: 120}),
-		errors.Join(errors.Join(&relayclient.Error{Status: 404}), fmt.Errorf("collect: %w", &relayclient.Error{Status: 429, RetryAfter: 120})),
-		errors.Join(&relayclient.Error{Status: 429, RetryAfter: 40}, &relayclient.Error{Status: 429, RetryAfter: 120}),
-		errors.Join(&relayclient.Error{Status: 429, RetryAfter: 120}, &relayclient.Error{Status: 429, RetryAfter: 40}),
+		collect(429, 0),
+		collect(429, -1),
+		collect(429, math.MinInt),
+		collect(404, 3600),
+		collect(400, 3600),
+		errors.Join(&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}, collect(404, 0)),
+		&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600},
+		errors.New("persist"),
 	} {
-		if got := PollBackoff(1, err); got != 2*time.Minute {
-			t.Fatalf("PollBackoff(%v) = %v, want 2m", err, got)
-		}
-	}
-	// None, zero or negative: the backoff alone (full jitter, at most 30 s).
-	for _, s := range []int{0, -1, math.MinInt} {
-		if got := PollBackoff(10, &relayclient.Error{Status: 429, RetryAfter: s}); got < 0 || got > 30*time.Second {
-			t.Fatalf("PollBackoff(%d) = %v", s, got)
+		if got := PollBackoff(10, err); got < 0 || got > 30*time.Second {
+			t.Fatalf("PollBackoff(%v) = %v, want the backoff", err, got)
 		}
 	}
 }

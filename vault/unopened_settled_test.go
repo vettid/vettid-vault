@@ -265,7 +265,9 @@ func TestUnopenedRecordEndsExpiredCopiesFirst(t *testing.T) {
 					} else {
 						o.Held, o.HeldExp = []byte("a held inner, unsealed"), now.Add(time.Hour)
 					}
-					m.st.Outbox = append(m.st.Outbox, o)
+					other := &OutboxEntry{ID: "o-z", Op: OpDeposit, PeerID: "another-peer", InnerID: "m-z", Type: "message.deliver",
+						Held: []byte("another peer's held inner"), HeldExp: now.Add(time.Hour)}
+					m.st.Outbox = append(m.st.Outbox, o, other)
 					dropReserved(t, m, p, "m-b", "msg-b", p.Relay.Mailbox)
 					old := pinFollow(m, c)
 					if at == "the pin's end" {
@@ -282,6 +284,9 @@ func TestUnopenedRecordEndsExpiredCopiesFirst(t *testing.T) {
 					}
 					if auditedIn(m, "keep_unconfirmed") {
 						t.Fatal("audited keep_unconfirmed for an expired message")
+					}
+					if other.Done {
+						t.Fatal("another peer's copy was ended by this peer's record")
 					}
 				})
 				if n := len(fx.acts(NoticeUnconfirmed)) + len(fx.acts(NoticeNotDelivered)); n != 0 {

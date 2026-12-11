@@ -253,9 +253,8 @@ func TestUnopenedResentRecordKeptForEveryCopy(t *testing.T) {
 	})
 }
 
-// TestUnopenedReservedEvictedToldByTheRecord: a message dropped at the cap
-// whose resend then ends untold (held_expired: an audit, no member notice)
-// is told by its mailbox's drop record, once.
+// A dropped message with its resend reserved, the resend ended at the cap
+// with no notice and still untold: the record tells it, once.
 func TestUnopenedReservedEvictedToldByTheRecord(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
@@ -269,7 +268,7 @@ func TestUnopenedReservedEvictedToldByTheRecord(t *testing.T) {
 		m.st.Outbox = append(m.st.Outbox, resend)
 		e := KeptEntry{InnerID: "m-b", MsgID: "002", At: now, First: now, Mailbox: p.Relay.Mailbox, Type: "message.deliver"}
 		m.keepDrop(p, &e, now)
-		resend.Done = true // ended held_expired: no member notice
+		resend.Done = true
 		m.resentTicks()
 		m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
 	})
@@ -281,6 +280,145 @@ func TestUnopenedReservedEvictedToldByTheRecord(t *testing.T) {
 	}
 	if n != 1 || len(fx.acts(NoticeUnconfirmed)) != 1 {
 		t.Fatalf("told %d times (%d notices)", n, len(fx.acts(NoticeUnconfirmed)))
+	}
+}
+
+// TestUnopenedReservedSettledUntold: a dropped message whose resend ends in
+// a way §8.3 never tells (a delivered or read receipt, its exp, the member's
+// delete) is not told by the drop record either, whether the record settles
+// before or after housekeeping folds it.
+func TestUnopenedReservedSettledUntold(t *testing.T) {
+	ends := map[string]func(m *Manager, p *Peer, resend *OutboxEntry, now time.Time){
+		"delivered receipt": func(m *Manager, p *Peer, _ *OutboxEntry, _ time.Time) {
+			m.keepReceipt(p, []byte(`{"message_id":"msg-b","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`))
+		},
+		"read receipt": func(m *Manager, p *Peer, _ *OutboxEntry, _ time.Time) {
+			m.keepReceipt(p, []byte(`{"message_id":"msg-b","receipt":"read","at":"2026-11-30T00:00:00Z"}`))
+		},
+		"its exp": func(m *Manager, _ *Peer, resend *OutboxEntry, now time.Time) {
+			resend.ResendExp = now.Add(-time.Second)
+			if !m.resendExpired(resend, now) {
+				t.Fatal("the resend did not expire")
+			}
+		},
+		"the member's delete": func(m *Manager, p *Peer, resend *OutboxEntry, now time.Time) {
+			p.Keep.Deleted = map[string]time.Time{"msg-b": now}
+			m.notDelivered(resend, "undelivered_window", now) // its telling end, kept out by the delete
+		},
+	}
+	for name, end := range ends {
+		for _, fold := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, folded %v", name, fold), func(t *testing.T) {
+				fx, c := keepFx(t)
+				fx.do(func(m *Manager) {
+					p := m.peer(c)
+					now := m.now()
+					if p.Keep == nil {
+						p.Keep = &RelayKeep{}
+					}
+					p.Resent = map[string]ResentMark{"m-b": {At: now}}
+					resend := &OutboxEntry{ID: "o-b", Op: OpDeposit, PeerID: c, InnerID: "m-b", MessageID: "msg-b",
+						Type: "message.deliver", Resend: true}
+					m.st.Outbox = append(m.st.Outbox, resend)
+					e := KeptEntry{InnerID: "m-b", MessageID: "msg-b", MsgID: "002", At: now, First: now, Mailbox: p.Relay.Mailbox,
+						Type: "message.deliver"}
+					m.keepDrop(p, &e, now)
+					end(m, p, resend, now)
+					if !resend.Done {
+						t.Fatal("the resend did not end")
+					}
+					if !p.Resent["m-b"].Settled {
+						t.Fatalf("not settled: %+v", p.Resent["m-b"])
+					}
+					if fold {
+						m.resentTicks()
+						if r := p.Keep.Dropped[0]; r.Count != 0 || len(r.Reserved) != 0 {
+							t.Fatalf("folded into %+v", r)
+						}
+					}
+					m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+					if auditedIn(m, "keep_unconfirmed") {
+						t.Fatal("audited keep_unconfirmed with nothing told")
+					}
+				})
+				if n := len(fx.acts(NoticeUnconfirmed)); n != 0 {
+					t.Fatalf("told %d times", n)
+				}
+			})
+		}
+	}
+}
+
+// TestUnopenedReservedInTwoRecords: a message whose original and resend were
+// dropped into two mailboxes' records, its resend then gone untold. Both
+// records reporting tell it once (housekeeping between them or not), and a
+// record that ends silently first leaves the other its one notice.
+func TestUnopenedReservedInTwoRecords(t *testing.T) {
+	for _, c := range []string{"both report", "both report, housekeeping between", "the first ends silently"} {
+		t.Run(c, func(t *testing.T) {
+			fx, conn := keepFx(t)
+			fx.do(func(m *Manager) {
+				p := m.peer(conn)
+				now := m.now()
+				if p.Keep == nil {
+					p.Keep = &RelayKeep{}
+				}
+				p.Resent = map[string]ResentMark{"m-b": {At: now}}
+				resend := &OutboxEntry{ID: "o-b", Op: OpDeposit, PeerID: conn, InnerID: "m-b", Type: "message.deliver"}
+				m.st.Outbox = append(m.st.Outbox, resend)
+				for i, mb := range []string{p.Relay.Mailbox, "mb-other"} {
+					e := KeptEntry{InnerID: "m-b", MsgID: fmt.Sprintf("00%d", i+1), At: now, First: now, Mailbox: mb, Type: "message.deliver"}
+					m.keepDrop(p, &e, now)
+				}
+				resend.Done = true
+				m.resentTicks()
+				if len(p.Keep.Dropped) != 2 || p.Keep.Dropped[0].Count+p.Keep.Dropped[1].Count != 0 {
+					t.Fatalf("folded while two records hold it: %+v", p.Keep.Dropped)
+				}
+				switch c {
+				case "both report":
+					m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+					m.keepRecordUnconfirmed(p, &p.Keep.Dropped[1], now)
+				case "both report, housekeeping between":
+					m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+					p.Keep.Dropped = p.Keep.Dropped[1:]
+					m.resentTicks()
+					m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+				case "the first ends silently":
+					p.Keep.Dropped = p.Keep.Dropped[1:]
+					m.resentTicks()
+					if r := p.Keep.Dropped[0]; r.Count != 1 || len(r.Reserved) != 0 {
+						t.Fatalf("the one record left: %+v", r)
+					}
+					m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+				}
+			})
+			if n := len(fx.acts(NoticeUnconfirmed)); n != 1 {
+				t.Fatalf("told %d times", n)
+			}
+		})
+	}
+}
+
+// A record whose only messages are reserved and untold is audited
+// keep_unconfirmed when it tells them.
+func TestUnopenedDropRecordOnlyReservedAudited(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		p.Resent = map[string]ResentMark{"m-u": {At: now}}
+		p.Keep.Dropped = []KeepDropRecord{{Mailbox: p.Relay.Mailbox, Ref: "m-u", Reserved: []string{"m-u"}, Until: now.Add(KeepWindow)}}
+		m.keepRecordUnconfirmed(p, &p.Keep.Dropped[0], now)
+		if !auditedIn(m, "keep_unconfirmed") {
+			t.Fatal("a record telling its reserved messages is not audited keep_unconfirmed")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)); n != 1 {
+		t.Fatalf("told %d times", n)
 	}
 }
 

@@ -403,7 +403,13 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 		return
 	}
 	if p.Keep != nil {
-		m.keepRemove(p, func(e *KeptEntry) bool { return keptDeliver(e.Type) && e.MessageID == id })
+		m.keepRemove(p, func(e *KeptEntry) bool {
+			if keptDeliver(e.Type) && e.MessageID == id {
+				m.resentSettled(p, e.InnerID) // delivered or read: no copy tells it (§8.3)
+				return true
+			}
+			return false
+		})
 	}
 	// A re-deposit or resend still waiting ends whether or not anything is
 	// kept for p any longer (the keep empties at housekeeping once a
@@ -413,6 +419,7 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == id {
 			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
+			m.resentSettled(p, o.InnerID) // delivered or read: no copy tells it (§8.3)
 		}
 	}
 	// (PR 9b) An upload owed for such a re-deposit is no longer owed.
@@ -561,6 +568,7 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 		case !e.Exp.IsZero() && !now.Before(e.Exp):
 			if pinned {
 				m.auditRef(now, "held_expired", p.ID, e.InnerID)
+				m.resentSettled(p, e.InnerID)
 			}
 			gone = true
 		case pinned && pinEnded(e.Mailbox):
@@ -634,10 +642,10 @@ func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 // notice's batch) and the record's ref.
 func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Time) {
 	// A message whose resend was reserved and not yet told by another copy
-	// is told here; one told already is not counted again.
+	// is told here; one told already, or settled untold (§8.3), is not.
 	var reserved []string
 	for _, id := range r.Reserved {
-		if mk, ok := p.Resent[id]; !ok || !mk.Told {
+		if mk, ok := p.Resent[id]; !ok || !mk.Told && !mk.Settled {
 			reserved = append(reserved, id)
 		}
 	}

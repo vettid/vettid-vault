@@ -695,6 +695,7 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 				m.quotaRefreshEnded(e) // unsent: no answer can come
 			}
 			m.auditRef(now, "held_expired", e.PeerID, e.InnerID) // S12: counted and audited (0.88.7: ref)
+			m.resentSettled(m.peer(e.PeerID), e.InnerID)
 			continue
 		}
 		if e.Op == OpDeposit && e.Held != nil {

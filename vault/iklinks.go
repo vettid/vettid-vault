@@ -673,6 +673,7 @@ func (m *Manager) sealHeld(p *Peer) {
 			e.Done, e.Held = true, nil
 			m.quotaRefreshEnded(e)                           // a quota refresh's: no answer can come
 			m.auditRef(now, "held_expired", p.ID, e.InnerID) // S12 (0.88.7: ref = its inner id)
+			m.resentSettled(p, e.InnerID)
 			m.dirty = true
 			continue
 		}
@@ -879,6 +880,9 @@ func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time
 		return
 	}
 	if m.deletedRedeposit(p, e) {
+		if once != "" {
+			m.resentSettled(p, once) // and so does every other copy of it
+		}
 		return // §3.4.2 RK14 step 3, §8.3: a deleted message's re-deposit stays out of the notice, however it ends
 	}
 	if p != nil && once != "" {

@@ -333,6 +333,7 @@ func (m *Manager) tellingReceived(p *Peer, c *peerwire.MailboxClosed, depositedA
 		}
 		if !e.Exp.IsZero() && !now.Before(e.Exp) {
 			m.auditRef(now, "held_expired", p.ID, e.InnerID)
+			m.resentSettled(p, e.InnerID)
 			wipeBytes(e.Inner)
 			return true
 		}
@@ -521,6 +522,7 @@ func (m *Manager) cutoffTicks(now time.Time) {
 // outbox, audited only (a deleted message leaving the keep).
 func (m *Manager) endRedeposit(p *Peer, id string, now time.Time) {
 	m.endRedepositAs(p, id, "keep_deleted_ended", now)
+	m.resentSettled(p, id) // the member's delete: no copy tells it (§8.3)
 }
 
 // endRedepositAs is endRedeposit audited as event.

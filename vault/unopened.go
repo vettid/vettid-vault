@@ -361,10 +361,26 @@ type KeptDeposit struct {
 }
 
 // ResentMark is Peer.Resent's record of one inner id: when its resend
-// was reserved, and whether the member was told.
+// was reserved, whether the member was told, and whether a copy of it
+// ended in a way the member is never told of (§8.3: a delivered or read
+// receipt, its exp, the member's delete), after which no copy tells it.
 type ResentMark struct {
-	At   time.Time `json:"at"`
-	Told bool      `json:"told,omitempty"`
+	At      time.Time `json:"at"`
+	Told    bool      `json:"told,omitempty"`
+	Settled bool      `json:"settled,omitempty"`
+}
+
+// resentSettled records that a copy of inner id id ended untold by §8.3's
+// rule (a receipt, its exp, the member's delete): no other copy tells it.
+func (m *Manager) resentSettled(p *Peer, id string) {
+	if p == nil || id == "" {
+		return
+	}
+	if mk, ok := p.Resent[id]; ok && !mk.Settled {
+		mk.Settled = true
+		p.Resent[id] = mk
+		m.dirty = true
+	}
 }
 
 // reserveMark records that inner id id's one resend is reserved.
@@ -392,7 +408,7 @@ func (m *Manager) resentNotice(p *Peer, ref, kind string) (string, bool) {
 	if !ok || ref == "" {
 		return kind, true
 	}
-	if mk.Told {
+	if mk.Told || mk.Settled {
 		return kind, false
 	}
 	mk.Told = true
@@ -448,8 +464,14 @@ func (m *Manager) resentTicks() {
 			}
 		}
 		if p.Keep != nil {
+			holders := map[string]int{}
+			for _, r := range p.Keep.Dropped {
+				for _, id := range r.Reserved {
+					holders[id]++
+				}
+			}
 			for i := range p.Keep.Dropped {
-				m.foldReserved(p, &p.Keep.Dropped[i], live)
+				m.foldReserved(p, &p.Keep.Dropped[i], live, holders)
 			}
 			for _, r := range p.Keep.Dropped {
 				for _, id := range r.Reserved {
@@ -470,16 +492,17 @@ func (m *Manager) resentTicks() {
 }
 
 // foldReserved takes into r's count each reserved id of r that no other
-// copy (live) can tell any more and that was not told, and forgets the ones
-// that were told.
-func (m *Manager) foldReserved(p *Peer, r *KeepDropRecord, live map[string]bool) {
+// copy can tell any more (none live, and r the only record naming it: two
+// records share its told-once mark until one is left) and that was neither
+// told nor settled untold, and forgets the others.
+func (m *Manager) foldReserved(p *Peer, r *KeepDropRecord, live map[string]bool, holders map[string]int) {
 	kept := r.Reserved[:0]
 	for _, id := range r.Reserved {
-		if live[id] {
+		if live[id] || holders[id] > 1 {
 			kept = append(kept, id)
 			continue
 		}
-		if mk, ok := p.Resent[id]; !ok || !mk.Told {
+		if mk, ok := p.Resent[id]; !ok || !mk.Told && !mk.Settled {
 			r.Count++
 		}
 		m.dirty = true
@@ -657,6 +680,7 @@ func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.T
 	defer wipeInner(in)
 	if !in.Exp.IsZero() && !now.Before(in.Exp) {
 		m.auditRef(now, "held_expired", p.ID, k.InnerID)
+		m.resentSettled(p, k.InnerID)
 		return
 	}
 	if now.Sub(in.TS) > envelope.MaxDurableAge {
@@ -768,6 +792,7 @@ func (m *Manager) resendExpired(e *OutboxEntry, now time.Time) bool {
 	suite.Wipe(e.Held)
 	e.Done, e.Held, e.Payload = true, nil, nil
 	m.auditRef(now, "held_expired", e.PeerID, e.InnerID)
+	m.resentSettled(m.peer(e.PeerID), e.InnerID)
 	m.dirty = true
 	return true
 }

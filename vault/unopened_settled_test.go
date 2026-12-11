@@ -243,3 +243,51 @@ func TestUnopenedSettledMarkNeverTold(t *testing.T) {
 		t.Fatalf("a settled message was told %d times", n)
 	}
 }
+
+// TestUnopenedRecordEndsExpiredCopiesFirst: a drop record that tells (at
+// its pin's end or at a telling) first ends the copies of its reserved
+// messages past their exp that housekeeping has not ended yet (it ends a
+// record's pin before its resends; a telling comes at any time): a resend
+// past its own exp, or a held copy past its held exp, ends held_expired,
+// untold, and the record tells nothing of it.
+func TestUnopenedRecordEndsExpiredCopiesFirst(t *testing.T) {
+	for _, at := range []string{"the pin's end", "a telling"} {
+		for _, copy := range []string{"a resend", "a held copy"} {
+			t.Run(at+", "+copy, func(t *testing.T) {
+				fx, c := keepFx(t)
+				fx.do(func(m *Manager) {
+					p := m.peer(c)
+					now := m.now()
+					markResent(p, "m-b", now)
+					o := &OutboxEntry{ID: "o-b", Op: OpDeposit, PeerID: c, InnerID: "m-b", MessageID: "msg-b", Type: "message.deliver"}
+					if copy == "a resend" {
+						o.Resend, o.ResendExp = true, now.Add(time.Hour)
+					} else {
+						o.Held, o.HeldExp = []byte("a held inner, unsealed"), now.Add(time.Hour)
+					}
+					m.st.Outbox = append(m.st.Outbox, o)
+					dropReserved(t, m, p, "m-b", "msg-b", p.Relay.Mailbox)
+					old := pinFollow(m, c)
+					if at == "the pin's end" {
+						m.keepTick(p, now.Add(KeepWindow))
+					} else {
+						later := now.Add(2 * time.Hour)
+						m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, later, later)
+					}
+					if p.Keep != nil && len(p.Keep.Dropped) != 0 {
+						t.Fatalf("setup: the record did not end: %+v", p.Keep.Dropped)
+					}
+					if !o.Done || !p.Resent["m-b"].Settled || !auditedIn(m, "held_expired") {
+						t.Fatalf("done %v, mark %+v", o.Done, p.Resent["m-b"])
+					}
+					if auditedIn(m, "keep_unconfirmed") {
+						t.Fatal("audited keep_unconfirmed for an expired message")
+					}
+				})
+				if n := len(fx.acts(NoticeUnconfirmed)) + len(fx.acts(NoticeNotDelivered)); n != 0 {
+					t.Fatalf("an expired message was told %d times", n)
+				}
+			})
+		}
+	}
+}

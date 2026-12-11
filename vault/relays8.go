@@ -8,6 +8,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // RK14 step 3: Q keeps its recent deposits (VAULT-MESSAGING §3.4.2 RK14
@@ -661,10 +662,38 @@ func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 	m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID, now)
 }
 
+// expiredCopiesEnd ends each of p's copies waiting in the outbox whose exp
+// has passed, as housekeeping and the drain would: a resend at its own exp
+// (resendExpired), any other held copy at its held exp; drop.held_expired,
+// never told, its inner id settled.
+func (m *Manager) expiredCopiesEnd(p *Peer, now time.Time) {
+	for _, e := range m.st.Outbox {
+		switch {
+		case e.Done || e.PeerID != p.ID:
+		case e.Resend:
+			m.resendExpired(e, now)
+		case e.Op == OpDeposit && e.Held != nil && !e.HeldExp.IsZero() && !now.Before(e.HeldExp):
+			if e.InnerID == "" {
+				e.InnerID = heldID(e.Held)
+			}
+			suite.Wipe(e.Held)
+			e.Done, e.Held, e.Payload = true, nil, nil
+			m.quotaRefreshEnded(e) // unsent: no answer can come
+			m.auditRef(now, "held_expired", p.ID, e.InnerID)
+			m.resentSettled(p, e.InnerID)
+			m.dirty = true
+		}
+	}
+}
+
 // keepRecordUnconfirmed is step 6 for a mailbox's drop record: its
 // messages are told message.delivery_unconfirmed, with their count (the
 // notice's batch) and the record's ref.
 func (m *Manager) keepRecordUnconfirmed(p *Peer, r *KeepDropRecord, now time.Time) {
+	// A copy past its exp that housekeeping has not ended yet (it ends a
+	// record's pin before its resends, and a telling comes at any time)
+	// ends now, untold and settled, so the record does not tell it.
+	m.expiredCopiesEnd(p, now)
 	// A message whose resend was reserved and not yet told by another copy
 	// is told here; one told already, or settled untold (§8.3), is not.
 	var reserved []string

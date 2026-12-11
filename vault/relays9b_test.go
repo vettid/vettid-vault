@@ -1833,6 +1833,41 @@ func TestRedepositHeldDuringATransientRefusal(t *testing.T) {
 	}
 }
 
+// The same with P's missing owed: the re-deposit ends as before, and the
+// upload made is not counted, since a next try makes it again for the
+// missing (and that one counts).
+func TestRedepositHeldDuringItsUploadMissingOwed(t *testing.T) {
+	before, after, told := heldDuringRedeposit(t, nil, nil, func(_ *Manager, a *AttEntry) { a.OwedMissing = true })
+	if after.Redeposit != "" || after.Reoffers != before.Reoffers || !after.Owed || !after.OwedMissing {
+		t.Fatalf("after %+v (before %+v)", after, before)
+	}
+	if len(told) != 1 || told[0] != "undelivered_cutoff:"+before.Redeposit {
+		t.Fatalf("not ended as it is before an upload: %v", told)
+	}
+}
+
+// A re-deposit replaced by a new one while its upload was in flight, the
+// peer not ready by then (not held): the upload, made for the ended one, is
+// spent; the new re-deposit stays, its upload still owed, nothing told, and
+// its next try is backed off (it uploads again only within
+// attachment_reoffers).
+func TestRedepositReplacedDuringItsUploadPeerNotReady(t *testing.T) {
+	var now time.Time
+	before, after, told := heldDuringRedeposit(t, func(p *Peer) { p.Standing.Token = "" }, nil, func(m *Manager, a *AttEntry) {
+		now = m.now()
+		a.Redeposit = "inner-new"
+	})
+	if before.OwedMissing || before.Redeposit == "inner-new" {
+		t.Fatalf("fixture: %+v", before)
+	}
+	if after.Redeposit != "inner-new" || after.Reoffers != before.Reoffers+1 || !after.Owed || len(told) != 0 {
+		t.Fatalf("after %+v, told %v", after, told)
+	}
+	if !after.NotBefore.After(now) || after.NotBefore.After(now.Add(outboxMaxBackoff)) {
+		t.Fatalf("next try not backed off: %v (now %v)", after.NotBefore, now)
+	}
+}
+
 // A re-deposit that ended while its upload was in flight, the peer held by
 // then, no missing owed: nothing more is told for it, the upload made is
 // spent (no next try makes it again), and the next try is backed off as any

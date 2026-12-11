@@ -783,7 +783,7 @@ func TestRK17DeletedKeyCases(t *testing.T) {
 		fx.do(func(m *Manager) {
 			rec := m.st.Relay.Recipients["dev1"]
 			if rec == nil {
-				t.Skip("setup: the app has no record in this fixture")
+				t.Fatal("setup: the app has no record in this fixture")
 			}
 			k1 := rk17Key(m, 1)
 			setKeyFor(rec, relayauth.EncodeKey(k1))

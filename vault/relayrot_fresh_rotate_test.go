@@ -421,7 +421,8 @@ func (fx *rotFx) heldMintedSince(from time.Time) {
 
 // The registration after a rotate that succeeded is refused by the relay
 // itself: a 429 with retry_after carried nothing out, so nothing was made
-// afresh; the retry_after is honored (no registration before it runs out)
+// afresh; the retry_after is honored up to the hour (2 h asked: no
+// registration before the hour runs out)
 // and the unlock's failed attempt is audited. A definite refusal of that
 // registration created nothing either: the key is completed at once. A cut
 // call (the context ended) may have been a 201: the key waits.
@@ -439,15 +440,15 @@ func TestRelayRotRegistrationAfterARotateRelaysOwnRefusal(t *testing.T) {
 		fx.setClk(fx.clk.Add(time.Hour))
 		fx.restart() // the unlock's attempt
 		pr := fx.pending()
-		if pr == nil || fx.pendingMailbox() != pmb || !pr.Created.IsZero() || !pr.RetryAfter.Equal(fx.clk.Add(2*time.Hour)) {
+		if pr == nil || fx.pendingMailbox() != pmb || !pr.Created.IsZero() || !pr.RetryAfter.Equal(fx.clk.Add(time.Hour)) {
 			t.Fatalf("pending %+v: want the retry_after kept, no wait", pr)
 		}
 		if n := len(fx.acts("identity.rotation_failed")); n != 1 {
 			t.Fatalf("audited %d times, want 1", n)
 		}
 		_, regs0 := fx.w.log()
-		for range 5 {
-			fx.setClk(fx.clk.Add(20 * time.Minute))
+		for _, d := range []time.Duration{20 * time.Minute, 20 * time.Minute, 19 * time.Minute} {
+			fx.setClk(fx.clk.Add(d))
 			fx.batch()
 		}
 		if _, regs := fx.w.log(); len(regs) != len(regs0) {

@@ -217,11 +217,13 @@ func (m *Manager) sendLocking(ctx context.Context) map[string]bool {
 	return ok
 }
 
-// retryAfter is a 429's retry_after (0 for any other answer).
+// retryAfter is a 429's retry_after (0 for any other answer: a 5xx's,
+// which the relay sends none of but a proxy may, gets the outbox's own
+// backoff, at most 30 s apart).
 func retryAfter(err error) time.Duration {
 	var re *relayclient.Error
-	if errors.As(err, &re) && re.Status == 429 && re.RetryAfter > 0 {
-		return time.Duration(re.RetryAfter) * time.Second
+	if errors.As(err, &re) && re.Status == 429 {
+		return relayWait(re.RetryAfter)
 	}
 	return 0
 }

@@ -1238,11 +1238,13 @@ func (m *Manager) housekeeping(now time.Time) {
 	// §3.4.2 RK14 step 3: a deleted message's re-deposit ends 60 days after
 	// its first 201, before the keep's ticks let its delete record go.
 	m.deletedRedepositTicks(now)
-	m.keepTicks(now)   // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
-	m.tellTicks(now)   // §3.4.2 RK14 step 2: the dedupes after the tellings
+	m.keepTicks(now) // §3.4.2 RK14 step 3: the keep's windows, exp and pins (also with rotation off: a pin left still tells)
+	m.tellTicks(now) // §3.4.2 RK14 step 2: the dedupes after the tellings
+	// 0.100.4 §8.3: held resends' case 2 and exp, before their cutoff: a
+	// resend past both ends as expired, never told.
+	m.resendTicks(now)
 	m.cutoffTicks(now) // §3.4.2 RK14 step 5: a re-deposit still waiting at its cutoff ends
 	m.redepositUploadTicks(now)
-	m.resendTicks(now)   // 0.100.4 §8.3: held resends' case 2 and exp
 	m.resentTicks()      // 0.100.4 §8.3: an inner id's record goes with its last copy
 	m.unopenedTicks(now) // 0.100.4 §8.3 "Told when it cannot be opened": bounds, the window, judged again
 	for id, fr := range m.featureReqs {

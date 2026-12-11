@@ -296,3 +296,80 @@ func TestUnopenedRecordEndsExpiredCopiesFirst(t *testing.T) {
 		}
 	}
 }
+
+// auditsOf counts the audit entries of event ev for ref.
+func auditsOf(m *Manager, ev, ref string) int {
+	n := 0
+	for _, a := range m.st.Audit {
+		if a.Event == ev && a.Ref == ref {
+			n++
+		}
+	}
+	return n
+}
+
+// A record ends only the held copies that have expired: one exactly at its
+// exp ends, one with a later exp and one with none stay.
+func TestUnopenedRecordKeepsLiveHeldCopies(t *testing.T) {
+	for _, at := range []string{"the pin's end", "a telling"} {
+		t.Run(at, func(t *testing.T) {
+			fx, c := keepFx(t)
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				now := m.now()
+				markResent(p, "m-b", now)
+				dropReserved(t, m, p, "m-b", "msg-b", p.Relay.Mailbox)
+				when := now.Add(KeepWindow)
+				if at == "a telling" {
+					when = now.Add(2 * time.Hour)
+				}
+				held := func(id string, exp time.Time) *OutboxEntry {
+					return &OutboxEntry{ID: "o-" + id, Op: OpDeposit, PeerID: c, InnerID: id, MessageID: "msg-" + id,
+						Type: "message.deliver", Held: []byte("held inner " + id), HeldExp: exp}
+				}
+				edge := held("m-edge", when)
+				later := held("m-later", when.Add(time.Second))
+				none := held("m-none", time.Time{})
+				m.st.Outbox = append(m.st.Outbox, edge, later, none)
+				old := pinFollow(m, c)
+				if at == "the pin's end" {
+					m.keepTick(p, when)
+				} else {
+					m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old}, when, when)
+				}
+				if !edge.Done || auditsOf(m, "held_expired", "m-edge") != 1 {
+					t.Fatalf("the copy at its exp: done %v, held_expired %d", edge.Done, auditsOf(m, "held_expired", "m-edge"))
+				}
+				for _, o := range []*OutboxEntry{later, none} {
+					if o.Done || o.Held == nil || auditsOf(m, "held_expired", o.InnerID) != 0 {
+						t.Fatalf("a live held copy %s was ended", o.InnerID)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A resend whose exp and cutoff have both passed before one housekeeping
+// ends as expired (§8.3): held_expired once, never told.
+func TestUnopenedResendExpiredBeforeItsCutoff(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		markResent(p, "m-b", now)
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "o-b", Op: OpDeposit, PeerID: c, InnerID: "m-b", MessageID: "msg-b",
+			Type: "message.deliver", Resend: true, ResendExp: now.Add(time.Hour), Cutoff: now.Add(2 * time.Hour),
+			Held: []byte("a resend's held inner")})
+		m.housekeeping(now.Add(3 * time.Hour))
+		if n := auditsOf(m, "held_expired", "m-b"); n != 1 {
+			t.Fatalf("held_expired %d times, want 1", n)
+		}
+		if auditsOf(m, "undelivered_cutoff", "m-b") != 0 {
+			t.Fatal("the expired resend ended at its cutoff")
+		}
+	})
+	if n := len(fx.acts(NoticeUnconfirmed)) + len(fx.acts(NoticeNotDelivered)); n != 0 {
+		t.Fatalf("an expired resend was told %d times", n)
+	}
+}

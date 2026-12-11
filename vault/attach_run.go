@@ -900,7 +900,9 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 				// The re-deposit ended while its upload was in flight and no
 				// missing is owed: the upload was for it alone, so it is spent,
 				// as toward a ready peer. A re-deposit that replaced it
-				// meanwhile makes its own upload at its next try.
+				// meanwhile never reuses it: its next try makes its own
+				// upload if attachment_reoffers still allows one (this count
+				// may have reached it), else goes without the blob.
 				reoffered()
 			}
 			// Not offered: the next try makes it again. (GC #22215 item 3) After

@@ -1848,8 +1848,9 @@ func TestRedepositHeldDuringItsUploadMissingOwed(t *testing.T) {
 
 // A re-deposit replaced by a new one while its upload was in flight, the
 // peer not ready by then (not held): the upload, made for the ended one, is
-// spent; the new re-deposit stays, nothing told, and its next try (backed
-// off) makes its own upload.
+// spent; the new re-deposit stays, its upload still owed, nothing told, and
+// its next try is backed off (it uploads again only within
+// attachment_reoffers).
 func TestRedepositReplacedDuringItsUploadPeerNotReady(t *testing.T) {
 	var now time.Time
 	before, after, told := heldDuringRedeposit(t, func(p *Peer) { p.Standing.Token = "" }, nil, func(m *Manager, a *AttEntry) {
@@ -1859,7 +1860,7 @@ func TestRedepositReplacedDuringItsUploadPeerNotReady(t *testing.T) {
 	if before.OwedMissing || before.Redeposit == "inner-new" {
 		t.Fatalf("fixture: %+v", before)
 	}
-	if after.Redeposit != "inner-new" || after.Reoffers != before.Reoffers+1 || len(told) != 0 {
+	if after.Redeposit != "inner-new" || after.Reoffers != before.Reoffers+1 || !after.Owed || len(told) != 0 {
 		t.Fatalf("after %+v, told %v", after, told)
 	}
 	if !after.NotBefore.After(now) || after.NotBefore.After(now.Add(outboxMaxBackoff)) {

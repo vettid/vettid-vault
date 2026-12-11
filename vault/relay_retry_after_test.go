@@ -62,6 +62,8 @@ func TestRelayRetryAfterBoundedAtEverySite(t *testing.T) {
 			switch {
 			case d <= 0:
 				t.Errorf("attachment retry not after now: %v", d)
+			case d < v.want:
+				t.Errorf("attachment retry in %v, before the retry_after %v", d, v.want)
 			case v.want > outboxMaxBackoff && d != v.want:
 				t.Errorf("attachment retry in %v, want %v", d, v.want)
 			case v.want <= outboxMaxBackoff && d > outboxMaxBackoff:

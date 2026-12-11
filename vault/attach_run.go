@@ -475,8 +475,9 @@ const maxRelayRetryAfter = 3600
 
 // relayWait is a relay's retry_after of s seconds as a wait: none for
 // s <= 0, at most maxRelayRetryAfter, so the multiplication never
-// overflows time.Duration. Every retry_after the vault honours from a
-// relay goes through it.
+// overflows time.Duration. Every retry_after the vault schedules from a
+// relay goes through it; the relay client itself waits out only one of at
+// most relayclient.MaxRetrySleep seconds and returns a longer one at once.
 func relayWait(s int) time.Duration {
 	if s <= 0 {
 		return 0

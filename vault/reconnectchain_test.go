@@ -163,9 +163,16 @@ func TestReconnectChainKnown(t *testing.T) {
 	})
 	t.Run("unrelated chain", func(t *testing.T) {
 		x0, x1 := rcKey(t, 0x50), rcKey(t, 0x60)
-		ok, d, p := rcReconnect(t, k1, rawLinks(r1), x1, []*handshake.Rotation{rcLink(t, x0, x1)})
-		if ok || !d.audited("reconnect_refused") || p.Conflict != nil || !bytes.Equal(p.IK, k1.ik.Public().(ed25519.PublicKey)) {
+		// x1 is neither the stored key nor reached from it: Table B's
+		// Unknown row (unknown_ik), with no reconnect_refused.
+		d, p, n := rcSetup(t, k1, rawLinks(r1))
+		sinkOf(d) // records drop.peer_key from here on
+		ok := rcDeliver(t, d, p, n, x1, []*handshake.Rotation{rcLink(t, x0, x1)}, "rc1")
+		if ok || d.audited("reconnect_refused") || p.Conflict != nil || !bytes.Equal(p.IK, k1.ik.Public().(ed25519.PublicKey)) {
 			t.Fatalf("unrelated chain accepted: answered=%v", ok)
+		}
+		if a := d.audits("drop.peer_key"); len(a) != 1 || a[0].Ref != "unknown_ik" {
+			t.Fatalf("drop.peer_key: %v, want one unknown_ik", a)
 		}
 	})
 	t.Run("second successor suspends", func(t *testing.T) {

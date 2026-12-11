@@ -137,6 +137,10 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	wctx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 	m.Go(func() { m.idleWatch(wctx) })
+	m.mu.Lock()
+	wake := make(chan struct{})
+	m.runWake = wake
+	m.mu.Unlock()
 	refused := 0
 	for {
 		_, err := m.Step(ctx)
@@ -162,7 +166,8 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		if !sleep(ctx, collectWait(refused, err)) {
+		// A lock meanwhile ends the wait: the next Step reports it.
+		if !sleepUnless(ctx, wake, collectWait(refused, err)) {
 			return ctx.Err()
 		}
 	}
@@ -203,6 +208,19 @@ func retryWait(refused int) time.Duration {
 		d = min(retryBase<<min(refused-1, 16), retryMax)
 	}
 	return jitter(d, 0.5)
+}
+
+// sleepUnless waits d, or until wake is closed; false if ctx ended first.
+func sleepUnless(ctx context.Context, wake <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-wake:
+	case <-ctx.Done():
+		return false
+	}
+	return true
 }
 
 // sleep waits d; false if ctx ended first.

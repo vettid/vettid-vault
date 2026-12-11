@@ -210,3 +210,65 @@ func TestRunWaitsTheCollectRetryAfter(t *testing.T) {
 		t.Fatalf("%d collects inside the retry_after, want 1", n)
 	}
 }
+
+// A lock Run did not ask for ends its wait through a relay's retry_after
+// at once (the idle lock's own; Lock and Crash zeroize the same way): Run
+// returns ErrLocked, not when the retry_after runs out.
+func TestALockEndsTheCollectRetryAfterWait(t *testing.T) {
+	for _, lock := range []string{"idle", "Lock", "Crash"} {
+		t.Run(lock, func(t *testing.T) {
+			f := newFixture(t)
+			cc := &raCollector{}
+			f.m.mu.Lock()
+			f.m.opt.PollWait = time.Millisecond // no first-poll spread
+			f.m.relay = &raRelay{Relay: f.m.relay, c: cc}
+			f.m.mu.Unlock()
+			done := make(chan error, 1)
+			go func() { done <- f.m.Run(t.Context()) }()
+			for cc.n.Load() == 0 {
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(50 * time.Millisecond) // into the wait
+			switch lock {
+			case "idle":
+				f.m.mu.Lock() // as idleWatchOnce locks
+				_ = f.m.lockLocked(context.Background())
+				f.m.mu.Unlock()
+			case "Lock":
+				_ = f.m.Lock(context.Background())
+			case "Crash":
+				f.m.Crash()
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrLocked) && !errors.Is(err, ErrCrash) {
+					t.Fatalf("Run returned %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run still waiting out the retry_after after the lock")
+			}
+		})
+	}
+}
+
+// An old mailbox whose relay asks to wait (retry_after 60 s) is not
+// collected again before then; the current mailbox is, every round.
+func TestOldMailboxWaitsItsRetryAfter(t *testing.T) {
+	old, main := &raCollector{}, &countCollector{}
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	c := &multiCollector{parts: []*collectPart{{mailbox: "old", c: old}, {mailbox: "cur", c: main, main: true}},
+		from: map[string]*collectPart{}, now: func() time.Time { return now }, idle: time.Millisecond, gone: func(string) {},
+		stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	for _, step := range []struct {
+		at        time.Duration
+		old, main int
+	}{{0, 1, 1}, {30 * time.Second, 1, 2}, {59 * time.Second, 1, 3}, {61 * time.Second, 2, 4}} {
+		now = time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC).Add(step.at)
+		if _, err := c.Next(context.Background()); err != nil {
+			t.Fatalf("at %v: %v", step.at, err)
+		}
+		if n := int(old.n.Load()); n != step.old || main.n != step.main {
+			t.Fatalf("at %v: old collected %d, current %d; want %d, %d", step.at, n, main.n, step.old, step.main)
+		}
+	}
+}

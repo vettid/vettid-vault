@@ -2137,14 +2137,27 @@ func PollBackoff(n int, err error) time.Duration {
 	return max(outboxBackoff(n), retryAfter(err))
 }
 
-// retryAfter is a relay error's retry_after, at most maxRetryAfter
-// seconds (0 without one).
+// retryAfter is the longest retry_after of the relay errors in err (a
+// joined error included: a poll's outbox error does not hide its
+// collect's), at most maxRetryAfter seconds (0 without one).
 func retryAfter(err error) time.Duration {
-	var re *relayclient.Error
-	if !errors.As(err, &re) || re.RetryAfter <= 0 {
-		return 0
+	longest := 0
+	var walk func(error)
+	walk = func(err error) {
+		switch e := err.(type) {
+		case nil:
+		case *relayclient.Error:
+			longest = max(longest, min(e.RetryAfter, maxRetryAfter))
+		case interface{ Unwrap() []error }:
+			for _, e := range e.Unwrap() {
+				walk(e)
+			}
+		default:
+			walk(errors.Unwrap(err))
+		}
 	}
-	return time.Duration(min(re.RetryAfter, maxRetryAfter)) * time.Second
+	walk(err)
+	return time.Duration(longest) * time.Second
 }
 
 // outboxBackoff is the wait after n consecutive transient failures:

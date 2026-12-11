@@ -58,6 +58,18 @@ func TestPollBackoffHonoursRetryAfter(t *testing.T) {
 			}
 		}
 	}
+	// A poll's joined error: the outbox's refusal (no retry_after) first
+	// does not hide the collect's retry_after, wrapped or not.
+	for _, err := range []error{
+		errors.Join(&relayclient.Error{Status: 403, Code: "token_revoked"}, &relayclient.Error{Status: 429, RetryAfter: 120}),
+		errors.Join(errors.Join(&relayclient.Error{Status: 404}), fmt.Errorf("collect: %w", &relayclient.Error{Status: 429, RetryAfter: 120})),
+		errors.Join(&relayclient.Error{Status: 429, RetryAfter: 40}, &relayclient.Error{Status: 429, RetryAfter: 120}),
+		errors.Join(&relayclient.Error{Status: 429, RetryAfter: 120}, &relayclient.Error{Status: 429, RetryAfter: 40}),
+	} {
+		if got := PollBackoff(1, err); got != 2*time.Minute {
+			t.Fatalf("PollBackoff(%v) = %v, want 2m", err, got)
+		}
+	}
 	// None, zero or negative: the backoff alone (full jitter, at most 30 s).
 	for _, s := range []int{0, -1, math.MinInt} {
 		if got := PollBackoff(10, &relayclient.Error{Status: 429, RetryAfter: s}); got < 0 || got > 30*time.Second {

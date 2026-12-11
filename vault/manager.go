@@ -389,6 +389,10 @@ type Manager struct {
 	relay     Relay
 	limits    Limits
 	collector Collector
+	// runWake, made by Run, is closed by zeroize: a lock the collect loop
+	// did not ask for (the idle lock, a crash) ends its wait after a
+	// failed poll, which a relay's retry_after can make an hour long.
+	runWake chan struct{}
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
 	// destroys the keys.
@@ -1511,6 +1515,10 @@ func (m *Manager) splitBrain() {
 // its key until it ends.
 func (m *Manager) zeroize() {
 	m.locked = true
+	if m.runWake != nil {
+		close(m.runWake)
+		m.runWake = nil
+	}
 	// The relay cut off first: the collector, then every relay's calls
 	// refused and cancelled. The relays sign with key copies of their own,
 	// so the secrets below are destroyed at once; the wait for the

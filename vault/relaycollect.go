@@ -345,6 +345,10 @@ type collectPart struct {
 	// collect started at or after the multiCollector's drainAfter
 	// returned fewer than max.
 	drained bool
+	// notBefore: an old mailbox's relay asked to wait (retry_after); Next
+	// does not collect it before then, which is what a failed collect
+	// leaves too (its collected-to does not move). Only Next uses it.
+	notBefore time.Time
 }
 
 type heldMsg struct {
@@ -409,6 +413,9 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			c.setPart(p, func() { p.gone = true }) // RK14 step 1: no collect after the stop
 			continue
 		}
+		if !p.main && c.now().Before(p.notBefore) {
+			continue // its relay asked to wait
+		}
 		start := c.now()
 		msgs, err := p.c.Next(ctx)
 		if RelayCode(err) == CodeMailboxUnknown && !p.main {
@@ -426,7 +433,11 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			// a relay.address.update waiting in it must be processed before
 			// a later message from the peer's earlier key, which it
 			// supersedes (§3.4.1 "Order of processing"). Its collects do not
-			// end on failures either: that update would be lost.
+			// end on failures either: that update would be lost. A
+			// retry_after is waited (at most an hour).
+			if ra := relayWait(relayRetryAfter(err)); ra > 0 {
+				p.notBefore = c.now().Add(ra)
+			}
 			continue
 		}
 		if len(msgs) < MaxBatch && !p.stream {

@@ -453,7 +453,7 @@ func attRetry(e *AttEntry, now time.Time, retryAfter int) {
 	if now.Sub(e.SentAt) > time.Hour {
 		d = 10 * time.Minute
 	}
-	if ra := time.Duration(retryAfter) * time.Second; ra > d {
+	if ra := relayWait(retryAfter); ra > d {
 		d = ra
 	}
 	e.NotBefore = now.Add(d)
@@ -466,6 +466,22 @@ func attBackoff(e *AttEntry) time.Duration {
 	d := time.Duration(250*(1<<min(e.Attempts, 7))) * time.Millisecond
 	d = min(d, outboxMaxBackoff)
 	return time.Duration(rand.Int64N(int64(d)) + 1)
+}
+
+// maxRelayRetryAfter bounds a relay's retry_after (seconds), as the
+// client's maxRetryAfter and the push gateway's MaxRetryAfter do: a
+// relay cannot hold a deposit, an upload or a restart back for longer.
+const maxRelayRetryAfter = 3600
+
+// relayWait is a relay's retry_after of s seconds as a wait: none for
+// s <= 0, at most maxRelayRetryAfter, so the multiplication never
+// overflows time.Duration. Every retry_after the vault honours from a
+// relay goes through it.
+func relayWait(s int) time.Duration {
+	if s <= 0 {
+		return 0
+	}
+	return time.Duration(min(s, maxRelayRetryAfter)) * time.Second
 }
 
 // relayRetryAfter is a relay error's retry_after in seconds (0 if none).

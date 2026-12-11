@@ -724,8 +724,8 @@ func mayHaveBeenCarriedOut(err error) bool {
 // retryAfterOf is a 429 rate_limited answer's retry_after.
 func retryAfterOf(err error) time.Duration {
 	var e *relayclient.Error
-	if errors.As(err, &e) && e.Status == 429 && e.RetryAfter > 0 {
-		return time.Duration(e.RetryAfter) * time.Second
+	if errors.As(err, &e) && e.Status == 429 {
+		return relayWait(e.RetryAfter)
 	}
 	return 0
 }

@@ -162,10 +162,22 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		if !sleep(ctx, retryWait(refused)) {
+		if !sleep(ctx, collectWait(refused, err)) {
 			return ctx.Err()
 		}
 	}
+}
+
+// collectWait is the wait after a failed poll: retryWait, or the relay's
+// retry_after when it asks for longer (at most an hour, relayWait), spread
+// by up to a second and a half past it, never sooner. The relay client
+// itself waits out only a short retry_after and returns a longer one.
+func collectWait(refused int, err error) time.Duration {
+	w := retryWait(refused)
+	if ra := relayWait(relayRetryAfter(err)); ra > 0 {
+		w = max(w, ra+jitter(retryBase, 0.5))
+	}
+	return w
 }
 
 // Waits of the collect loop (VAULT-RELAY-SCALING §4 G): no vault retries

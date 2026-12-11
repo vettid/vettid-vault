@@ -477,7 +477,7 @@ const maxRelayRetryAfter = 3600
 // s <= 0, at most maxRelayRetryAfter, so the multiplication never
 // overflows time.Duration. Every retry_after the vault schedules from a
 // relay goes through it; the relay client itself waits out only one of at
-// most relayclient.MaxRetrySleep seconds and returns a longer one at once.
+// most relayclient.MaxRetrySleepSeconds and returns a longer one at once.
 func relayWait(s int) time.Duration {
 	if s <= 0 {
 		return 0
@@ -1419,12 +1419,16 @@ func (m *Manager) attMissingDue(now time.Time) []string {
 // its results.
 func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 	ctx := r.ctx
+	drops := m.ownRelays()
+	waiting := make([]bool, len(drops)) // a relay that asked to wait gets no more this pass
 	for _, id := range w.drops {
 		if ctx.Err() != nil {
 			return
 		}
-		for _, rel := range m.ownRelays() { // in whichever own mailbox holds it
-			_ = rel.DeleteBlob(ctx, id)
+		for i, rel := range drops { // in whichever own mailbox holds it
+			if !waiting[i] {
+				waiting[i] = asksToWait(rel.DeleteBlob(ctx, id))
+			}
 		}
 	}
 	for _, t := range w.thumbs {
@@ -1493,6 +1497,7 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 	}
 	// Discards: only a blob this device uploaded that nothing names
 	// (without the list nothing is deleted).
+	held := make([]bool, len(own)) // a relay that asked to wait gets no more this pass
 	for _, d := range w.discards {
 		if !listed {
 			break
@@ -1504,8 +1509,8 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 					m.mu.Lock()
 					named := m.st != nil && m.attBlobNamed(d.blob)
 					m.mu.Unlock()
-					if !named {
-						_ = rels[i].DeleteBlob(ctx, d.blob)
+					if !named && !held[i] {
+						held[i] = asksToWait(rels[i].DeleteBlob(ctx, d.blob))
 					}
 				}
 			}
@@ -1561,9 +1566,15 @@ func (m *Manager) attPurge(r *attRunner, list BlobList, rel Relay) {
 		return
 	}
 	for _, id := range del {
-		_ = rel.DeleteBlob(r.ctx, id)
+		if asksToWait(rel.DeleteBlob(r.ctx, id)) {
+			return // the rest at the next purge
+		}
 	}
 }
+
+// asksToWait reports a relay error with a retry_after: a best-effort loop
+// sends that relay nothing more until its next pass.
+func asksToWait(err error) bool { return relayRetryAfter(err) > 0 }
 
 // attPurgeList is attPurge's part under m.mu (a deferred unlock, as
 // attAskMissing's): the orphan blobs to delete, the purge recorded.

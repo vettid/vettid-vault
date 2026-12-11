@@ -1,10 +1,13 @@
 package client
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-relay/relayclient"
 )
 
 // The release_starting wait is 1 to 2 s whatever retry_after says: a huge
@@ -30,5 +33,35 @@ func TestStartingWaitBounded(t *testing.T) {
 				t.Fatalf("startingWait(%d) = %v, want %v", c.s, got, c.want)
 			}
 		})
+	}
+}
+
+// A failed poll waits the relay's retry_after (up to maxRetryAfter) when
+// it asks for longer than the backoff, also through a joined error.
+func TestPollBackoffHonoursRetryAfter(t *testing.T) {
+	for _, c := range []struct {
+		s    int
+		want time.Duration
+	}{
+		{math.MaxInt, time.Hour},
+		{1 << 40, time.Hour},
+		{3601, time.Hour},
+		{120, 2 * time.Minute},
+		{31, 31 * time.Second},
+	} {
+		for _, err := range []error{
+			&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: c.s},
+			errors.Join(errors.New("persist"), &relayclient.Error{Status: 503, Code: "unavailable", RetryAfter: c.s}),
+		} {
+			if got := PollBackoff(1, err); got != c.want {
+				t.Fatalf("PollBackoff(%d) = %v, want %v", c.s, got, c.want)
+			}
+		}
+	}
+	// None, zero or negative: the backoff alone (full jitter, at most 30 s).
+	for _, s := range []int{0, -1, math.MinInt} {
+		if got := PollBackoff(10, &relayclient.Error{Status: 429, RetryAfter: s}); got < 0 || got > 30*time.Second {
+			t.Fatalf("PollBackoff(%d) = %v", s, got)
+		}
 	}
 }

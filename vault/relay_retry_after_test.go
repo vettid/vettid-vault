@@ -1,8 +1,11 @@
 package vault
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -70,5 +73,140 @@ func TestRelayRetryAfterBoundedAtEverySite(t *testing.T) {
 				t.Errorf("attachment retry in %v, past its own backoff", d)
 			}
 		})
+	}
+}
+
+// The collect loop waits out a relay's retry_after (up to the hour) when
+// it asks for longer than the loop's own wait, also through a joined
+// error (a collector of several parts), and never sooner.
+func TestCollectWaitHonoursRetryAfter(t *testing.T) {
+	for _, v := range retryAfterValues {
+		t.Run(fmt.Sprint(v.s), func(t *testing.T) {
+			for _, err := range []error{
+				&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: v.s},
+				errors.Join(errors.New("old mailbox"), &relayclient.Error{Status: 503, Code: "unavailable", RetryAfter: v.s}),
+			} {
+				w := collectWait(0, err)
+				switch {
+				case w <= 0:
+					t.Fatalf("wait %v", w)
+				case v.want > 0 && (w < v.want || w > v.want+2*retryBase):
+					t.Fatalf("wait %v, want %v to %v", w, v.want, v.want+2*retryBase)
+				case v.want == 0 && w > 2*retryBase:
+					t.Fatalf("wait %v past the loop's own", w)
+				}
+			}
+		})
+	}
+	// Spread: vaults a relay asked to wait do not all poll again together.
+	seen := map[time.Duration]bool{}
+	for range 20 {
+		seen[collectWait(0, &relayclient.Error{Status: 429, RetryAfter: 60})] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("collect waits not spread: %v", seen)
+	}
+	// Refused polls keep their own wait when it is the longer.
+	if w := collectWait(20, &relayclient.Error{Status: 429, RetryAfter: 1}); w < retryMax/2 {
+		t.Fatalf("refused wait %v", w)
+	}
+}
+
+// deleteCounter is a relay whose DeleteBlob is counted and answered err.
+type deleteCounter struct {
+	Relay
+	n    int
+	err  error
+	list BlobList
+}
+
+func (r *deleteCounter) ListBlobs(context.Context) (BlobList, error) { return r.list, nil }
+
+func (r *deleteCounter) DeleteBlob(context.Context, string) error {
+	r.n++
+	return r.err
+}
+
+// The best-effort blob deletes (the drops and the orphan purge) send a
+// relay nothing more in the pass once it asks to wait; an error without a
+// retry_after does not stop them.
+func TestBlobDeletesStopWhenTheRelayAsksToWait(t *testing.T) {
+	ids := []string{"01JB2Z6V9K3M4N5P6Q7R8S9T71", "01JB2Z6V9K3M4N5P6Q7R8S9T72", "01JB2Z6V9K3M4N5P6Q7R8S9T73"}
+	for _, c := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"429 retry_after", &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 60}, 1},
+		{"503 retry_after", &relayclient.Error{Status: 503, Code: "unavailable", RetryAfter: 120}, 1},
+		{"503", &relayclient.Error{Status: 503, Code: "unavailable"}, 3},
+		{"ok", nil, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := newDevFixture(t)
+			r := &attRunner{ctx: context.Background(), lastRun: map[string]time.Time{}, running: map[string]bool{}, fetching: map[string]int{}}
+			rel := &deleteCounter{err: c.err}
+			var list BlobList
+			var discards []attDiscard
+			d.withLock(func(m *Manager) {
+				rel.Relay = m.relay
+				m.relay = rel
+				m.att = r
+				for _, id := range ids {
+					list.Blobs = append(list.Blobs, BlobEntry{BlobID: id, Sender: "dev", CreatedAt: m.attNow().Add(-48 * time.Hour).Format(time.RFC3339)})
+					discards = append(discards, attDiscard{blob: id, sender: "dev"})
+				}
+			})
+			rel.list = list
+			d.m.attPurge(r, list, rel)
+			if rel.n != c.want {
+				t.Fatalf("purge: %d deletes, want %d", rel.n, c.want)
+			}
+			rel.n = 0
+			d.m.attMaintain(r, &attWork{drops: ids})
+			if rel.n != c.want {
+				t.Fatalf("drops: %d deletes, want %d", rel.n, c.want)
+			}
+			rel.n = 0
+			d.m.attMaintain(r, &attWork{discards: discards, needList: true})
+			if rel.n != c.want {
+				t.Fatalf("discards: %d deletes, want %d", rel.n, c.want)
+			}
+		})
+	}
+}
+
+// raCollector fails every collect with a 429 asking a minute's wait.
+type raCollector struct{ n atomic.Int32 }
+
+func (c *raCollector) Next(context.Context) ([]Message, error) {
+	c.n.Add(1)
+	return nil, &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 60}
+}
+func (c *raCollector) Ack(context.Context, string) error { return nil }
+func (c *raCollector) Close() error                      { return nil }
+
+// raRelay hands out its raCollector for every collect.
+type raRelay struct {
+	Relay
+	c *raCollector
+}
+
+func (r *raRelay) Collector(context.Context, bool) (Collector, error) { return r.c, nil }
+
+// Run's collect loop waits out a retry_after the relay client returned:
+// no second poll within its own retry wait (at most 1.5 s).
+func TestRunWaitsTheCollectRetryAfter(t *testing.T) {
+	f := newFixture(t)
+	cc := &raCollector{}
+	f.m.mu.Lock()
+	f.m.opt.PollWait = time.Millisecond // no first-poll spread
+	f.m.relay = &raRelay{Relay: f.m.relay, c: cc}
+	f.m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+	defer cancel()
+	_ = f.m.Run(ctx)
+	if n := cc.n.Load(); n != 1 {
+		t.Fatalf("%d collects inside the retry_after, want 1", n)
 	}
 }

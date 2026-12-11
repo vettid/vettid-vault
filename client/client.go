@@ -1286,7 +1286,7 @@ func (d *Device) waitUntil(ctx context.Context, done func() bool) error {
 		}
 		// A failed Poll (relay or Persist error): back off as Run does.
 		fails++
-		delay := outboxBackoff(fails)
+		delay := PollBackoff(fails, err)
 		if testBackoff > 0 {
 			delay = testBackoff
 		}
@@ -1658,7 +1658,7 @@ func (d *Device) Run(ctx context.Context) (err error) {
 			d.inCallback(func() { f(err) })
 		}
 		fails++
-		t := time.NewTimer(outboxBackoff(fails))
+		t := time.NewTimer(PollBackoff(fails, err))
 		select {
 		case <-t.C:
 		case <-ctx.Done():
@@ -2126,6 +2126,15 @@ loop:
 		d.outboxFails, d.outboxNext = 0, time.Time{}
 	}
 	return errors.Join(errs...)
+}
+
+// PollBackoff is the wait after n consecutive failed polls (n from 1),
+// err the last poll's error: the backoff, or the relay's retry_after (at
+// most maxRetryAfter) when it asks for longer. The relay client waits out
+// only a short retry_after itself and returns a longer one, so a caller
+// that loops on Poll waits this between failures.
+func PollBackoff(n int, err error) time.Duration {
+	return max(outboxBackoff(n), retryAfter(err))
 }
 
 // retryAfter is a relay error's retry_after, at most maxRetryAfter

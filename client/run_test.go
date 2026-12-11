@@ -476,3 +476,30 @@ func TestNoRunOneCollectAndRunStartsMidPoll(t *testing.T) {
 		t.Fatal("waiter hung after Run started mid-poll")
 	}
 }
+
+// A collect the relay answers 429 with a long retry_after (which the relay
+// client returns at once) is not asked again while it runs: neither by Run
+// nor by a waiting call without Run; both wait PollBackoff.
+func TestPollLoopsWaitTheRelaysRetryAfter(t *testing.T) {
+	for _, run := range []bool{true, false} {
+		t.Run(fmt.Sprintf("run=%v", run), func(t *testing.T) {
+			r, _, d := pair(t)
+			r.mu.Lock()
+			r.collectRetryAfter = 60
+			r.mu.Unlock()
+			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer cancel()
+			if run {
+				_ = d.Run(ctx)
+			} else {
+				_, _ = d.WaitEvent(ctx, "never", nil)
+			}
+			r.mu.Lock()
+			n := r.retryAfterCalls
+			r.mu.Unlock()
+			if n != 1 {
+				t.Fatalf("%d collects answered 429 inside its 60 s retry_after, want 1", n)
+			}
+		})
+	}
+}

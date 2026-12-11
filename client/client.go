@@ -1293,9 +1293,17 @@ func (d *Device) waitUntil(ctx context.Context, done func() bool) error {
 		if testBackoff > 0 {
 			delay = testBackoff
 		}
+		// The wake read with done and running in one locked section: a
+		// Poll ending between them would otherwise be missed.
 		d.mu.Lock()
-		wake := d.wake
+		wake, hit, running := d.wake, done(), d.running
 		d.mu.Unlock()
+		if hit {
+			return nil
+		}
+		if running {
+			continue // Run polls now: wait for it above
+		}
 		t := time.NewTimer(delay)
 	backoff:
 		for {

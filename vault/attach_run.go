@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -87,6 +88,9 @@ type attRunner struct {
 	fetching map[string]int // device id -> content fetches in progress
 	discards []attDiscard
 	drops    []string // blob ids of the own mailbox to delete
+	// owed: drops queued again, each with the own mailboxes whose relay
+	// asked to wait before it got the delete (only those are asked again)
+	owed []attOwedDrop
 	// lastRun is when each entry's last transfer ended: none starts again
 	// within attMinGap, whatever path left it due (no hot loop).
 	lastRun map[string]time.Time
@@ -1295,10 +1299,17 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 
 // --- maintenance (no transfer slot) ---
 
+// attOwedDrop is a blob drop still owed to some own mailboxes.
+type attOwedDrop struct {
+	id  string
+	mbs []string
+}
+
 type attWork struct {
 	thumbs   []attThumbWork
 	erase    []attEraseWork
 	drops    []string
+	owed     []attOwedDrop
 	discards []attDiscard
 	missing  []string // entry ids that are due a missing (room checked)
 	purge    bool
@@ -1320,8 +1331,8 @@ type attEraseWork struct {
 // attMaintenanceWork collects the pass's work that moves no blob.
 func (m *Manager) attMaintenanceWork(now time.Time) *attWork {
 	r := m.att
-	w := &attWork{drops: r.drops, discards: r.discards}
-	r.drops, r.discards = nil, nil
+	w := &attWork{drops: r.drops, owed: r.owed, discards: r.discards}
+	r.drops, r.owed, r.discards = nil, nil, nil
 	if a := m.st.Attach; a != nil {
 		for _, e := range sortedEntries(a) {
 			if r.running[e.ID] {
@@ -1427,19 +1438,36 @@ func (m *Manager) attMissingDue(now time.Time) []string {
 func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 	ctx := r.ctx
 	rels, mbs := m.ownRelayMailboxes()
-	var keep []string // drops a waiting relay did not get: queued again
+	drops := make([]attOwedDrop, 0, len(w.drops)+len(w.owed))
 	for _, id := range w.drops {
+		drops = append(drops, attOwedDrop{id: id}) // owed to every own mailbox
+	}
+	drops = append(drops, w.owed...)
+	var keep []attOwedDrop // the mailboxes a waiting relay kept from each: queued again
+	for _, d := range drops {
 		if ctx.Err() != nil {
 			return
 		}
-		kept := false
+		var still []string
 		for i, rel := range rels { // in whichever own mailbox holds it
-			if m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], rel.DeleteBlob(ctx, id)) {
-				kept = true
+			if d.mbs != nil && !slices.Contains(d.mbs, mbs[i]) {
+				continue // done there already
+			}
+			// A blob named again meanwhile (a later message names it) is
+			// not deleted, nor queued again.
+			m.mu.Lock()
+			named := m.st != nil && m.attBlobNamed(d.id)
+			m.mu.Unlock()
+			if named {
+				still = nil
+				break
+			}
+			if m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], rel.DeleteBlob(ctx, d.id)) {
+				still = append(still, mbs[i])
 			}
 		}
-		if kept {
-			keep = append(keep, id)
+		if len(still) > 0 {
+			keep = append(keep, attOwedDrop{id: d.id, mbs: still})
 		}
 	}
 	m.attRequeue(r, keep, nil)
@@ -1645,7 +1673,7 @@ func (m *Manager) attAsked(r *attRunner, mb string, err error) bool {
 // attRequeue queues again the drops and discards a waiting relay did not
 // get, ahead of any queued since, for the next pass (no wake: the pass
 // after the wait takes them). At most attRequeueMax of each are kept.
-func (m *Manager) attRequeue(r *attRunner, drops []string, discards []attDiscard) {
+func (m *Manager) attRequeue(r *attRunner, drops []attOwedDrop, discards []attDiscard) {
 	if len(drops) == 0 && len(discards) == 0 {
 		return
 	}
@@ -1654,7 +1682,7 @@ func (m *Manager) attRequeue(r *attRunner, drops []string, discards []attDiscard
 	if m.att != r {
 		return
 	}
-	r.drops = lastN(append(drops, r.drops...), attRequeueMax)
+	r.owed = lastN(append(drops, r.owed...), attRequeueMax)
 	r.discards = lastN(append(discards, r.discards...), attRequeueMax)
 }
 

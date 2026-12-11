@@ -187,8 +187,8 @@ func TestBlobMaintenanceWaitsTheRelay(t *testing.T) {
 				queued := func() *attWork { // what the next pass takes (attMaintenanceWork)
 					d.m.mu.Lock()
 					defer d.m.mu.Unlock()
-					w := &attWork{drops: r.drops, discards: r.discards, needList: len(r.discards) > 0}
-					r.drops, r.discards = nil, nil
+					w := &attWork{drops: r.drops, owed: r.owed, discards: r.discards, needList: len(r.discards) > 0}
+					r.drops, r.owed, r.discards = nil, nil, nil
 					return w
 				}
 				pass := func(w *attWork) {
@@ -223,8 +223,8 @@ func TestBlobMaintenanceWaitsTheRelay(t *testing.T) {
 				// A pass inside the wait: no call; what was not done is
 				// queued again (the purge's rest waits for the next purge).
 				w := queued()
-				if op != "purge" && len(w.drops)+len(w.discards) != 3 {
-					t.Fatalf("queued again: %d drops, %d discards, want 3", len(w.drops), len(w.discards))
+				if op != "purge" && len(w.drops)+len(w.owed)+len(w.discards) != 3 {
+					t.Fatalf("queued again: %d drops, %d owed, %d discards, want 3", len(w.drops), len(w.owed), len(w.discards))
 				}
 				rel.n, rel.lists = 0, 0
 				now = now.Add(30 * time.Second)
@@ -304,6 +304,7 @@ func TestBlobMaintenanceWaitIsPerRelay(t *testing.T) {
 	if o, c := deletes(); o != 1 || c != 3 {
 		t.Fatalf("drops: %d at the old mailbox, %d at the current one; want 1, 3", o, c)
 	}
+
 	refill()
 	fx.m.attMaintain(r, &attWork{discards: discards, needList: true})
 	if o, c := deletes(); o != 0 || c != 3 {
@@ -316,6 +317,30 @@ func TestBlobMaintenanceWaitIsPerRelay(t *testing.T) {
 	fx.m.attPurge(r, oldList, rels[1], mbs[1])
 	if o, c := deletes(); o != 0 || c != 3 {
 		t.Fatalf("purge: %d at the old mailbox, %d at the current one; want 0, 3", o, c)
+	}
+	// The drops queued again are owed to the old mailbox only: passes
+	// inside its wait ask nobody, and after it only the old one.
+	takeOwed := func() *attWork {
+		fx.m.mu.Lock()
+		defer fx.m.mu.Unlock()
+		w := &attWork{owed: r.owed}
+		r.owed = nil
+		return w
+	}
+	for range 10 {
+		fx.setClk(fx.clk.Add(time.Second))
+		fx.m.attMaintain(r, takeOwed())
+	}
+	if o, c := deletes(); o != 0 || c != 0 {
+		t.Fatalf("drops queued again, inside the wait: %d at the old mailbox, %d at the current one; want 0, 0", o, c)
+	}
+	fx.w.mu.Lock()
+	fx.w.blobDelErr = nil
+	fx.w.mu.Unlock()
+	fx.setClk(fx.clk.Add(time.Minute))
+	fx.m.attMaintain(r, takeOwed())
+	if o, c := deletes(); o != 3 || c != 0 {
+		t.Fatalf("drops queued again, after the wait: %d at the old mailbox, %d at the current one; want 3, 0", o, c)
 	}
 }
 
@@ -402,12 +427,18 @@ func TestALockEndsTheCollectRetryAfterWait(t *testing.T) {
 // skipped collect leaves the part's collected-to and drain point as a
 // failed one does.
 func TestOldMailboxWaitsItsRetryAfter(t *testing.T) {
+	for _, drained := range []bool{false, true} {
+		t.Run(fmt.Sprintf("drained=%v", drained), func(t *testing.T) { oldMailboxWaits(t, drained) })
+	}
+}
+
+func oldMailboxWaits(t *testing.T, drained bool) {
 	old, main := &raCollector{}, &countCollector{}
 	t0 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	now := t0
 	waits := map[string]time.Time{}
 	to := t0.Add(-time.Hour)
-	op := &collectPart{mailbox: "old", c: old, to: to, drained: true}
+	op := &collectPart{mailbox: "old", c: old, to: to, drained: drained}
 	c := &multiCollector{parts: []*collectPart{op, {mailbox: "cur", c: main, main: true}},
 		from: map[string]*collectPart{}, now: func() time.Time { return now }, idle: time.Millisecond, gone: func(string) {},
 		stopped: func(string) bool { return false }, given: func(string, []string) {},
@@ -424,7 +455,7 @@ func TestOldMailboxWaitsItsRetryAfter(t *testing.T) {
 		if n := int(old.n.Load()); n != step.old || main.n != step.main {
 			t.Fatalf("at %v: old collected %d, current %d; want %d, %d", step.at, n, main.n, step.old, step.main)
 		}
-		if !op.to.Equal(to) || !op.drained {
+		if !op.to.Equal(to) || op.drained != drained {
 			t.Fatalf("at %v: the old part's collected-to %v, drained %v moved", step.at, op.to, op.drained)
 		}
 	}
@@ -480,5 +511,80 @@ func TestOldMailboxWaitKeptAcrossSteps(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A drop is not made, nor queued again, once a later message names its
+// blob again: neither a fresh one nor one queued again for a waiting relay.
+func TestBlobDropNamedAgainIsKept(t *testing.T) {
+	id := "01JB2Z6V9K3M4N5P6Q7R8S9T71"
+	d := newDevFixture(t)
+	r := &attRunner{ctx: context.Background(), lastRun: map[string]time.Time{}, running: map[string]bool{}, fetching: map[string]int{}}
+	rel := &deleteCounter{err: &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 60}}
+	now := time.Now()
+	name := func(on bool) {
+		d.withLock(func(m *Manager) {
+			if on {
+				m.st.attach().Entries["e1"] = &AttEntry{ID: "e1", Blob: &AttBlob{ID: id}}
+			} else {
+				delete(m.st.attach().Entries, "e1")
+			}
+		})
+	}
+	d.withLock(func(m *Manager) {
+		m.opt.AttachClock = func() time.Time { return now }
+		rel.Relay = m.relay
+		m.relay = rel
+		m.att = r
+	})
+	// Named when its drop comes: not deleted.
+	name(true)
+	d.m.attMaintain(r, &attWork{drops: []string{id}})
+	if rel.n != 0 || len(r.owed) != 0 {
+		t.Fatalf("a named blob's drop: %d deletes, %d queued again", rel.n, len(r.owed))
+	}
+	// Not named: the relay asks to wait, the drop is queued again; named
+	// again meanwhile, it is neither deleted after the wait nor queued.
+	name(false)
+	d.m.attMaintain(r, &attWork{drops: []string{id}})
+	if rel.n != 1 || len(r.owed) != 1 {
+		t.Fatalf("setup: %d deletes, %d queued again", rel.n, len(r.owed))
+	}
+	name(true)
+	rel.n, rel.err = 0, nil
+	now = now.Add(2 * time.Hour)
+	d.withLock(func(m *Manager) {})
+	w := &attWork{owed: r.owed}
+	r.owed = nil
+	d.m.attMaintain(r, w)
+	if rel.n != 0 || len(r.owed) != 0 {
+		t.Fatalf("a drop named again meanwhile: %d deletes, %d queued again", rel.n, len(r.owed))
+	}
+}
+
+// The drops and discards queued again keep at most attRequeueMax each,
+// the newest; and one mailbox's recorded wait leaves another's alone.
+func TestBlobRequeueBoundAndPerMailboxWait(t *testing.T) {
+	d := newDevFixture(t)
+	r := &attRunner{ctx: context.Background(), lastRun: map[string]time.Time{}, running: map[string]bool{}, fetching: map[string]int{}}
+	d.withLock(func(m *Manager) { m.att = r })
+	var owed []attOwedDrop
+	var discards []attDiscard
+	for i := range attRequeueMax + 100 {
+		owed = append(owed, attOwedDrop{id: fmt.Sprint(i), mbs: []string{"a"}})
+		discards = append(discards, attDiscard{blob: fmt.Sprint(i)})
+	}
+	d.m.attRequeue(r, owed, discards)
+	if len(r.owed) != attRequeueMax || len(r.discards) != attRequeueMax {
+		t.Fatalf("queued again: %d owed, %d discards; want %d each", len(r.owed), len(r.discards), attRequeueMax)
+	}
+	if r.owed[len(r.owed)-1].id != fmt.Sprint(attRequeueMax+99) || r.owed[0].id != "100" {
+		t.Fatalf("kept %s..%s, want the newest", r.owed[0].id, r.owed[len(r.owed)-1].id)
+	}
+	if !d.m.attAsked(r, "a", &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 60}) {
+		t.Fatal("a 429 with retry_after not recorded")
+	}
+	if !d.m.attWaiting(r, "a") || d.m.attWaiting(r, "b") {
+		t.Fatalf("waiting: a %v, b %v; want a only", d.m.attWaiting(r, "a"), d.m.attWaiting(r, "b"))
 	}
 }

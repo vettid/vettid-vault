@@ -1458,7 +1458,7 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 				crashTold = true
 			default:
 				lost = true
-				w.logf("note %s from %d lost: ttl %v quota %v stale-copy %v", id, s, w.ttlNote[id], w.quotaNote[id], w.staleNote[id])
+				w.logf("note %s from %d lost: ttl %v quota %v stale-copy %v dropped-with-a-mailbox %v", id, s, w.ttlNote[id], w.quotaNote[id], w.staleNote[id], w.rrRemovedNote(id))
 			}
 		}
 		if lost {
@@ -1540,8 +1540,10 @@ func rpNoStrayRunners(t *testing.T) {
 	t.Fatalf("%d attachments runners of other vaults still running: a seeded run would not replay (start a test's vault with t.Context())", n)
 }
 
-// rpRunFP is rpRun with the run's fingerprint.
-func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, []string, string) {
+// rpNewWorld makes run rs's world with modes md, as a run starts: the
+// fixtures at the seed's start time, the relay checks hooked, and under
+// R29RP_RELAYROT the relay's mailboxes set up.
+func rpNewWorld(t *testing.T, rs uint64, verbose bool, md rpModes) *rpWorld {
 	rpNoStrayRunners(t)
 	cryptotest.SetGlobalRandom(t, rs)
 	// A fixed start time from the seed: the fixtures are made at it, and
@@ -1558,7 +1560,7 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	f := newR29Fx(t)
 	f.notesInState = true
 	fx = f
-	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: rpRunModes,
+	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: md,
 		noteBytes: map[string]string{}, noteAhead: map[string]string{},
 		ttlNote: map[string]bool{}, quotaNote: map[string]bool{}, staleNote: map[string]bool{}, fiveNote: map[string]bool{},
 		crashNote: map[string]bool{},
@@ -1572,6 +1574,12 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	if w.md.relayrot {
 		w.rrSetup()
 	}
+	return w
+}
+
+// rpRunFP is rpRun with the run's fingerprint.
+func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, []string, string) {
+	w := rpNewWorld(t, rs, verbose, rpRunModes)
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)

@@ -209,6 +209,10 @@ func (r *rrRelay) Revoke(_ context.Context, kind, value string) error {
 }
 
 func (r *rrRelay) DeleteMailbox(context.Context) error {
+	// A mailbox past its grace that rrExpire has not swept yet was removed
+	// at its grace's end, its queue dropped then (TTL drops as there):
+	// swept first, so the deletion finds it gone.
+	r.w.rrExpire()
 	rr := r.w.rr
 	rr.mu.Lock()
 	defer rr.mu.Unlock()
@@ -434,6 +438,18 @@ func (w *rpWorld) rrDrop(mb string, x *rrMailbox, at time.Time) {
 		w.logf("relay: %s %s from %d dropped with %s", m.m.MsgID, m.typ, m.from, short(mb))
 	}
 	w.q[x.side] = kept
+}
+
+// rrRemovedNote reports whether a copy of note id was dropped with a
+// mailbox removed before its T ran out (the note oracle's log of a loss);
+// false outside this mode.
+func (w *rpWorld) rrRemovedNote(id string) bool {
+	if w.rr == nil {
+		return false
+	}
+	w.rr.mu.Lock()
+	defer w.rr.mu.Unlock()
+	return w.rr.removedNotes[id]
 }
 
 // rrCollect is collect under this mode: one Step of side s's vault, which

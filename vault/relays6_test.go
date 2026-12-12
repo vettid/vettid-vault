@@ -1,11 +1,11 @@
 package vault
 
 import (
-	"strings"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1557,6 +1557,11 @@ func TestS1EndCountsPerCase(t *testing.T) {
 		{"standing 24 hours and reconnect cause in one batch", func(m *Manager, rec *RelayRecipient) {
 			rec.S9At, rec.S9Short, rec.RCRevoked = m.now().Add(-50*time.Hour), m.now().Add(-S9Wait-time.Hour), true
 		}, 1, 2, 0},
+		// S9's 24 hours give its item in the batch of S1's end: the one
+		// visible warning; the stale is audited without its item.
+		{"standing 24 hours alone in S1's end's batch", func(m *Manager, rec *RelayRecipient) {
+			rec.S9At, rec.S9Short = m.now().Add(-50*time.Hour), m.now().Add(-S9Wait-time.Hour)
+		}, 1, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fx := inS1Fx(t)

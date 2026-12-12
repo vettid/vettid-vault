@@ -1,10 +1,10 @@
 package vault
 
 import (
-	"strings"
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,6 +138,13 @@ func TestLeftUnackedCapBeforeTheFin(t *testing.T) {
 	}
 	if !d.m.leftIDs[leftRule{answer: aid}]["pre-fin-00"] || d.m.leftIDs[leftRule{answer: aid}][fmt.Sprintf("pre-fin-%02d", LeftUnackedCap)] {
 		t.Fatal("the wrong IDs were left unacked")
+	}
+	// Left unacked: seen again on redelivery; past the cap: acked (seen).
+	for i := 0; i < LeftUnackedCap+2; i++ {
+		_, seen := d.m.st.SeenMsgIDs[fmt.Sprintf("pre-fin-%02d", i)]
+		if seen != (i >= LeftUnackedCap) {
+			t.Fatalf("pre-fin-%02d: acked %v", i, seen)
+		}
 	}
 	var refs []string
 	for _, e := range d.m.st.Audit {

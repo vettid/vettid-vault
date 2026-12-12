@@ -437,8 +437,10 @@ func (m *Manager) noteShort(mb string, at time.Time) {
 }
 
 // collectSet is the set of mailboxes the vault collects from, taken at a
-// batch from c (as drainComplete takes it), and whether c is still the
-// vault's collector. With m.mu held.
+// batch from c, and whether c is still the vault's collector: a lone
+// collector's is the mailbox it polls (polledMailbox), under which its
+// short collects (noteShorts) and its messages' obligations (drainNote)
+// are recorded. With m.mu held.
 func (m *Manager) collectSet(c Collector) (set map[string]bool, live bool) {
 	set = map[string]bool{}
 	if m.lastRealBatch(c) {
@@ -451,7 +453,7 @@ func (m *Manager) collectSet(c Collector) (set map[string]bool, live bool) {
 		}
 	case idleCollector, *idleCollector:
 	default:
-		set[m.st.Relay.Mailbox] = true
+		set[m.polledMailbox()] = true
 	}
 	return set, c == m.collector
 }

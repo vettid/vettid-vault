@@ -53,8 +53,8 @@ func s1Rec(t *testing.T, fx *rotFx, id string) (t0 time.Time) {
 			t.Fatalf("setup: no record for %s", id)
 		}
 		t0 = rec.S1Since
-		rec.LastAuth = time.Time{}                                   // nothing heard before the second write
-		m.drainedOnce, m.unlockDrain = true, true // the mailbox collected to its end since the unlock
+		rec.LastAuth = time.Time{}                // nothing heard before the second write
+		m.drainedOnce, m.unlockDrain = true, true // the unlock's drain complete
 	})
 	return t0
 }

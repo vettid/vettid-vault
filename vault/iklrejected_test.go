@@ -298,10 +298,12 @@ func TestARekeyFromTheCurrentKeyGivesItsFeatures(t *testing.T) {
 	}
 }
 
-// (GC #22629) A rekey hs.init refused for another reason than Table B (here
-// from a key the vault does not know) still gives its features, as §10.8
-// counts them; only a Table B refusal gives none.
-func TestARekeyRefusedNotByTableBGivesItsFeatures(t *testing.T) {
+// (GC #22629) A rekey hs.init from a key the vault does not know, refused by
+// Table B's Unknown row (unknown_ik, owner decision a, GC #26790), still
+// gives its features, as §10.8 counts them: only the Rejected and Ancestor
+// rows give none. (A refusal outside Table B, rekey_rejected:
+// TestARekeyFromTheStoredIKWithBadLinksStaysRekeyRejected.)
+func TestARekeyRefusedUnknownGivesItsFeatures(t *testing.T) {
 	f := newIKL(t, "")
 	ku := rcKey(t, 0x48)
 	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{
@@ -313,11 +315,11 @@ func TestARekeyRefusedNotByTableBGivesItsFeatures(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.deliver(ini.Envelope(), f.stJTI)
-	if f.awaiting() != 0 || !f.d.audited("rekey_rejected") {
-		t.Fatal("setup: not refused rekey_rejected")
+	if f.awaiting() != 0 || !f.refusedWith("unknown_ik") || f.d.audited("rekey_rejected") {
+		t.Fatal("setup: not refused unknown_ik alone")
 	}
 	if !f.hasFeature("zz_unknown") {
-		t.Fatal("the features of a rekey refused outside Table B were not taken")
+		t.Fatal("the features of a rekey refused unknown_ik were not taken")
 	}
 }
 

@@ -822,8 +822,8 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	namedConf := false
 	precheck := m.rekeyPrecheck(p, in, ep, sender, now)
 	// §10.8: a connection's rekey hs.init gives its features (left here by
-	// inbound) unless Table B refused it (rejected_ik); a device's were
-	// taken in inbound.
+	// inbound) unless Table B's Rejected or Ancestor row refused it (an
+	// unknown_ik one still gives them); a device's were taken in inbound.
 	if p.Kind == KindConnection && !errors.Is(precheck, errPeerKeyRefused) {
 		m.noteFeatures(p, in.Features)
 	}
@@ -831,7 +831,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		// Refused before anything changes: a malformed or forged hs.init
 		// (no opening under ep alone vouches for its body) moves nothing.
 		// One refused by Table B is audited once, as drop.peer_key.
-		if !errors.Is(err, errPeerKeyRefused) {
+		if !peerKeyAudited(err) {
 			m.audit(now, "rekey_rejected", p.ID)
 		}
 		return ackAfterFlush

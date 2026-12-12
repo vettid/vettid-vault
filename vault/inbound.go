@@ -359,6 +359,8 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// only after the first mailbox drain after the unlock, so that a
 	// withdraw collected in that drain still drops them (0.80.0, §10.4.1).
 	m.holdAnswers = !m.drainedOnce && now.Sub(m.openedAt) < HeldAnswerHoldBound
+	m.idleBatch = isIdle(c)
+	defer func() { m.idleBatch = false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)
@@ -380,7 +382,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 				delete(m.st.SeenMsgIDs, msg.MsgID) // process it again on redelivery
 			}
 		}
-		m.drainNote(msg, processed[i] || d == deferAck)
+		m.drainNote(msg, m.msgMailbox, processed[i] || d == deferAck)
 		if m.locked {
 			m.msgMailbox, m.msgPolled = "", ""
 			return ErrSplitBrain
@@ -398,9 +400,16 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 			m.s1Drained = true
 		}
 	}
+	if m.lastRealBatch(c) {
+		// No mailbox is left in the set: every one has been collected to
+		// its end, so this real batch judges S9 and S1's end as usual
+		// (0.100.7 §12.2 "The last real batch"), whatever its size.
+		m.s1Drained = true
+	}
 	m.noteShorts(c)
+	m.sweepObligations(c, now) // 0.100.7 §12.2: retention expiry, mailboxes that left
 	drainEnds := false
-	if !m.unlockDrain && m.drainComplete(c, msgs, now) {
+	if !m.unlockDrain && !m.idleBatch && m.drainComplete(c, msgs, now) {
 		m.unlockDrain, drainEnds = true, true // 0.100.6 §12.2: until the vault locks
 		// A stream only where getCollector would open one (not while old
 		// mailboxes are collected, nor while S9 waits for short collects).

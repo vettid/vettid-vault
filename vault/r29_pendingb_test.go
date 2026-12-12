@@ -77,7 +77,7 @@ func TestR29PendingNotJudgedBeforeTheDrain(t *testing.T) {
 	batch(&pollFake{start: u.Add(DrainPointAfter - time.Second), short: true})
 	batch(&pollFake{}) // a stream's batch, however short
 	m.mu.Lock()
-	m.drainNote(Message{MsgID: "by-t", DepositedAt: u.Add(DrainSkew).Format(time.RFC3339Nano)}, false)
+	m.drainNote(Message{MsgID: "by-t", DepositedAt: u.Add(DrainSkew).Format(time.RFC3339Nano)}, "", false)
 	m.mu.Unlock()
 	batch(&pollFake{start: u.Add(DrainPointAfter), short: true})
 	if f.p(0).Pending == nil || !bytes.Equal(f.p(0).Pending.ID, e1) {
@@ -85,7 +85,7 @@ func TestR29PendingNotJudgedBeforeTheDrain(t *testing.T) {
 		t.Fatal("B judged before the unlock's drain")
 	}
 	m.mu.Lock()
-	m.drainNote(Message{MsgID: "by-t"}, true)
+	m.drainNote(Message{MsgID: "by-t"}, "", true)
 	m.mu.Unlock()
 	batch(&pollFake{start: u.Add(DrainPointAfter), short: true})
 	if f.p(0).Pending != nil || !f.audited(0, "pending_abandoned_b_passed") {

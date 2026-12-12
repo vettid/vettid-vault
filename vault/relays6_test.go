@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"fmt"
 	"testing"
 	"time"
 
@@ -101,7 +102,8 @@ func fedKind(fx *rotFx, kind, ref string) (n, fed int) {
 // RK9: during S1, token_revoked on the reconnect token issued for the
 // vault's earlier key ends the try, is no failed try, drops the token (its
 // jti recorded) and starts no S9; "no reconnect token" then waits until
-// RK13's cap.
+// S1's end at RK13's cap (0.100.7: judged by RK13's rule, not at the cap's
+// clock time).
 func TestRK9RevokedEarlierReconnectToken(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
@@ -134,12 +136,23 @@ func TestRK9RevokedEarlierReconnectToken(t *testing.T) {
 			t.Fatal("\"no reconnect token\" judged during RK9's wait")
 		}
 		m.tickDemoted(p, m.now())
-		c13, _ := m.rk13Cap(p)
-		m.startReconnect(p, c13)
+		capAt := rec.S1Since.Add(S1Cap)
+		m.startReconnect(p, capAt)
+		if p.State != PeerActive {
+			t.Fatal("judged at the cap's clock time, before S1's end")
+		}
+		endS1(m, capAt)
 		if p.State != PeerStale {
-			t.Fatal("not judged at RK13's cap")
+			t.Fatal("not stale at S1's end")
 		}
 	})
+}
+
+// endS1 judges S1's end at time at, the unlock's drain complete (0.100.7:
+// the waits "until RK13's cap" end with it).
+func endS1(m *Manager, at time.Time) {
+	m.s1Drained, m.unlockDrain = true, true
+	m.s1Tick(at)
 }
 
 // RK9's wait ends with a reconnect token: none held only because of a
@@ -412,12 +425,12 @@ func TestS9WaitAfterTheDrain(t *testing.T) {
 		var u, r time.Time
 		fx.do(func(m *Manager) {
 			u, r = m.openedAt, m.st.Relay.Recipients[c].S9At
-			m.drainNote(Message{MsgID: "by-t", DepositedAt: u.Format(time.RFC3339Nano)}, false)
+			m.drainNote(Message{MsgID: "by-t", DepositedAt: u.Format(time.RFC3339Nano)}, "", false)
 		})
 		if fx.s9Batch(c, &pollFake{start: r.Add(DrainPointAfter), short: true}) {
 			t.Fatal("started before the drain completed")
 		}
-		fx.do(func(m *Manager) { m.drainNote(Message{MsgID: "by-t"}, true) })
+		fx.do(func(m *Manager) { m.drainNote(Message{MsgID: "by-t"}, "", true) })
 		if !fx.s9Batch(c, &pollFake{start: r.Add(DrainPointAfter), short: true}) {
 			t.Fatal("not started at the batch that completes the drain")
 		}
@@ -435,14 +448,10 @@ func TestS9WaitAfterTheDrain(t *testing.T) {
 	})
 	t.Run("no mailbox left", func(t *testing.T) {
 		fx, c := s9Fx(t, -time.Hour)
+		fx.do(func(m *Manager) { m.unlockDrain = true })
 		if fx.s9Batch(c, idleCollector{}) {
 			t.Fatal("started with no mailbox to collect")
 		}
-		fx.do(func(m *Manager) {
-			if !m.unlockDrain {
-				t.Fatal("setup: the drain with no mailbox did not complete")
-			}
-		})
 	})
 }
 
@@ -696,7 +705,8 @@ func TestRK10MailboxUnknownWaitsForTheLinks(t *testing.T) {
 }
 
 // RK10's wait for the links ends stale at its limit: 60 days after the
-// first refusal out of S1, RK13's cap in S1.
+// first refusal out of S1; in S1, S1's end at RK13's cap, not the cap's
+// clock time (0.100.7).
 func TestRK10WaitLimit(t *testing.T) {
 	for _, s1 := range []bool{false, true} {
 		var fx *rotFx
@@ -714,13 +724,23 @@ func TestRK10WaitLimit(t *testing.T) {
 			end := t0.Add(RelayRestartWait)
 			if s1 {
 				m.st.Relay.Recipients[c].S1Since = t0.Add(-10 * 24 * time.Hour) // the cap before 60 days from the refusal
-				end, _ = m.rk13Cap(p)
+				end = m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
 			}
 			m.rk10Ticks(end.Add(-time.Second))
 			if p.State != PeerActive {
 				t.Fatalf("s1=%v: stale before the limit", s1)
 			}
 			m.rk10Ticks(end)
+			if s1 {
+				if p.State != PeerActive {
+					t.Fatal("stale at the cap's clock time, before S1's end")
+				}
+				endS1(m, end)
+				if p.State != PeerStale {
+					t.Fatal("not stale at S1's end")
+				}
+				return
+			}
 			if p.State != PeerStale || p.RelayRefused != nil {
 				t.Fatalf("s1=%v: not stale at the limit", s1)
 			}
@@ -888,9 +908,17 @@ func TestRK11NoReconnectTokenWaits(t *testing.T) {
 		if p.State != PeerActive {
 			t.Fatal("judged \"no reconnect token\" during RK11's wait")
 		}
-		c13, _ := m.rk13Cap(p)
-		if m.rk11Wait(p, c13) {
-			t.Fatal("waits at RK13's cap")
+		capAt := m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
+		if m.rk11Wait(p, capAt) {
+			t.Fatal("waits past its token's exp") // exp still counts (0.100.7)
+		}
+		p.Standing = fx.peerTok(m, c, curKey(m), 300*24*time.Hour, "st-long")
+		if !m.rk11Wait(p, capAt) {
+			t.Fatal("ended at the cap's clock time, before S1's end")
+		}
+		endS1(m, capAt)
+		if m.rk11Wait(p, capAt) {
+			t.Fatal("waits after S1's end")
 		}
 	})
 }
@@ -916,8 +944,9 @@ func TestRK11OnlyNewerKeysFromTheCurrentMailbox(t *testing.T) {
 	})
 }
 
-// RK6's wait ends at RK13's cap while the vault is in its own S1, else 60
-// days after the follow.
+// RK6's wait ends with S1's end at RK13's cap while the vault is in its
+// own S1 (0.100.7: not at the cap's clock time), else 60 days after the
+// follow.
 func TestRK6WaitCap(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
@@ -925,17 +954,14 @@ func TestRK6WaitCap(t *testing.T) {
 		p := m.peer(c)
 		t0 := m.now()
 		m.st.Relay.Recipients[c].S1Since = t0.Add(-50 * 24 * time.Hour)
-		c13, _ := m.rk13Cap(p)
-		if got := m.relayWaitCap(p, t0); !got.Equal(c13) {
-			t.Fatalf("in S1: %v, want RK13's cap %v", got, c13)
+		capAt := m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
+		if got := m.relayWaitCap(p, t0); got.Before(capAt.Add(100 * 365 * 24 * time.Hour)) {
+			t.Fatalf("in S1: %v, want no clock end", got)
 		}
 		p.Reconnect = HeldToken{}
 		p.RelayAwaitRC = t0
-		if !m.relayAwaitsRC(p, p.LastEpochID, c13.Add(-time.Second)) {
-			t.Fatal("ended before RK13's cap")
-		}
-		if m.relayAwaitsRC(p, p.LastEpochID, c13) {
-			t.Fatal("waits past RK13's cap")
+		if !m.relayAwaitsRC(p, p.LastEpochID, capAt) {
+			t.Fatal("ended at the cap's clock time, before S1's end")
 		}
 	})
 	fx = outOfS1(t)
@@ -1071,10 +1097,14 @@ func TestRK9AtADemotion(t *testing.T) {
 		if p.State != PeerActive {
 			t.Fatal("judged during RK9's wait at a demotion")
 		}
-		c13, _ := m.rk13Cap(p)
-		m.tickDemoted(p, c13)
+		capAt := m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
+		m.tickDemoted(p, capAt)
+		if p.State != PeerActive {
+			t.Fatal("tickDemoted judged at the cap's clock time, before S1's end")
+		}
+		endS1(m, capAt)
 		if p.State != PeerStale {
-			t.Fatal("tickDemoted did not judge at RK13's cap")
+			t.Fatal("not stale at S1's end")
 		}
 	})
 }
@@ -1103,7 +1133,9 @@ func TestRK10ReconnectNamingWaits(t *testing.T) {
 	})
 }
 
-// S9 runs on S1's tick, and S9 first then S1's end gives one feed item.
+// S9 runs on S1's tick; a reconnect cause at a later S1's end gives its
+// own S9 item and suppresses the stale's (0.100.7 RK9: an earlier
+// standing-token item and a reconnect cause now).
 func TestS9ThroughTheTickThenS1End(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
@@ -1124,8 +1156,8 @@ func TestS9ThroughTheTickThenS1End(t *testing.T) {
 	})
 	n, fed := fedKind(fx, "connection.fork_suspected", "relay_revoked")
 	_, staleFed := fedKind(fx, "connection.stale", "")
-	if n != 2 || fed != 1 || staleFed != 0 {
-		t.Fatalf("fork_suspected %d (%d fed), stale fed %d: want both audited, one feed item", n, fed, staleFed)
+	if n != 2 || fed != 2 || staleFed != 0 {
+		t.Fatalf("fork_suspected %d (%d fed), stale fed %d: want both audited with an item each, no stale item", n, fed, staleFed)
 	}
 }
 
@@ -1241,52 +1273,164 @@ func TestS9WaitThroughSeveralMailboxes(t *testing.T) {
 	}
 }
 
-// A message collected and left for redelivery (noAck: here one from a
-// connection the member approved, before the peer's approval) holds S9's
-// wait when deposited by r + 90 s or with no deposited_at, through the
-// batch that collected it; one deposited later does not.
+// s9Requester makes a connection request the member approved, before the
+// peer's approval (§6.4 "Before activation"), and returns its request ID
+// and a maker of its messages: each is left unacked for redelivery until
+// activation.
+func s9Requester(t *testing.T, fx *rotFx) (string, func(id, dep string) Message) {
+	t.Helper()
+	d := fx.devFixture
+	inv := d.invite(t, KindConnection, time.Hour)
+	n := newNewcomer(t, 0x51)
+	n.hsInit(t, d.m, handshake.PurposeConnection, inv.ID, "c1")
+	n.finish(t, d)
+	var rid string
+	fx.do(func(m *Manager) {
+		for id := range m.st.Requests {
+			rid = id
+		}
+	})
+	_ = d.send("connection.approve", []byte(`{"pending_id":"`+rid+`"}`))
+	_ = n.received(d)
+	return rid, func(id, dep string) Message {
+		n.n++
+		iid, _ := envelope.NewULID(time.Now())
+		raw, _ := n.ep.Seal(&envelope.Inner{ID: iid, Type: "message.deliver", TS: time.Now(), Body: []byte(`{}`)})
+		return Message{MsgID: id, Sender: relayauth.EncodeKey(n.addr.PK), Payload: raw, DepositedAt: dep}
+	}
+}
+
+// A message left for redelivery by a rule that still applies (here a
+// request's, before activation) is handled for S9's boundary (0.100.7
+// §12.2 "Handled"), whenever deposited; once its rule no longer applies
+// (the request gone) it holds again until processed or until its
+// retention (deposited_at, or its first collect when none was given, plus
+// 14 days plus 90 s) has passed.
 func TestS9WaitForAMessageLeftForRedelivery(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		dep  func(r time.Time) string
-		held bool
-	}{
-		{"by r + 90 s", func(r time.Time) string { return r.Add(DrainSkew).Format(time.RFC3339Nano) }, true},
-		{"no deposited_at", func(time.Time) string { return "" }, true},
-		{"after r + 90 s", func(r time.Time) string { return r.Add(DrainSkew + time.Second).Format(time.RFC3339Nano) }, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	t.Run("its rule applies", func(t *testing.T) {
+		fx, c := s9Fx(t, 5*time.Minute)
+		_, msgOf := s9Requester(t, fx)
+		var r time.Time
+		fx.do(func(m *Manager) { r, m.unlockDrain = m.st.Relay.Recipients[c].S9At, true })
+		if !fx.s9Batch(c, &pollFake{start: r.Add(DrainPointAfter), short: true}, msgOf("left-1", r.Add(DrainSkew).Format(time.RFC3339Nano))) {
+			t.Fatal("a message left for redelivery by a rule that applies held S9's wait")
+		}
+	})
+	for _, dep := range []string{"by r + 90 s", "no deposited_at"} {
+		t.Run(dep, func(t *testing.T) {
 			fx, c := s9Fx(t, 5*time.Minute)
-			d := fx.devFixture
-			inv := d.invite(t, KindConnection, time.Hour)
-			n := newNewcomer(t, 0x51)
-			n.hsInit(t, d.m, handshake.PurposeConnection, inv.ID, "c1")
-			n.finish(t, d)
-			var pid string
-			fx.do(func(m *Manager) {
-				for id := range m.st.Requests {
-					pid = id
-				}
-			})
-			_ = d.send("connection.approve", []byte(`{"pending_id":"`+pid+`"}`))
-			_ = n.received(d)
+			rid, msgOf := s9Requester(t, fx)
 			var r time.Time
 			fx.do(func(m *Manager) { r, m.unlockDrain = m.st.Relay.Recipients[c].S9At, true })
-			n.n++
-			id, _ := envelope.NewULID(time.Now())
-			raw, _ := n.ep.Seal(&envelope.Inner{ID: id, Type: "message.deliver", TS: time.Now(), Body: []byte(`{}`)})
-			msg := Message{MsgID: "left-1", Sender: relayauth.EncodeKey(n.addr.PK), Payload: raw, DepositedAt: tc.dep(r)}
-			started := fx.s9Batch(c, &pollFake{start: r.Add(DrainPointAfter), short: true}, msg)
+			at := ""
+			if dep == "by r + 90 s" {
+				at = r.Add(DrainSkew).Format(time.RFC3339Nano)
+			}
+			msg := msgOf("left-1", at)
+			live := &pollFake{start: r.Add(DrainPointAfter), short: true}
+			fx.s9Batch(c, &pollFake{start: r.Add(DrainPointAfter - time.Second), short: true}, msg) // too early to start
 			fx.do(func(m *Manager) {
 				if _, seen := m.st.SeenMsgIDs["left-1"]; seen {
 					t.Fatal("setup: the message was processed, not left for redelivery")
 				}
 			})
-			if started == tc.held {
-				t.Fatalf("started %v with a message left for redelivery (%s)", started, tc.name)
+			fx.do(func(m *Manager) {
+				if m.s9OwedBy(r.Add(DrainSkew)) {
+					t.Fatal("a message left for redelivery by a rule that applies holds S9's boundary")
+				}
+				delete(m.st.Requests, rid) // its rule no longer applies
+				if !m.s9OwedBy(r.Add(DrainSkew)) {
+					t.Fatal("no longer left by a rule that applies, yet it does not hold S9's boundary")
+				}
+			})
+			base := r.Add(DrainSkew)
+			if dep == "no deposited_at" {
+				fx.do(func(m *Manager) { base = m.obls["left-1"].seen })
+			}
+			if fx.s9Batch(c, live) {
+				t.Fatal("started while it held")
+			}
+			fx.setClk(base.Add(14*24*time.Hour + DrainSkew - time.Second))
+			if fx.s9Batch(c, live) {
+				t.Fatal("started before its retention passed")
+			}
+			fx.setClk(base.Add(14*24*time.Hour + DrainSkew))
+			if !fx.s9Batch(c, live) {
+				t.Fatal("not started once its retention passed")
 			}
 		})
 	}
+}
+
+// The handshake answer's rule (§6.3): a message under the new epoch before
+// its hs.fin is handled while the answer is open, and holds once it is
+// not.
+func TestHandledWhileTheAnswerIsOpen(t *testing.T) {
+	fx, _ := s9Fx(t, time.Minute)
+	fx.do(func(m *Manager) {
+		if m.st.Awaiting == nil {
+			m.st.Awaiting = map[string]*AwaitingHS{}
+		}
+		m.st.Awaiting["aw-1"] = &AwaitingHS{}
+		m.msgID = "under-new-epoch"
+		if !m.leaveForRedelivery(leftRule{answer: "aw-1"}, "p", m.now()) {
+			t.Fatal("refused under the cap")
+		}
+		m.msgID = ""
+		if !m.handled("under-new-epoch") {
+			t.Fatal("not handled while its answer is open")
+		}
+		delete(m.st.Awaiting, "aw-1")
+		if m.handled("under-new-epoch") {
+			t.Fatal("handled once its answer is closed")
+		}
+	})
+}
+
+// The cap (0.100.7 §12.2, the owner's decision (b)): at most 32 distinct
+// relay IDs left unacked per pending request; a repeat delivery takes no
+// new slot; the rest are acked, dropped and audited drop.unacked_cap once
+// per peer per unlock (the request's peer, not the request), with a
+// running count.
+func TestLeftUnackedCap(t *testing.T) {
+	fx, c := s9Fx(t, 5*time.Minute)
+	rid, msgOf := s9Requester(t, fx)
+	var r time.Time
+	var peer string
+	fx.do(func(m *Manager) { r, peer = m.st.Relay.Recipients[c].S9At, m.st.Requests[rid].Peer.ID })
+	if peer == "" || peer == rid {
+		t.Fatalf("setup: the request's peer %q", peer)
+	}
+	live := &pollFake{start: r.Add(DrainPointAfter), short: true}
+	var batch []Message
+	for i := 0; i < LeftUnackedCap; i++ {
+		batch = append(batch, msgOf(fmt.Sprintf("m%02d", i), ""))
+	}
+	fx.s9Batch(c, live, batch...)
+	fx.s9Batch(c, live, batch[0], msgOf("over-1", ""), msgOf("over-2", ""))
+	fx.do(func(m *Manager) {
+		if len(m.leftIDs[leftRule{request: rid}]) != LeftUnackedCap {
+			t.Fatalf("left unacked: %d, want %d", len(m.leftIDs[leftRule{request: rid}]), LeftUnackedCap)
+		}
+		_, again := m.st.SeenMsgIDs["m00"]
+		_, o1 := m.st.SeenMsgIDs["over-1"]
+		_, o2 := m.st.SeenMsgIDs["over-2"]
+		if again || !o1 || !o2 {
+			t.Fatalf("acked: repeat %v, past the cap %v %v", again, o1, o2)
+		}
+		n := 0
+		for _, e := range m.st.Audit {
+			if e.Event == "unacked_cap" {
+				n++
+				if e.PeerID != peer || e.Ref != "2" {
+					t.Fatalf("drop.unacked_cap: peer %q, count %q", e.PeerID, e.Ref)
+				}
+			}
+		}
+		if n != 1 {
+			t.Fatalf("drop.unacked_cap audited %d times, want once", n)
+		}
+	})
 }
 
 // A collector of several mailboxes dropped (a failed collect, a new set of
@@ -1368,8 +1512,60 @@ func TestS9WaitNotFromADroppedCollector(t *testing.T) {
 	}
 }
 
-// RK6's owed restart is given up at RK13's cap in the vault's own S1.
-func TestRK6TickGivesUpAtRK13Cap(t *testing.T) {
+// RK9's counts in one batch at S1's end (0.100.7): per cause one
+// connection.fork_suspected audit, one S9 item in all (none for the
+// stale), and the plain stale with its item when no cause is new.
+func TestS1EndCountsPerCase(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		set                  func(m *Manager, rec *RelayRecipient)
+		items, forks, staleF int // S9 items, fork_suspected audits, stale items
+	}{
+		{"reconnect cause", func(_ *Manager, rec *RelayRecipient) { rec.RCRevoked = true }, 1, 1, 0},
+		{"standing wait running", func(m *Manager, rec *RelayRecipient) {
+			rec.S9At, rec.S9Short = m.now().Add(-2*time.Hour), m.now().Add(-time.Hour)
+		}, 1, 1, 0},
+		{"standing wait not started (owner a)", func(m *Manager, rec *RelayRecipient) { rec.S9At = m.now().Add(-time.Hour) }, 1, 1, 0},
+		{"S9's item in an earlier batch, no new cause", func(m *Manager, rec *RelayRecipient) {
+			rec.S9At, rec.S9Short, rec.S9Done = m.now().Add(-50*time.Hour), m.now().Add(-49*time.Hour), true
+		}, 0, 0, 1},
+		{"earlier standing item, reconnect cause now", func(m *Manager, rec *RelayRecipient) {
+			rec.S9At, rec.S9Short, rec.S9Done, rec.RCRevoked = m.now().Add(-50*time.Hour), m.now().Add(-49*time.Hour), true, true
+		}, 1, 1, 0},
+		{"both causes at S1's end", func(m *Manager, rec *RelayRecipient) {
+			rec.S9At, rec.S9Short, rec.RCRevoked = m.now().Add(-2*time.Hour), m.now().Add(-time.Hour), true
+		}, 1, 2, 0},
+		{"standing 24 hours and reconnect cause in one batch", func(m *Manager, rec *RelayRecipient) {
+			rec.S9At, rec.S9Short, rec.RCRevoked = m.now().Add(-50*time.Hour), m.now().Add(-S9Wait-time.Hour), true
+		}, 1, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := inS1Fx(t)
+			c := fx.connID()
+			fx.do(func(m *Manager) {
+				rec := m.st.Relay.Recipients[c]
+				rec.S1Since = m.now().Add(-S1Cap - time.Hour)
+				tc.set(m, rec)
+				m.s1Drained, m.unlockDrain = true, true
+				m.s1Tick(m.now())
+				if m.peer(c).State != PeerStale || !rec.S9Done && tc.forks > 0 {
+					t.Fatal("setup: S1 did not end stale with S9 given")
+				}
+			})
+			_, items := fedKind(fx, "connection.fork_suspected", "relay_revoked")
+			forks, _ := fedKind(fx, "connection.fork_suspected", "relay_revoked")
+			stales, staleF := fedKind(fx, "connection.stale", "")
+			if items != tc.items || forks != tc.forks || stales != 1 || staleF != tc.staleF {
+				t.Fatalf("S9 items %d, fork_suspected %d, stale %d (%d items); want %d, %d, 1 (%d)",
+					items, forks, stales, staleF, tc.items, tc.forks, tc.staleF)
+			}
+		})
+	}
+}
+
+// RK6's owed restart is not given up at RK13's cap's clock time in the
+// vault's own S1: S1's end ends it, stale with S1's results (0.100.7).
+func TestRK6TickEndsWithS1End(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
 	fx.do(func(m *Manager) {
@@ -1378,14 +1574,14 @@ func TestRK6TickGivesUpAtRK13Cap(t *testing.T) {
 		m.st.Relay.Recipients[c].S1Since = m.now().Add(-50 * 24 * time.Hour)
 		p.Reconnect = HeldToken{}
 		p.RelayRestart = &RelayRestart{Named: append([]byte(nil), p.LastEpochID...), Since: m.now()}
-		c13, _ := m.rk13Cap(p)
-		m.rk6Tick(p, c13.Add(-time.Second))
-		if p.RelayRestart == nil {
-			t.Fatal("given up before RK13's cap")
+		capAt := m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
+		m.rk6Tick(p, capAt)
+		if p.RelayRestart == nil || p.State != PeerActive {
+			t.Fatal("given up at the cap's clock time, before S1's end")
 		}
-		m.rk6Tick(p, c13)
-		if p.RelayRestart != nil {
-			t.Fatal("not given up at RK13's cap")
+		endS1(m, capAt)
+		if p.State != PeerStale {
+			t.Fatal("not stale at S1's end")
 		}
 	})
 }
@@ -1493,15 +1689,20 @@ func TestEarlierOwnTok(t *testing.T) {
 	})
 }
 
-// RK11 ends at RK13's cap even while the token lives.
+// RK11 ends with S1's end at RK13's cap even while the token lives, not at
+// the cap's clock time (0.100.7).
 func TestRK11EndsAtTheCap(t *testing.T) {
 	fx, c := rk11Fx(t)
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		p.Reconnect = fx.peerTok(m, c, curKey(m), 300*24*time.Hour, "rc-long")
-		c13, _ := m.rk13Cap(p)
-		if !m.rk11Wait(p, c13.Add(-time.Second)) || m.rk11Wait(p, c13) {
-			t.Fatal("RK11 does not end at RK13's cap")
+		capAt := m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
+		if !m.rk11Wait(p, capAt) {
+			t.Fatal("RK11 ended at the cap's clock time, before S1's end")
+		}
+		endS1(m, capAt)
+		if m.rk11Wait(p, capAt) {
+			t.Fatal("RK11 waits after S1's end")
 		}
 	})
 }
@@ -1988,4 +2189,38 @@ func TestRK11AtAnUndepositableRekey(t *testing.T) {
 			t.Fatalf("follow=%v: reconnected %v", follow, opened)
 		}
 	}
+}
+
+// The batch during which the final mailbox leaves the set judges S9 and
+// S1's end as usual (0.100.7 §12.2 "The last real batch"), even a full
+// one, after which no batch tells that every mailbox was collected to its
+// end.
+func TestS1EndInTheLastRealBatch(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	full := make([]Message, MaxBatch)
+	for i := range full {
+		full[i] = Message{MsgID: fmt.Sprintf("junk-%02d", i), Payload: []byte("x")}
+	}
+	col := &pollFake{}
+	fx.do(func(m *Manager) {
+		m.st.Relay.Recipients[c].S1Since = m.now().Add(-S1Cap - time.Hour)
+		m.unlockDrain, m.s1Drained = true, false
+		for i := range m.st.Relay.Old {
+			m.st.Relay.Old[i].Collect.Stopped = m.now()
+		}
+		m.st.Relay.Collect.Stopped = m.now() // the final mailbox left during the batch
+		m.collector = nil
+		if !m.lastRealBatch(col) {
+			t.Fatal("setup: not the last real batch")
+		}
+	})
+	if err := fx.m.ProcessBatch(context.Background(), col, full); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		if rec := m.st.Relay.Recipients[c]; rec != nil && !rec.Stale {
+			t.Fatal("S1's end not judged in the last real batch")
+		}
+	})
 }

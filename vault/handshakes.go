@@ -1041,7 +1041,11 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		return ackAfterFlush
 	case errors.Is(err, handshake.ErrType):
 		// A message in the new epoch that arrived before hs.fin: the epoch
-		// is not established yet, so leave it unacked for redelivery.
+		// is not established yet, so leave it unacked for redelivery
+		// (within 0.100.7's cap: past it, acked and dropped).
+		if !m.leaveForRedelivery(leftRule{answer: id}, aw.PeerID, now) {
+			return ackAfterFlush
+		}
 		return noAck
 	case errors.Is(err, handshake.ErrSASCommit):
 		// Signed by the initiator, yet n_I does not open its commitment:

@@ -323,7 +323,7 @@ func (m *Manager) abandonPending(p *Peer, why string, restart bool, now time.Tim
 // epoch (§6.3.1): judged only once the unlock's drain is complete (0.100.6
 // §12.2).
 func (m *Manager) bPassed(p *Peer, now time.Time) bool {
-	return p.Pending != nil && m.unlockDrain && now.Sub(p.Pending.FinAt) > PendingLife
+	return p.Pending != nil && m.judging() && now.Sub(p.Pending.FinAt) > PendingLife
 }
 
 // bWaitsFor reports whether p's pending epoch is past B and the batch

@@ -505,6 +505,18 @@ type Manager struct {
 	shortAt map[string]time.Time
 	s9Owed  map[string]time.Time
 	toPoll  bool
+	// obls: the collected messages not acked or dropped this unlock, with
+	// their deposited_at, first collect and mailbox; leftFor: those left
+	// for redelivery by a rule of the specification, with the rule;
+	// leftIDs: per rule, the distinct IDs it left (the cap); capDrops: per
+	// peer, the messages dropped past the cap this unlock (0.100.7 §12.2).
+	obls     map[string]obligation
+	leftFor  map[string]leftRule
+	leftIDs  map[leftRule]map[string]bool
+	capDrops map[string]int
+	// idleBatch: the batch being processed is the idle collector's
+	// (judging).
+	idleBatch bool
 	// collectorStream: the collector was opened as a stream.
 	collectorStream bool
 	// oldWaits: an old mailbox whose relay asked to wait (a 429 or 5xx's

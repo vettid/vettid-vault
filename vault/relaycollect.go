@@ -572,14 +572,24 @@ func (c *multiCollector) heldBy(t time.Time) []string {
 
 // heldMsgs is the messages held here, collected and not yet given to a
 // batch.
-func (c *multiCollector) heldMsgs() []Message {
+func (c *multiCollector) heldMsgs() []keptMsg {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]Message, 0, len(c.held))
+	out := make([]keptMsg, 0, len(c.held))
 	for _, h := range c.held {
-		out = append(out, Message{MsgID: h.msg.MsgID, DepositedAt: h.msg.DepositedAt})
+		k := keptMsg{msg: Message{MsgID: h.msg.MsgID, DepositedAt: h.msg.DepositedAt}}
+		if h.part != nil {
+			k.mailbox = h.part.mailbox
+		}
+		out = append(out, k)
 	}
 	return out
+}
+
+// keptMsg is a held message's ID and deposited_at, with its mailbox.
+type keptMsg struct {
+	msg     Message
+	mailbox string
 }
 
 // depositedAfter reports whether msg's deposited_at is later than t; one

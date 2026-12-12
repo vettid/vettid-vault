@@ -433,7 +433,13 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 		return ackAfterFlush
 	}
 	if r.Peer.Kind == KindConnection && r.Approved {
-		return noAck // the peer may be active already: processed at activation
+		// The peer may be active already: processed at activation, left
+		// unacked meanwhile (within 0.100.7's cap: past it, acked and
+		// dropped).
+		if !m.leaveForRedelivery(leftRule{request: id}, r.Peer.ID, now) {
+			return ackAfterFlush
+		}
+		return noAck
 	}
 	m.audit(now, "unapproved_peer", "")
 	return ackAfterFlush

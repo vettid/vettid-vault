@@ -1,6 +1,9 @@
 package vault
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 // The unlock's drain (VAULT-MESSAGING 0.100.6 §12.2): a fixed point after
 // an unlock, before which the rekey fallback (§6.3.1) is not judged, so
@@ -9,25 +12,205 @@ import "time"
 // set has reached its drain point and every collected message deposited by
 // t has been processed; it stays complete until the vault locks.
 
+// judging reports whether the rules judged after the unlock's drain (B,
+// the rekey fallback, S9, S1's end) are judged in this batch: once the
+// drain is complete, and not in a batch of the idle collector (0.100.7
+// §12.2 "The last real batch": with the set already empty there are no
+// collects and no batches, so nothing is judged until a mailbox is back).
+// With m.mu held.
+func (m *Manager) judging() bool { return m.unlockDrain && !m.idleBatch }
+
+// lastRealBatch reports whether c, a collector of a real batch, was
+// dropped during it because the final mailbox left the set: no mailbox is
+// collected any more (RK14 ended the current one's collects and no old one
+// is collected). With m.mu held.
+func (m *Manager) lastRealBatch(c Collector) bool {
+	if c == m.collector || isIdle(c) || !m.relayRotation() {
+		return false
+	}
+	return !m.st.Relay.Collect.Stopped.IsZero() && !m.collectsOld()
+}
+
+// isIdle reports whether c is the idle collector (RK14 ended the current
+// mailbox's collects and no old one is collected).
+func isIdle(c Collector) bool {
+	switch c.(type) {
+	case idleCollector, *idleCollector:
+		return true
+	}
+	return false
+}
+
 // drainT is t: the unlock plus DrainSkew, on the vault's clock.
 func (m *Manager) drainT() time.Time { return m.openedAt.Add(DrainSkew) }
 
-// drainNote records a collected message for the drain: one deposited by t
-// is owed until processed (a rule-T deferral counts as processed). With
-// m.mu held.
-func (m *Manager) drainNote(msg Message, processed bool) {
-	m.s9Note(msg, processed)
-	if m.unlockDrain || depositedAfter(msg, m.drainT()) {
+// drainNote records a collected message, collected from mailbox mb, for
+// the drain and S9's boundary: one not processed is an obligation (a
+// rule-T deferral counts as processed), owed to the drain when deposited
+// by t. With m.mu held.
+func (m *Manager) drainNote(msg Message, mb string, processed bool) {
+	if processed {
+		m.oblDone(msg.MsgID)
 		return
 	}
-	if processed {
-		delete(m.drainOwed, msg.MsgID)
+	m.noteObl(msg, mb)
+	m.s9Note(msg, false)
+	if m.unlockDrain || depositedAfter(msg, m.drainT()) {
 		return
 	}
 	if m.drainOwed == nil {
 		m.drainOwed = map[string]bool{}
 	}
 	m.drainOwed[msg.MsgID] = true
+}
+
+// obligation is a collected ID the vault has not acked or dropped (0.100.7
+// §12.2 "Retention expiry of every outstanding ID"): its deposited_at
+// (zero: none given), when this unlock first collected it, and the
+// mailbox it came from.
+type obligation struct {
+	dep, seen time.Time
+	mailbox   string
+}
+
+// leftRule is the rule of this specification that leaves a message
+// unacked for redelivery (0.100.7 §12.2 "Handled"): an open handshake
+// answer awaiting its hs.fin (§6.3), or a pending request after the
+// member's own approval (§6.4).
+type leftRule struct{ answer, request string }
+
+// LeftUnackedCap is the most distinct relay IDs left unacked per open
+// answer or pending request (0.100.7 §12.2 "A cap on left-unacked
+// messages", the owner's decision (b)).
+const LeftUnackedCap = 32
+
+// noteObl records an outstanding collected message. With m.mu held.
+func (m *Manager) noteObl(msg Message, mb string) {
+	if _, ok := m.obls[msg.MsgID]; ok {
+		return
+	}
+	if m.obls == nil {
+		m.obls = map[string]obligation{}
+	}
+	m.obls[msg.MsgID] = obligation{dep: depositedTime(msg), seen: m.now(), mailbox: mb}
+}
+
+// oblDone ends an obligation: processed, expired or retired. Its slot
+// under the cap is released. With m.mu held.
+func (m *Manager) oblDone(id string) {
+	delete(m.obls, id)
+	delete(m.drainOwed, id)
+	delete(m.s9Owed, id)
+	if r, ok := m.leftFor[id]; ok {
+		delete(m.leftIDs[r], id)
+		delete(m.leftFor, id)
+	}
+}
+
+// leaveForRedelivery records that the message being handled is left
+// unacked by rule r (0.100.7 §12.2 "Handled"), within the cap of
+// LeftUnackedCap distinct IDs per rule; a repeat delivery takes no new
+// slot. Past the cap it reports false: the caller acks and drops the
+// message, audited drop.unacked_cap once per peer per unlock, the entry
+// keeping a running count (its ref). With m.mu held.
+func (m *Manager) leaveForRedelivery(r leftRule, peer string, now time.Time) bool {
+	id := m.msgID
+	if id == "" {
+		return true
+	}
+	ids := m.leftIDs[r]
+	if !ids[id] && len(ids) >= LeftUnackedCap {
+		m.capDropped(peer, now)
+		return false
+	}
+	if ids == nil {
+		if m.leftIDs == nil {
+			m.leftIDs = map[leftRule]map[string]bool{}
+		}
+		ids = map[string]bool{}
+		m.leftIDs[r] = ids
+	}
+	if m.leftFor == nil {
+		m.leftFor = map[string]leftRule{}
+	}
+	ids[id], m.leftFor[id] = true, r
+	return true
+}
+
+// capDropped audits a message dropped past the cap: drop.unacked_cap with
+// the peer once per unlock, its ref the running count of this unlock's
+// drops. With m.mu held.
+func (m *Manager) capDropped(peer string, now time.Time) {
+	if m.capDrops == nil {
+		m.capDrops = map[string]int{}
+	}
+	m.capDrops[peer]++
+	n := m.capDrops[peer]
+	if n == 1 {
+		m.auditRef(now, "unacked_cap", peer, "1")
+		return
+	}
+	for i := len(m.st.Audit) - 1; i >= 0; i-- {
+		if e := &m.st.Audit[i]; e.Event == "unacked_cap" && e.PeerID == peer && !e.At.Before(m.openedAt) {
+			e.Ref, m.dirty = strconv.Itoa(n), true
+			return
+		}
+	}
+}
+
+// handled reports whether outstanding message id is left for redelivery
+// by a rule that still applies (0.100.7 §12.2 "Handled"): once its hs.fin
+// establishes the epoch, or its request activates, it holds the drain and
+// S9's boundary again until processed or expired. With m.mu held.
+func (m *Manager) handled(id string) bool {
+	r, ok := m.leftFor[id]
+	if !ok {
+		return false
+	}
+	if r.answer != "" {
+		return m.st.Awaiting[r.answer] != nil
+	}
+	return m.st.Requests[r.request] != nil
+}
+
+// retention is how long the relay may keep a message: its
+// message_ttl_seconds, or 14 days where it reports none.
+func (m *Manager) retention() time.Duration {
+	if s := m.limits.MessageTTLSeconds; s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return 14 * 24 * time.Hour
+}
+
+// sweepObligations runs at each batch's end before the drain's and S9's
+// decisions (0.100.7 §12.2): an outstanding ID whose deposited_at (when
+// none was given, its first collect) plus the relay's retention plus
+// DrainSkew has passed counts as handled; one whose mailbox has left the
+// live collector's set is retired (the vault no longer has its bytes).
+// With m.mu held.
+func (m *Manager) sweepObligations(c Collector, now time.Time) {
+	set, live := m.collectSet(c)
+	keep := m.retention() + DrainSkew
+	for id, o := range m.obls {
+		base := o.dep
+		if base.IsZero() {
+			base = o.seen
+		}
+		if !now.Before(base.Add(keep)) || live && o.mailbox != "" && !set[o.mailbox] {
+			m.oblDone(id)
+		}
+	}
+}
+
+// drainHeld reports whether an outstanding message deposited by t holds
+// the drain. With m.mu held.
+func (m *Manager) drainHeld() bool {
+	for id := range m.drainOwed {
+		if !m.handled(id) {
+			return true
+		}
+	}
+	return false
 }
 
 // drainComplete reports whether the batch msgs from c, just processed,
@@ -46,6 +229,13 @@ func (m *Manager) drainComplete(c Collector, msgs []Message, now time.Time) bool
 	live := c == m.collector
 	var set map[string]bool
 	heldByT := false
+	if m.lastRealBatch(c) {
+		// 0.100.7 §12.2 "The last real batch": the final mailbox left the
+		// set during this batch, which completes the drain and judges as
+		// usual; what the dropped collector held has left with its
+		// mailbox (sweepObligations retired it).
+		return !m.drainHeld()
+	}
 	switch x := c.(type) {
 	case *multiCollector:
 		var reached map[string]bool
@@ -79,7 +269,7 @@ func (m *Manager) drainComplete(c Collector, msgs []Message, now time.Time) bool
 			return false
 		}
 	}
-	return !heldByT && len(m.drainOwed) == 0
+	return !heldByT && !m.drainHeld()
 }
 
 // dropCollector closes and clears the collector (a failed collect, a new
@@ -107,8 +297,9 @@ func (m *Manager) drainKeep(c Collector) {
 		return
 	}
 	if m.unlockDrain {
-		for _, msg := range mc.heldMsgs() {
-			m.s9Note(msg, false)
+		for _, k := range mc.heldMsgs() {
+			m.noteObl(k.msg, k.mailbox)
+			m.s9Note(k.msg, false)
 		}
 		for mb, at := range mc.shortStarts() {
 			m.noteShort(mb, at)
@@ -127,8 +318,9 @@ func (m *Manager) drainKeep(c Collector) {
 	for mb, at := range mc.shortStarts() {
 		m.noteShort(mb, at)
 	}
-	for _, msg := range mc.heldMsgs() {
-		m.s9Note(msg, false) // S9's boundary owes them too
+	for _, k := range mc.heldMsgs() {
+		m.noteObl(k.msg, k.mailbox)
+		m.s9Note(k.msg, false) // S9's boundary owes them too
 	}
 	for _, id := range mc.heldBy(m.drainT()) {
 		if m.drainOwed == nil {
@@ -171,6 +363,9 @@ func (m *Manager) noteShort(mb string, at time.Time) {
 // vault's collector. With m.mu held.
 func (m *Manager) collectSet(c Collector) (set map[string]bool, live bool) {
 	set = map[string]bool{}
+	if m.lastRealBatch(c) {
+		return set, true // the set is now empty
+	}
 	switch x := c.(type) {
 	case *multiCollector:
 		for mb := range x.shortStarts() {

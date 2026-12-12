@@ -379,3 +379,158 @@ func TestCollectorDroppedMidCollectClosedAfter(t *testing.T) {
 		t.Fatalf("closed %d, %d times after Next", first.closed, second.closed)
 	}
 }
+
+// A handed message is not held back by its own mailbox, with others in
+// the set; one collected here is, unless its mailbox is the set alone.
+func TestReleaseExemptsItsOwnMailbox(t *testing.T) {
+	at := testNow().UTC()
+	parts := func() (a, b *collectPart) {
+		return &collectPart{mailbox: "A", c: &fakeCollector{}, to: at.Add(-time.Second)},
+			&collectPart{mailbox: "B", c: &fakeCollector{}, main: true, to: at}
+	}
+	a, b := parts()
+	live := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: testNow}
+	da := &collectPart{mailbox: "A", c: &fakeCollector{}}
+	live.adopt(&multiCollector{parts: []*collectPart{da}, from: map[string]*collectPart{"01H": da},
+		held: []heldMsg{{msg: Message{MsgID: "01H"}, part: da, at: at}}})
+	if got := live.release(); len(got) != 1 {
+		t.Fatal("a handed message was held back by its own mailbox")
+	}
+	a, b = parts()
+	fresh := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{},
+		held: []heldMsg{{msg: Message{MsgID: "01F"}, part: a, at: at}}}
+	if got := fresh.release(); len(got) != 0 {
+		t.Fatal("a message collected here was not held back by its own mailbox")
+	}
+	a, _ = parts()
+	alone := &multiCollector{parts: []*collectPart{a}, from: map[string]*collectPart{},
+		held: []heldMsg{{msg: Message{MsgID: "01F"}, part: a, at: at}}}
+	if got := alone.release(); len(got) != 1 {
+		t.Fatal("a set of one held its own message back")
+	}
+}
+
+// With no collector, a message waits for the earliest collected-to of the
+// other mailboxes in the set.
+func TestHandOffWaitsForTheEarliestOther(t *testing.T) {
+	fx, old, cur := rotated(t)
+	fx.do(func(m *Manager) {
+		at := m.now().Add(-time.Minute)
+		left := &collectPart{mailbox: "left-mb", c: &fakeCollector{}}
+		mc := &multiCollector{from: map[string]*collectPart{}, now: m.now, parts: []*collectPart{left,
+			{mailbox: old, c: &fakeCollector{}, to: at.Add(-time.Second)},
+			{mailbox: cur, c: &fakeCollector{}, main: true, to: at.Add(time.Hour)}},
+			held: []heldMsg{{msg: Message{MsgID: "01E"}, part: left, at: at}}}
+		m.collector, m.handoffs = nil, []*multiCollector{mc}
+	})
+	if err := fx.m.handOff(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if seen(fx, "01E") {
+		t.Fatal("processed while the old mailbox is not collected past it")
+	}
+}
+
+// adopt carries the dropped collector's collected-to of each mailbox to
+// the new collector's part for it (never back).
+func TestAdoptCarriesCollectedTo(t *testing.T) {
+	at := testNow().UTC()
+	o := &collectPart{mailbox: "O", c: &fakeCollector{}}
+	c := &collectPart{mailbox: "C", c: &fakeCollector{}, main: true, to: at.Add(time.Hour)}
+	live := &multiCollector{parts: []*collectPart{o, c}, from: map[string]*collectPart{}, now: testNow}
+	live.adopt(&multiCollector{from: map[string]*collectPart{}, parts: []*collectPart{
+		{mailbox: "O", c: &fakeCollector{}, to: at}, {mailbox: "C", c: &fakeCollector{}, main: true, to: at}}})
+	if !o.to.Equal(at) || !c.to.Equal(at.Add(time.Hour)) {
+		t.Fatalf("collected-to O %v, C %v", o.to, c.to)
+	}
+}
+
+// No stream while a dropped collector's messages wait, in handoffs or
+// adopted: a stream's collected-to never moves, and they would wait for
+// good.
+func TestNoStreamWhileHandedMessagesWait(t *testing.T) {
+	fx, _, cur := rotated(t)
+	fx.do(func(m *Manager) {
+		m.opt.WebSocket, m.unlockDrain = true, true
+		m.st.Relay.Old[0].Collect.Stopped = m.now()
+		m.collector, m.handoffs = nil, nil
+		if !m.wantStream() {
+			t.Fatal("setup: no stream wanted")
+		}
+		p := &collectPart{mailbox: "left-mb", c: &fakeCollector{}}
+		held := func() []heldMsg { return []heldMsg{{msg: Message{MsgID: "01W"}, part: p}} }
+		m.handoffs = []*multiCollector{{parts: []*collectPart{p}, from: map[string]*collectPart{}, held: held()}}
+		if m.wantStream() {
+			t.Fatal("a stream while a dropped collector holds messages")
+		}
+		m.handoffs = nil
+		live := &multiCollector{parts: []*collectPart{{mailbox: cur, c: &fakeCollector{}, main: true}}, from: map[string]*collectPart{}}
+		live.adopt(&multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{}, held: held()})
+		m.collector = live
+		if m.wantStream() {
+			t.Fatal("a stream while the collector holds adopted messages")
+		}
+	})
+}
+
+// A lock while Step collects closes the collector once (the lock's), and
+// Step leaves what the lock cleared alone.
+func TestLockDuringNextClosesOnce(t *testing.T) {
+	fx, _, cur := rotated(t)
+	p := &partNexter{}
+	p.f = func() { _ = fx.m.Lock(context.Background()) }
+	fx.do(func(m *Manager) {
+		m.collector = &multiCollector{from: map[string]*collectPart{}, now: m.now,
+			parts: []*collectPart{{mailbox: cur, c: p, main: true}}}
+		m.handoffs = nil
+	})
+	_, _ = fx.m.Step(context.Background())
+	if p.closed != 1 {
+		t.Fatalf("closed %d times", p.closed)
+	}
+}
+
+// ackRecorder is a lone collector that gives one message, runs f during
+// its Next, and records whether it was closed when acked.
+type ackRecorder struct {
+	closeCount
+	f            func()
+	given        bool
+	closedAtAcks []int
+}
+
+func (c *ackRecorder) Next(context.Context) ([]Message, error) {
+	if c.f != nil {
+		c.f()
+	}
+	if c.given {
+		return nil, nil
+	}
+	c.given = true
+	return []Message{{MsgID: "01Q", Payload: []byte("not a message")}}, nil
+}
+
+func (c *ackRecorder) Ack(ctx context.Context, id string) error {
+	c.closedAtAcks = append(c.closedAtAcks, c.closed)
+	return c.closeCount.Ack(ctx, id)
+}
+
+// A collector dropped while it collected is closed after its batch is
+// acked, not before.
+func TestDroppedMidCollectClosedAfterItsAcks(t *testing.T) {
+	fx, _, _ := rotated(t)
+	c := &ackRecorder{}
+	c.f = func() {
+		fx.m.mu.Lock()
+		fx.m.dropCollector()
+		fx.m.mu.Unlock()
+	}
+	fx.do(func(m *Manager) { m.collector, m.handoffs = c, nil })
+	_, _ = fx.m.Step(context.Background())
+	if len(c.closedAtAcks) == 0 {
+		t.Fatal("setup: the batch was not acked")
+	}
+	if c.closedAtAcks[0] != 0 || c.closed != 1 {
+		t.Fatalf("closed %v at its acks, %d in all", c.closedAtAcks, c.closed)
+	}
+}

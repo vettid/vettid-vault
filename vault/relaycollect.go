@@ -590,8 +590,10 @@ func (c *multiCollector) releaseAll() []Message {
 // a message already collected keeps its place; §12.2: one returned to the
 // vault is processed whatever happens to its mailbox): each is held here
 // at its first time, behind the collected-to of every mailbox c collects,
-// as if collected here. One from a mailbox c collects is acked through c's
-// part for it (an ack is by mailbox and id); one from a mailbox that left
+// as if collected here, and each of c's parts is collected past at least
+// what dropped's part of its mailbox was. One from a mailbox c collects is
+// acked through c's part for it (an ack is by mailbox and id); one from a
+// mailbox that left
 // the set through its old part's collector, which c now owns as a part
 // that is gone (never collected; closed with c: a stream kept open meanwhile
 // is read by nobody, and a collector of several never has one, wantStream
@@ -611,6 +613,12 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 	c.mu.Unlock()
 	lent := map[*collectPart]*collectPart{}
 	dropped.mu.Lock()
+	// Collected-to is the mailbox's, not the collector's: what dropped
+	// collected of a mailbox up to it is processed or held, and now here.
+	tos := map[*collectPart]time.Time{}
+	for mb, p := range parts {
+		tos[p] = dropped.partTo(mb)
+	}
 	take := dropped.held
 	dropped.held = nil
 	for i, h := range take {
@@ -626,6 +634,13 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 		delete(dropped.from, h.msg.MsgID)
 	}
 	dropped.mu.Unlock()
+	c.mu.Lock()
+	for p, to := range tos {
+		if to.After(p.to) {
+			p.to = to
+		}
+	}
+	c.mu.Unlock()
 	if len(take) == 0 {
 		return
 	}
@@ -779,15 +794,29 @@ func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) [
 	return out
 }
 
-// partTo is the collected-to time of mailbox mb's part still in the set
-// (zero: none, or not collected past anything yet). With c.mu held.
+// partTo is the collected-to time of mailbox mb's part (zero: none, or
+// not collected past anything yet); a part gone from the set keeps what it
+// was collected past. With c.mu held.
 func (c *multiCollector) partTo(mb string) time.Time {
+	var to time.Time
 	for _, p := range c.parts {
-		if !p.gone && p.mailbox == mb {
-			return p.to
+		if p.mailbox == mb && p.to.After(to) {
+			to = p.to
 		}
 	}
-	return time.Time{}
+	return to
+}
+
+// holdsHanded reports whether c holds messages it adopted (adopt).
+func (c *multiCollector) holdsHanded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range c.held {
+		if h.handed {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *multiCollector) Ack(ctx context.Context, id string) error {

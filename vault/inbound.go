@@ -282,23 +282,27 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	m.collectedCurrent()
 	m.mu.Lock()
 	m.collecting = nil
-	if m.collector != c {
+	var closeAfter Collector
+	if m.collector != c && !m.locked { // a lock closed it, and cleared what it held
 		// Dropped while it collected (a new set of mailboxes, a rotation):
 		// what it collected since stays owed to the drain, and what it
 		// holds is adopted by the next collector or processed (handOff);
-		// one that holds nothing is closed now that Next is done with it.
+		// one that holds nothing is closed once its batch is acked.
 		m.drainKeep(c)
 		if mc, ok := c.(*multiCollector); ok && mc.holds() {
 			if !m.handedOff(mc) {
 				m.handoffs = append(m.handoffs, mc)
 			}
 		} else if mc, ok := c.(*multiCollector); !ok || !m.handedOff(mc) {
-			_ = c.Close()
+			closeAfter = c
 		}
-	} else if err != nil {
+	} else if err != nil && m.collector == c {
 		m.dropCollector()
 	}
 	m.mu.Unlock()
+	if closeAfter != nil {
+		defer func() { _ = closeAfter.Close() }()
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -371,10 +375,11 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 
 // wantStream reports whether the vault would collect by stream (the
 // development WebSocket option): not while the unlock's drain is open, a
-// dropped collector's messages wait (handOff), an S9 wait has not started, old mailboxes are collected, or the current
+// dropped collector's messages wait (handOff, adopt), an S9 wait has not
+// started, old mailboxes are collected, or the current
 // mailbox's collects are stopped (RK14). With m.mu held.
 func (m *Manager) wantStream() bool {
-	if !m.opt.WebSocket || !m.unlockDrain || m.s9Waiting() || m.handOffsHold() {
+	if !m.opt.WebSocket || !m.unlockDrain || m.s9Waiting() || m.handOffsHold() || m.holdsHanded() {
 		return false
 	}
 	return !m.relayRotation() || !m.collectsOld() && m.st.Relay.Collect.Stopped.IsZero()

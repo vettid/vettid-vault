@@ -443,6 +443,13 @@ func (m *Manager) handOffsHold() bool {
 	return false
 }
 
+// holdsHanded reports whether the vault's collector holds messages it
+// adopted from a dropped one (adopt). With m.mu held.
+func (m *Manager) holdsHanded() bool {
+	mc, ok := m.collector.(*multiCollector)
+	return ok && mc.holdsHanded()
+}
+
 // survivors is the set of mailboxes collected now: the current one unless
 // its collects ended, and each old one still collected, as
 // rotationCollector judges it; without rotation, the current one. With

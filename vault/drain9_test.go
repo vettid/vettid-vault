@@ -136,13 +136,15 @@ func TestLastRealBatchWaitsForEveryHandOff(t *testing.T) {
 }
 
 // A dropped collector's batch (handOff) is no collect: it does not count
-// as the first drain (drainedOnce).
+// as the first drain (drainedOnce), even from a collector whose last
+// round was drained.
 func TestHandOffBatchIsNotTheFirstDrain(t *testing.T) {
 	fx := inS1Fx(t)
 	fx.do(func(m *Manager) {
 		part := &collectPart{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}}
 		mc := &multiCollector{parts: []*collectPart{part}, from: map[string]*collectPart{}, now: m.now, collected: true,
-			held: []heldMsg{{msg: Message{MsgID: "01H"}, part: part}}}
+			drainedRound: true,
+			held:         []heldMsg{{msg: Message{MsgID: "01H"}, part: part}}}
 		m.collector, m.handoffs, m.drainedOnce = &pollFake{}, []*multiCollector{mc}, false
 	})
 	if err := fx.m.handOff(context.Background()); err != nil {

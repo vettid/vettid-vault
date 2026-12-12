@@ -137,7 +137,7 @@ func TestNotABatchJudgesNothing(t *testing.T) {
 				t.Fatalf("a round with no collect: drain complete %v, drained once %v", m.unlockDrain, m.drainedOnce)
 			}
 		})
-		mc.collected = true // an empty poll returned: a real batch
+		mc.collected, mc.drainedRound = true, true // an empty poll returned, short: a real batch, the first drain
 		fx.s9Batch(c, mc)
 		fx.do(func(m *Manager) {
 			if !m.unlockDrain || !m.drainedOnce {

@@ -1476,7 +1476,9 @@ func TestS9KeepsADroppedCollectorsHeld(t *testing.T) {
 				var cur string
 				fx.do(func(m *Manager) { cur = m.st.Relay.Mailbox })
 				a := &collectPart{mailbox: cur, c: &failNext{}, main: true, to: short, drained: true, shortAt: short}
-				b := &collectPart{mailbox: "old", c: &fakeCollector{}, to: short, shortAt: short}
+				// the old mailbox not yet collected past it: it waits (one that
+				// may go goes before the collect)
+				b := &collectPart{mailbox: "old", c: &fakeCollector{}, to: r, shortAt: short}
 				mc := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: fx.m.now,
 					stopped: func(string) bool { return false }, given: func(string, []string) {},
 					held: []heldMsg{{msg: resp, at: r.Add(DrainSkew), part: a}}}

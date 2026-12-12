@@ -354,6 +354,8 @@ type heldMsg struct {
 	msg  Message
 	at   time.Time
 	part *collectPart
+	// handed: held by a dropped collector, then adopted here (handOff)
+	handed bool
 }
 
 // multiCollector collects the current mailbox (long-poll) and old ones
@@ -581,22 +583,7 @@ func (c *multiCollector) holdsID(id string) bool {
 // here, whatever the collected-to times: the collector was dropped, and
 // what it holds is processed (handOff).
 func (c *multiCollector) releaseAll() []Message {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	sort.SliceStable(c.held, func(i, j int) bool {
-		a, b := c.held[i], c.held[j]
-		if !a.at.Equal(b.at) {
-			return a.at.Before(b.at)
-		}
-		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
-	})
-	n := min(len(c.held), MaxBatch)
-	out := make([]Message, n)
-	for i := range n {
-		out[i] = c.held[i].msg
-	}
-	c.held = append(c.held[:0], c.held[n:]...)
-	return out
+	return c.releaseBy(func(heldMsg) (time.Time, bool) { return time.Time{}, false })
 }
 
 // adopt takes over everything dropped holds (§3.4.1 "Order of processing":
@@ -635,7 +622,7 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 				lent[h.part] = p
 			}
 		}
-		take[i].part = p
+		take[i].part, take[i].handed = p, true
 		delete(dropped.from, h.msg.MsgID)
 	}
 	dropped.mu.Unlock()
@@ -731,20 +718,42 @@ func (c *multiCollector) hasMain() bool {
 	return false
 }
 
-// release returns the held messages deposited no later than the earliest
-// collected-to time of the mailboxes still in the set, in order, at most
-// a batch.
+// release returns, in order and at most a batch, the held messages the
+// mailboxes still in the set are collected past (§3.4.1 "Order of
+// processing"), up to the first one they are not, behind which every later
+// one waits:
+//   - one collected here waits for every mailbox in the set, its own
+//     included, unless the set is its mailbox alone (as a lone collector,
+//     nothing holds it back);
+//   - one a dropped collector held (handOff) waits for every mailbox in the
+//     set other than its own: its own gave it in order, and was collected
+//     past it by then.
 func (c *multiCollector) release() []Message {
-	var limit time.Time
-	first := true
+	live := 0
 	for _, p := range c.parts {
-		if p.gone {
-			continue
-		}
-		if first || p.to.Before(limit) {
-			limit, first = p.to, false
+		if !p.gone {
+			live++
 		}
 	}
+	return c.releaseBy(func(h heldMsg) (time.Time, bool) {
+		var limit time.Time
+		bounded := false
+		for _, p := range c.parts {
+			if p.gone || p.mailbox == h.part.mailbox && (h.handed || live == 1) {
+				continue
+			}
+			if !bounded || p.to.Before(limit) {
+				limit, bounded = p.to, true
+			}
+		}
+		return limit, bounded
+	})
+}
+
+// releaseBy returns, in order and at most a batch, the held messages up to
+// the first one deposited after its limitFor (false: nothing bounds it).
+// With c.mu held while limitFor runs.
+func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) []Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sort.SliceStable(c.held, func(i, j int) bool {
@@ -754,17 +763,31 @@ func (c *multiCollector) release() []Message {
 		}
 		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
 	})
-	var out []Message
-	keep := c.held[:0]
-	for _, h := range c.held {
-		if len(out) < MaxBatch && (first || !h.at.After(limit)) {
-			out = append(out, h.msg)
-			continue
+	n := 0
+	for n < len(c.held) && n < MaxBatch {
+		h := c.held[n]
+		if limit, bounded := limitFor(h); bounded && h.at.After(limit) {
+			break
 		}
-		keep = append(keep, h)
+		n++
 	}
-	c.held = keep
+	out := make([]Message, n)
+	for i := range n {
+		out[i] = c.held[i].msg
+	}
+	c.held = append(c.held[:0], c.held[n:]...)
 	return out
+}
+
+// partTo is the collected-to time of mailbox mb's part still in the set
+// (zero: none, or not collected past anything yet). With c.mu held.
+func (c *multiCollector) partTo(mb string) time.Time {
+	for _, p := range c.parts {
+		if !p.gone && p.mailbox == mb {
+			return p.to
+		}
+	}
+	return time.Time{}
 }
 
 func (c *multiCollector) Ack(ctx context.Context, id string) error {
@@ -835,8 +858,8 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	switch {
 	case len(parts) == 0:
 		return idleCollector{wait: wait}
-	case len(parts) == 1 && main != nil:
-		return main
+	case len(parts) == 1 && main != nil && !m.handOffsHold():
+		return main // while a dropped collector's messages wait, one of several holds them (handOff)
 	}
 	// Old mailboxes first: each is polled without waiting before the
 	// current one's long-poll.

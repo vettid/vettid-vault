@@ -10,16 +10,20 @@ import (
 )
 
 // handOffOne is a rotated fixture whose collector was dropped holding one
-// message of the current mailbox, with no collector yet; set changes the
-// state first.
-func handOffOne(t *testing.T, set func(m *Manager)) (*rotFx, string) {
+// message (of the current mailbox, or of the old one), with no collector
+// yet; set changes the state first.
+func handOffOne(t *testing.T, fromOld bool, set func(m *Manager)) (*rotFx, string) {
 	t.Helper()
-	fx, _, cur := rotated(t)
+	fx, old, cur := rotated(t)
+	mb := cur
+	if fromOld {
+		mb = old
+	}
 	fx.do(func(m *Manager) {
 		set(m)
-		p := &collectPart{mailbox: cur, c: &fakeCollector{}, main: true}
+		p := &collectPart{mailbox: mb, c: &fakeCollector{}, main: !fromOld}
 		mc := &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{}, now: m.now,
-			held: []heldMsg{{msg: Message{MsgID: "01H"}, part: p}}}
+			held: []heldMsg{{msg: Message{MsgID: "01H"}, part: p, at: m.now()}}}
 		m.collector, m.handoffs = nil, []*multiCollector{mc}
 	})
 	return fx, cur
@@ -31,24 +35,27 @@ func seen(fx *rotFx, id string) bool {
 	return ok
 }
 
-// With no collector yet, a message waits only for a collector of several
-// mailboxes: the set the next one would collect, as rotationCollector
-// judges it. With one mailbox left (the old one's collects stopped, or its
-// stop due, or the current one's collects ended) it is processed at once.
-func TestHandOffWaitsOnlyForASetOfSeveral(t *testing.T) {
+// With no collector, a held message waits until every mailbox still in
+// the set (as rotationCollector judges it) other than its own is collected
+// past it; with no other, it is processed at once. The dropped collector
+// here was collected past nothing.
+func TestHandOffWaitsForTheOtherMailboxesInTheSet(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		set  func(m *Manager)
-		wait bool
+		name    string
+		fromOld bool
+		set     func(m *Manager)
+		wait    bool
 	}{
-		{"both collected", func(m *Manager) {}, true},
-		{"the old one stopped", func(m *Manager) { m.st.Relay.Old[0].Collect.Stopped = m.now() }, false},
-		{"the old one's stop due", func(m *Manager) { m.st.Relay.Old[0].Anchor = m.now().Add(-OldMailboxStop) }, false},
-		{"the old one's stop due in a second", func(m *Manager) { m.st.Relay.Old[0].Anchor = m.now().Add(time.Second - OldMailboxStop) }, true},
-		{"the current one's collects ended", func(m *Manager) { m.st.Relay.Collect.Stopped = m.now() }, false},
+		{"both collected", false, func(m *Manager) {}, true},
+		{"the old one stopped", false, func(m *Manager) { m.st.Relay.Old[0].Collect.Stopped = m.now() }, false},
+		{"the old one's stop due", false, func(m *Manager) { m.st.Relay.Old[0].Anchor = m.now().Add(-OldMailboxStop) }, false},
+		{"the old one's stop due in a second", false, func(m *Manager) { m.st.Relay.Old[0].Anchor = m.now().Add(time.Second - OldMailboxStop) }, true},
+		{"the current one's collects ended, from it", false, func(m *Manager) { m.st.Relay.Collect.Stopped = m.now() }, true},
+		{"the current one's collects ended, from the old one", true, func(m *Manager) { m.st.Relay.Collect.Stopped = m.now() }, false},
+		{"the old one stopped, from it", true, func(m *Manager) { m.st.Relay.Old[0].Collect.Stopped = m.now() }, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			fx, _ := handOffOne(t, c.set)
+			fx, _ := handOffOne(t, c.fromOld, c.set)
 			if err := fx.m.handOff(context.Background()); err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +69,7 @@ func TestHandOffWaitsOnlyForASetOfSeveral(t *testing.T) {
 // When the next collector cannot be made, what can go on without it is
 // processed all the same (handOff after getCollector's failure).
 func TestHandOffWhenNoCollectorCanBeMade(t *testing.T) {
-	fx, _ := handOffOne(t, func(m *Manager) { m.st.Relay.Old[0].Collect.Stopped = m.now() })
+	fx, _ := handOffOne(t, false, func(m *Manager) { m.st.Relay.Old[0].Collect.Stopped = m.now() })
 	fx.w.mu.Lock()
 	fx.w.openErr = errors.New("no stream")
 	fx.w.mu.Unlock()
@@ -100,13 +107,14 @@ func TestAdoptKeepsTheOrderWithAMailboxThatLeft(t *testing.T) {
 	if dropped.holds() || len(dropped.from) != 0 {
 		t.Fatal("the dropped collector still holds messages")
 	}
-	if got := live.release(); len(got) != 0 {
-		t.Fatalf("released %v before the current mailbox was collected past them", got)
+	// 01A's own mailbox is the only one in the set: it goes; 01B waits
+	// for the current mailbox.
+	if got := live.release(); len(got) != 1 || got[0].MsgID != "01A" {
+		t.Fatalf("released %v, want 01A alone", got)
 	}
 	newCur.to = t0.Add(time.Minute)
-	got := live.release()
-	if len(got) != 2 || got[0].MsgID != "01A" || got[1].MsgID != "01B" {
-		t.Fatalf("released %v, want 01A then 01B", got)
+	if got := live.release(); len(got) != 1 || got[0].MsgID != "01B" {
+		t.Fatalf("released %v, want 01B", got)
 	}
 	for _, id := range []string{"01A", "01B"} {
 		if err := live.Ack(context.Background(), id); err != nil {
@@ -192,4 +200,182 @@ func TestAdoptedMessageKeepsItsObligation(t *testing.T) {
 			t.Fatal("setup: a message of the left mailbox held by nobody was not retired")
 		}
 	})
+}
+
+// A message of a stopped old mailbox waits behind the lone current
+// mailbox until it is collected past it, with no collector (judged on the
+// dropped collector's collected-to) and with a lone collector, which is
+// then one of several holding it; the current mailbox's later message
+// waits behind it.
+func TestStoppedMailboxsMessageWaitsBehindTheLoneCurrent(t *testing.T) {
+	t.Run("no collector", func(t *testing.T) {
+		fx, old, cur := rotated(t)
+		var curPart *collectPart
+		var at time.Time
+		fx.do(func(m *Manager) {
+			m.st.Relay.Old[0].Collect.Stopped = m.now()
+			at = m.now().Add(-30 * time.Second)
+			oldPart := &collectPart{mailbox: old, c: &fakeCollector{}}
+			curPart = &collectPart{mailbox: cur, c: &fakeCollector{}, main: true, to: at.Add(-time.Second)}
+			mc := &multiCollector{parts: []*collectPart{oldPart, curPart}, from: map[string]*collectPart{}, now: m.now,
+				held: []heldMsg{{msg: Message{MsgID: "01X"}, part: oldPart, at: at}}}
+			m.collector, m.handoffs = nil, []*multiCollector{mc}
+		})
+		if err := fx.m.handOff(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if seen(fx, "01X") {
+			t.Fatal("processed before the current mailbox was collected past it")
+		}
+		fx.do(func(m *Manager) { curPart.to = at })
+		if err := fx.m.handOff(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if !seen(fx, "01X") {
+			t.Fatal("not processed once the current mailbox was collected past it")
+		}
+	})
+	t.Run("a lone collector", func(t *testing.T) {
+		fx, old, cur := rotated(t)
+		oldC := &fakeCollector{}
+		fx.do(func(m *Manager) {
+			m.st.Relay.Old[0].Collect.Stopped = m.now()
+			oldPart := &collectPart{mailbox: old, c: oldC}
+			mc := &multiCollector{parts: []*collectPart{oldPart}, from: map[string]*collectPart{"01X": oldPart}, now: m.now,
+				held: []heldMsg{{msg: Message{MsgID: "01X"}, part: oldPart, at: m.now().Add(-30 * time.Second)}}}
+			m.collector, m.handoffs = nil, []*multiCollector{mc}
+		})
+		fx.w.put(cur, "01C", fx.clk.Add(-20*time.Second), []byte("x"))
+		if n := fx.step(); n != 0 {
+			t.Fatalf("processed %d before the current mailbox was collected past the held message", n)
+		}
+		fx.do(func(m *Manager) {
+			if _, ok := m.collector.(*multiCollector); !ok {
+				t.Fatalf("the lone collector is a %T while a dropped collector's message waits", m.collector)
+			}
+		})
+		fx.setClk(fx.clk.Add(2 * time.Minute))
+		if n := fx.step(); n != 2 || !seen(fx, "01X") || !seen(fx, "01C") {
+			t.Fatalf("processed %d once collected past them", n)
+		}
+		if len(oldC.acked) != 1 || oldC.acked[0] != "01X" {
+			t.Fatalf("the stopped mailbox's message acked %v", oldC.acked)
+		}
+	})
+}
+
+// With the current mailbox's collects ended and one old mailbox left, a
+// held message of that survivor goes in the next batch: no other mailbox
+// holds it back, with a collector of it or with none.
+func TestSoleSurvivorsMessageGoesAtOnce(t *testing.T) {
+	for _, none := range []bool{true, false} {
+		t.Run(fmt.Sprintf("no collector %v", none), func(t *testing.T) {
+			fx, old, _ := rotated(t)
+			fx.do(func(m *Manager) {
+				m.st.Relay.Collect.Stopped = m.now()
+				p := &collectPart{mailbox: old, c: &fakeCollector{}}
+				mc := &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{"01Y": p}, now: m.now,
+					held: []heldMsg{{msg: Message{MsgID: "01Y"}, part: p, at: m.now().Add(-30 * time.Second)}}}
+				m.collector, m.handoffs = nil, []*multiCollector{mc}
+			})
+			if none {
+				if err := fx.m.handOff(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			} else if n := fx.step(); n != 1 {
+				t.Fatalf("processed %d", n)
+			}
+			if !seen(fx, "01Y") {
+				t.Fatal("the sole survivor's message waited")
+			}
+		})
+	}
+}
+
+// A hand-off batch that replaces the collector (a rotation, a new set)
+// ends the step: the retired collector is not polled after it.
+func TestHandOffBatchReplacingTheCollectorEndsTheStep(t *testing.T) {
+	fx, _, cur := rotated(t)
+	fired := false
+	fx.do(func(m *Manager) {
+		m.opt.RelayKeyRotation = false // one mailbox: the hand-off goes at once
+		p := &collectPart{mailbox: cur, c: &fakeCollector{}}
+		mc := &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{"01R": p}, now: m.now,
+			held: []heldMsg{{msg: Message{MsgID: "01R"}, part: p}}}
+		m.collector, m.handoffs = nil, []*multiCollector{mc}
+		m.opt.Hooks.AfterFlush = func() error {
+			if !fired {
+				fired = true
+				m.resetCollector() // with m.mu held, as a rotation's
+			}
+			return nil
+		}
+	})
+	before, _ := fx.worldLog()
+	if n := fx.step(); n != 0 {
+		t.Fatalf("collected %d", n)
+	}
+	after, _ := fx.worldLog()
+	if !fired || !seen(fx, "01R") {
+		t.Fatal("setup: the hand-off batch did not run")
+	}
+	if len(after) != len(before) {
+		t.Fatalf("the retired collector was polled after the hand-off: %v", after[len(before):])
+	}
+}
+
+// adopt takes a message the new collector already holds (a redelivery it
+// collected first) once.
+func TestAdoptTakesAHeldMessageOnce(t *testing.T) {
+	p := &collectPart{mailbox: "cur", c: &fakeCollector{}, main: true}
+	live := &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{"01D": p}, now: testNow,
+		held: []heldMsg{{msg: Message{MsgID: "01D"}, part: p}}}
+	q := &collectPart{mailbox: "cur", c: &fakeCollector{}, main: true}
+	dropped := &multiCollector{parts: []*collectPart{q}, from: map[string]*collectPart{"01D": q},
+		held: []heldMsg{{msg: Message{MsgID: "01D"}, part: q}}}
+	live.adopt(dropped)
+	if got := live.releaseAll(); len(got) != 1 {
+		t.Fatalf("held %d copies", len(got))
+	}
+}
+
+// partNexter is a collector whose Next runs f, and which records whether
+// it was closed by the time its Next ran.
+type partNexter struct {
+	closeCount
+	f            func()
+	closedAtNext int
+}
+
+func (c *partNexter) Next(context.Context) ([]Message, error) {
+	c.closedAtNext = c.closed
+	if c.f != nil {
+		c.f()
+	}
+	return nil, nil
+}
+
+// A collector dropped while Step collects with it (a mailbox gone, a
+// rotation) is not closed before Next is done with it: Step closes it
+// after.
+func TestCollectorDroppedMidCollectClosedAfter(t *testing.T) {
+	fx, _, cur := rotated(t)
+	first, second := &partNexter{}, &partNexter{}
+	first.f = func() {
+		fx.m.mu.Lock()
+		fx.m.dropCollector()
+		fx.m.mu.Unlock()
+	}
+	fx.do(func(m *Manager) {
+		m.collector = &multiCollector{from: map[string]*collectPart{}, now: m.now, parts: []*collectPart{
+			{mailbox: cur, c: first, main: true}, {mailbox: cur, c: second, main: true}}}
+		m.handoffs = nil
+	})
+	fx.step()
+	if second.closedAtNext != 0 {
+		t.Fatal("closed while Next was still collecting with it")
+	}
+	if first.closed != 1 || second.closed != 1 {
+		t.Fatalf("closed %d, %d times after Next", first.closed, second.closed)
+	}
 }

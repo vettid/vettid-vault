@@ -267,16 +267,33 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	if err := m.handOff(ctx); err != nil {
 		return 0, err
 	}
+	m.mu.Lock()
+	if m.locked {
+		m.mu.Unlock()
+		return 0, ErrLocked
+	}
+	if m.collector != c {
+		m.mu.Unlock()
+		return 0, nil // a hand-off's batch replaced the collector: the next step takes the new one
+	}
+	m.collecting = c
+	m.mu.Unlock()
 	msgs, err := c.Next(ctx)
 	m.collectedCurrent()
 	m.mu.Lock()
+	m.collecting = nil
 	if m.collector != c {
 		// Dropped while it collected (a new set of mailboxes, a rotation):
 		// what it collected since stays owed to the drain, and what it
-		// holds is adopted by the next collector or processed (handOff).
+		// holds is adopted by the next collector or processed (handOff);
+		// one that holds nothing is closed now that Next is done with it.
 		m.drainKeep(c)
-		if mc, ok := c.(*multiCollector); ok && mc.holds() && !m.handedOff(mc) {
-			m.handoffs = append(m.handoffs, mc)
+		if mc, ok := c.(*multiCollector); ok && mc.holds() {
+			if !m.handedOff(mc) {
+				m.handoffs = append(m.handoffs, mc)
+			}
+		} else if mc, ok := c.(*multiCollector); !ok || !m.handedOff(mc) {
+			_ = c.Close()
 		}
 	} else if err != nil {
 		m.dropCollector()
@@ -353,11 +370,11 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 }
 
 // wantStream reports whether the vault would collect by stream (the
-// development WebSocket option): not while the unlock's drain is open, an
-// S9 wait has not started, old mailboxes are collected, or the current
+// development WebSocket option): not while the unlock's drain is open, a
+// dropped collector's messages wait (handOff), an S9 wait has not started, old mailboxes are collected, or the current
 // mailbox's collects are stopped (RK14). With m.mu held.
 func (m *Manager) wantStream() bool {
-	if !m.opt.WebSocket || !m.unlockDrain || m.s9Waiting() {
+	if !m.opt.WebSocket || !m.unlockDrain || m.s9Waiting() || m.handOffsHold() {
 		return false
 	}
 	return !m.relayRotation() || !m.collectsOld() && m.st.Relay.Collect.Stopped.IsZero()

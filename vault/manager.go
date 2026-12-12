@@ -515,6 +515,9 @@ type Manager struct {
 	// notBatch: the round being processed is not a batch (realBatch): the
 	// idle collector's, or one in which nothing was collected (judging).
 	notBatch bool
+	// collecting: the collector Step's Next is running on (dropCollector
+	// leaves it to Step).
+	collecting Collector
 	// inHandOff: the batch being processed is a dropped collector's
 	// (handOff), not a collect.
 	inHandOff bool

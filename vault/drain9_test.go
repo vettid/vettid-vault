@@ -86,8 +86,8 @@ func TestHandOffWaitsOnlyForMailboxesStillCollected(t *testing.T) {
 				{msg: Message{MsgID: "01L"}, part: left, at: t0.Add(1 * time.Second)},
 			}}
 		m.collector, m.handoffs = nil, []*multiCollector{mc}
-		if !m.multiSet()[old] || !m.multiSet()[cur] {
-			t.Fatalf("setup: set %v", m.multiSet())
+		if !m.survivors()[old] || !m.survivors()[cur] {
+			t.Fatalf("setup: set %v", m.survivors())
 		}
 	})
 	if err := fx.m.handOff(context.Background()); err != nil {

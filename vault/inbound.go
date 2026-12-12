@@ -385,10 +385,17 @@ func (m *Manager) wantStream() bool {
 	return !m.relayRotation() || !m.collectsOld() && m.st.Relay.Collect.Stopped.IsZero()
 }
 
-// HeldAnswerHoldBound is the longest the first batches after an unlock
-// hold back the due held neutral answers (0.80.0): the hold ends at the
-// first drain or this long after the unlock, whichever is first.
-const HeldAnswerHoldBound = 60 * time.Second
+// HeldAnswerHoldBound is the longest an unlock holds back the due held
+// neutral answers (0.100.8 §10.4.1): the hold ends when the unlock's drain
+// completes (§12.2) or this long after the unlock, whichever is first.
+const HeldAnswerHoldBound = 240 * time.Second
+
+// heldAnswersHeld reports whether the unlock's hold of the held neutral
+// answers still runs at now: the unlock's drain not complete, and less
+// than HeldAnswerHoldBound since the unlock. With m.mu held.
+func (m *Manager) heldAnswersHeld(now time.Time) bool {
+	return !m.unlockDrain && now.Sub(m.openedAt) < HeldAnswerHoldBound
+}
 
 // ProcessBatch handles one batch as §8.3 prescribes: for each message, in
 // order, dedupe, decrypt, authorize, apply and record; then flush state;
@@ -401,10 +408,11 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	}
 	now := m.now()
 	m.refreshOwnerCred()
-	// Held neutral answers that fell due while the vault was locked go out
-	// only after the first mailbox drain after the unlock, so that a
-	// withdraw collected in that drain still drops them (0.80.0, §10.4.1).
-	m.holdAnswers = !m.drainedOnce && now.Sub(m.openedAt) < HeldAnswerHoldBound
+	// Held neutral answers due while the vault was locked, or since the
+	// unlock, go out only once the unlock's drain has completed (or at the
+	// bound), at the end of the batch that ends the hold, so that a
+	// withdraw processed by then still drops them (0.100.8 §10.4.1).
+	m.holdAnswers = m.heldAnswersHeld(now)
 	m.notBatch = !realBatch(c, msgs)
 	defer func() { m.notBatch = false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
@@ -480,9 +488,12 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.reconfirmAll(end)        // §6.3.1: hs.confirm again, once per batch, unless one is queued
 	m.judgeRekeyFallbacks(end) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {
+		// The hold ends with this batch (the drain completed in it, or the
+		// bound passed by its end): the answers due by then go after its
+		// messages; later ones keep their due time.
 		m.holdAnswers = false
-		if m.drainedOnce {
-			m.sendHeldAnswers(end) // a bound that ended the hold sent them in housekeeping
+		if !m.heldAnswersHeld(end) {
+			m.sendHeldAnswers(end)
 		}
 	}
 	for _, id := range ephemeral {

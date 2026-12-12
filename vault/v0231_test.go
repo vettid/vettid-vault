@@ -218,9 +218,9 @@ func TestHeldAnswersAfterFirstDrain(t *testing.T) {
 	m.mu.Lock()
 	DropHeldAnswer(m.st.Connections["c9"].Asks, "data.decided", "01JB2Z6V9K3M4N5P6Q7R8S9T0V")
 	m.mu.Unlock()
-	_ = m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+	_ = m.ProcessBatch(context.Background(), unlockDrainPoint(m), nil)
 	if held() != 0 {
-		t.Fatalf("%d held after the first drain", held())
+		t.Fatalf("%d held after the unlock's drain", held())
 	}
 	// After that, housekeeping sends what is due as before.
 	m.mu.Lock()
@@ -262,16 +262,16 @@ func (d *devFixture) connMsg(t testing.TB, td *tdev, typ, body string) Message {
 	return Message{MsgID: fmt.Sprintf("w%d", d.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), JTI: "standing-" + td.peer.ID, Payload: raw}
 }
 
-// heldFixture is a vault just "unlocked" (its first drain still to come)
-// with a connection that has held neutral answers for the given refs, all
-// long due.
+// heldFixture is a vault just "unlocked" (its drain still to come) with a
+// connection that has held neutral answers for the given refs, all long
+// due.
 func heldFixture(t *testing.T, refs ...string) (*devFixture, *tdev) {
 	t.Helper()
 	d := newDevFixture(t)
 	td := d.asConnection(t, "c1", 0x70)
 	d.m.mu.Lock()
 	d.m.addFeature(withdrawStub{})
-	d.m.drainedOnce = false
+	d.m.drainedOnce, d.m.unlockDrain, d.m.drainPoints, d.m.drainOwed = false, false, nil, nil
 	d.m.openedAt = time.Now()
 	st := &AskState{}
 	for _, r := range refs {
@@ -313,7 +313,7 @@ const (
 func TestWithdrawInFirstDrainDropsHeldAnswer(t *testing.T) {
 	d, td := heldFixture(t, refB)
 	msg := d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB)))
-	if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg}); err != nil {
+	if err := d.m.ProcessBatch(context.Background(), unlockDrainPoint(d.m), []Message{msg}); err != nil {
 		t.Fatal(err)
 	}
 	// (relay.token.issued and other upkeep may go out; no answer may.)
@@ -331,7 +331,7 @@ func TestWithdrawInFirstDrainDropsHeldAnswer(t *testing.T) {
 		d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB))), // the second, not the first
 		d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refX))), // unknown: nothing
 	}
-	if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
+	if err := d.m.ProcessBatch(context.Background(), unlockDrainPoint(d.m), batch); err != nil {
 		t.Fatal(err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 2 || got[0] != refA || got[1] != refC {

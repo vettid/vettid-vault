@@ -132,8 +132,12 @@ type AskCooldownEntry struct {
 }
 
 // HeldAnswer is a suppressed ask's decline-shaped answer, sent at Due.
+// Exp is the ask's exp, the one the vault would give it were it open
+// (0.100.8 §10.4.1): an answer past it when it would be sent is dropped,
+// not sent. Zero for one held before 0.100.8, which is sent as before.
 type HeldAnswer struct {
 	Due  time.Time       `json:"due"`
+	Exp  time.Time       `json:"exp,omitzero"`
 	Type string          `json:"type"`
 	Ref  string          `json:"ref"`
 	Body json.RawMessage `json:"body"`
@@ -363,8 +367,8 @@ func CheckAsk(st *AskState, conn string, a Ask, others int, now time.Time, delay
 					due = now
 				}
 			}
-			st.Held = append(st.Held, HeldAnswer{Due: due.UTC().Truncate(time.Millisecond), Type: a.AnswerType, Ref: a.Ref,
-				Body: append(json.RawMessage(nil), a.Answer...)})
+			st.Held = append(st.Held, HeldAnswer{Due: due.UTC().Truncate(time.Millisecond), Exp: a.Exp.UTC(), Type: a.AnswerType,
+				Ref: a.Ref, Body: append(json.RawMessage(nil), a.Answer...)})
 		}
 		return v
 	}
@@ -467,7 +471,10 @@ func ResumeAsks(st *AskState, now time.Time) bool {
 	return changed
 }
 
-// DueAnswers removes and returns the held answers due at now.
+// DueAnswers removes and returns the held answers due at now, the time
+// they are sent. One whose ask's exp has passed by then is removed and not
+// returned (0.100.8 §10.4.1: dropped silently, as an open ask gets nothing
+// after its exp), which frees its place among the AskMaxHeld.
 func DueAnswers(st *AskState, now time.Time) []HeldAnswer {
 	if st == nil || len(st.Held) == 0 {
 		return nil
@@ -475,6 +482,9 @@ func DueAnswers(st *AskState, now time.Time) []HeldAnswer {
 	var due, kept []HeldAnswer
 	for _, h := range st.Held {
 		if !now.Before(h.Due) {
+			if !h.Exp.IsZero() && !now.Before(h.Exp) {
+				continue
+			}
 			due = append(due, h)
 		} else {
 			kept = append(kept, h)
@@ -561,11 +571,17 @@ func (m *Manager) connChanged(p *Peer, now time.Time) {
 func (m *Manager) sendHeldAnswers(now time.Time) {
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		p := m.st.Connections[id]
+		before := 0
+		if p.Asks != nil {
+			before = len(p.Asks.Held)
+		}
 		due := DueAnswers(p.Asks, now)
+		if before != 0 && len(p.Asks.Held) != before {
+			m.dirty = true // sent, or dropped past its exp
+		}
 		if len(due) == 0 {
 			continue
 		}
-		m.dirty = true
 		if p.State != PeerActive {
 			continue
 		}

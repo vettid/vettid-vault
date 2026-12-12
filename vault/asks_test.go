@@ -245,8 +245,10 @@ func TestAskHeldAnswers(t *testing.T) {
 	if v := CheckAsk(st, "c1", grantAsk("over", "x"), 0, askT0, time.Hour, r.rec); v.Reason != AskMuted || len(st.Held) != AskMaxHeld || len(r) != 1 {
 		t.Fatalf("17th: %+v, %d held", v, len(st.Held))
 	}
-	if due := DueAnswers(st, askT0.Add(7*time.Minute)); len(due) != 2 || len(st.Held) != AskMaxHeld-2 {
-		t.Fatalf("due: %d, left %d", len(due), len(st.Held))
+	// At 7 minutes r1 is due; r2 is too, but its exp (5 minutes) has
+	// passed: it is dropped, not returned, and frees its place (0.100.8).
+	if due := DueAnswers(st, askT0.Add(7*time.Minute)); len(due) != 1 || due[0].Ref != "r1" || len(st.Held) != AskMaxHeld-2 {
+		t.Fatalf("due: %+v, left %d", due, len(st.Held))
 	}
 }
 

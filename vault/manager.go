@@ -479,9 +479,10 @@ type Manager struct {
 	splitBrained bool
 	// drainedOnce: a collect has returned less than a full batch since
 	// this unlock, all given (of several mailboxes: each, with nothing of
-	// the unlock's backlog still held; drainingCollect); holdAnswers:
-	// housekeeping keeps back the due held neutral answers until then
-	// (0.80.0, §10.4.1).
+	// the unlock's backlog still held; drainingCollect); holdAnswers: the
+	// batch being processed began within the unlock's hold of the held
+	// neutral answers (heldAnswersHeld), so housekeeping keeps them back
+	// (0.100.8 §10.4.1).
 	drainedOnce, holdAnswers bool
 	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
 	// unlockdrain.go), until the vault locks: the rekey fallback is judged
@@ -538,9 +539,10 @@ type Manager struct {
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.
 	bWaits map[string]bool
-	// openedAt is when this Manager was made (the unlock): the hold ends
-	// at the first drain or HeldAnswerHoldBound after it, whichever is
-	// first, so a mailbox that stays full cannot hold the answers forever.
+	// openedAt is when this Manager was made (the unlock): the held
+	// neutral answers' hold ends when the unlock's drain completes or
+	// HeldAnswerHoldBound after it, whichever is first, so a mailbox that
+	// never drains cannot hold the answers forever.
 	openedAt    time.Time
 	lockPending bool
 	lockReason  string

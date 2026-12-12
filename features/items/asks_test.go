@@ -161,7 +161,13 @@ func TestAsksEveryKind(t *testing.T) {
 				if got := e.h.ReleaseAsks(at.Add(vault.AskDelayMin - time.Millisecond)); len(got) != 0 {
 					t.Fatal("answered within a minute")
 				}
-				got := e.h.ReleaseAsks(at.Add(vault.AskDelayMax))
+				// At its due time (at most AskDelayMax, and before the ask's
+				// exp: one released after it gets nothing, 0.100.8).
+				held := e.h.Asks["cA"].Held
+				if len(held) != 1 || held[0].Due.After(at.Add(vault.AskDelayMax)) {
+					t.Fatalf("held %+v", held)
+				}
+				got := e.h.ReleaseAsks(held[0].Due)
 				if len(got) != 1 || got[0].Type != k.answer {
 					t.Fatalf("held: %+v", got)
 				}
@@ -187,7 +193,11 @@ func TestAsksEveryKind(t *testing.T) {
 			if e.pendingSent(k.pending) != 0 || len(e.feedKinds()) != 0 || len(e.activity("drop.ask_muted")) != 1 {
 				t.Fatalf("muted: %v %v", e.h.Sent, e.h.Activities)
 			}
-			got := e.h.ReleaseAsks(e.clk.T.Add(time.Hour))
+			rel := e.clk.T.Add(time.Hour)
+			if h := e.h.Asks["cA"].Held; len(h) == 1 {
+				rel = h[0].Due // before the ask's exp (0.100.8: after it, nothing)
+			}
+			got := e.h.ReleaseAsks(rel)
 			if k.answer == "" && len(got) != 0 || k.answer != "" && (len(got) != 1 || !bytes.Contains(got[0].Body, []byte(id3))) {
 				t.Fatalf("muted answer %+v", got)
 			}

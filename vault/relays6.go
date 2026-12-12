@@ -363,15 +363,13 @@ func (m *Manager) s9Waiting() bool {
 	return false
 }
 
-// s9Note records a collected message for S9's boundary while a wait has
-// not started: one not processed is owed until it is (a rule-T deferral
-// counts as processed), with its deposited_at. With m.mu held.
+// s9Note records a collected message for S9's boundary: one not processed
+// is owed until it is (a rule-T deferral counts as processed), with its
+// deposited_at. It is kept for this unlock whatever S9's state, so that a
+// refusal after it still waits for it. With m.mu held.
 func (m *Manager) s9Note(msg Message, processed bool) {
 	if processed {
 		delete(m.s9Owed, msg.MsgID)
-		return
-	}
-	if !m.s9Waiting() {
 		return
 	}
 	if m.s9Owed == nil {
@@ -400,7 +398,7 @@ func (m *Manager) s9OwedBy(t time.Time) bool {
 // DrainSkew has been processed. A refusal from before this unlock (the
 // vault locked first) is judged the same way, after this unlock's drain.
 // With m.mu held, after the batch's messages.
-func (m *Manager) s9Boundary(c Collector, now time.Time) {
+func (m *Manager) s9Boundary(c Collector) {
 	if !m.unlockDrain || !m.s9Waiting() {
 		return
 	}
@@ -418,7 +416,7 @@ func (m *Manager) s9Boundary(c Collector, now time.Time) {
 			ok = ok && !m.shortAt[mb].Before(after)
 		}
 		if ok {
-			rec.S9Short, m.dirty = now.UTC(), true
+			rec.S9Short, m.dirty = m.now().UTC(), true // the decision's time, at the batch's end
 		}
 	}
 }

@@ -99,7 +99,10 @@ func (m *Manager) s1Tick(now time.Time) {
 		}
 		m.s1Bring(p, rec, now)
 		m.s9Tick(p, rec, now)
-		if !m.s1Ended(p, rec, now) {
+		// S1's end waits for the unlock's drain too (0.100.6 §12.2), as S9
+		// does: a refusal's fork warning that fell due while the vault was
+		// locked comes first, and RK9's S9 at S1's end is judged with it.
+		if !m.unlockDrain || !m.s1Ended(p, rec, now) {
 			continue
 		}
 		if p.suspended() {

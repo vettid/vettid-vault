@@ -333,8 +333,13 @@ func TestS1ClockTicks(t *testing.T) {
 			if at == "unlock" {
 				fx.restart() // the clock runs at the batches after it, once the mailbox was collected to its end
 			}
-			fx.batch()
-			fx.batch()
+			fx.batch() // no drain yet: S1's end waits for it (0.100.6 §12.2)
+			fx.do(func(m *Manager) {
+				if rec := m.st.Relay.Recipients["dev1"]; at == "unlock" && (rec == nil || rec.Stale) {
+					t.Fatal("S1's end judged before the unlock's drain")
+				}
+			})
+			fx.drainBatch()
 			fx.do(func(m *Manager) {
 				if rec := m.st.Relay.Recipients["dev1"]; rec == nil || !rec.Stale {
 					t.Fatalf("S1's clock did not run after the %s", at)

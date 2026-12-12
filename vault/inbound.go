@@ -417,7 +417,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		m.tickPendingB(p, now)
 	}
 	m.bWaits = nil
-	m.s9Boundary(c, now) // §3.4.1 S9: its 24 hours start at its boundary, after the drain
+	m.s9Boundary(c) // §3.4.1 S9: its 24 hours start at its boundary, after the drain
 	// The stream once the drain is complete and no S9 wait is left (not
 	// while old mailboxes are collected): the long-poll gives way.
 	if c == m.collector && !m.collectorStream && m.wantStream() {

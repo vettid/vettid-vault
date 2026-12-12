@@ -498,8 +498,8 @@ type Manager struct {
 	toStream    bool
 	// shortAt: for each mailbox, when its latest short long-poll collect
 	// since this unlock started; s9Owed: the collected messages not yet
-	// processed, recorded while an S9 wait has not started (an entry stays
-	// until processed), with their deposited_at
+	// processed this unlock (an entry stays until processed), with their
+	// deposited_at
 	// (zero: none given); toPoll: an S9 wait began while a stream collects,
 	// so the stream gives way to the long-poll (§3.4.1 S9, 0.100.6 §12.2).
 	shortAt map[string]time.Time

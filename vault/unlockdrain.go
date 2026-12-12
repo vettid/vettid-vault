@@ -128,7 +128,7 @@ func (m *Manager) drainKeep(c Collector) {
 		m.noteShort(mb, at)
 	}
 	for _, msg := range mc.heldMsgs() {
-		m.s9Note(msg, false) // S9's boundary owes them too, while it waits
+		m.s9Note(msg, false) // S9's boundary owes them too
 	}
 	for _, id := range mc.heldBy(m.drainT()) {
 		if m.drainOwed == nil {

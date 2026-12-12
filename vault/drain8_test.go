@@ -330,3 +330,37 @@ func TestRoundStartsNotCollected(t *testing.T) {
 		t.Fatal("a round in which every collect failed is a batch, as the round before")
 	}
 }
+
+// The peer an answer awaits hs.fin from is a connection when it is a new
+// one of that kind or a known connection; a device (new or known) and a
+// peer no longer known are not: drop.unacked_cap is filed accordingly.
+func TestAwaitingConn(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		var dev string
+		for id := range m.st.Devices {
+			dev = id
+			break
+		}
+		cases := []struct {
+			name string
+			aw   AwaitingHS
+			want bool
+		}{
+			{"new connection", AwaitingHS{PeerID: "n1", New: &Peer{Kind: KindConnection}}, true},
+			{"new app", AwaitingHS{PeerID: "n2", New: &Peer{Kind: KindApp}}, false},
+			{"known connection", AwaitingHS{PeerID: c}, true},
+			{"known device", AwaitingHS{PeerID: dev}, false},
+			{"unknown", AwaitingHS{PeerID: "gone"}, false},
+		}
+		if dev == "" {
+			t.Fatal("setup: no device")
+		}
+		for _, tc := range cases {
+			if got := awaitingConn(m, &tc.aw); got != tc.want {
+				t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+}

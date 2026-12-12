@@ -1201,7 +1201,8 @@ func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T
 			mc := &multiCollector{parts: []*collectPart{
 				{mailbox: "old-a", c: &mbResetter{m: m, msgs: []Message{resp}}}, // the drop, then its message
 				{mailbox: "old-b", c: &failNext{}},                              // fails: holds back what is later
-				{mailbox: m.st.Relay.Mailbox, c: main, main: true},
+				// collected past it: once old-b is out of the set, it may go
+				{mailbox: m.st.Relay.Mailbox, c: main, main: true, to: u.Add(2 * time.Minute)},
 			}, from: map[string]*collectPart{}, now: f.now, drainAfter: u.Add(DrainPointAfter),
 				stopped: func(string) bool { return false }, given: func(string, []string) {}}
 			m.mu.Lock()

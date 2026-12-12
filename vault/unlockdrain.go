@@ -27,9 +27,14 @@ func (m *Manager) judging() bool { return m.unlockDrain && !m.notBatch }
 // collect returned: each failed, was waited out (retry_after), or its
 // mailbox left the set (mailbox_unknown) or stopped (RK14).
 func realBatch(c Collector, msgs []Message) bool {
-	if len(msgs) > 0 {
-		return true
-	}
+	return len(msgs) > 0 || collectReturned(c)
+}
+
+// collectReturned reports whether a collect of c returned in its latest
+// round (an empty poll counts): not the idle collector's round, nor one of
+// several mailboxes in which every collect failed, was waited out, or
+// left, whatever held messages it gave.
+func collectReturned(c Collector) bool {
 	if isIdle(c) {
 		return false
 	}
@@ -37,6 +42,25 @@ func realBatch(c Collector, msgs []Message) bool {
 		return mc.collectedRound()
 	}
 	return true
+}
+
+// drainingCollect reports whether msgs from c ends the first drain: a
+// collect that returned fewer than max, all given. Of several mailboxes,
+// every one in the set collected so in the latest round that polled, and
+// nothing of the unlock's backlog (deposited by t) still held: the batch
+// that gives the last of it ends the drain, one released with no collect
+// included. Messages held only for their order are later traffic, which no
+// more holds the first drain than it would one mailbox's collect. Never
+// the idle collector's round, nor a dropped collector's batch
+// (ProcessBatch: inHandOff). With m.mu held.
+func (m *Manager) drainingCollect(c Collector, msgs []Message) bool {
+	if isIdle(c) {
+		return false
+	}
+	if mc, ok := c.(*multiCollector); ok {
+		return mc.drainedAll() && !heldDeposited(mc, m.drainT())
+	}
+	return len(msgs) < MaxBatch
 }
 
 // lastRealBatch reports whether c, a collector of a real batch, was
@@ -354,14 +378,18 @@ func (m *Manager) dropCollector() {
 // goes at once.
 //   - The vault's collector of several mailboxes adopts them all (adopt)
 //     and releases them by the rule (release), in order with what it
-//     collects itself. While a dropped collector
-//     holds messages, the next collector is one of several even for one
-//     mailbox (rotationCollector), and not a stream (wantStream).
-//   - With no collector (it was dropped in this step, or could not be
-//     made), the rule is judged on the dropped collector's own
-//     collected-to times, for the mailboxes still in the set (survivors).
-//   - With a collector of none (idle), or with no rotation (one mailbox),
-//     there is no other mailbox: they all go.
+//     collects itself. While a dropped collector holds messages, the next
+//     collector is one of several even for one mailbox (rotationCollector),
+//     and not a stream (wantStream).
+//   - With any other (none: it was dropped in this step, or could not be
+//     made; the idle collector; a lone one), the rule is judged on the
+//     dropped collector's own collected-to times, for the mailboxes still
+//     in the set (survivors). With no other mailbox in the set (no
+//     rotation, or none collected), they all go. Those times no longer
+//     move: what waits on them waits for the next collector of several,
+//     which adopts it. (A lone live collector while a dropped one holds
+//     messages is not made today: rotationCollector makes one of several
+//     then.)
 //
 // What goes is processed in batches of the dropped collector, which still
 // acks each to its mailbox; a dropped collector that holds nothing more is
@@ -375,11 +403,13 @@ func (m *Manager) handOff(ctx context.Context) error {
 			return nil
 		}
 		mc := m.handoffs[i]
-		limitFor := func(heldMsg) (time.Time, bool) { return time.Time{}, false }
-		switch live := m.collector.(type) {
-		case *multiCollector:
-			live.adopt(mc)
-		case nil:
+		var limitFor func(heldMsg) (time.Time, bool)
+		if live, ok := m.collector.(*multiCollector); ok {
+			live.adopt(mc) // it takes them all: nothing is left here to release
+			limitFor = func(heldMsg) (time.Time, bool) { return time.Time{}, false }
+		} else {
+			// Any other next collector (none, or one that cannot adopt):
+			// the rule, on the dropped collector's collected-to times.
 			set := m.survivors()
 			limitFor = func(h heldMsg) (time.Time, bool) {
 				var limit time.Time

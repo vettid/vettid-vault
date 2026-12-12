@@ -478,8 +478,10 @@ type Manager struct {
 	// state.
 	splitBrained bool
 	// drainedOnce: a collect has returned less than a full batch since
-	// this unlock; holdAnswers: housekeeping keeps back the due held
-	// neutral answers until then (0.80.0, §10.4.1).
+	// this unlock, all given (of several mailboxes: each, with nothing of
+	// the unlock's backlog still held; drainingCollect); holdAnswers:
+	// housekeeping keeps back the due held neutral answers until then
+	// (0.80.0, §10.4.1).
 	drainedOnce, holdAnswers bool
 	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
 	// unlockdrain.go), until the vault locks: the rekey fallback is judged

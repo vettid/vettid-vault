@@ -228,10 +228,13 @@ func TestBacklogBehindAnAdoptedMessage(t *testing.T) {
 		stopped: func(string) bool { return false }, given: func(string, []string) {},
 		held: []heldMsg{{msg: Message{MsgID: "x"}, part: lent, at: now.Add(-10 * time.Minute), handed: true}}}
 	var got []string
-	for range 3 {
+	for i := range 3 {
 		out, err := c.Next(context.Background())
 		if err != nil {
 			t.Fatal(err)
+		}
+		if i == 0 && len(out) != 0 {
+			t.Fatalf("went before the current mailbox's short collect: %d", len(out))
 		}
 		if len(got) == 0 && len(out) == 0 && len(c.held) != 1+MaxBatch {
 			t.Fatalf("a full collect behind the adopted message: %d held", len(c.held))

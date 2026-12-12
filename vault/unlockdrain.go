@@ -46,12 +46,13 @@ func collectReturned(c Collector) bool {
 
 // drainingCollect reports whether msgs from c ends the first drain: a
 // collect that returned fewer than max, all given. Of several mailboxes,
-// every one in the set collected so in the round, and nothing of the
-// unlock's backlog (deposited by t) still held (the batch released is not
-// what was collected); messages held only for their order are later
-// traffic, which no more holds the first drain than it would one mailbox's
-// collect. Never the idle collector's round, nor held messages given with
-// no collect. With m.mu held.
+// every one in the set collected so in the latest round that polled, and
+// nothing of the unlock's backlog (deposited by t) still held: the batch
+// that gives the last of it ends the drain, one released with no collect
+// included. Messages held only for their order are later traffic, which no
+// more holds the first drain than it would one mailbox's collect. Never
+// the idle collector's round, nor a dropped collector's batch
+// (ProcessBatch: inHandOff). With m.mu held.
 func (m *Manager) drainingCollect(c Collector, msgs []Message) bool {
 	if isIdle(c) {
 		return false
@@ -384,7 +385,11 @@ func (m *Manager) dropCollector() {
 //     made; the idle collector; a lone one), the rule is judged on the
 //     dropped collector's own collected-to times, for the mailboxes still
 //     in the set (survivors). With no other mailbox in the set (no
-//     rotation, or none collected), they all go.
+//     rotation, or none collected), they all go. Those times no longer
+//     move: what waits on them waits for the next collector of several,
+//     which adopts it. (A lone live collector while a dropped one holds
+//     messages is not made today: rotationCollector makes one of several
+//     then.)
 //
 // What goes is processed in batches of the dropped collector, which still
 // acks each to its mailbox; a dropped collector that holds nothing more is

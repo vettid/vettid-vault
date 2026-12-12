@@ -308,3 +308,25 @@ func TestLastRealBatchAfterWhatItHolds(t *testing.T) {
 		}
 	})
 }
+
+// Each round starts not collected (0.100.7 §12.2 "a real batch"): a round
+// of a collector with no main part in which every collect failed is not a
+// batch, though the round before it collected.
+func TestRoundStartsNotCollected(t *testing.T) {
+	part := &collectPart{mailbox: "old-a", c: &fakeCollector{}}
+	mc := &multiCollector{parts: []*collectPart{part}, from: map[string]*collectPart{}, now: time.Now,
+		stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	if _, err := mc.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !realBatch(mc, nil) {
+		t.Fatal("setup: a round whose collect returned is not a batch")
+	}
+	part.c = &failNext{}
+	if _, err := mc.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if realBatch(mc, nil) {
+		t.Fatal("a round in which every collect failed is a batch, as the round before")
+	}
+}

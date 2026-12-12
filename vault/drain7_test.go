@@ -122,6 +122,8 @@ func TestLeftUnackedCapBeforeTheFin(t *testing.T) {
 		}
 		batch = append(batch, Message{MsgID: fmt.Sprintf("pre-fin-%02d", i), Sender: relayauth.EncodeKey(n.addr.PK), Payload: raw})
 	}
+	sink := &recSink{}
+	d.m.addFeature(sink)
 	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, batch)
 	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, batch[:1]) // a repeat takes no new slot
 	d.m.mu.Lock()
@@ -157,6 +159,19 @@ func TestLeftUnackedCapBeforeTheFin(t *testing.T) {
 	}
 	if strings.Join(refs, ",") != "1,2" {
 		t.Fatalf("drop.unacked_cap counts %v, want 1 then 2", refs)
+	}
+	// The new peer is a connection: filed under it, not as a device.
+	filed := 0
+	for _, a := range sink.got {
+		if a.Kind == "drop.unacked_cap" {
+			filed++
+			if a.ConnectionID != peer || a.DeviceID != "" {
+				t.Fatalf("drop.unacked_cap filed under connection %q, device %q", a.ConnectionID, a.DeviceID)
+			}
+		}
+	}
+	if filed != 2 {
+		t.Fatalf("drop.unacked_cap activities %d, want 2", filed)
 	}
 }
 

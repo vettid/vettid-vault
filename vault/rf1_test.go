@@ -1220,11 +1220,14 @@ func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T
 				if !owed || seen || waits != 1 {
 					t.Fatalf("collected after the drop and held, the step failed: owed %v, processed %v, handed off %d", owed, seen, waits)
 				}
+				// The next step's collect fails too: what is handed off is
+				// processed first, at the step's start, not only after a
+				// batch that went through.
 				m.mu.Lock()
-				m.collector = &pollNext{} // the next step's collector
+				m.collector = &failNext{}
 				m.mu.Unlock()
-				if _, err := m.Step(context.Background()); err != nil {
-					t.Fatal(err)
+				if _, err := m.Step(context.Background()); err == nil {
+					t.Fatal("setup: the next step's collect did not fail")
 				}
 				m.mu.Lock()
 				owed = m.drainOwed["late-held"]

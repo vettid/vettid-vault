@@ -2,7 +2,6 @@ package vault
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -602,26 +601,4 @@ func TestS1SuspendedKeepsNoKey(t *testing.T) {
 			t.Fatal("a suspended connection's held deposit kept the old key")
 		}
 	})
-}
-
-// queueCollector gives its batches in turn, then nothing.
-type queueCollector struct{ batches [][]Message }
-
-func (c *queueCollector) Next(context.Context) ([]Message, error) {
-	if len(c.batches) == 0 {
-		return nil, nil
-	}
-	b := c.batches[0]
-	c.batches = c.batches[1:]
-	return b, nil
-}
-func (*queueCollector) Ack(context.Context, string) error { return nil }
-func (*queueCollector) Close() error                      { return nil }
-
-func waiting(n int, at time.Time, tag string) []Message {
-	out := make([]Message, n)
-	for i := range out {
-		out[i] = Message{MsgID: fmt.Sprintf("%s-%02d", tag, i), DepositedAt: at.UTC().Format(time.RFC3339Nano)}
-	}
-	return out
 }

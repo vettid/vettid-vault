@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -99,7 +100,8 @@ func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
 // hs.init from p whose from.ik is from and whose carried links are links:
 // rejected_ik (the Rejected row, rejectedLinks), then ancestor_ik when from
 // is an ancestor of p's current ik, with or without links leading back to
-// it; "" else. It is judged after the init's links are recorded as seen
+// it; "" else. (A reconnect's Unknown row is respondReconnect's, knownIK.)
+// It is judged after the init's links are recorded as seen
 // (§3.4.1 rule C) and before features are noted or anything is minted or
 // sent (tokens, an epoch, an awaiting answer, the hs.resp): an old copy at
 // an ancestor ik is answered nothing. Its backward links otherwise are judged at its
@@ -112,6 +114,22 @@ func (p *Peer) initRefused(from []byte, links []*handshake.Rotation) string {
 		return "ancestor_ik"
 	}
 	return ""
+}
+
+// knownIK reports whether ik is p's current ik, or the ik p's current one
+// reaches through links (Table B's Current and Reached rows). It judges as
+// the responder library does (ResolveChainKnown), on the ik alone: a bad
+// chain under the stored ik, or a bad KEM, is left to the library's
+// checks, so a known ik is never taken as unknown.
+func (p *Peer) knownIK(ik []byte, links []*handshake.Rotation) bool {
+	if len(ik) == ed25519.PublicKeySize && bytes.Equal(ik, p.IK) {
+		return true
+	}
+	if len(links) == 0 {
+		return false
+	}
+	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), links)
+	return err == nil && bytes.Equal(final, ik)
 }
 
 // rejectedLinks is linksRefused's Rejected row alone (initRefused's first

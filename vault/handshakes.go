@@ -433,7 +433,14 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// with or without links leading back to it, is refused (ancestor_ik)
 	// and the reconnect also reconnect_refused (§6.6), here, before its
 	// features are noted and before any token is minted or answer sent.
-	if reason := p.initRefused(body.From.IK, body.Rotations); reason != "" {
+	// Then the Unknown row (§6.6, 0.100.3): from.ik neither the stored ik
+	// nor reached from it through the carried links is refused
+	// (unknown_ik), and only that, at the hs.init, likewise.
+	reason := p.initRefused(body.From.IK, body.Rotations)
+	if reason == "" && !p.knownIK(body.From.IK, body.Rotations) {
+		reason = "unknown_ik"
+	}
+	if reason != "" {
 		m.refusePeerKey(p, reason, now)
 		if reason == "ancestor_ik" {
 			m.audit(now, "reconnect_refused", p.ID)

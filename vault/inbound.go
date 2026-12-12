@@ -256,11 +256,12 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	if err := m.beforeCollect(ctx); err != nil {
 		return 0, err
 	}
-	if err := m.handOff(ctx); err != nil {
-		return 0, err
-	}
 	c, err := m.getCollector(ctx)
 	if err != nil {
+		return 0, err
+	}
+	// What dropped collectors hold: adopted by c, or processed first.
+	if err := m.handOff(ctx); err != nil {
 		return 0, err
 	}
 	msgs, err := c.Next(ctx)
@@ -269,7 +270,7 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	if m.collector != c {
 		// Dropped while it collected (a new set of mailboxes, a rotation):
 		// what it collected since stays owed to the drain, and what it
-		// holds is processed (handOff) once its batch is.
+		// holds is adopted by the next collector or processed (handOff).
 		m.drainKeep(c)
 		if mc, ok := c.(*multiCollector); ok && mc.holds() && !m.handedOff(mc) {
 			m.handoffs = append(m.handoffs, mc)
@@ -418,7 +419,8 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 
 	// The batch's end: its decisions take the time after its messages.
 	end := m.now()
-	if len(msgs) < MaxBatch && !m.notBatch {
+	// A dropped collector's batch (handOff) is no collect: not the first drain.
+	if mc, ok := c.(*multiCollector); len(msgs) < MaxBatch && !m.notBatch && !(ok && m.handedOff(mc)) {
 		m.attDrained()
 		m.drainedOnce = true
 	}

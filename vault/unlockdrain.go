@@ -50,6 +50,11 @@ func (m *Manager) lastRealBatch(c Collector) bool {
 	if mc, ok := c.(*multiCollector); ok && mc.holds() {
 		return false // what it holds is processed first (handOff): the last of it is the last real batch
 	}
+	for _, h := range m.handoffs {
+		if h.holds() {
+			return false // another dropped collector still holds messages
+		}
+	}
 	return !m.st.Relay.Collect.Stopped.IsZero() && !m.collectsOld()
 }
 
@@ -143,6 +148,7 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 	}
 	ids := m.leftIDs[r]
 	if !ids[id] && len(ids) >= LeftUnackedCap {
+		now = m.now() // the cap is full: expiry judged at this admission, not at the batch's start
 		for other := range ids {
 			if o, ok := m.obls[other]; ok && m.oblExpired(o, now) {
 				m.oblDone(other) // its slot is free
@@ -334,33 +340,79 @@ func (m *Manager) dropCollector() {
 	_ = c.Close()
 }
 
-// handOff processes, in order, the messages a dropped collector held
-// (dropCollector), in batches of that collector (no longer the vault's),
-// then closes it; acks still go to their mailboxes. Step runs it, without
-// m.mu held, before it collects and after each batch. A collector dropped
-// while it collected (Step) is handed off there too.
+// handOff deals with the messages a dropped collector held
+// (dropCollector; a message already returned to the vault is processed
+// whatever happens to its mailbox, 0.100.7 §12.2) without breaking the
+// order across mailboxes (§3.4.1 "Order of processing"):
+//   - the vault's collector of several mailboxes adopts those from the
+//     mailboxes it collects: they stay held behind every mailbox's
+//     collected-to;
+//   - with no collector yet, those from the mailboxes the next one will
+//     collect (multiSet) wait for it;
+//   - the rest (a mailbox that left the set, or a collector of one
+//     mailbox, which holds nothing back) are processed now, in order, in
+//     batches of the dropped collector; acks still go to their mailboxes.
+//
+// A dropped collector that holds nothing more is closed. Step runs it,
+// without m.mu held, after it takes its collector and after each batch.
 func (m *Manager) handOff(ctx context.Context) error {
-	for {
+	for i := 0; ; {
 		m.mu.Lock()
-		if m.locked || len(m.handoffs) == 0 {
+		if m.locked || i >= len(m.handoffs) {
 			m.mu.Unlock()
 			return nil
 		}
-		mc := m.handoffs[0]
+		mc := m.handoffs[i]
+		var waits map[string]bool
+		switch live := m.collector.(type) {
+		case *multiCollector:
+			live.adopt(mc)
+		case nil:
+			waits = m.multiSet()
+		}
 		m.mu.Unlock()
-		if msgs := mc.releaseAll(); len(msgs) > 0 {
+		if msgs := mc.releaseWhere(func(mb string) bool { return !waits[mb] }); len(msgs) > 0 {
 			if err := m.ProcessBatch(ctx, mc, msgs); err != nil {
 				return err
 			}
 			continue
 		}
+		if mc.holds() {
+			i++ // what it holds waits for the next collector
+			continue
+		}
 		m.mu.Lock()
-		if len(m.handoffs) > 0 && m.handoffs[0] == mc {
-			m.handoffs = m.handoffs[1:]
+		for j, h := range m.handoffs {
+			if h == mc {
+				m.handoffs = append(m.handoffs[:j:j], m.handoffs[j+1:]...)
+				break
+			}
 		}
 		m.mu.Unlock()
 		_ = mc.Close()
 	}
+}
+
+// multiSet is the set of mailboxes a collector of several would collect
+// now (the current one unless its collects ended, and each old one still
+// collected), or nil when there would be one or none. With m.mu held.
+func (m *Manager) multiSet() map[string]bool {
+	if !m.relayRotation() {
+		return nil
+	}
+	set := map[string]bool{}
+	if m.st.Relay.Collect.Stopped.IsZero() {
+		set[m.st.Relay.Mailbox] = true
+	}
+	for _, o := range m.st.Relay.Old {
+		if o.Collect.Stopped.IsZero() {
+			set[o.Mailbox] = true
+		}
+	}
+	if len(set) < 2 {
+		return nil
+	}
+	return set
 }
 
 // drainKeep: while the drain is open, what a dropped collector of several

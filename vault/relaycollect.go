@@ -274,7 +274,7 @@ func (m *Manager) noteCollected(c Collector, msgs []Message, processed []bool) {
 	}
 	touched := map[*MailboxCollect]bool{}
 	for i, msg := range msgs {
-		r := m.collectRec(collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox))
+		r := m.collectRec(collectMailbox(c, msg.MsgID, m.polledMailbox())) // a lone collector's: the one it polls
 		if r == nil {
 			continue
 		}
@@ -581,6 +581,14 @@ func (c *multiCollector) holdsID(id string) bool {
 // here, whatever the collected-to times: the collector was dropped, and
 // what it holds is processed (handOff).
 func (c *multiCollector) releaseAll() []Message {
+	return c.releaseWhere(func(string) bool { return true })
+}
+
+// releaseWhere returns, in order, at most a batch of the messages held
+// here from the mailboxes give says, whatever the collected-to times: the
+// collector was dropped, and those are processed now (handOff); the rest
+// stay held.
+func (c *multiCollector) releaseWhere(give func(mailbox string) bool) []Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sort.SliceStable(c.held, func(i, j int) bool {
@@ -590,13 +598,63 @@ func (c *multiCollector) releaseAll() []Message {
 		}
 		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
 	})
-	n := min(len(c.held), MaxBatch)
-	out := make([]Message, n)
-	for i := range n {
-		out[i] = c.held[i].msg
+	var out []Message
+	keep := c.held[:0]
+	for _, h := range c.held {
+		if len(out) < MaxBatch && give(h.part.mailbox) {
+			out = append(out, h.msg)
+			continue
+		}
+		keep = append(keep, h)
 	}
-	c.held = append(c.held[:0], c.held[n:]...)
+	c.held = keep
 	return out
+}
+
+// adopt takes over what dropped holds from the mailboxes c collects
+// (§3.4.1 "Order of processing": a message already collected keeps its
+// place): each is held here at its first time, behind every mailbox's
+// collected-to, as if collected here, and acked through c's part for its
+// mailbox (an ack is by mailbox and id). What c cannot take stays in
+// dropped. The two collectors' locks are taken one after the other, never
+// together.
+func (c *multiCollector) adopt(dropped *multiCollector) {
+	if c == dropped {
+		return
+	}
+	parts := map[string]*collectPart{}
+	c.mu.Lock()
+	for _, p := range c.parts {
+		if !p.gone {
+			parts[p.mailbox] = p
+		}
+	}
+	c.mu.Unlock()
+	var take []heldMsg
+	dropped.mu.Lock()
+	keep := dropped.held[:0]
+	for _, h := range dropped.held {
+		if p := parts[h.part.mailbox]; p != nil {
+			h.part = p
+			take = append(take, h)
+			delete(dropped.from, h.msg.MsgID)
+			continue
+		}
+		keep = append(keep, h)
+	}
+	dropped.held = keep
+	dropped.mu.Unlock()
+	if len(take) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, h := range take {
+		c.from[h.msg.MsgID] = h.part
+		if !c.isHeld(h.msg.MsgID) {
+			c.held = append(c.held, h)
+		}
+	}
+	c.mu.Unlock()
 }
 
 // collectedRound reports whether a collect returned in the latest round.
@@ -894,5 +952,5 @@ func (m *Manager) noteBatchDrained(c Collector, msgs []Message, now time.Time) {
 	for _, msg := range msgs {
 		got[msg.MsgID] = true
 	}
-	m.noteDrained(m.st.Relay.Mailbox, got, nil, now)
+	m.noteDrained(m.polledMailbox(), got, nil, now) // the mailbox it polls, as drainNote
 }

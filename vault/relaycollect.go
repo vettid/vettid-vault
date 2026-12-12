@@ -581,15 +581,6 @@ func (c *multiCollector) holdsID(id string) bool {
 // here, whatever the collected-to times: the collector was dropped, and
 // what it holds is processed (handOff).
 func (c *multiCollector) releaseAll() []Message {
-	return c.releaseWhere(func(string) bool { return true })
-}
-
-// releaseWhere returns, in order, at most a batch of the messages held
-// here, whatever the collected-to times, up to the first one from a
-// mailbox give refuses: the collector was dropped, and those are
-// processed now (handOff); that one and every later one stay held, so
-// nothing passes a message that waits (§3.4.1 "Order of processing").
-func (c *multiCollector) releaseWhere(give func(mailbox string) bool) []Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sort.SliceStable(c.held, func(i, j int) bool {
@@ -599,10 +590,7 @@ func (c *multiCollector) releaseWhere(give func(mailbox string) bool) []Message 
 		}
 		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
 	})
-	n := 0
-	for n < len(c.held) && n < MaxBatch && give(c.held[n].part.mailbox) {
-		n++
-	}
+	n := min(len(c.held), MaxBatch)
 	out := make([]Message, n)
 	for i := range n {
 		out[i] = c.held[i].msg
@@ -618,8 +606,10 @@ func (c *multiCollector) releaseWhere(give func(mailbox string) bool) []Message 
 // as if collected here. One from a mailbox c collects is acked through c's
 // part for it (an ack is by mailbox and id); one from a mailbox that left
 // the set through its old part's collector, which c now owns as a part
-// that is gone (never collected; closed with c). The two collectors' locks
-// are taken one after the other, never together.
+// that is gone (never collected; closed with c: a stream kept open meanwhile
+// is read by nobody, and a collector of several never has one, wantStream
+// being false while old mailboxes are collected). The two collectors'
+// locks are taken one after the other, never together.
 func (c *multiCollector) adopt(dropped *multiCollector) {
 	if c == dropped {
 		return

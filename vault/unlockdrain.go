@@ -217,8 +217,8 @@ func (m *Manager) retention() time.Duration {
 // none was given, its first collect) plus the relay's retention plus
 // DrainSkew has passed counts as handled; one whose mailbox has left the
 // live collector's set is retired (the vault no longer has its bytes),
-// unless a dropped collector still holds it: that one is processed
-// (handOff). With m.mu held.
+// unless a dropped collector, or the collector that adopted what one held,
+// still holds it: that one is processed (handOff, adopt). With m.mu held.
 func (m *Manager) sweepObligations(c Collector, now time.Time) {
 	set, live := m.collectSet(c)
 	for id, o := range m.obls {
@@ -228,9 +228,13 @@ func (m *Manager) sweepObligations(c Collector, now time.Time) {
 	}
 }
 
-// handOffHolds reports whether a dropped collector waiting in handoffs
-// still holds message id. With m.mu held.
+// handOffHolds reports whether a dropped collector waiting in handoffs,
+// or the collector that adopted what one held, still holds message id.
+// With m.mu held.
 func (m *Manager) handOffHolds(id string) bool {
+	if mc, ok := m.collector.(*multiCollector); ok && mc.holdsID(id) {
+		return true
+	}
 	for _, h := range m.handoffs {
 		if h.holdsID(id) {
 			return true
@@ -347,9 +351,9 @@ func (m *Manager) dropCollector() {
 //   - the vault's collector of several mailboxes adopts them all (adopt):
 //     they stay held behind the collected-to of every mailbox it collects;
 //   - with no collector yet (it was dropped in this step, or could not be
-//     made), they are processed in order up to the first from a mailbox
-//     the next collector will collect (multiSet), which waits for it with
-//     every later one;
+//     made), they wait for the next one while it will collect several
+//     mailboxes (multiSet): another mailbox may not be collected past
+//     them yet;
 //   - with a collector of one mailbox, or none to come, which holds
 //     nothing back, they are all processed now, in order.
 //
@@ -366,23 +370,20 @@ func (m *Manager) handOff(ctx context.Context) error {
 			return nil
 		}
 		mc := m.handoffs[i]
-		var waits map[string]bool
+		wait := false
 		switch live := m.collector.(type) {
 		case *multiCollector:
 			live.adopt(mc)
 		case nil:
-			waits = m.multiSet()
+			wait = m.multiSet() != nil
 		}
 		m.mu.Unlock()
-		if msgs := mc.releaseWhere(func(mb string) bool { return !waits[mb] }); len(msgs) > 0 {
-			m.mu.Lock()
-			m.handOffBatch = true
-			m.mu.Unlock()
-			err := m.ProcessBatch(ctx, mc, msgs)
-			m.mu.Lock()
-			m.handOffBatch = false
-			m.mu.Unlock()
-			if err != nil {
+		if wait {
+			i++
+			continue
+		}
+		if msgs := mc.releaseAll(); len(msgs) > 0 {
+			if err := m.handOffBatch(ctx, mc, msgs); err != nil {
 				return err
 			}
 			continue
@@ -401,6 +402,20 @@ func (m *Manager) handOff(ctx context.Context) error {
 		m.mu.Unlock()
 		_ = mc.Close()
 	}
+}
+
+// handOffBatch processes a batch of a dropped collector's messages,
+// flagged as no collect (inHandOff).
+func (m *Manager) handOffBatch(ctx context.Context, mc *multiCollector, msgs []Message) error {
+	m.mu.Lock()
+	m.inHandOff = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.inHandOff = false
+		m.mu.Unlock()
+	}()
+	return m.ProcessBatch(ctx, mc, msgs)
 }
 
 // multiSet is the set of mailboxes a collector of several would collect

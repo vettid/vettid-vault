@@ -133,13 +133,13 @@ type closeCount struct {
 func (c *closeCount) Close() error { c.closed++; return nil }
 
 // A hand-off batch is at most a batch.
-func TestReleaseWhereIsAtMostABatch(t *testing.T) {
+func TestReleaseAllIsAtMostABatch(t *testing.T) {
 	p := &collectPart{mailbox: "left", c: &fakeCollector{}}
 	mc := &multiCollector{from: map[string]*collectPart{}}
 	for i := range MaxBatch + 1 {
 		mc.held = append(mc.held, heldMsg{msg: Message{MsgID: fmt.Sprintf("m%04d", i)}, part: p})
 	}
-	if n := len(mc.releaseWhere(func(string) bool { return true })); n != MaxBatch {
+	if n := len(mc.releaseAll()); n != MaxBatch {
 		t.Fatalf("released %d", n)
 	}
 	if !mc.holdsID(fmt.Sprintf("m%04d", MaxBatch)) {
@@ -165,6 +165,30 @@ func TestDroppedCollectorsOwnBatchIsADrain(t *testing.T) {
 	fx.do(func(m *Manager) {
 		if !m.drainedOnce || !slices.Contains(m.handoffs, mc) {
 			t.Fatal("a real collect's short batch did not count as the first drain")
+		}
+	})
+}
+
+// An adopted message of a mailbox that left the set keeps its obligation
+// while the collector that adopted it holds it: the vault still has its
+// bytes (0.100.7 §12.2).
+func TestAdoptedMessageKeepsItsObligation(t *testing.T) {
+	fx, _, cur := rotated(t)
+	fx.do(func(m *Manager) {
+		now := m.now()
+		main := &collectPart{mailbox: cur, c: &fakeCollector{}, main: true, to: now}
+		gone := &collectPart{mailbox: "left-mb", c: &fakeCollector{}, gone: true}
+		live := &multiCollector{parts: []*collectPart{gone, main}, from: map[string]*collectPart{"01G": gone}, now: m.now,
+			held: []heldMsg{{msg: Message{MsgID: "01G"}, part: gone, at: now}}}
+		m.collector = live
+		m.noteObl(Message{MsgID: "01G", DepositedAt: now.Format(time.RFC3339Nano)}, "left-mb")
+		m.noteObl(Message{MsgID: "01R", DepositedAt: now.Format(time.RFC3339Nano)}, "left-mb")
+		m.sweepObligations(live, now)
+		if _, ok := m.obls["01G"]; !ok {
+			t.Fatal("the adopted message's obligation was retired while its bytes are held")
+		}
+		if _, ok := m.obls["01R"]; ok {
+			t.Fatal("setup: a message of the left mailbox held by nobody was not retired")
 		}
 	})
 }

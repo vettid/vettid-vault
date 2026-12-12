@@ -69,10 +69,10 @@ func TestDroppedCollectorsHeldKeepTheirPlace(t *testing.T) {
 	}
 }
 
-// With no collector yet, a dropped collector's messages are processed in
-// order up to the first from a mailbox the next collector will collect:
-// that one waits for it, and so does every later one, also of a mailbox
-// that left the set.
+// With no collector yet, while the next one will collect several
+// mailboxes, a dropped collector's messages all wait for it, also those
+// of a mailbox that left the set: another mailbox may not be collected
+// past them yet.
 func TestHandOffWaitsOnlyForMailboxesStillCollected(t *testing.T) {
 	fx, old, cur := rotated(t)
 	t0 := testNow().UTC()
@@ -94,13 +94,10 @@ func TestHandOffWaitsOnlyForMailboxesStillCollected(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) {
-		if _, seen := m.st.SeenMsgIDs["01L"]; !seen {
-			t.Fatal("the left mailbox's earlier message was not processed")
+		if len(m.handoffs) != 1 || !m.handoffs[0].holdsID("01K") || !m.handoffs[0].holdsID("01M") || !m.handoffs[0].holdsID("01L") {
+			t.Fatal("the dropped collector's messages did not all wait")
 		}
-		if len(m.handoffs) != 1 || !m.handoffs[0].holdsID("01K") || !m.handoffs[0].holdsID("01M") || m.handoffs[0].holdsID("01L") {
-			t.Fatal("the still-collected mailbox's message, or the later one behind it, did not wait")
-		}
-		for _, id := range []string{"01K", "01M"} {
+		for _, id := range []string{"01L", "01K", "01M"} {
 			if _, seen := m.st.SeenMsgIDs[id]; seen {
 				t.Fatalf("%s processed before the next collector", id)
 			}

@@ -62,6 +62,7 @@ type rotWorld struct {
 	queue      map[string][]Message
 	inflight   map[string]bool
 	collectErr map[string]error
+	openErr    error // every Collector call's answer (nil: a collector; drain10_test.go)
 	collects   []string
 	acks       []string
 }
@@ -190,7 +191,11 @@ func (r *rotRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateA
 func (r *rotRelay) Collector(_ context.Context, ws bool) (Collector, error) {
 	r.w.mu.Lock()
 	r.w.wsAsked[mailboxOf(r.key)] = ws
+	err := r.w.openErr
 	r.w.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return &rotCollector{w: r.w, mb: mailboxOf(r.key)}, nil
 }
 
@@ -427,6 +432,30 @@ func (fx *rotFx) credRotate() error {
 func (fx *rotFx) batch() {
 	fx.t.Helper()
 	if err := fx.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil && !errors.Is(err, ErrLocked) {
+		fx.t.Fatal(err)
+	}
+}
+
+// drainBatch is batch from a live long-poll collector of the current
+// mailbox whose collect was short and started at the unlock's drain point:
+// the unlock's drain (0.100.6 §12.2) completes at the first such batch
+// with nothing owed.
+func (fx *rotFx) drainBatch() {
+	fx.t.Helper()
+	m := fx.m
+	m.mu.Lock()
+	pc := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	prev, prevMb := m.collector, m.collectorMailbox
+	m.collector, m.collectorMailbox = pc, m.st.Relay.Mailbox
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.collector == pc {
+			m.collector, m.collectorMailbox = prev, prevMb
+		}
+		m.mu.Unlock()
+	}()
+	if err := m.ProcessBatch(context.Background(), pc, nil); err != nil && !errors.Is(err, ErrLocked) {
 		fx.t.Fatal(err)
 	}
 }

@@ -1388,7 +1388,7 @@ func pumpOnly(t *testing.T, from, to *devFixture, pred func(*envelope.Envelope) 
 	from.relay.deposits = kept
 	from.relay.mu.Unlock()
 	if len(msgs) > 0 {
-		if err := to.m.ProcessBatch(context.Background(), &fakeCollector{}, msgs); err != nil {
+		if err := to.batch(msgs); err != nil {
 			t.Fatal(err)
 		}
 	}

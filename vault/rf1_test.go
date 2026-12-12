@@ -479,7 +479,7 @@ func (f *ikl) rf1Drain(age, u time.Duration) *Manager {
 	m := f.d.m
 	m.mu.Lock()
 	m.openedAt = f.now().Add(-u)
-	m.drainedOnce, m.unlockDrain, m.s1Drained, m.drainPoints, m.drainOwed = false, false, false, nil, nil
+	m.drainedOnce, m.unlockDrain, m.drainPoints, m.drainOwed = false, false, nil, nil
 	m.mu.Unlock()
 	return m
 }
@@ -547,20 +547,20 @@ func TestRekeyFallbackDrainWaitsForUnprocessed(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
 	m.mu.Lock()
-	m.drainNote(Message{MsgID: "left", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, false)
-	m.drainNote(Message{MsgID: "later", DepositedAt: m.openedAt.Add(90*time.Second + time.Second).Format(time.RFC3339Nano)}, false)
-	m.drainNote(Message{MsgID: "at-t", DepositedAt: m.openedAt.Add(90 * time.Second).Format(time.RFC3339Nano)}, false)
+	m.drainNote(Message{MsgID: "left", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, "", false)
+	m.drainNote(Message{MsgID: "later", DepositedAt: m.openedAt.Add(90*time.Second + time.Second).Format(time.RFC3339Nano)}, "", false)
+	m.drainNote(Message{MsgID: "at-t", DepositedAt: m.openedAt.Add(90 * time.Second).Format(time.RFC3339Nano)}, "", false)
 	m.mu.Unlock()
 	short := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
 	if f.rf1Batch(m, short) {
 		t.Fatal("judged while a message deposited by t was unprocessed")
 	}
 	m.mu.Lock()
-	m.drainNote(Message{MsgID: "left"}, true)
+	m.drainNote(Message{MsgID: "left"}, "", true)
 	if !m.drainOwed["at-t"] || m.drainOwed["later"] {
 		t.Fatal("t is not the unlock plus 90 s")
 	}
-	m.drainNote(Message{MsgID: "at-t"}, true)
+	m.drainNote(Message{MsgID: "at-t"}, "", true)
 	m.mu.Unlock()
 	if !f.rf1Batch(m, short) {
 		t.Fatal("not judged once it was processed (one deposited after t does not count)")
@@ -1020,7 +1020,7 @@ func TestRekeyFallbackDrainNotFromADroppedCollector(t *testing.T) {
 	c := &multiCollector{parts: []*collectPart{
 		{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}, main: true, to: f.now(), drained: true},
 		{mailbox: "old", c: &fakeCollector{}, to: f.now(), drained: true},
-	}, from: map[string]*collectPart{}, now: f.now}
+	}, from: map[string]*collectPart{}, now: f.now, collected: true}
 	m.mu.Lock()
 	m.collector = nil
 	m.mu.Unlock()
@@ -1086,7 +1086,7 @@ func TestRekeyFallbackDrainNeedsEveryMailbox(t *testing.T) {
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
 	a := &collectPart{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}, main: true, to: f.now(), drained: true}
 	b := &collectPart{mailbox: "old", c: &fakeCollector{}, to: f.now()}
-	c := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now}
+	c := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now, collected: true}
 	if f.rf1Batch(m, c) {
 		t.Fatal("judged with an old mailbox short of its drain point")
 	}
@@ -1096,14 +1096,72 @@ func TestRekeyFallbackDrainNeedsEveryMailbox(t *testing.T) {
 	}
 }
 
-// Once RK14 ended the current mailbox's collects and no old mailbox is
-// collected (the idle collector), the set is empty: only the owed
-// messages count.
+// A set already empty (RK14 ended the current mailbox's collects and no
+// old mailbox is collected: the idle collector) judges nothing (0.100.7
+// §12.2 "The last real batch"): the drain does not complete and the
+// fallback is not judged, even with nothing owed.
 func TestRekeyFallbackDrainWithNoMailboxLeft(t *testing.T) {
 	f := newIKL(t, "")
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
-	if !f.rf1Batch(m, idleCollector{}) {
-		t.Fatal("not judged with no mailbox left in the set and nothing owed")
+	m.mu.Lock()
+	m.opt.RelayKeyRotation = true
+	m.st.Relay.Collect.Stopped = f.now()
+	m.mu.Unlock()
+	if f.rf1Batch(m, idleCollector{}) {
+		t.Fatal("judged in a batch of a set already empty")
+	}
+	m.mu.Lock()
+	done := m.unlockDrain
+	m.unlockDrain = true // complete: still nothing judged in an idle batch
+	m.mu.Unlock()
+	if done {
+		t.Fatal("the drain completed in a batch of a set already empty")
+	}
+	if f.rf1Batch(m, idleCollector{}) {
+		t.Fatal("judged in a batch of a set already empty, the drain complete")
+	}
+}
+
+// The batch during which the final mailbox leaves the set (its collector
+// dropped) is a real batch: it completes the drain and judges as usual
+// (0.100.7 §12.2 "The last real batch"); a message it left owed holds it
+// until processed, and what the dropped collector held is retired with its
+// mailbox.
+func TestRekeyFallbackDrainLastRealBatch(t *testing.T) {
+	for _, owed := range []bool{false, true} {
+		t.Run(map[bool]string{false: "nothing owed", true: "one owed"}[owed], func(t *testing.T) {
+			f := newIKL(t, "")
+			m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
+			full := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: false} // no drain point of its own
+			m.mu.Lock()
+			m.opt.RelayKeyRotation = true
+			m.collector, m.collectorMailbox = full, m.st.Relay.Mailbox
+			m.drainNote(Message{MsgID: "held-gone", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, "old-gone", false)
+			if owed {
+				m.st.Awaiting = map[string]*AwaitingHS{"aw-1": {}}
+				m.msgID = "left-1"
+				m.leaveForRedelivery(leftRule{answer: "aw-1"}, "p", true, m.now())
+				m.msgID = ""
+				m.drainNote(Message{MsgID: "left-1", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, "", false)
+				delete(m.st.Awaiting, "aw-1") // its rule no longer applies
+			}
+			m.st.Relay.Collect.Stopped = f.now() // the final mailbox leaves during the batch
+			m.collector = nil
+			m.mu.Unlock()
+			if err := m.ProcessBatch(context.Background(), full, nil); err != nil {
+				t.Fatal(err)
+			}
+			m.mu.Lock()
+			done := m.unlockDrain
+			_, kept := m.obls["held-gone"]
+			m.mu.Unlock()
+			if kept {
+				t.Fatal("the dropped collector's message was not retired with its mailbox")
+			}
+			if done == owed {
+				t.Fatalf("owed %v: the drain completed %v", owed, done)
+			}
+		})
 	}
 }
 
@@ -1125,8 +1183,10 @@ func (c *mbResetter) Next(context.Context) ([]Message, error) {
 }
 
 // A collector dropped while it collects: what it collected after the drop
-// and holds back stays owed, whether its main collect then succeeds or
-// fails.
+// and holds back stays owed until it is processed; 0.100.7 §12.2 (a
+// message already returned to the vault is processed whatever happens to
+// its mailbox): when its main collect succeeds, after its batch, in the
+// same step; when it fails, at the next step, before any collect.
 func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "collect ok", true: "collect failed"}[fail], func(t *testing.T) {
@@ -1153,9 +1213,30 @@ func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T
 			}
 			m.mu.Lock()
 			owed := m.drainOwed["late-held"]
+			_, seen := m.st.SeenMsgIDs["late-held"]
+			waits := len(m.handoffs)
 			m.mu.Unlock()
-			if !owed {
-				t.Fatal("collected after the drop and held: not owed")
+			if fail {
+				if !owed || seen || waits != 1 {
+					t.Fatalf("collected after the drop and held, the step failed: owed %v, processed %v, handed off %d", owed, seen, waits)
+				}
+				// The next step's collect fails too: what is handed off is
+				// processed first, at the step's start, not only after a
+				// batch that went through.
+				m.mu.Lock()
+				m.collector = &failNext{}
+				m.mu.Unlock()
+				if _, err := m.Step(context.Background()); err == nil {
+					t.Fatal("setup: the next step's collect did not fail")
+				}
+				m.mu.Lock()
+				owed = m.drainOwed["late-held"]
+				_, seen = m.st.SeenMsgIDs["late-held"]
+				waits = len(m.handoffs)
+				m.mu.Unlock()
+			}
+			if owed || !seen || waits != 0 {
+				t.Fatalf("collected after the drop and held: owed %v, processed %v, still handed off %d", owed, seen, waits)
 			}
 		})
 	}

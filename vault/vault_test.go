@@ -536,6 +536,43 @@ type devFixture struct {
 	devPeer *Peer
 	ep      *handshake.Epoch // device side
 	seq     int
+	// liveDrain: batches to the vault without Step (pumpOnly, the r29
+	// helpers) come from a live long-poll collector of its current mailbox
+	// whose collect was short and started at the unlock's drain point, so
+	// the unlock's drain (0.100.6 §12.2) completes as in a vault: at the
+	// end of the first such batch with nothing owed (batchCollector).
+	// S9's boundary is not modelled: the collect starts at the unlock's
+	// drain point, not 180 s after a later refusal.
+	liveDrain bool
+}
+
+// batchCollector is the collector of a batch to d's vault without Step
+// (see liveDrain), and done, which gives the vault back its own collector.
+func (d *devFixture) batchCollector() (c Collector, done func()) {
+	m := d.m
+	m.mu.Lock()
+	if !d.liveDrain || m.st == nil {
+		m.mu.Unlock()
+		return &fakeCollector{}, func() {}
+	}
+	pc := &pollFake{start: m.openedAt.Add(DrainPointAfter), short: true}
+	prev, prevMb := m.collector, m.collectorMailbox
+	m.collector, m.collectorMailbox = pc, m.st.Relay.Mailbox
+	m.mu.Unlock()
+	return pc, func() {
+		m.mu.Lock()
+		if m.collector == pc {
+			m.collector, m.collectorMailbox = prev, prevMb
+		}
+		m.mu.Unlock()
+	}
+}
+
+// batch processes msgs at d's vault, from batchCollector.
+func (d *devFixture) batch(msgs []Message) error {
+	c, done := d.batchCollector()
+	defer done()
+	return d.m.ProcessBatch(context.Background(), c, msgs)
 }
 
 func newDevFixture(t testing.TB) *devFixture {

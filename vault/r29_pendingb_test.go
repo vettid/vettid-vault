@@ -51,24 +51,46 @@ func TestR29PendingAbandonedAtBWithoutConfirm(t *testing.T) {
 	}
 }
 
-// B is judged only from the batch after the first short collect since the
-// unlock (drainedOnce as it was when the batch began): the unlock's first
-// drain does not judge it, even after its messages.
-func TestR29PendingNotJudgedInTheFirstDrain(t *testing.T) {
+// B is judged only once the unlock's drain is complete (0.100.6 §12.2): a
+// batch before it (a short collect within 180 s of the unlock, a stream's
+// batch, or a drain point with a message deposited by t not yet processed)
+// does not judge it; the batch that completes the drain judges it at its
+// end, after its messages.
+func TestR29PendingNotJudgedBeforeTheDrain(t *testing.T) {
 	f := newR29Fx(t)
 	f.longTokens()
 	_, e1 := f.lostConfirm()
-	f.do(0, func(m *Manager, _ *Peer) { m.drainedOnce = false }) // as just after an unlock
 	f.advance(PendingLife + time.Hour)
-	f.tick(0)
+	m := f.m(0)
+	batch := func(c Collector) {
+		m.mu.Lock()
+		m.collector, m.collectorMailbox = c, m.st.Relay.Mailbox // the vault's live collector
+		m.mu.Unlock()
+		if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.mu.Lock()
+	m.openedAt, m.unlockDrain, m.drainPoints, m.drainOwed = f.clk.Add(-10*time.Minute), false, nil, nil // as after an unlock
+	u := m.openedAt
+	m.mu.Unlock()
+	batch(&pollFake{start: u.Add(DrainPointAfter - time.Second), short: true})
+	batch(&pollFake{}) // a stream's batch, however short
+	m.mu.Lock()
+	m.drainNote(Message{MsgID: "by-t", DepositedAt: u.Add(DrainSkew).Format(time.RFC3339Nano)}, "", false)
+	m.mu.Unlock()
+	batch(&pollFake{start: u.Add(DrainPointAfter), short: true})
 	if f.p(0).Pending == nil || !bytes.Equal(f.p(0).Pending.ID, e1) {
 		f.dump()
-		t.Fatal("the unlock's first drain judged B")
+		t.Fatal("B judged before the unlock's drain")
 	}
-	f.tick(0)
-	if f.p(0).Pending != nil {
+	m.mu.Lock()
+	m.drainNote(Message{MsgID: "by-t"}, "", true)
+	m.mu.Unlock()
+	batch(&pollFake{start: u.Add(DrainPointAfter), short: true})
+	if f.p(0).Pending != nil || !f.audited(0, "pending_abandoned_b_passed") {
 		f.dump()
-		t.Fatal("the batch after the first drain did not judge B")
+		t.Fatal("the batch that completes the drain did not judge B")
 	}
 }
 

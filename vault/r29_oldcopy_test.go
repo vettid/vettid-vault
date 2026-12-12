@@ -63,7 +63,7 @@ func (f *r29Fx) startCopy(s int, snap *store.Memory) {
 	f.sink[2] = &recSink{}
 	m.features = append(m.features, f.sink[2])
 	startWrite(m)
-	f.d[2] = &devFixture{fixture: cf}
+	f.d[2] = &devFixture{fixture: cf, liveDrain: true}
 	f.id[2] = f.id[s]
 }
 
@@ -98,7 +98,7 @@ func (f *r29Fx) deliverAt(from, to, k int, id string) int {
 	d.relay.deposits = kept
 	d.relay.mu.Unlock()
 	if len(msgs) > 0 {
-		if err := tod.m.ProcessBatch(context.Background(), &fakeCollector{}, msgs); err != nil {
+		if err := tod.batch(msgs); err != nil {
 			f.t.Fatal(err)
 		}
 	}

@@ -274,7 +274,7 @@ func (m *Manager) noteCollected(c Collector, msgs []Message, processed []bool) {
 	}
 	touched := map[*MailboxCollect]bool{}
 	for i, msg := range msgs {
-		r := m.collectRec(collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox))
+		r := m.collectRec(collectMailbox(c, msg.MsgID, m.polledMailbox())) // a lone collector's: the one it polls
 		if r == nil {
 			continue
 		}
@@ -345,12 +345,17 @@ type collectPart struct {
 	// collect started at or after the multiCollector's drainAfter
 	// returned fewer than max.
 	drained bool
+	// shortAt: when its latest short long-poll collect started (§3.4.1
+	// S9's boundary from the refusal, as the drain's from the unlock).
+	shortAt time.Time
 }
 
 type heldMsg struct {
 	msg  Message
 	at   time.Time
 	part *collectPart
+	// handed: held by a dropped collector, then adopted here (handOff)
+	handed bool
 }
 
 // multiCollector collects the current mailbox (long-poll) and old ones
@@ -378,6 +383,9 @@ type multiCollector struct {
 	// drainAfter: 180 s after the unlock; a short collect started then or
 	// later is a mailbox's drain point (0.100.6 §12.2).
 	drainAfter time.Time
+	// collected: a collect returned in the latest round (realBatch). With
+	// mu held.
+	collected bool
 	// waitUntil is when an old mailbox's relay may be asked again (zero:
 	// now); wait records a relay's retry_after. Both take the vault's
 	// lock; nil: no waits are kept.
@@ -411,6 +419,7 @@ func heldAt(msg Message, start time.Time) time.Time {
 }
 
 func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
+	c.setPart(nil, func() { c.collected = false })
 	for _, p := range c.parts {
 		if p.gone {
 			continue
@@ -446,11 +455,17 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			}
 			continue
 		}
+		c.setPart(p, func() { c.collected = true })
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
 		}
-		if at, short := partCollect(p); short && !at.Before(c.drainAfter) {
-			c.setPart(p, func() { p.drained = true }) // 0.100.6 §12.2: its drain point
+		if at, short := partCollect(p); short {
+			c.setPart(p, func() {
+				p.shortAt = at
+				if !at.Before(c.drainAfter) {
+					p.drained = true // 0.100.6 §12.2: its drain point
+				}
+			})
 		}
 		ids := make([]string, 0, len(msgs))
 		for _, msg := range msgs {
@@ -527,12 +542,132 @@ func (c *multiCollector) drainState(t time.Time) (set map[string]bool, heldByT b
 	return set, heldByT
 }
 
-// setPart changes a part's gone or drained under c.mu: the vault reads
-// them (drainState) while Next runs.
+// shortStarts is, for each mailbox still in the set, when its latest
+// short long-poll collect started (zero: none yet).
+func (c *multiCollector) shortStarts() map[string]time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]time.Time{}
+	for _, p := range c.parts {
+		if !p.gone {
+			out[p.mailbox] = p.shortAt
+		}
+	}
+	return out
+}
+
+// setPart changes a part's gone, drained or shortAt under c.mu: the vault
+// reads them (drainState, shortStarts) while Next runs.
 func (c *multiCollector) setPart(p *collectPart, f func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	f()
+}
+
+// holds reports whether messages are held here, collected and not yet
+// given to a batch.
+func (c *multiCollector) holds() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.held) > 0
+}
+
+// holdsID reports whether message id is held here.
+func (c *multiCollector) holdsID(id string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.isHeld(id)
+}
+
+// releaseAll returns, in order, at most a batch of the messages held
+// here, whatever the collected-to times: the collector was dropped, and
+// what it holds is processed (handOff).
+func (c *multiCollector) releaseAll() []Message {
+	return c.releaseBy(func(heldMsg) (time.Time, bool) { return time.Time{}, false })
+}
+
+// adopt takes over everything dropped holds (§3.4.1 "Order of processing":
+// a message already collected keeps its place; §12.2: one returned to the
+// vault is processed whatever happens to its mailbox): each is held here
+// at its first time, behind the collected-to of every mailbox c collects,
+// as if collected here, and each of c's parts is collected past at least
+// what dropped's part of its mailbox was. One from a mailbox c collects is
+// acked through c's part for it (an ack is by mailbox and id); one from a
+// mailbox that left
+// the set through its old part's collector, which c now owns as a part
+// that is gone (never collected; closed with c: a stream kept open meanwhile
+// is read by nobody, and a collector of several never has one, wantStream
+// being false while old mailboxes are collected). The two collectors'
+// locks are taken one after the other, never together.
+func (c *multiCollector) adopt(dropped *multiCollector) {
+	if c == dropped {
+		return
+	}
+	parts := map[string]*collectPart{}
+	c.mu.Lock()
+	for _, p := range c.parts {
+		if !p.gone {
+			parts[p.mailbox] = p
+		}
+	}
+	c.mu.Unlock()
+	lent := map[*collectPart]*collectPart{}
+	dropped.mu.Lock()
+	// Collected-to is the mailbox's, not the collector's: what dropped
+	// collected of a mailbox up to it is processed or held, and now here.
+	tos := map[*collectPart]time.Time{}
+	for mb, p := range parts {
+		tos[p] = dropped.partTo(mb)
+	}
+	take := dropped.held
+	dropped.held = nil
+	for i, h := range take {
+		p := parts[h.part.mailbox]
+		if p == nil {
+			if p = lent[h.part]; p == nil {
+				p = &collectPart{mailbox: h.part.mailbox, c: h.part.c, gone: true}
+				h.part.c = keptOpen{h.part.c} // closed with c, not with dropped
+				lent[h.part] = p
+			}
+		}
+		take[i].part, take[i].handed = p, true
+		delete(dropped.from, h.msg.MsgID)
+	}
+	dropped.mu.Unlock()
+	c.mu.Lock()
+	for p, to := range tos {
+		if to.After(p.to) {
+			p.to = to
+		}
+	}
+	c.mu.Unlock()
+	if len(take) == 0 {
+		return
+	}
+	c.mu.Lock()
+	for _, p := range lent {
+		c.parts = append(c.parts, p)
+	}
+	for _, h := range take {
+		c.from[h.msg.MsgID] = h.part
+		if !c.isHeld(h.msg.MsgID) {
+			c.held = append(c.held, h)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// keptOpen is a collector lent to another (adopt): it is closed by the
+// collector it was lent to, not by its own.
+type keptOpen struct{ Collector }
+
+func (keptOpen) Close() error { return nil }
+
+// collectedRound reports whether a collect returned in the latest round.
+func (c *multiCollector) collectedRound() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.collected
 }
 
 // heldBy is the ids of the messages held here deposited by t.
@@ -546,6 +681,28 @@ func (c *multiCollector) heldBy(t time.Time) []string {
 		}
 	}
 	return ids
+}
+
+// heldMsgs is the messages held here, collected and not yet given to a
+// batch.
+func (c *multiCollector) heldMsgs() []keptMsg {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]keptMsg, 0, len(c.held))
+	for _, h := range c.held {
+		k := keptMsg{msg: Message{MsgID: h.msg.MsgID, DepositedAt: h.msg.DepositedAt}}
+		if h.part != nil {
+			k.mailbox = h.part.mailbox
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+// keptMsg is a held message's ID and deposited_at, with its mailbox.
+type keptMsg struct {
+	msg     Message
+	mailbox string
 }
 
 // depositedAfter reports whether msg's deposited_at is later than t; one
@@ -567,29 +724,6 @@ func (c *multiCollector) isHeld(id string) bool {
 	return false
 }
 
-// partsDrained reports whether every mailbox of c still in the set, the
-// current one too, has been collected to its end at least once, and
-// nothing collected is held back here (a full batch's rest, or messages
-// within the collected-to window): what S1's tick waits for (a collector
-// of one mailbox: its short batch says it).
-func partsDrained(c Collector) bool {
-	mc, ok := c.(*multiCollector)
-	if !ok {
-		return true
-	}
-	mc.mu.Lock()
-	defer mc.mu.Unlock()
-	if len(mc.held) > 0 {
-		return false
-	}
-	for _, p := range mc.parts {
-		if !p.gone && !p.stream && p.to.IsZero() {
-			return false
-		}
-	}
-	return true
-}
-
 func (c *multiCollector) hasMain() bool {
 	for _, p := range c.parts {
 		if p.main && !p.gone {
@@ -599,20 +733,42 @@ func (c *multiCollector) hasMain() bool {
 	return false
 }
 
-// release returns the held messages deposited no later than the earliest
-// collected-to time of the mailboxes still in the set, in order, at most
-// a batch.
+// release returns, in order and at most a batch, the held messages the
+// mailboxes still in the set are collected past (§3.4.1 "Order of
+// processing"), up to the first one they are not, behind which every later
+// one waits:
+//   - one collected here waits for every mailbox in the set, its own
+//     included, unless the set is its mailbox alone (as a lone collector,
+//     nothing holds it back);
+//   - one a dropped collector held (handOff) waits for every mailbox in the
+//     set other than its own: its own gave it in order, and was collected
+//     past it by then.
 func (c *multiCollector) release() []Message {
-	var limit time.Time
-	first := true
+	live := 0
 	for _, p := range c.parts {
-		if p.gone {
-			continue
-		}
-		if first || p.to.Before(limit) {
-			limit, first = p.to, false
+		if !p.gone {
+			live++
 		}
 	}
+	return c.releaseBy(func(h heldMsg) (time.Time, bool) {
+		var limit time.Time
+		bounded := false
+		for _, p := range c.parts {
+			if p.gone || p.mailbox == h.part.mailbox && (h.handed || live == 1) {
+				continue
+			}
+			if !bounded || p.to.Before(limit) {
+				limit, bounded = p.to, true
+			}
+		}
+		return limit, bounded
+	})
+}
+
+// releaseBy returns, in order and at most a batch, the held messages up to
+// the first one deposited after its limitFor (false: nothing bounds it).
+// With c.mu held while limitFor runs.
+func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) []Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	sort.SliceStable(c.held, func(i, j int) bool {
@@ -622,17 +778,45 @@ func (c *multiCollector) release() []Message {
 		}
 		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
 	})
-	var out []Message
-	keep := c.held[:0]
-	for _, h := range c.held {
-		if len(out) < MaxBatch && (first || !h.at.After(limit)) {
-			out = append(out, h.msg)
-			continue
+	n := 0
+	for n < len(c.held) && n < MaxBatch {
+		h := c.held[n]
+		if limit, bounded := limitFor(h); bounded && h.at.After(limit) {
+			break
 		}
-		keep = append(keep, h)
+		n++
 	}
-	c.held = keep
+	out := make([]Message, n)
+	for i := range n {
+		out[i] = c.held[i].msg
+	}
+	c.held = append(c.held[:0], c.held[n:]...)
 	return out
+}
+
+// partTo is the collected-to time of mailbox mb's part (zero: none, or
+// not collected past anything yet); a part gone from the set keeps what it
+// was collected past. With c.mu held.
+func (c *multiCollector) partTo(mb string) time.Time {
+	var to time.Time
+	for _, p := range c.parts {
+		if p.mailbox == mb && p.to.After(to) {
+			to = p.to
+		}
+	}
+	return to
+}
+
+// holdsHanded reports whether c holds messages it adopted (adopt).
+func (c *multiCollector) holdsHanded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range c.held {
+		if h.handed {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *multiCollector) Ack(ctx context.Context, id string) error {
@@ -671,7 +855,6 @@ func (idleCollector) Close() error                      { return nil }
 // old mailboxes still collected; nil main: the current one is not
 // collected. Called with the lock held.
 func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collector {
-	m.s1Drained = false // a new set of mailboxes: none collected to its end yet
 	parts := []*collectPart{}
 	if main != nil {
 		_, ws := main.(*wsCollector)
@@ -704,8 +887,8 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	switch {
 	case len(parts) == 0:
 		return idleCollector{wait: wait}
-	case len(parts) == 1 && main != nil:
-		return main
+	case len(parts) == 1 && main != nil && !m.handOffsHold():
+		return main // while a dropped collector's messages wait, one of several holds them (handOff)
 	}
 	// Old mailboxes first: each is polled without waiting before the
 	// current one's long-poll.
@@ -825,5 +1008,5 @@ func (m *Manager) noteBatchDrained(c Collector, msgs []Message, now time.Time) {
 	for _, msg := range msgs {
 		got[msg.MsgID] = true
 	}
-	m.noteDrained(m.st.Relay.Mailbox, got, nil, now)
+	m.noteDrained(m.polledMailbox(), got, nil, now) // the mailbox it polls, as drainNote
 }

@@ -168,7 +168,7 @@ func (f *r29Fx) takeKind(from, to, k int) []Message {
 
 func (f *r29Fx) process(to int, msg Message) {
 	f.t.Helper()
-	if err := f.m(to).ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg}); err != nil {
+	if err := f.d[to].batch([]Message{msg}); err != nil {
 		f.t.Fatal(err)
 	}
 }

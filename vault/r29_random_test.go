@@ -1559,6 +1559,7 @@ func rpNewWorld(t *testing.T, rs uint64, verbose bool, md rpModes) *rpWorld {
 	t.Cleanup(func() { fixtureNow = nil })
 	f := newR29Fx(t)
 	f.notesInState = true
+	f.d[0].liveDrain, f.d[1].liveDrain = false, false // the random pair's batches give their own collects (pollOf)
 	fx = f
 	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: md,
 		noteBytes: map[string]string{}, noteAhead: map[string]string{},

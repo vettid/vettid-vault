@@ -1043,7 +1043,7 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		// A message in the new epoch that arrived before hs.fin: the epoch
 		// is not established yet, so leave it unacked for redelivery
 		// (within 0.100.7's cap: past it, acked and dropped).
-		if !m.leaveForRedelivery(leftRule{answer: id}, aw.PeerID, now) {
+		if !m.leaveForRedelivery(leftRule{answer: id}, aw.PeerID, awaitingConn(m, aw), now) {
 			return ackAfterFlush
 		}
 		return noAck
@@ -2424,4 +2424,14 @@ func (m *Manager) enrollApp(ctx context.Context, app *EnrollApp, now time.Time) 
 func curID(kr *handshake.Keyring) []byte {
 	id := kr.Current().ID()
 	return id[:]
+}
+
+// awaitingConn reports whether the peer an answer awaits hs.fin from is a
+// connection (a new one, or one known). With m.mu held.
+func awaitingConn(m *Manager, aw *AwaitingHS) bool {
+	if aw.New != nil {
+		return aw.New.Kind == KindConnection
+	}
+	p := m.peer(aw.PeerID)
+	return p != nil && p.Kind == KindConnection
 }

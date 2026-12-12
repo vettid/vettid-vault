@@ -27,7 +27,7 @@ func freeOldKey(t *testing.T, fx *rotFx) {
 		for i := range m.st.Relay.Old {
 			m.st.Relay.Old[i].Collect.Stopped, m.st.Relay.Old[i].Collect.TellingDue = m.now(), false
 		}
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 	})
 }
 
@@ -295,23 +295,6 @@ func TestS1RestartKeepsTheRecordsLaterMessage(t *testing.T) {
 	fx.do(func(m *Manager) {
 		if got := m.st.Relay.Recipients["dev1"].LastAuth; !got.Equal(heard) {
 			t.Fatalf("the restarted S1's last message %v, want the record's %v", got, heard)
-		}
-	})
-}
-
-// A full batch is not a drain, even with every mailbox collected to its end.
-func TestS1NotDrainedOnAFullBatch(t *testing.T) {
-	fx := newRotFx(t)
-	if err := fx.credRotate(); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) { m.s1Drained = false })
-	if err := fx.m.ProcessBatch(context.Background(), &fakeCollector{}, waiting(MaxBatch, fx.m.now(), "full")); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) {
-		if m.s1Drained {
-			t.Fatal("a full batch read as drained")
 		}
 	})
 }

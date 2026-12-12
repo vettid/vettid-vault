@@ -436,7 +436,7 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 		// The peer may be active already: processed at activation, left
 		// unacked meanwhile (within 0.100.7's cap: past it, acked and
 		// dropped).
-		if !m.leaveForRedelivery(leftRule{request: id}, r.Peer.ID, now) {
+		if !m.leaveForRedelivery(leftRule{request: id}, r.Peer.ID, true, now) {
 			return ackAfterFlush
 		}
 		return noAck

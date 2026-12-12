@@ -411,8 +411,8 @@ func (m *Manager) s9OwedBy(t time.Time) bool {
 // DrainSkew has been processed. A refusal from before this unlock (the
 // vault locked first) is judged the same way, after this unlock's drain.
 // With m.mu held, after the batch's messages.
-func (m *Manager) s9Boundary(c Collector) {
-	if !m.unlockDrain || !m.s9Waiting() {
+func (m *Manager) s9Boundary(c Collector, end time.Time) {
+	if !m.judging() || !m.s9Waiting() {
 		return
 	}
 	set, live := m.collectSet(c)
@@ -429,7 +429,7 @@ func (m *Manager) s9Boundary(c Collector) {
 			ok = ok && !m.shortAt[mb].Before(after)
 		}
 		if ok {
-			rec.S9Short, m.dirty = m.now().UTC(), true // the decision's time, at the batch's end
+			rec.S9Short, m.dirty = end.UTC(), true // the decision's time, at the batch's end
 		}
 	}
 }
@@ -463,7 +463,7 @@ func (m *Manager) s9Tick(p *Peer, rec *RelayRecipient, now time.Time) (fed bool)
 // 24 hours gave one in this batch (fedNow, "one visible warning") or the
 // record was already stale with its item. Without one, connection.stale
 // with its item, also after an S9 item of an earlier batch (the two say
-// different things).
+// different things); after one of this batch, audited without its item.
 func (m *Manager) s1EndStale(p *Peer, rec *RelayRecipient, fedNow bool, now time.Time) {
 	causes := 0
 	if rec.RCRevoked {
@@ -473,7 +473,9 @@ func (m *Manager) s1EndStale(p *Peer, rec *RelayRecipient, fedNow bool, now time
 		causes++
 	}
 	if causes == 0 {
-		m.markStale(p, now)
+		// S9's 24 hours gave its item in this batch: the one visible
+		// warning; the stale is audited without connection.stale's item.
+		m.markStaleFeed(p, !fedNow, now)
 		return
 	}
 	feed := !fedNow && p.State != PeerStale

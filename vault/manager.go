@@ -481,11 +481,6 @@ type Manager struct {
 	// this unlock; holdAnswers: housekeeping keeps back the due held
 	// neutral answers until then (0.80.0, §10.4.1).
 	drainedOnce, holdAnswers bool
-	// s1Drained: as drainedOnce, and every old mailbox still collected has
-	// been collected to its end too (a failed or not yet collected one
-	// holds the batch back, which would read as drained): S1's tick waits
-	// for it (RK13).
-	s1Drained bool
 	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
 	// unlockdrain.go), until the vault locks: the rekey fallback is judged
 	// only from then on. drainPoints: the mailboxes whose drain point is
@@ -514,9 +509,12 @@ type Manager struct {
 	leftFor  map[string]leftRule
 	leftIDs  map[leftRule]map[string]bool
 	capDrops map[string]int
-	// idleBatch: the batch being processed is the idle collector's
-	// (judging).
-	idleBatch bool
+	// handoffs: dropped collectors whose held messages are still to be
+	// processed (handOff), closed after.
+	handoffs []*multiCollector
+	// notBatch: the round being processed is not a batch (realBatch): the
+	// idle collector's, or one in which nothing was collected (judging).
+	notBatch bool
 	// collectorStream: the collector was opened as a stream.
 	collectorStream bool
 	// oldWaits: an old mailbox whose relay asked to wait (a 429 or 5xx's
@@ -1556,6 +1554,10 @@ func (m *Manager) zeroize() {
 		_ = m.collector.Close()
 		m.collector = nil
 	}
+	for _, h := range m.handoffs {
+		_ = h.Close() // what they held is redelivered after the unlock
+	}
+	m.handoffs = nil
 	finishRelays := m.cutRelays()
 	defer finishRelays() // last: wait for the cancelled calls, wipe their key copies
 	// m.relay and m.rk's relays are kept, closed: the workers that run

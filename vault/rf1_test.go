@@ -479,7 +479,7 @@ func (f *ikl) rf1Drain(age, u time.Duration) *Manager {
 	m := f.d.m
 	m.mu.Lock()
 	m.openedAt = f.now().Add(-u)
-	m.drainedOnce, m.unlockDrain, m.s1Drained, m.drainPoints, m.drainOwed = false, false, false, nil, nil
+	m.drainedOnce, m.unlockDrain, m.drainPoints, m.drainOwed = false, false, nil, nil
 	m.mu.Unlock()
 	return m
 }
@@ -1020,7 +1020,7 @@ func TestRekeyFallbackDrainNotFromADroppedCollector(t *testing.T) {
 	c := &multiCollector{parts: []*collectPart{
 		{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}, main: true, to: f.now(), drained: true},
 		{mailbox: "old", c: &fakeCollector{}, to: f.now(), drained: true},
-	}, from: map[string]*collectPart{}, now: f.now}
+	}, from: map[string]*collectPart{}, now: f.now, collected: true}
 	m.mu.Lock()
 	m.collector = nil
 	m.mu.Unlock()
@@ -1086,7 +1086,7 @@ func TestRekeyFallbackDrainNeedsEveryMailbox(t *testing.T) {
 	m := f.rf1Drain(RekeyFallbackAfter+time.Minute, 10*time.Minute)
 	a := &collectPart{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}, main: true, to: f.now(), drained: true}
 	b := &collectPart{mailbox: "old", c: &fakeCollector{}, to: f.now()}
-	c := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now}
+	c := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: f.now, collected: true}
 	if f.rf1Batch(m, c) {
 		t.Fatal("judged with an old mailbox short of its drain point")
 	}
@@ -1140,7 +1140,7 @@ func TestRekeyFallbackDrainLastRealBatch(t *testing.T) {
 			if owed {
 				m.st.Awaiting = map[string]*AwaitingHS{"aw-1": {}}
 				m.msgID = "left-1"
-				m.leaveForRedelivery(leftRule{answer: "aw-1"}, "p", m.now())
+				m.leaveForRedelivery(leftRule{answer: "aw-1"}, "p", true, m.now())
 				m.msgID = ""
 				m.drainNote(Message{MsgID: "left-1", DepositedAt: m.openedAt.Format(time.RFC3339Nano)}, "", false)
 				delete(m.st.Awaiting, "aw-1") // its rule no longer applies
@@ -1183,8 +1183,10 @@ func (c *mbResetter) Next(context.Context) ([]Message, error) {
 }
 
 // A collector dropped while it collects: what it collected after the drop
-// and holds back stays owed, whether its main collect then succeeds or
-// fails.
+// and holds back stays owed until it is processed; 0.100.7 §12.2 (a
+// message already returned to the vault is processed whatever happens to
+// its mailbox): when its main collect succeeds, after its batch, in the
+// same step; when it fails, at the next step, before any collect.
 func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "collect ok", true: "collect failed"}[fail], func(t *testing.T) {
@@ -1211,9 +1213,27 @@ func TestRekeyFallbackDrainKeepsWhatADroppedCollectorCollectedAfter(t *testing.T
 			}
 			m.mu.Lock()
 			owed := m.drainOwed["late-held"]
+			_, seen := m.st.SeenMsgIDs["late-held"]
+			waits := len(m.handoffs)
 			m.mu.Unlock()
-			if !owed {
-				t.Fatal("collected after the drop and held: not owed")
+			if fail {
+				if !owed || seen || waits != 1 {
+					t.Fatalf("collected after the drop and held, the step failed: owed %v, processed %v, handed off %d", owed, seen, waits)
+				}
+				m.mu.Lock()
+				m.collector = &pollNext{} // the next step's collector
+				m.mu.Unlock()
+				if _, err := m.Step(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				owed = m.drainOwed["late-held"]
+				_, seen = m.st.SeenMsgIDs["late-held"]
+				waits = len(m.handoffs)
+				m.mu.Unlock()
+			}
+			if owed || !seen || waits != 0 {
+				t.Fatalf("collected after the drop and held: owed %v, processed %v, still handed off %d", owed, seen, waits)
 			}
 		})
 	}

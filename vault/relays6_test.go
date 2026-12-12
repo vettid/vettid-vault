@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"strings"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -151,7 +152,7 @@ func TestRK9RevokedEarlierReconnectToken(t *testing.T) {
 // endS1 judges S1's end at time at, the unlock's drain complete (0.100.7:
 // the waits "until RK13's cap" end with it).
 func endS1(m *Manager, at time.Time) {
-	m.s1Drained, m.unlockDrain = true, true
+	m.unlockDrain = true
 	m.s1Tick(at)
 }
 
@@ -219,7 +220,7 @@ func TestS9AtS1End(t *testing.T) {
 	var at time.Time
 	fx.do(func(m *Manager) {
 		m.rotationRefused(e, relayErr(403, CodeTokenRevoked), m.now())
-		m.s1Drained, m.unlockDrain = true, true
+		m.unlockDrain = true
 		at = m.st.Relay.Recipients[c].S1Since.Add(S1Cap)
 		m.s1Tick(at)
 		if m.peer(c).State != PeerStale {
@@ -239,7 +240,7 @@ func TestS1EndWithoutRK9IsPlain(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
 	fx.do(func(m *Manager) {
-		m.s1Drained, m.unlockDrain = true, true
+		m.unlockDrain = true
 		m.s1Tick(m.st.Relay.Recipients[c].S1Since.Add(S1Cap))
 	})
 	if n, fed := fedKind(fx, "connection.stale", ""); n != 1 || fed != 1 {
@@ -313,7 +314,7 @@ func s9Bound(m *Manager, now time.Time) {
 			m.noteShort(m.st.Relay.Mailbox, rec.S9At.Add(DrainPointAfter))
 		}
 	}
-	m.s9Boundary(m.collector)
+	m.s9Boundary(m.collector, m.now())
 }
 
 // s9Fx is inS1Fx unlocked 10 minutes ago, its drain not complete, with
@@ -405,7 +406,7 @@ func TestS9WaitForHeldMessages(t *testing.T) {
 	held := func(d time.Duration) []heldMsg {
 		return []heldMsg{{msg: Message{MsgID: "h", DepositedAt: r.Add(d).Format(time.RFC3339Nano)}, at: r.Add(d), part: a}}
 	}
-	mc := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: fx.m.now, held: held(DrainSkew)}
+	mc := &multiCollector{parts: []*collectPart{a, b}, from: map[string]*collectPart{}, now: fx.m.now, held: held(DrainSkew), collected: true}
 	if fx.s9Batch(c, mc) {
 		t.Fatal("started while a message deposited by r + 90 s was held")
 	}
@@ -1144,7 +1145,7 @@ func TestS9ThroughTheTickThenS1End(t *testing.T) {
 		m.rotationRefused(e, relayErr(403, CodeTokenRevoked), m.now())
 		rec := m.st.Relay.Recipients[c]
 		rec.S9At, rec.S9Short = m.now(), m.now()
-		m.s1Drained, m.unlockDrain = true, true
+		m.unlockDrain = true
 		m.s1Tick(m.now().Add(S9Wait))
 		if !rec.S9Done {
 			t.Fatal("S1's tick did not run S9")
@@ -1171,7 +1172,6 @@ func TestS9NotJudgedBeforeTheDrain(t *testing.T) {
 	fx.do(func(m *Manager) {
 		rec := m.st.Relay.Recipients[c]
 		rec.S9Short = rec.S9At.Add(-S9Wait) // set before the lock, its 24 hours run out
-		m.s1Drained = true
 		m.s1Tick(m.now())
 		if rec.S9Done {
 			t.Fatal("S1's tick judged S9 before the unlock's drain")
@@ -1212,8 +1212,8 @@ func TestS9DueAcrossALockComesBeforeS1End(t *testing.T) {
 	})
 	fx.s9Batch(c, &pollFake{start: u.Add(DrainPointAfter - time.Second), short: true})
 	fx.do(func(m *Manager) {
-		if !m.s1Drained || m.unlockDrain {
-			t.Fatalf("setup: S1's mailboxes drained %v, the unlock's drain %v", m.s1Drained, m.unlockDrain)
+		if m.unlockDrain {
+			t.Fatal("setup: the unlock's drain is complete")
 		}
 		if m.peer(c).State == PeerStale || m.st.Relay.Recipients[c].S9Done {
 			t.Fatal("S1's end or S9 judged before the unlock's drain")
@@ -1373,7 +1373,7 @@ func TestHandledWhileTheAnswerIsOpen(t *testing.T) {
 		}
 		m.st.Awaiting["aw-1"] = &AwaitingHS{}
 		m.msgID = "under-new-epoch"
-		if !m.leaveForRedelivery(leftRule{answer: "aw-1"}, "p", m.now()) {
+		if !m.leaveForRedelivery(leftRule{answer: "aw-1"}, "p", true, m.now()) {
 			t.Fatal("refused under the cap")
 		}
 		m.msgID = ""
@@ -1389,9 +1389,10 @@ func TestHandledWhileTheAnswerIsOpen(t *testing.T) {
 
 // The cap (0.100.7 §12.2, the owner's decision (b)): at most 32 distinct
 // relay IDs left unacked per pending request; a repeat delivery takes no
-// new slot; the rest are acked, dropped and audited drop.unacked_cap once
-// per peer per unlock (the request's peer, not the request), with a
-// running count.
+// new slot; the rest are acked, dropped and audited drop.unacked_cap for
+// the request's peer (not the request), filed as a connection though it is
+// not active yet, at the first drop and each time the unlock's count
+// reaches a power of two.
 func TestLeftUnackedCap(t *testing.T) {
 	fx, c := s9Fx(t, 5*time.Minute)
 	rid, msgOf := s9Requester(t, fx)
@@ -1418,17 +1419,35 @@ func TestLeftUnackedCap(t *testing.T) {
 		if again || !o1 || !o2 {
 			t.Fatalf("acked: repeat %v, past the cap %v %v", again, o1, o2)
 		}
-		n := 0
+		var refs []string
 		for _, e := range m.st.Audit {
 			if e.Event == "unacked_cap" {
-				n++
-				if e.PeerID != peer || e.Ref != "2" {
-					t.Fatalf("drop.unacked_cap: peer %q, count %q", e.PeerID, e.Ref)
+				if e.PeerID != peer {
+					t.Fatalf("drop.unacked_cap: peer %q", e.PeerID)
 				}
+				refs = append(refs, e.Ref)
 			}
 		}
-		if n != 1 {
-			t.Fatalf("drop.unacked_cap audited %d times, want once", n)
+		if strings.Join(refs, ",") != "1,2" {
+			t.Fatalf("drop.unacked_cap counts %v, want 1 then 2", refs)
+		}
+		for _, a := range fx.sink.got {
+			if a.Kind == "drop.unacked_cap" && (a.ConnectionID != peer || a.DeviceID != "") {
+				t.Fatalf("drop.unacked_cap filed under connection %q, device %q", a.ConnectionID, a.DeviceID)
+			}
+		}
+	})
+	// Two more drops: the count reaches 3 (no entry), then 4.
+	fx.s9Batch(c, live, msgOf("over-3", ""), msgOf("over-4", ""))
+	fx.do(func(m *Manager) {
+		var refs []string
+		for _, e := range m.st.Audit {
+			if e.Event == "unacked_cap" {
+				refs = append(refs, e.Ref)
+			}
+		}
+		if strings.Join(refs, ",") != "1,2,4" {
+			t.Fatalf("drop.unacked_cap counts %v, want 1, 2, 4", refs)
 		}
 	})
 }
@@ -1546,7 +1565,7 @@ func TestS1EndCountsPerCase(t *testing.T) {
 				rec := m.st.Relay.Recipients[c]
 				rec.S1Since = m.now().Add(-S1Cap - time.Hour)
 				tc.set(m, rec)
-				m.s1Drained, m.unlockDrain = true, true
+				m.unlockDrain = true
 				m.s1Tick(m.now())
 				if m.peer(c).State != PeerStale || !rec.S9Done && tc.forks > 0 {
 					t.Fatal("setup: S1 did not end stale with S9 given")
@@ -2042,7 +2061,7 @@ func TestS1EndS9Once(t *testing.T) {
 			if already {
 				m.markStale(p, m.now())
 			}
-			m.s1Drained, m.unlockDrain = true, true
+			m.unlockDrain = true
 			m.s1Tick(rec.S1Since.Add(S1Cap))
 			if !rec.S9Done {
 				t.Fatal("S9 not marked given at S1's end")
@@ -2205,7 +2224,7 @@ func TestS1EndInTheLastRealBatch(t *testing.T) {
 	col := &pollFake{}
 	fx.do(func(m *Manager) {
 		m.st.Relay.Recipients[c].S1Since = m.now().Add(-S1Cap - time.Hour)
-		m.unlockDrain, m.s1Drained = true, false
+		m.unlockDrain = true
 		for i := range m.st.Relay.Old {
 			m.st.Relay.Old[i].Collect.Stopped = m.now()
 		}

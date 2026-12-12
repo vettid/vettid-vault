@@ -54,7 +54,7 @@ func s1Rec(t *testing.T, fx *rotFx, id string) (t0 time.Time) {
 		}
 		t0 = rec.S1Since
 		rec.LastAuth = time.Time{}                                   // nothing heard before the second write
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true // the mailbox collected to its end since the unlock
+		m.drainedOnce, m.unlockDrain = true, true // the mailbox collected to its end since the unlock
 	})
 	return t0
 }
@@ -180,7 +180,7 @@ func TestOldKeyDeletion(t *testing.T) {
 	}
 	tick := func() {
 		fx.do(func(m *Manager) {
-			m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+			m.drainedOnce, m.unlockDrain = true, true
 			m.s1Tick(m.now())
 		})
 	}
@@ -349,8 +349,8 @@ func TestS1ClockTicks(t *testing.T) {
 	}
 }
 
-// S1 does not end before the mailbox has been collected to its end since
-// the unlock: an acknowledgement waiting there would come too late.
+// S1 does not end before the unlock's drain is complete (0.100.7 §12.2):
+// an acknowledgement waiting in a mailbox would come too late.
 func TestS1NotBeforeTheMailboxIsCollected(t *testing.T) {
 	fx := newRotFx(t)
 	if err := fx.credRotate(); err != nil {
@@ -358,12 +358,12 @@ func TestS1NotBeforeTheMailboxIsCollected(t *testing.T) {
 	}
 	t0 := s1Rec(t, fx, "dev1")
 	fx.do(func(m *Manager) {
-		m.s1Drained = false
+		m.unlockDrain = false
 		m.s1Tick(t0.Add(31 * 24 * time.Hour))
 		if m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("stale before the mailbox was collected to its end")
 		}
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 		m.s1Tick(t0.Add(31 * 24 * time.Hour))
 		if !m.st.Relay.Recipients["dev1"].Stale {
 			t.Fatal("not stale once the mailbox was collected")
@@ -390,7 +390,7 @@ func TestS1RestartsAfterAnAcknowledgedRotation(t *testing.T) {
 		if !rec.S1Since.After(first) || rec.S1Run != 0 {
 			t.Fatalf("the app's S1 did not start again at the second rotation: since %v run %v", rec.S1Since, rec.S1Run)
 		}
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 		m.s1Tick(m.now())
 		if rec.Stale || m.peer("dev1").State == PeerStale {
 			t.Fatal("the app went stale at the second rotation")
@@ -438,7 +438,7 @@ func TestS1RemovedRecipientGoes(t *testing.T) {
 	}
 	fx.do(func(m *Manager) {
 		delete(m.st.Devices, "dev1")
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 		m.s1Tick(m.now())
 		if m.st.Relay.Recipients["dev1"] != nil {
 			t.Fatal("a removed peer's record stays")
@@ -486,7 +486,7 @@ func TestS1StaleRecordKeepsNoKey(t *testing.T) {
 			e.Done = true
 		}
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a stale recipient's record kept the old key")
@@ -540,7 +540,7 @@ func TestS1StaleRecordActiveAgainKeepsNoKey(t *testing.T) {
 		}
 		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "held-to-dev1", Op: OpDeposit, PeerID: "dev1"})
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a stale record's deposit kept the old key")
@@ -576,74 +576,6 @@ func TestS1RestartKeepsAnOwedRestart(t *testing.T) {
 	})
 }
 
-// S1's tick waits for every mailbox still collected, the current one too,
-// to have been collected to its end, with nothing held back: a failed one
-// holds the batch back, which reads as drained, and so does a full
-// batch's rest or a message within the collected-to window.
-func TestS1DrainedNeedsTheOldMailboxes(t *testing.T) {
-	main := &collectPart{mailbox: "cur", main: true}
-	old := &collectPart{mailbox: "old"}
-	mc := &multiCollector{parts: []*collectPart{main, old}}
-	if partsDrained(mc) {
-		t.Fatal("no mailbox collected to its end counts as drained")
-	}
-	main.to = time.Now()
-	if partsDrained(mc) {
-		t.Fatal("an old mailbox never collected to its end counts as drained")
-	}
-	old.to, main.to = time.Now(), time.Time{}
-	if partsDrained(mc) {
-		t.Fatal("the current mailbox never collected to its end counts as drained")
-	}
-	main.to = time.Now()
-	if !partsDrained(mc) {
-		t.Fatal("collected to its end, not drained")
-	}
-	mc.held = []heldMsg{{msg: Message{MsgID: "m1"}, part: main}}
-	if partsDrained(mc) {
-		t.Fatal("a message still held back counts as drained")
-	}
-	mc.held = nil
-	old.to, old.gone = time.Time{}, true
-	if !partsDrained(mc) {
-		t.Fatal("a mailbox that left the set holds the tick back")
-	}
-	if !partsDrained(idleCollector{}) {
-		t.Fatal("a collector of one mailbox holds the tick back")
-	}
-}
-
-// A batch that comes back short while a mailbox has not been collected to
-// its end yet (it failed, or its turn has not come) does not let S1's
-// tick run; once each has, it does.
-func TestS1DrainedAtTheBatch(t *testing.T) {
-	fx := newRotFx(t)
-	if err := fx.credRotate(); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) { m.s1Drained = false })
-	cur := &collectPart{mailbox: "cur", main: true, to: time.Now()}
-	old := &collectPart{mailbox: "old"}
-	mc := &multiCollector{parts: []*collectPart{cur, old}, from: map[string]*collectPart{}}
-	if err := fx.m.ProcessBatch(context.Background(), mc, nil); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) {
-		if m.s1Drained {
-			t.Fatal("drained for S1 with an old mailbox not collected to its end")
-		}
-	})
-	old.to = time.Now()
-	if err := fx.m.ProcessBatch(context.Background(), mc, nil); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) {
-		if !m.s1Drained {
-			t.Fatal("not drained once every mailbox was collected to its end")
-		}
-	})
-}
-
 // A suspended connection whose record ended keeps no key through its held
 // deposits either.
 func TestS1SuspendedKeepsNoKey(t *testing.T) {
@@ -664,7 +596,7 @@ func TestS1SuspendedKeepsNoKey(t *testing.T) {
 		}
 		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "held-to-conn", Op: OpDeposit, PeerID: c})
 		m.st.Relay.Old[0].Collect.Stopped, m.st.Relay.Old[0].Collect.TellingDue = m.now(), false
-		m.drainedOnce, m.s1Drained, m.unlockDrain = true, true, true
+		m.drainedOnce, m.unlockDrain = true, true
 		m.s1Tick(m.now())
 		if len(m.st.Relay.Old) != 0 {
 			t.Fatal("a suspended connection's held deposit kept the old key")
@@ -686,85 +618,10 @@ func (c *queueCollector) Next(context.Context) ([]Message, error) {
 func (*queueCollector) Ack(context.Context, string) error { return nil }
 func (*queueCollector) Close() error                      { return nil }
 
-// s1DrainedAfter runs one collect of mc and its batch, and reports
-// whether S1's tick may run after it.
-func s1DrainedAfter(t *testing.T, fx *rotFx, mc *multiCollector) bool {
-	t.Helper()
-	msgs, err := mc.Next(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fx.m.ProcessBatch(context.Background(), mc, msgs); err != nil {
-		t.Fatal(err)
-	}
-	var d bool
-	fx.do(func(m *Manager) { d = m.s1Drained })
-	return d
-}
-
 func waiting(n int, at time.Time, tag string) []Message {
 	out := make([]Message, n)
 	for i := range out {
 		out[i] = Message{MsgID: fmt.Sprintf("%s-%02d", tag, i), DepositedAt: at.UTC().Format(time.RFC3339Nano)}
 	}
 	return out
-}
-
-// A full batch waiting in the current mailbox: the old one drained, the
-// collector releases nothing yet, and the empty batch it hands on is not
-// a drain (the reviewer's 40-message case).
-func TestS1NotDrainedWithAFullBatchWaiting(t *testing.T) {
-	fx := newRotFx(t)
-	if err := fx.credRotate(); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) { m.s1Drained = false })
-	at := fx.m.now().Add(-time.Hour)
-	mc := &multiCollector{
-		parts: []*collectPart{
-			{mailbox: "old", c: &queueCollector{batches: [][]Message{nil}}},
-			{mailbox: "cur", main: true, c: &queueCollector{batches: [][]Message{waiting(MaxBatch, at, "cur"), waiting(8, at, "cur2")}}},
-		},
-		from: map[string]*collectPart{}, now: fx.m.now, idle: time.Millisecond,
-		stopped: func(string) bool { return false }, given: func(string, []string) {},
-	}
-	if s1DrainedAfter(t, fx, mc) {
-		t.Fatal("drained for S1 with a full batch still waiting in the current mailbox")
-	}
-}
-
-// A message within the collected-to window is held back: the short, empty
-// batch handed on is not a drain either (the reviewer's freshness case).
-func TestS1NotDrainedWithAFreshMessageHeld(t *testing.T) {
-	fx := newRotFx(t)
-	if err := fx.credRotate(); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) { m.s1Drained = false })
-	mc := &multiCollector{
-		parts: []*collectPart{
-			{mailbox: "old", c: &queueCollector{}},
-			{mailbox: "cur", main: true, c: &queueCollector{batches: [][]Message{waiting(1, fx.m.now(), "fresh")}}},
-		},
-		from: map[string]*collectPart{}, now: fx.m.now, idle: time.Millisecond,
-		stopped: func(string) bool { return false }, given: func(string, []string) {},
-	}
-	if s1DrainedAfter(t, fx, mc) {
-		t.Fatal("drained for S1 with a message still held back")
-	}
-}
-
-// A new set of mailboxes starts the drain again.
-func TestS1DrainedStartsAgainWithANewCollector(t *testing.T) {
-	fx := newRotFx(t)
-	if err := fx.credRotate(); err != nil {
-		t.Fatal(err)
-	}
-	fx.do(func(m *Manager) {
-		m.s1Drained = true
-		_ = m.rotationCollector(context.Background(), &fakeCollector{})
-		if m.s1Drained {
-			t.Fatal("still drained for a new set of mailboxes")
-		}
-	})
 }

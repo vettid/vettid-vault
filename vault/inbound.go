@@ -256,6 +256,9 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	if err := m.beforeCollect(ctx); err != nil {
 		return 0, err
 	}
+	if err := m.handOff(ctx); err != nil {
+		return 0, err
+	}
 	c, err := m.getCollector(ctx)
 	if err != nil {
 		return 0, err
@@ -265,8 +268,12 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	m.mu.Lock()
 	if m.collector != c {
 		// Dropped while it collected (a new set of mailboxes, a rotation):
-		// what it collected since stays owed to the drain.
+		// what it collected since stays owed to the drain, and what it
+		// holds is processed (handOff) once its batch is.
 		m.drainKeep(c)
+		if mc, ok := c.(*multiCollector); ok && mc.holds() && !m.handedOff(mc) {
+			m.handoffs = append(m.handoffs, mc)
+		}
 	} else if err != nil {
 		m.dropCollector()
 	}
@@ -287,7 +294,20 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 		}
 	}
 	m.mu.Unlock()
+	if err == nil {
+		err = m.handOff(ctx)
+	}
 	return len(msgs), err
+}
+
+// handedOff reports whether mc waits in handoffs. With m.mu held.
+func (m *Manager) handedOff(mc *multiCollector) bool {
+	for _, h := range m.handoffs {
+		if h == mc {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
@@ -359,8 +379,8 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// only after the first mailbox drain after the unlock, so that a
 	// withdraw collected in that drain still drops them (0.80.0, §10.4.1).
 	m.holdAnswers = !m.drainedOnce && now.Sub(m.openedAt) < HeldAnswerHoldBound
-	m.idleBatch = isIdle(c)
-	defer func() { m.idleBatch = false }()
+	m.notBatch = !realBatch(c, msgs)
+	defer func() { m.notBatch = false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)
@@ -369,6 +389,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	for i, msg := range msgs {
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
 		m.msgPolled = collectMailbox(c, msg.MsgID, m.polledMailbox())
+		// The mailbox it was collected from: the one polled (collectedFrom),
+		// taken before the handler may change the current one.
+		mb := m.collectedFrom()
 		d := m.handleMessage(ctx, msg, now)
 		switch d {
 		case ackAfterFlush:
@@ -382,7 +405,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 				delete(m.st.SeenMsgIDs, msg.MsgID) // process it again on redelivery
 			}
 		}
-		m.drainNote(msg, m.msgMailbox, processed[i] || d == deferAck)
+		m.drainNote(msg, mb, processed[i] || d == deferAck)
 		if m.locked {
 			m.msgMailbox, m.msgPolled = "", ""
 			return ErrSplitBrain
@@ -393,23 +416,16 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.noteCollected(c, msgs, processed)
 	m.noteBatchDrained(c, msgs, now)
 
-	if len(msgs) < MaxBatch {
+	// The batch's end: its decisions take the time after its messages.
+	end := m.now()
+	if len(msgs) < MaxBatch && !m.notBatch {
 		m.attDrained()
 		m.drainedOnce = true
-		if partsDrained(c) {
-			m.s1Drained = true
-		}
-	}
-	if m.lastRealBatch(c) {
-		// No mailbox is left in the set: every one has been collected to
-		// its end, so this real batch judges S9 and S1's end as usual
-		// (0.100.7 §12.2 "The last real batch"), whatever its size.
-		m.s1Drained = true
 	}
 	m.noteShorts(c)
-	m.sweepObligations(c, now) // 0.100.7 §12.2: retention expiry, mailboxes that left
+	m.sweepObligations(c, end) // 0.100.7 §12.2: retention expiry, mailboxes that left
 	drainEnds := false
-	if !m.unlockDrain && !m.idleBatch && m.drainComplete(c, msgs, now) {
+	if !m.unlockDrain && !m.notBatch && m.drainComplete(c, msgs, end) {
 		m.unlockDrain, drainEnds = true, true // 0.100.6 §12.2: until the vault locks
 		// A stream only where getCollector would open one (not while old
 		// mailboxes are collected, nor while S9 waits for short collects).
@@ -419,26 +435,26 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// comes first. 0.100.6 §12.2: B is first judged at the end of the batch
 	// that completes the unlock's drain, after its messages.
 	for _, p := range m.allPeers() {
-		if drainEnds && m.bPassed(p, now) {
-			m.abandonPending(p, "b_passed", true, now)
+		if drainEnds && m.bPassed(p, end) {
+			m.abandonPending(p, "b_passed", true, end)
 			continue
 		}
-		m.tickPendingB(p, now)
+		m.tickPendingB(p, end)
 	}
 	m.bWaits = nil
-	m.s9Boundary(c) // §3.4.1 S9: its 24 hours start at its boundary, after the drain
+	m.s9Boundary(c, end) // §3.4.1 S9: its 24 hours start at its boundary, after the drain
 	// The stream once the drain is complete and no S9 wait is left (not
 	// while old mailboxes are collected): the long-poll gives way.
 	if c == m.collector && !m.collectorStream && m.wantStream() {
 		m.toStream = true
 	}
-	m.batchEndFeatures(now)    // after the messages: call liveness sees the batch's keep-alives
-	m.reconfirmAll(now)        // §6.3.1: hs.confirm again, once per batch, unless one is queued
-	m.judgeRekeyFallbacks(now) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
+	m.batchEndFeatures(end)    // after the messages: call liveness sees the batch's keep-alives
+	m.reconfirmAll(end)        // §6.3.1: hs.confirm again, once per batch, unless one is queued
+	m.judgeRekeyFallbacks(end) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
 	if m.holdAnswers {
 		m.holdAnswers = false
 		if m.drainedOnce {
-			m.sendHeldAnswers(now) // a bound that ended the hold sent them in housekeeping
+			m.sendHeldAnswers(end) // a bound that ended the hold sent them in housekeeping
 		}
 	}
 	for _, id := range ephemeral {
@@ -1291,10 +1307,17 @@ func (m *Manager) audit(now time.Time, event, peer string) { m.auditRef(now, eve
 
 // auditRef is audit with a ref (0.88.7: a message's inner id).
 func (m *Manager) auditRef(now time.Time, event, peer, ref string) {
+	_, conn := m.st.Connections[peer]
+	m.auditPeer(now, event, peer, ref, conn)
+}
+
+// auditPeer is auditRef for a peer the caller says is a connection or not
+// (one not active yet is not in the connections).
+func (m *Manager) auditPeer(now time.Time, event, peer, ref string, conn bool) {
 	m.st.Audit = append(m.st.Audit, AuditEntry{At: now, Event: event, PeerID: peer, Ref: ref})
 	if k := auditKind(event); k != "" {
 		a := Activity{Kind: k, Audit: true, Ref: ref}
-		if _, ok := m.st.Connections[peer]; ok {
+		if conn {
 			a.ConnectionID = peer
 		} else if peer != "" {
 			a.DeviceID = peer

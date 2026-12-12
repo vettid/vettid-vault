@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"strconv"
 	"time"
 )
@@ -14,11 +15,29 @@ import (
 
 // judging reports whether the rules judged after the unlock's drain (B,
 // the rekey fallback, S9, S1's end) are judged in this batch: once the
-// drain is complete, and not in a batch of the idle collector (0.100.7
-// §12.2 "The last real batch": with the set already empty there are no
-// collects and no batches, so nothing is judged until a mailbox is back).
-// With m.mu held.
-func (m *Manager) judging() bool { return m.unlockDrain && !m.idleBatch }
+// drain is complete, and only at a real batch (realBatch; 0.100.7 §12.2
+// "The last real batch": with the set already empty there are no collects
+// and no batches, so nothing is judged until a mailbox is back). With m.mu
+// held.
+func (m *Manager) judging() bool { return m.unlockDrain && !m.notBatch }
+
+// realBatch reports whether msgs from c is a batch: messages were given,
+// or a collect returned (an empty poll counts). A round of the idle
+// collector is none, and so is one of several mailboxes in which no
+// collect returned: each failed, was waited out (retry_after), or its
+// mailbox left the set (mailbox_unknown) or stopped (RK14).
+func realBatch(c Collector, msgs []Message) bool {
+	if len(msgs) > 0 {
+		return true
+	}
+	if isIdle(c) {
+		return false
+	}
+	if mc, ok := c.(*multiCollector); ok {
+		return mc.collectedRound()
+	}
+	return true
+}
 
 // lastRealBatch reports whether c, a collector of a real batch, was
 // dropped during it because the final mailbox left the set: no mailbox is
@@ -27,6 +46,9 @@ func (m *Manager) judging() bool { return m.unlockDrain && !m.idleBatch }
 func (m *Manager) lastRealBatch(c Collector) bool {
 	if c == m.collector || isIdle(c) || !m.relayRotation() {
 		return false
+	}
+	if mc, ok := c.(*multiCollector); ok && mc.holds() {
+		return false // what it holds is processed first (handOff): the last of it is the last real batch
 	}
 	return !m.st.Relay.Collect.Stopped.IsZero() && !m.collectsOld()
 }
@@ -110,17 +132,25 @@ func (m *Manager) oblDone(id string) {
 // leaveForRedelivery records that the message being handled is left
 // unacked by rule r (0.100.7 §12.2 "Handled"), within the cap of
 // LeftUnackedCap distinct IDs per rule; a repeat delivery takes no new
-// slot. Past the cap it reports false: the caller acks and drops the
-// message, audited drop.unacked_cap once per peer per unlock, the entry
-// keeping a running count (its ref). With m.mu held.
-func (m *Manager) leaveForRedelivery(r leftRule, peer string, now time.Time) bool {
+// slot, and a slot whose ID's retention ran out is freed first. Past the
+// cap it reports false: the caller acks and drops the message, audited
+// drop.unacked_cap (capDropped); conn says whether the peer is a
+// connection. With m.mu held.
+func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now time.Time) bool {
 	id := m.msgID
 	if id == "" {
 		return true
 	}
 	ids := m.leftIDs[r]
 	if !ids[id] && len(ids) >= LeftUnackedCap {
-		m.capDropped(peer, now)
+		for other := range ids {
+			if o, ok := m.obls[other]; ok && m.oblExpired(o, now) {
+				m.oblDone(other) // its slot is free
+			}
+		}
+	}
+	if !ids[id] && len(ids) >= LeftUnackedCap {
+		m.capDropped(peer, conn, now)
 		return false
 	}
 	if ids == nil {
@@ -137,24 +167,18 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, now time.Time) boo
 	return true
 }
 
-// capDropped audits a message dropped past the cap: drop.unacked_cap with
-// the peer once per unlock, its ref the running count of this unlock's
-// drops. With m.mu held.
-func (m *Manager) capDropped(peer string, now time.Time) {
+// capDropped audits a message dropped past the cap: drop.unacked_cap for
+// the peer (a connection, or a device) at its first drop in this unlock
+// and again each time this unlock's count of its drops reaches a power of
+// two, the entry's ref that count: the log is appended to, never changed,
+// and still shows how many. With m.mu held.
+func (m *Manager) capDropped(peer string, conn bool, now time.Time) {
 	if m.capDrops == nil {
 		m.capDrops = map[string]int{}
 	}
 	m.capDrops[peer]++
-	n := m.capDrops[peer]
-	if n == 1 {
-		m.auditRef(now, "unacked_cap", peer, "1")
-		return
-	}
-	for i := len(m.st.Audit) - 1; i >= 0; i-- {
-		if e := &m.st.Audit[i]; e.Event == "unacked_cap" && e.PeerID == peer && !e.At.Before(m.openedAt) {
-			e.Ref, m.dirty = strconv.Itoa(n), true
-			return
-		}
+	if n := m.capDrops[peer]; n&(n-1) == 0 {
+		m.auditPeer(now, "unacked_cap", peer, strconv.Itoa(n), conn)
 	}
 }
 
@@ -186,20 +210,38 @@ func (m *Manager) retention() time.Duration {
 // decisions (0.100.7 §12.2): an outstanding ID whose deposited_at (when
 // none was given, its first collect) plus the relay's retention plus
 // DrainSkew has passed counts as handled; one whose mailbox has left the
-// live collector's set is retired (the vault no longer has its bytes).
-// With m.mu held.
+// live collector's set is retired (the vault no longer has its bytes),
+// unless a dropped collector still holds it: that one is processed
+// (handOff). With m.mu held.
 func (m *Manager) sweepObligations(c Collector, now time.Time) {
 	set, live := m.collectSet(c)
-	keep := m.retention() + DrainSkew
 	for id, o := range m.obls {
-		base := o.dep
-		if base.IsZero() {
-			base = o.seen
-		}
-		if !now.Before(base.Add(keep)) || live && o.mailbox != "" && !set[o.mailbox] {
+		if m.oblExpired(o, now) || live && o.mailbox != "" && !set[o.mailbox] && !m.handOffHolds(id) {
 			m.oblDone(id)
 		}
 	}
+}
+
+// handOffHolds reports whether a dropped collector waiting in handoffs
+// still holds message id. With m.mu held.
+func (m *Manager) handOffHolds(id string) bool {
+	for _, h := range m.handoffs {
+		if h.holdsID(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// oblExpired reports whether o's retention ran out by now: its
+// deposited_at (when none was given, its first collect) plus the relay's
+// retention plus DrainSkew. With m.mu held.
+func (m *Manager) oblExpired(o obligation, now time.Time) bool {
+	base := o.dep
+	if base.IsZero() {
+		base = o.seen
+	}
+	return !now.Before(base.Add(m.retention() + DrainSkew))
 }
 
 // drainHeld reports whether an outstanding message deposited by t holds
@@ -272,17 +314,53 @@ func (m *Manager) drainComplete(c Collector, msgs []Message, now time.Time) bool
 	return !heldByT && !m.drainHeld()
 }
 
-// dropCollector closes and clears the collector (a failed collect, a new
-// set of mailboxes, the stream's turn), keeping for the drain what it
-// holds (drainKeep). With m.mu held.
+// dropCollector clears the collector (a failed collect, a new set of
+// mailboxes, the stream's turn), keeping for the drain what it holds
+// (drainKeep), and closes it; one that holds messages already collected
+// is closed only once they are processed (handOff: 0.100.7 §12.2, a
+// message already returned to the vault is processed whatever happens to
+// its mailbox). With m.mu held.
 func (m *Manager) dropCollector() {
 	c := m.collector
 	if c == nil {
 		return
 	}
 	m.drainKeep(c)
-	_ = c.Close()
 	m.collector = nil
+	if mc, ok := c.(*multiCollector); ok && mc.holds() {
+		m.handoffs = append(m.handoffs, mc)
+		return
+	}
+	_ = c.Close()
+}
+
+// handOff processes, in order, the messages a dropped collector held
+// (dropCollector), in batches of that collector (no longer the vault's),
+// then closes it; acks still go to their mailboxes. Step runs it, without
+// m.mu held, before it collects and after each batch. A collector dropped
+// while it collected (Step) is handed off there too.
+func (m *Manager) handOff(ctx context.Context) error {
+	for {
+		m.mu.Lock()
+		if m.locked || len(m.handoffs) == 0 {
+			m.mu.Unlock()
+			return nil
+		}
+		mc := m.handoffs[0]
+		m.mu.Unlock()
+		if msgs := mc.releaseAll(); len(msgs) > 0 {
+			if err := m.ProcessBatch(ctx, mc, msgs); err != nil {
+				return err
+			}
+			continue
+		}
+		m.mu.Lock()
+		if len(m.handoffs) > 0 && m.handoffs[0] == mc {
+			m.handoffs = m.handoffs[1:]
+		}
+		m.mu.Unlock()
+		_ = mc.Close()
+	}
 }
 
 // drainKeep: while the drain is open, what a dropped collector of several

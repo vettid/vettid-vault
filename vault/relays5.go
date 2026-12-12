@@ -79,11 +79,12 @@ func (m *Manager) s1Tick(now time.Time) {
 	if !m.relayRotation() || m.st == nil || m.locked || m.Panicked() || m.st.Relay.Recipients == nil {
 		return
 	}
-	if !m.s1Drained {
-		// Not before every mailbox collected, the old ones too, has been
-		// collected to its end since the unlock: a token or a counted
-		// message waiting there would come too late for the recipient it
-		// would have kept.
+	if !m.judging() {
+		// 0.100.7 §12.2: S1's end, and S9's 24 hours with it, are judged
+		// only once the unlock's drain is complete, every mailbox in the
+		// set (the old ones too) collected to its drain point, at the end
+		// of a real batch: a token or a counted message waiting there would
+		// come too late for the recipient it would have kept.
 		return
 	}
 	for _, id := range sortedKeys(m.st.Relay.Recipients) {
@@ -99,10 +100,9 @@ func (m *Manager) s1Tick(now time.Time) {
 		}
 		m.s1Bring(p, rec, now)
 		fed := m.s9Tick(p, rec, now)
-		// S1's end waits for the unlock's drain too (0.100.6 §12.2), as S9
-		// does: a refusal's fork warning that fell due while the vault was
-		// locked comes first, and RK9's S9 at S1's end is judged with it.
-		if !m.judging() || !m.s1Ended(p, rec, now) {
+		// A refusal's fork warning that fell due while the vault was locked
+		// comes first, and RK9's S9 at S1's end is judged with it.
+		if !m.s1Ended(p, rec, now) {
 			continue
 		}
 		if p.suspended() {

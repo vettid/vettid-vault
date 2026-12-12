@@ -585,9 +585,10 @@ func (c *multiCollector) releaseAll() []Message {
 }
 
 // releaseWhere returns, in order, at most a batch of the messages held
-// here from the mailboxes give says, whatever the collected-to times: the
-// collector was dropped, and those are processed now (handOff); the rest
-// stay held.
+// here, whatever the collected-to times, up to the first one from a
+// mailbox give refuses: the collector was dropped, and those are
+// processed now (handOff); that one and every later one stay held, so
+// nothing passes a message that waits (§3.4.1 "Order of processing").
 func (c *multiCollector) releaseWhere(give func(mailbox string) bool) []Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -598,26 +599,27 @@ func (c *multiCollector) releaseWhere(give func(mailbox string) bool) []Message 
 		}
 		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
 	})
-	var out []Message
-	keep := c.held[:0]
-	for _, h := range c.held {
-		if len(out) < MaxBatch && give(h.part.mailbox) {
-			out = append(out, h.msg)
-			continue
-		}
-		keep = append(keep, h)
+	n := 0
+	for n < len(c.held) && n < MaxBatch && give(c.held[n].part.mailbox) {
+		n++
 	}
-	c.held = keep
+	out := make([]Message, n)
+	for i := range n {
+		out[i] = c.held[i].msg
+	}
+	c.held = append(c.held[:0], c.held[n:]...)
 	return out
 }
 
-// adopt takes over what dropped holds from the mailboxes c collects
-// (§3.4.1 "Order of processing": a message already collected keeps its
-// place): each is held here at its first time, behind every mailbox's
-// collected-to, as if collected here, and acked through c's part for its
-// mailbox (an ack is by mailbox and id). What c cannot take stays in
-// dropped. The two collectors' locks are taken one after the other, never
-// together.
+// adopt takes over everything dropped holds (§3.4.1 "Order of processing":
+// a message already collected keeps its place; §12.2: one returned to the
+// vault is processed whatever happens to its mailbox): each is held here
+// at its first time, behind the collected-to of every mailbox c collects,
+// as if collected here. One from a mailbox c collects is acked through c's
+// part for it (an ack is by mailbox and id); one from a mailbox that left
+// the set through its old part's collector, which c now owns as a part
+// that is gone (never collected; closed with c). The two collectors' locks
+// are taken one after the other, never together.
 func (c *multiCollector) adopt(dropped *multiCollector) {
 	if c == dropped {
 		return
@@ -630,24 +632,30 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 		}
 	}
 	c.mu.Unlock()
-	var take []heldMsg
+	lent := map[*collectPart]*collectPart{}
 	dropped.mu.Lock()
-	keep := dropped.held[:0]
-	for _, h := range dropped.held {
-		if p := parts[h.part.mailbox]; p != nil {
-			h.part = p
-			take = append(take, h)
-			delete(dropped.from, h.msg.MsgID)
-			continue
+	take := dropped.held
+	dropped.held = nil
+	for i, h := range take {
+		p := parts[h.part.mailbox]
+		if p == nil {
+			if p = lent[h.part]; p == nil {
+				p = &collectPart{mailbox: h.part.mailbox, c: h.part.c, gone: true}
+				h.part.c = keptOpen{h.part.c} // closed with c, not with dropped
+				lent[h.part] = p
+			}
 		}
-		keep = append(keep, h)
+		take[i].part = p
+		delete(dropped.from, h.msg.MsgID)
 	}
-	dropped.held = keep
 	dropped.mu.Unlock()
 	if len(take) == 0 {
 		return
 	}
 	c.mu.Lock()
+	for _, p := range lent {
+		c.parts = append(c.parts, p)
+	}
 	for _, h := range take {
 		c.from[h.msg.MsgID] = h.part
 		if !c.isHeld(h.msg.MsgID) {
@@ -656,6 +664,12 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 	}
 	c.mu.Unlock()
 }
+
+// keptOpen is a collector lent to another (adopt): it is closed by the
+// collector it was lent to, not by its own.
+type keptOpen struct{ Collector }
+
+func (keptOpen) Close() error { return nil }
 
 // collectedRound reports whether a collect returned in the latest round.
 func (c *multiCollector) collectedRound() bool {

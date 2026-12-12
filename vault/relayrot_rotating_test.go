@@ -62,6 +62,7 @@ type rotWorld struct {
 	queue      map[string][]Message
 	inflight   map[string]bool
 	collectErr map[string]error
+	openErr    error // every Collector call's answer (nil: a collector; drain10_test.go)
 	collects   []string
 	acks       []string
 }
@@ -190,7 +191,11 @@ func (r *rotRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateA
 func (r *rotRelay) Collector(_ context.Context, ws bool) (Collector, error) {
 	r.w.mu.Lock()
 	r.w.wsAsked[mailboxOf(r.key)] = ws
+	err := r.w.openErr
 	r.w.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return &rotCollector{w: r.w, mb: mailboxOf(r.key)}, nil
 }
 

@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -51,6 +52,12 @@ func TestDroppedCollectorsHeldKeepTheirPlace(t *testing.T) {
 		if !ok || !mc.holdsID("01X") || len(m.handoffs) != 0 {
 			t.Fatalf("not adopted: collector %T, handed off %d", m.collector, len(m.handoffs))
 		}
+		mc.mu.Lock()
+		p := mc.from["01X"]
+		mc.mu.Unlock()
+		if p == nil || p.mailbox != cur || !slices.Contains(mc.parts, p) || p.gone {
+			t.Fatal("the adopted message is not acked through the new collector's part for its mailbox")
+		}
 	})
 	fx.w.put(old, "01U", t0.Add(1*time.Second), []byte("x")) // earlier, in the mailbox not yet collected
 	setErr(old, nil)
@@ -62,16 +69,22 @@ func TestDroppedCollectorsHeldKeepTheirPlace(t *testing.T) {
 	}
 }
 
-// With no collector yet, a dropped collector's messages from mailboxes the
-// next collector will collect wait for it; those of a mailbox that left
-// the set are processed at once.
+// With no collector yet, a dropped collector's messages are processed in
+// order up to the first from a mailbox the next collector will collect:
+// that one waits for it, and so does every later one, also of a mailbox
+// that left the set.
 func TestHandOffWaitsOnlyForMailboxesStillCollected(t *testing.T) {
 	fx, old, cur := rotated(t)
+	t0 := testNow().UTC()
 	fx.do(func(m *Manager) {
 		keep := &collectPart{mailbox: cur, c: &fakeCollector{}, main: true}
 		left := &collectPart{mailbox: "left-mb", c: &fakeCollector{}}
 		mc := &multiCollector{parts: []*collectPart{left, keep}, from: map[string]*collectPart{}, now: m.now,
-			held: []heldMsg{{msg: Message{MsgID: "01K"}, part: keep}, {msg: Message{MsgID: "01L"}, part: left}}}
+			held: []heldMsg{
+				{msg: Message{MsgID: "01M"}, part: left, at: t0.Add(3 * time.Second)},
+				{msg: Message{MsgID: "01K"}, part: keep, at: t0.Add(2 * time.Second)},
+				{msg: Message{MsgID: "01L"}, part: left, at: t0.Add(1 * time.Second)},
+			}}
 		m.collector, m.handoffs = nil, []*multiCollector{mc}
 		if !m.multiSet()[old] || !m.multiSet()[cur] {
 			t.Fatalf("setup: set %v", m.multiSet())
@@ -81,11 +94,16 @@ func TestHandOffWaitsOnlyForMailboxesStillCollected(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) {
-		if len(m.handoffs) != 1 || !m.handoffs[0].holdsID("01K") || m.handoffs[0].holdsID("01L") {
-			t.Fatal("the still-collected mailbox's message did not wait, or the left one's was not processed")
+		if _, seen := m.st.SeenMsgIDs["01L"]; !seen {
+			t.Fatal("the left mailbox's earlier message was not processed")
 		}
-		if _, seen := m.st.SeenMsgIDs["01K"]; seen {
-			t.Fatal("01K processed before the next collector")
+		if len(m.handoffs) != 1 || !m.handoffs[0].holdsID("01K") || !m.handoffs[0].holdsID("01M") || m.handoffs[0].holdsID("01L") {
+			t.Fatal("the still-collected mailbox's message, or the later one behind it, did not wait")
+		}
+		for _, id := range []string{"01K", "01M"} {
+			if _, seen := m.st.SeenMsgIDs[id]; seen {
+				t.Fatalf("%s processed before the next collector", id)
+			}
 		}
 	})
 }

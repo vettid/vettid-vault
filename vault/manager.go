@@ -515,6 +515,9 @@ type Manager struct {
 	// notBatch: the round being processed is not a batch (realBatch): the
 	// idle collector's, or one in which nothing was collected (judging).
 	notBatch bool
+	// handOffBatch: the batch being processed is a dropped collector's
+	// (handOff), not a collect.
+	handOffBatch bool
 	// collectorStream: the collector was opened as a stream.
 	collectorStream bool
 	// oldWaits: an old mailbox whose relay asked to wait (a 429 or 5xx's

@@ -258,6 +258,9 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	}
 	c, err := m.getCollector(ctx)
 	if err != nil {
+		if herr := m.handOff(ctx); herr != nil { // what can go on without a collector
+			return 0, herr
+		}
 		return 0, err
 	}
 	// What dropped collectors hold: adopted by c, or processed first.
@@ -420,7 +423,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// The batch's end: its decisions take the time after its messages.
 	end := m.now()
 	// A dropped collector's batch (handOff) is no collect: not the first drain.
-	if mc, ok := c.(*multiCollector); len(msgs) < MaxBatch && !m.notBatch && !(ok && m.handedOff(mc)) {
+	if len(msgs) < MaxBatch && !m.notBatch && !m.handOffBatch {
 		m.attDrained()
 		m.drainedOnce = true
 	}

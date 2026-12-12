@@ -247,8 +247,9 @@ func TestR29SeenOnlyAfterPrecheckAndCapped(t *testing.T) {
 		m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: ini.Envelope()}, f.clk)
 	})
 	f.deliver(1, 0, kHSInit)
-	if !f.audited(0, "rekey_rejected") || len(f.p(0).Seen) != 0 {
-		t.Fatalf("a refused rekey's link recorded as seen (%d)", len(f.p(0).Seen))
+	// From an unknown ik: Table B's Unknown row (unknown_ik, GC #26790).
+	if f.refusedFor("unknown_ik") != 1 || f.audited(0, "rekey_rejected") || len(f.p(0).Seen) != 0 {
+		t.Fatalf("a refused rekey's link recorded as seen (%d), or not refused unknown_ik alone", len(f.p(0).Seen))
 	}
 	// the cap: a chain of links from the current ik, longer than MaxSeen
 	m := f.m(0)

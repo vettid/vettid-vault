@@ -43,7 +43,8 @@ func TestHandOffWaitsOnlyForASetOfSeveral(t *testing.T) {
 	}{
 		{"both collected", func(m *Manager) {}, true},
 		{"the old one stopped", func(m *Manager) { m.st.Relay.Old[0].Collect.Stopped = m.now() }, false},
-		{"the old one's stop due", func(m *Manager) { m.st.Relay.Old[0].Anchor = time.Time{} }, false},
+		{"the old one's stop due", func(m *Manager) { m.st.Relay.Old[0].Anchor = m.now().Add(-OldMailboxStop) }, false},
+		{"the old one's stop due in a second", func(m *Manager) { m.st.Relay.Old[0].Anchor = m.now().Add(time.Second - OldMailboxStop) }, true},
 		{"the current one's collects ended", func(m *Manager) { m.st.Relay.Collect.Stopped = m.now() }, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -169,7 +169,11 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 			}
 		}
 		// A lock meanwhile ends the wait: the next Step reports it.
-		if !sleepUnless(ctx, wake, collectWait(refused, err)) {
+		ok, werr := m.waitAfterFailure(ctx, wake, collectWait(refused, err))
+		if werr != nil {
+			return werr // §12.3: the bound's write found another writer
+		}
+		if !ok {
 			return ctx.Err()
 		}
 	}
@@ -386,15 +390,65 @@ func (m *Manager) wantStream() bool {
 }
 
 // HeldAnswerHoldBound is the longest an unlock holds back the due held
-// neutral answers (0.100.8 §10.4.1): the hold ends when the unlock's drain
-// completes (§12.2) or this long after the unlock, whichever is first.
+// neutral answers (0.100.8 §10.4.1): the hold ends with the batch that
+// completes the unlock's drain (§12.2), or with the first batch that ends
+// at or after this long after the unlock, after that batch's messages
+// (heldHoldEnds); with no batch being processed then, at this bound
+// (releaseHeldAtBound).
 const HeldAnswerHoldBound = 240 * time.Second
 
-// heldAnswersHeld reports whether the unlock's hold of the held neutral
-// answers still runs at now: the unlock's drain not complete, and less
-// than HeldAnswerHoldBound since the unlock. With m.mu held.
-func (m *Manager) heldAnswersHeld(now time.Time) bool {
-	return !m.unlockDrain && now.Sub(m.openedAt) < HeldAnswerHoldBound
+// heldHoldEnds reports whether the unlock's hold of the held neutral
+// answers ends at t, the end of a batch or a wait between collects: the
+// unlock's drain complete, or t at or past HeldAnswerHoldBound after the
+// unlock. It is judged only there, never at a batch's start, so that a
+// withdraw in the batch that ends the hold still drops its answer. With
+// m.mu held.
+func (m *Manager) heldHoldEnds(t time.Time) bool {
+	return m.unlockDrain || !t.Before(m.openedAt.Add(HeldAnswerHoldBound))
+}
+
+// waitAfterFailure is Run's wait d after a failed step. No batch is being
+// processed during it, so the unlock's hold of the held neutral answers
+// ends at its bound within it (0.100.8 §10.4.1: "or then if no batch is
+// being processed"); the wait then goes on. False if ctx ended first;
+// ErrSplitBrain if the bound's write found another writer (§12.3).
+func (m *Manager) waitAfterFailure(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
+	m.mu.Lock()
+	pending := !m.locked && !m.heldReleased
+	until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
+	m.mu.Unlock()
+	if !pending || until >= d {
+		return sleepUnless(ctx, wake, d), nil
+	}
+	start := time.Now()
+	if until > 0 && !sleepUnless(ctx, wake, until) {
+		return false, nil
+	}
+	if err := m.releaseHeldAtBound(ctx); err != nil {
+		return false, err
+	}
+	return sleepUnless(ctx, wake, max(d-time.Since(start), 0)), nil
+}
+
+// releaseHeldAtBound ends the unlock's hold of the held neutral answers
+// at its bound while no batch is being processed (waitAfterFailure): the
+// answers due by then are sent, stored and deposited. Not while a lock or
+// a deletion a batch asked for is still owed (the next batch carries it
+// out), nor once ctx ended. A failed write leaves them to the next
+// batch's; one that found another writer is returned (ErrSplitBrain).
+func (m *Manager) releaseHeldAtBound(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.unlockOnPanic()
+	now := m.now()
+	if m.locked || m.lockPending || m.deletePending || ctx.Err() != nil || m.heldReleased || !m.heldHoldEnds(now) {
+		return nil
+	}
+	m.heldReleased = true
+	m.sendHeldAnswers(now)
+	if err := m.flushThenDrain(ctx); errors.Is(err, ErrSplitBrain) {
+		return err
+	}
+	return nil
 }
 
 // ProcessBatch handles one batch as §8.3 prescribes: for each message, in
@@ -409,10 +463,10 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	now := m.now()
 	m.refreshOwnerCred()
 	// Held neutral answers due while the vault was locked, or since the
-	// unlock, go out only once the unlock's drain has completed (or at the
-	// bound), at the end of the batch that ends the hold, so that a
-	// withdraw processed by then still drops them (0.100.8 §10.4.1).
-	m.holdAnswers = m.heldAnswersHeld(now)
+	// unlock, go out only once the unlock's hold has ended (heldReleased):
+	// until then housekeeping keeps them back, and the batch that ends the
+	// hold sends them after its messages (0.100.8 §10.4.1).
+	m.holdAnswers = !m.heldReleased
 	m.notBatch = !realBatch(c, msgs)
 	defer func() { m.notBatch = false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
@@ -487,15 +541,15 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.batchEndFeatures(end)    // after the messages: call liveness sees the batch's keep-alives
 	m.reconfirmAll(end)        // §6.3.1: hs.confirm again, once per batch, unless one is queued
 	m.judgeRekeyFallbacks(end) // 0.100.4 §6.3.1: after the batch's messages, so that an hs.resp in it comes first
-	if m.holdAnswers {
+	if !m.heldReleased && m.heldHoldEnds(end) {
 		// The hold ends with this batch (the drain completed in it, or the
-		// bound passed by its end): the answers due by then go after its
+		// bound passed by its end: a collect in flight at the bound is the
+		// batch being processed): the answers due by then go after its
 		// messages; later ones keep their due time.
-		m.holdAnswers = false
-		if !m.heldAnswersHeld(end) {
-			m.sendHeldAnswers(end)
-		}
+		m.heldReleased = true
+		m.sendHeldAnswers(end)
 	}
+	m.holdAnswers = false
 	for _, id := range ephemeral {
 		_ = c.Ack(ctx, id)
 	}

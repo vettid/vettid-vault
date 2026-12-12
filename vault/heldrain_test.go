@@ -3,6 +3,8 @@ package vault
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,6 +67,11 @@ func TestAWithdrawBeforeTheUnlocksDrainDropsItsAnswer(t *testing.T) {
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
 		t.Fatalf("sent after a first drain, before the unlock's: %v", got)
 	}
+	// 95 s later (the unlock moved back: the messages keep the real
+	// time), a collect started at the drain point completes the drain.
+	d.m.mu.Lock()
+	d.m.openedAt = time.Now().Add(-185 * time.Second)
+	d.m.mu.Unlock()
 	msg := d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB)))
 	batch(t, d.m, unlockDrainPoint(d.m), msg)
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
@@ -78,15 +85,19 @@ func TestAWithdrawBeforeTheUnlocksDrainDropsItsAnswer(t *testing.T) {
 // Without a withdraw the answers go at the end of the batch that completes
 // the drain, not before: a collect that is not a drain point leaves them
 // held. The hold covers an answer due while locked (refA) and one that
-// fell due after the unlock (refB).
+// fell due after the unlock (refB); one due a few minutes after the drain
+// (refC) keeps its due time.
 func TestHeldAnswersGoWhenTheUnlocksDrainCompletes(t *testing.T) {
-	d, td := heldFixture(t, refA, refB)
+	d, td := heldFixture(t, refA, refB, refC)
 	d.m.mu.Lock()
 	d.m.openedAt = time.Now().Add(-200 * time.Second)
 	u := d.m.openedAt
 	for i := range d.m.st.Connections["c1"].Asks.Held {
-		if h := &d.m.st.Connections["c1"].Asks.Held[i]; h.Ref == refB {
+		switch h := &d.m.st.Connections["c1"].Asks.Held[i]; h.Ref {
+		case refB:
 			h.Due = u.Add(100 * time.Second)
+		case refC:
+			h.Due = time.Now().Add(3 * time.Minute)
 		}
 	}
 	d.m.mu.Unlock()
@@ -97,6 +108,9 @@ func TestHeldAnswersGoWhenTheUnlocksDrainCompletes(t *testing.T) {
 	batch(t, d.m, unlockDrainPoint(d.m))
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 2 || got[0] != refA || got[1] != refB {
 		t.Fatalf("sent at the drain's end %v", got)
+	}
+	if h := heldRefs(d); len(h) != 1 || h[0] != refC {
+		t.Fatalf("held after the drain %v, want [%s]", h, refC)
 	}
 }
 
@@ -144,8 +158,18 @@ func TestHeldAnswersGoAtTheBoundWithoutADrain(t *testing.T) {
 	if !open {
 		t.Fatal("fixture: the drain completed")
 	}
-	*clk = clk.Add(time.Hour)
-	batch(t, d.m, full)
+	// Once the hold has ended, an answer goes at its due time, at the
+	// batch's start: a withdraw in that batch comes after it (§12.2
+	// Residual), and the hold does not start again.
+	d.m.mu.Lock()
+	for i := range d.m.st.Connections["c1"].Asks.Held {
+		if h := &d.m.st.Connections["c1"].Asks.Held[i]; h.Ref == refB {
+			h.Due = clk.Add(-time.Millisecond)
+		}
+	}
+	d.m.mu.Unlock()
+	msg := d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB)))
+	batch(t, d.m, full, msg)
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refB {
 		t.Fatalf("sent at its due time %v, want [%s]", got, refB)
 	}
@@ -194,6 +218,11 @@ func TestAnExpiredHeldAnswerDropMarksTheStateDirty(t *testing.T) {
 // (no exp) is sent as before; one whose exp is still ahead is sent.
 func TestAHeldAnswerPastItsExpIsDropped(t *testing.T) {
 	d, td := heldFixture(t, refA, refB, refC)
+	acts := &refSink{}
+	d.m.mu.Lock()
+	d.m.addFeature(acts)
+	audits := len(d.m.st.Audit)
+	d.m.mu.Unlock()
 	now := time.Now()
 	d.m.mu.Lock()
 	for i := range d.m.st.Connections["c1"].Asks.Held {
@@ -207,11 +236,138 @@ func TestAHeldAnswerPastItsExpIsDropped(t *testing.T) {
 	}
 	d.m.mu.Unlock()
 	batch(t, d.m, unlockDrainPoint(d.m))
-	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 2 || got[0] != refB || got[1] != refC {
+	in := d.inbox(td, d.self())
+	if got := sentRefs(in["c1"]); len(got) != 2 || got[0] != refB || got[1] != refC {
 		t.Fatalf("sent %v, want [%s %s]", got, refB, refC)
 	}
 	if h := heldRefs(d); len(h) != 0 {
 		t.Fatalf("still held %v", h)
+	}
+	// Silently: no activity (audit, feed) and no sync names the dropped
+	// answer's ask; nothing is audited by the vault itself.
+	for _, a := range acts.acts {
+		if a.Ref == refA {
+			t.Fatalf("the drop recorded %+v", a)
+		}
+	}
+	for _, e := range in[d.devPeer.ID] {
+		if strings.Contains(string(e.Body), refA) {
+			t.Fatalf("the drop synced %s %s", e.Type, e.Body)
+		}
+	}
+	d.m.mu.Lock()
+	n := len(d.m.st.Audit)
+	d.m.mu.Unlock()
+	if n != audits {
+		t.Fatalf("%d audit entries written", n-audits)
+	}
+}
+
+// refSink records the activities.
+type refSink struct {
+	actSink
+	acts []Activity
+}
+
+func (r *refSink) RecordActivity(_ *Session, x Activity) { r.acts = append(r.acts, x) }
+
+// The hold ends only at a batch's end, never at its start: a withdraw in
+// the batch processed first after the bound, whether the batch before
+// ended within it (straddling), there was none (first after the bound), or
+// it starts exactly at the bound, still drops its answer, and the other
+// goes after its messages.
+func TestTheBoundEndsTheHoldAfterTheBatchsMessages(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		pre, at time.Duration // pre: a batch before at that time since the unlock (0: none)
+	}{
+		{"straddling", 230 * time.Second, 245 * time.Second},
+		{"first after the bound", 0, 300 * time.Second},
+		{"at the bound", 0, HeldAnswerHoldBound},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, td := heldFixture(t, refA, refB)
+			clk := heldClock(d.m, time.Now())
+			full := liveCollector(d.m, &pollFake{start: *clk, short: false}) // no drain point
+			if c.pre != 0 {
+				d.m.mu.Lock()
+				d.m.openedAt = clk.Add(-c.pre)
+				d.m.mu.Unlock()
+				batch(t, d.m, full)
+				if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
+					t.Fatalf("sent within the bound: %v", got)
+				}
+			}
+			d.m.mu.Lock()
+			d.m.openedAt = clk.Add(-c.at) // the clock moved on (the unlock moved back: the messages keep the real time)
+			d.m.mu.Unlock()
+			msg := d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB)))
+			batch(t, d.m, full, msg)
+			if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+				t.Fatalf("sent %v, want [%s]", got, refA)
+			}
+			if h := heldRefs(d); len(h) != 0 {
+				t.Fatalf("still held %v", h)
+			}
+		})
+	}
+}
+
+// With no batch being processed at the bound (Run waits after a failed
+// collect: a relay's retry_after), the hold ends at the bound itself: the
+// answers already due are sent then, without waiting for a good collect.
+func TestTheBoundEndsTheHoldDuringAFailedCollectsWait(t *testing.T) {
+	d, td := heldFixture(t, refA)
+	cc := &raCollector{}
+	d.m.mu.Lock()
+	d.m.opt.PollWait = time.Millisecond // no first-poll spread
+	d.m.relay = &raRelay{Relay: d.m.relay, c: cc}
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + time.Second)
+	d.m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
+	defer cancel()
+	_ = d.m.Run(ctx)
+	if n := cc.n.Load(); n != 1 {
+		t.Fatalf("fixture: %d collects, want 1 (failed, within its retry_after)", n)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+		t.Fatalf("sent %v during the wait, want [%s]", got, refA)
+	}
+}
+
+// A failed collect's wait that ends before the bound sends nothing; one
+// across the bound sends the due answers at the bound and still waits its
+// full length.
+func TestAFailedCollectsWaitEndsTheHoldOnlyAtTheBound(t *testing.T) {
+	d, td := heldFixture(t, refA)
+	d.m.mu.Lock()
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + time.Minute)
+	d.m.mu.Unlock()
+	_ = d.m.releaseHeldAtBound(t.Context()) // before the bound: nothing
+	d.m.mu.Lock()
+	released := d.m.heldReleased
+	d.m.mu.Unlock()
+	if released {
+		t.Fatal("released before the bound")
+	}
+	if ok, err := d.m.waitAfterFailure(t.Context(), nil, 50*time.Millisecond); !ok || err != nil {
+		t.Fatalf("wait ended (%v)", err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
+		t.Fatalf("sent within the bound: %v", got)
+	}
+	d.m.mu.Lock()
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 20*time.Millisecond)
+	d.m.mu.Unlock()
+	start := time.Now()
+	if ok, err := d.m.waitAfterFailure(t.Context(), nil, 100*time.Millisecond); !ok || err != nil {
+		t.Fatalf("wait ended (%v)", err)
+	}
+	if w := time.Since(start); w < 100*time.Millisecond || w > 2*time.Second {
+		t.Fatalf("waited %v across the bound, want 100 ms", w)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+		t.Fatalf("sent %v at the bound within the wait, want [%s]", got, refA)
 	}
 }
 
@@ -255,5 +411,97 @@ func TestHeldAnswerExpKeptAndBoundary(t *testing.T) {
 	}
 	if at(time.Time{}) != 1 {
 		t.Fatal("an answer with no exp not sent")
+	}
+}
+
+// A lock, or one a batch asked for and still owes, ends the hold's release
+// at the bound: a lock during a failed collect's wait (zeroize closes
+// Run's wake) sends nothing and does not touch the wiped state, nor does a
+// release with the bound passed on a locked vault, or one with a lock
+// pending.
+func TestNoReleaseAtTheBoundAcrossALock(t *testing.T) {
+	d, td := heldFixture(t, refA)
+	wake := make(chan struct{})
+	d.m.mu.Lock()
+	d.m.runWake = wake
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound)
+	d.m.mu.Unlock()
+	for _, owed := range []string{"lock", "deletion"} {
+		d.m.mu.Lock()
+		d.m.lockPending, d.m.deletePending = owed == "lock", owed == "deletion"
+		d.m.mu.Unlock()
+		if err := d.m.releaseHeldAtBound(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
+			t.Fatalf("sent with a %s owed: %v", owed, got)
+		}
+	}
+	d.m.mu.Lock()
+	d.m.lockPending, d.m.deletePending = false, false
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 200*time.Millisecond)
+	d.m.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.m.waitAfterFailure(t.Context(), wake, time.Second)
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := d.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the wait went on after the lock")
+	}
+	d.m.mu.Lock()
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound)
+	d.m.mu.Unlock()
+	if err := d.m.releaseHeldAtBound(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
+		t.Fatalf("sent across the lock: %v", got)
+	}
+}
+
+// §12.3: the release's write at the bound finding another writer zeroizes
+// the vault, and Run ends with ErrSplitBrain, not the ErrLocked its next
+// step would report.
+func TestASplitBrainAtTheBoundEndsRun(t *testing.T) {
+	d, _ := heldFixture(t, refA)
+	cc := &raCollector{}
+	d.m.mu.Lock()
+	d.m.opt.PollWait = time.Millisecond
+	d.m.relay = &raRelay{Relay: d.m.relay, c: cc}
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 3*time.Second)
+	d.m.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- d.m.Run(ctx) }()
+	for cc.n.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Into the retry_after's wait: another instance writes the state.
+	second, _, err := d.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Crash()
+	second.mu.Lock()
+	if err := second.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	second.mu.Unlock()
+	if err := <-done; !errors.Is(err, ErrSplitBrain) || !d.m.Locked() {
+		t.Fatalf("Run returned %v (locked %v), want ErrSplitBrain", err, d.m.Locked())
+	}
+	if n := cc.n.Load(); n != 1 {
+		t.Fatalf("fixture: %d collects, want 1", n)
 	}
 }

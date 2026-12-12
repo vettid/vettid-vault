@@ -481,9 +481,12 @@ type Manager struct {
 	// this unlock, all given (of several mailboxes: each, with nothing of
 	// the unlock's backlog still held; drainingCollect); holdAnswers: the
 	// batch being processed began within the unlock's hold of the held
-	// neutral answers (heldAnswersHeld), so housekeeping keeps them back
-	// (0.100.8 §10.4.1).
-	drainedOnce, holdAnswers bool
+	// neutral answers, so its housekeeping keeps them back (0.100.8
+	// §10.4.1); heldReleased: that hold has ended for this unlock, at a
+	// batch's end or in a wait between collects (heldHoldEnds), never at a
+	// batch's start. A Manager is one unlock: a lock ends it, and the next
+	// unlock starts the hold again.
+	drainedOnce, holdAnswers, heldReleased bool
 	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
 	// unlockdrain.go), until the vault locks: the rekey fallback is judged
 	// only from then on. drainPoints: the mailboxes whose drain point is

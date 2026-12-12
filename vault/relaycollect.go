@@ -467,6 +467,13 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			c.setPart(p, func() { p.gone = true })
 			continue
 		}
+		if !p.main && c.dropped != nil && c.dropped() {
+			// The vault dropped this collector, before or during the
+			// round: no further poll; the round ends with what it
+			// collected (as for the current mailbox, below).
+			allShort = false
+			break
+		}
 		if p.main {
 			// What the old mailboxes' polls let go goes before the
 			// current mailbox's long poll, without waiting for it, and the

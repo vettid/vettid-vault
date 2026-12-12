@@ -193,8 +193,8 @@ func TestTheCollectorKnowsItWasDropped(t *testing.T) {
 }
 
 // In a round that polls the current mailbox first, a collector the vault
-// dropped meanwhile collects nothing: neither the current mailbox nor the
-// old ones behind it.
+// dropped before the round collects nothing: neither the current mailbox
+// nor the old ones behind it.
 func TestADroppedCollectorPollsNothingMore(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	at := now.Add(-5 * time.Minute)
@@ -232,5 +232,67 @@ func TestADroppedCollectorDoesNotWait(t *testing.T) {
 	defer cancel()
 	if out, err := c.Next(ctx); err != nil || len(out) != 0 || !mainP.gone || !slices.Equal(log, []string{"old"}) {
 		t.Fatalf("released %v (%v), gone %v, collects %v: waited, or collected after the stop", out, err, mainP.gone, log)
+	}
+}
+
+// A collector the vault drops during a round's first poll polls nothing
+// more in that round: in the base order (dropped inside an old mailbox's
+// poll), not the next old one nor the current mailbox; in a round that
+// polls the current mailbox first (dropped inside its long poll), none of
+// the old ones. What the first poll collected is kept.
+func TestADropDuringTheFirstPollEndsTheRound(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	at := now.Add(-5 * time.Minute)
+	for _, currentFirst := range []bool{false, true} {
+		var log []string
+		dropped := false
+		drop := func() { dropped = true }
+		o1 := &orderNext{name: "o1", log: &log}
+		o2 := &orderNext{name: "o2", log: &log}
+		cur := &orderNext{name: "cur", log: &log}
+		p1 := &collectPart{mailbox: "o1", c: o1, to: at.Add(-time.Minute)}
+		p2 := &collectPart{mailbox: "o2", c: o2, to: at.Add(-time.Minute)}
+		mainP := &collectPart{mailbox: "cur", c: cur, main: true, to: now.Add(-collectedToWindow)}
+		c := &multiCollector{parts: []*collectPart{p1, p2, mainP}, from: map[string]*collectPart{},
+			now: func() time.Time { return now }, stopped: func(string) bool { return false }, given: func(string, []string) {},
+			dropped: func() bool { return dropped }}
+		first, want := o1, []string{"o1"}
+		if currentFirst {
+			c.currentFirst = true
+			first, want = cur, []string{"cur"}
+		}
+		first.hook = drop
+		first.msgs = []Message{{MsgID: "m1", Sender: "!"}}
+		if _, err := c.Next(context.Background()); err != nil || !slices.Equal(log, want) {
+			t.Fatalf("current first %v: err %v, collects %v, want %v", currentFirst, err, log, want)
+		}
+		if !c.holdsID("m1") {
+			t.Fatalf("current first %v: what the first poll collected was not kept", currentFirst)
+		}
+		if c.drainedAll() {
+			t.Fatalf("current first %v: a round cut short by the drop is drained", currentFirst)
+		}
+	}
+}
+
+// A round the vault's drop ends before the current mailbox's poll is no
+// drained round, though every old mailbox it polled was short: the
+// current mailbox's latest collect was full. (The break before the current
+// mailbox's poll; TestADropDuringTheFirstPollEndsTheRound covers the one
+// before an old mailbox's.)
+func TestADroppedRoundIsNotDrained(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	var log []string
+	dropped := false
+	old := &orderNext{name: "old", log: &log, hook: func() { dropped = true }}
+	mainP := &collectPart{mailbox: "cur", c: &orderNext{name: "cur", log: &log}, main: true, to: now.Add(-time.Hour), short: false}
+	c := &multiCollector{parts: []*collectPart{{mailbox: "old", c: old, to: now.Add(-time.Hour)}, mainP},
+		from: map[string]*collectPart{}, now: func() time.Time { return now }, given: func(string, []string) {},
+		stopped: func(string) bool { return false }, dropped: func() bool { return dropped }}
+	if _, err := c.Next(context.Background()); err != nil || !slices.Equal(log, []string{"old"}) {
+		t.Fatalf("err %v, collects %v", err, log)
+	}
+	if c.drainedAll() {
+		t.Fatal("a dropped round with the current mailbox's last collect full is drained")
 	}
 }

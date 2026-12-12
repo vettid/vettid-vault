@@ -68,7 +68,7 @@ func TestReleasedByAnOldPollGoesBeforeTheLongPoll(t *testing.T) {
 		t.Fatal("the long poll came first")
 	}
 	if c.drainedAll() {
-		t.Fatal("a round that did not collect the current mailbox counted as drained")
+		t.Fatal("a round counted as drained though the current mailbox has no short collect")
 	}
 }
 

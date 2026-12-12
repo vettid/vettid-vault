@@ -348,6 +348,9 @@ type collectPart struct {
 	// shortAt: when its latest short long-poll collect started (§3.4.1
 	// S9's boundary from the refusal, as the drain's from the unlock).
 	shortAt time.Time
+	// short: its latest collect returned fewer than max (false until one
+	// returns, and after a full batch or a failure).
+	short bool
 }
 
 type heldMsg struct {
@@ -386,10 +389,19 @@ type multiCollector struct {
 	// collected: a collect returned in the latest round (realBatch);
 	// drainedRound: in the latest round that polled (one that only released
 	// what was held keeps it), every mailbox in the set was collected with
-	// fewer than max: the first drain once nothing of the unlock's backlog
+	// fewer than max (a round that let messages go before the current
+	// mailbox's long poll: every old one in it, and the current one's
+	// latest collect): the first drain once nothing of the unlock's backlog
 	// is still held (drainingCollect), at the end of the batch that gives
-	// the last of it. With mu held.
-	collected, drainedRound bool
+	// the last of it. polledCurrent: the latest round collected the current
+	// mailbox (or failed to): §3.4.2 RK14 step 1's "its last collect of K"
+	// (collectedCurrent). With mu held.
+	collected, drainedRound, polledCurrent bool
+	// longPollDue: the latest round let messages go before the current
+	// mailbox's long poll, so the next one does not: it reaches that long
+	// poll, and an old mailbox's backlog does not put it off round after
+	// round. Only Next reads and writes it.
+	longPollDue bool
 	// waitUntil is when an old mailbox's relay may be asked again (zero:
 	// now); wait records a relay's retry_after. Both take the vault's
 	// lock; nil: no waits are kept.
@@ -423,7 +435,7 @@ func heldAt(msg Message, start time.Time) time.Time {
 }
 
 func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
-	c.setPart(nil, func() { c.collected = false })
+	c.setPart(nil, func() { c.collected, c.polledCurrent = false, false })
 	for _, p := range c.parts {
 		if !p.gone && !p.main && c.stopped(p.mailbox) {
 			c.setPart(p, func() { p.gone = true }) // RK14 step 1: no collect after the stop
@@ -451,11 +463,20 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		}
 		if p.main {
 			// What the old mailboxes' polls let go goes before the
-			// current mailbox's long poll, without waiting for it. The
-			// round collected no current mailbox: not a drained round.
-			if out := c.release(); len(out) > 0 {
-				return out, nil
+			// current mailbox's long poll, without waiting for it, but not
+			// in two rounds in a row: the next one reaches the long poll. A
+			// drained round if every old mailbox was collected with fewer
+			// than max and so was the current one at its latest collect:
+			// its backlog was given then.
+			if !c.longPollDue {
+				if out := c.release(); len(out) > 0 {
+					c.longPollDue = true
+					c.setPart(p, func() { c.drainedRound = c.collected && allShort && p.short })
+					return out, nil
+				}
 			}
+			c.longPollDue = false
+			c.setPart(p, func() { c.polledCurrent = true })
 		}
 		if !p.main && c.waiting(p.mailbox) {
 			allShort = false
@@ -469,6 +490,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			continue
 		}
 		if err != nil {
+			c.setPart(p, func() { p.short = false })
 			if p.main || errors.Is(err, ErrRelayClosed) {
 				return nil, err // closed: the vault was zeroized, Run stops
 			}
@@ -489,7 +511,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		if len(msgs) >= MaxBatch {
 			allShort = false
 		}
-		c.setPart(p, func() { c.collected = true })
+		c.setPart(p, func() { c.collected, p.short = true, len(msgs) < MaxBatch && !p.stream })
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
 		}
@@ -705,6 +727,14 @@ func (c *multiCollector) collectedRound() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.collected
+}
+
+// polledCurrentRound reports whether its latest round collected the
+// current mailbox, or failed to (the collect was made).
+func (c *multiCollector) polledCurrentRound() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.polledCurrent
 }
 
 // drainedAll reports whether its latest round that polled collected every
@@ -1027,7 +1057,12 @@ func (m *Manager) beforeCollect(ctx context.Context) error {
 	return m.flushIfDirty(ctx)
 }
 
-// collectedCurrent notes a collect of the current mailbox.
+// collectedCurrent notes a collect of the current mailbox (§3.4.2 RK14
+// step 1: an attempt with no 200 counts until the next one). A collect
+// that failed counts; a round of several mailboxes that did not reach the
+// current one (it let messages go before its long poll, or only released
+// what was held) does not, nor does the idle collector's round. With
+// m.mu not held.
 func (m *Manager) collectedCurrent() {
 	m.mu.Lock()
 	defer m.unlockOnPanic()

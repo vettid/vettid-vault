@@ -444,8 +444,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 
 	// The batch's end: its decisions take the time after its messages.
 	end := m.now()
-	// A dropped collector's batch (handOff) is no collect: not the first drain.
-	if len(msgs) < MaxBatch && !m.notBatch && !m.inHandOff {
+	// The first drain is a collect that returned fewer than max, all
+	// given (drainingCollect): not a dropped collector's batch (handOff).
+	if m.drainingCollect(c, msgs) && !m.inHandOff {
 		m.attDrained()
 		m.drainedOnce = true
 	}

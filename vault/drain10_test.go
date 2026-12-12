@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 )
@@ -156,23 +155,24 @@ func TestReleaseAllIsAtMostABatch(t *testing.T) {
 	}
 }
 
-// A real collect's batch counts as the first drain even when its
-// collector was dropped while it collected and waits to be handed off:
-// only a hand-off's own batch does not.
+// A real collect's batch that drained its mailboxes counts as the first
+// drain even when its collector was dropped while it collected: only a
+// hand-off's own batch does not. (One that still holds a message drained
+// nothing yet: TestFirstDrainOfSeveralNeedsEveryMailboxDrained.)
 func TestDroppedCollectorsOwnBatchIsADrain(t *testing.T) {
 	fx := inS1Fx(t)
 	var mc *multiCollector
 	fx.do(func(m *Manager) {
 		p := &collectPart{mailbox: m.st.Relay.Mailbox, c: &fakeCollector{}}
-		mc = &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{}, now: m.now, collected: true,
-			held: []heldMsg{{msg: Message{MsgID: "01Z"}, part: p}}}
-		m.collector, m.handoffs, m.drainedOnce = nil, []*multiCollector{mc}, false
+		mc = &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{}, now: m.now,
+			collected: true, drainedRound: true}
+		m.collector, m.handoffs, m.drainedOnce = nil, nil, false
 	})
 	if err := fx.m.ProcessBatch(context.Background(), mc, nil); err != nil {
 		t.Fatal(err)
 	}
 	fx.do(func(m *Manager) {
-		if !m.drainedOnce || !slices.Contains(m.handoffs, mc) {
+		if !m.drainedOnce {
 			t.Fatal("a real collect's short batch did not count as the first drain")
 		}
 	})

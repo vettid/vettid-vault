@@ -383,9 +383,11 @@ type multiCollector struct {
 	// drainAfter: 180 s after the unlock; a short collect started then or
 	// later is a mailbox's drain point (0.100.6 §12.2).
 	drainAfter time.Time
-	// collected: a collect returned in the latest round (realBatch). With
-	// mu held.
-	collected bool
+	// collected: a collect returned in the latest round (realBatch);
+	// drainedRound: in it every mailbox in the set was collected with fewer
+	// than max (the first drain, with nothing of the unlock's backlog still
+	// held: drainingCollect). With mu held.
+	collected, drainedRound bool
 	// waitUntil is when an old mailbox's relay may be asked again (zero:
 	// now); wait records a relay's retry_after. Both take the vault's
 	// lock; nil: no waits are kept.
@@ -419,16 +421,25 @@ func heldAt(msg Message, start time.Time) time.Time {
 }
 
 func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
-	c.setPart(nil, func() { c.collected = false })
+	c.setPart(nil, func() { c.collected, c.drainedRound = false, false })
+	for _, p := range c.parts {
+		if !p.gone && !p.main && c.stopped(p.mailbox) {
+			c.setPart(p, func() { p.gone = true }) // RK14 step 1: no collect after the stop
+		}
+	}
+	// What may already be processed goes first, without a collect: it
+	// does not wait for a poll (a long one, or one that fails). A batch
+	// of it is no collect (collectedRound).
+	if out := c.release(); len(out) > 0 {
+		return out, nil
+	}
+	allShort := true // every mailbox in the set collected with fewer than max
 	for _, p := range c.parts {
 		if p.gone {
 			continue
 		}
-		if !p.main && c.stopped(p.mailbox) {
-			c.setPart(p, func() { p.gone = true }) // RK14 step 1: no collect after the stop
-			continue
-		}
 		if !p.main && c.waiting(p.mailbox) {
+			allShort = false
 			continue // its relay asked to wait: as a failed collect, its collected-to does not move
 		}
 		start := c.now()
@@ -453,7 +464,11 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			if ra := relayWait(busyRetryAfter(err)); ra > 0 && c.wait != nil {
 				c.wait(p.mailbox, c.now().Add(ra))
 			}
+			allShort = false
 			continue
+		}
+		if len(msgs) >= MaxBatch {
+			allShort = false
 		}
 		c.setPart(p, func() { c.collected = true })
 		if len(msgs) < MaxBatch && !p.stream {
@@ -501,6 +516,9 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		}
 	}
 	out := c.release()
+	c.mu.Lock()
+	c.drainedRound = c.collected && allShort
+	c.mu.Unlock()
 	if len(out) == 0 && !c.hasMain() {
 		// No long-poll in this round (the current mailbox is not
 		// collected): wait as one would, so that the loop does not spin.
@@ -670,6 +688,14 @@ func (c *multiCollector) collectedRound() bool {
 	return c.collected
 }
 
+// drainedAll reports whether its latest round collected every mailbox in
+// the set with fewer than max.
+func (c *multiCollector) drainedAll() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.drainedRound
+}
+
 // heldBy is the ids of the messages held here deposited by t.
 func (c *multiCollector) heldBy(t time.Time) []string {
 	c.mu.Lock()
@@ -743,6 +769,15 @@ func (c *multiCollector) hasMain() bool {
 //   - one a dropped collector held (handOff) waits for every mailbox in the
 //     set other than its own: its own gave it in order, and was collected
 //     past it by then.
+//
+// Nothing bounds what waits: behind a message waiting for a mailbox's
+// first short collect, that mailbox's later messages are kept as they
+// come, a backlog of more than a batch included (its relay gives each
+// again, unacked, after its lease, and a copy is not kept twice). The
+// short collect comes once every one of them is leased to the vault at
+// the same time; a backlog the vault cannot collect within one lease
+// (60 s, some thousands of messages) would never give one, and what is
+// behind the wait would not go (a reading of this release).
 func (c *multiCollector) release() []Message {
 	live := 0
 	for _, p := range c.parts {

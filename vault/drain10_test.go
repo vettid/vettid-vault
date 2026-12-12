@@ -439,7 +439,8 @@ func TestAdoptCarriesCollectedTo(t *testing.T) {
 	c := &collectPart{mailbox: "C", c: &fakeCollector{}, main: true, to: at.Add(time.Hour)}
 	live := &multiCollector{parts: []*collectPart{o, c}, from: map[string]*collectPart{}, now: testNow}
 	live.adopt(&multiCollector{from: map[string]*collectPart{}, parts: []*collectPart{
-		{mailbox: "O", c: &fakeCollector{}, to: at}, {mailbox: "C", c: &fakeCollector{}, main: true, to: at}}})
+		{mailbox: "O", c: &fakeCollector{}, to: at}, {mailbox: "C", c: &fakeCollector{}, main: true, to: at},
+		{mailbox: "O", c: &fakeCollector{}, gone: true}}}) // a part lent to it: the latest collected-to counts
 	if !o.to.Equal(at) || !c.to.Equal(at.Add(time.Hour)) {
 		t.Fatalf("collected-to O %v, C %v", o.to, c.to)
 	}
@@ -532,5 +533,27 @@ func TestDroppedMidCollectClosedAfterItsAcks(t *testing.T) {
 	}
 	if c.closedAtAcks[0] != 0 || c.closed != 1 {
 		t.Fatalf("closed %v at its acks, %d in all", c.closedAtAcks, c.closed)
+	}
+}
+
+// A collector dropped while Step collects with it, then a lock in the same
+// Next: the lock closes it once.
+func TestDropThenLockDuringNextClosesOnce(t *testing.T) {
+	fx, _, cur := rotated(t)
+	p := &partNexter{}
+	p.f = func() {
+		fx.m.mu.Lock()
+		fx.m.dropCollector()
+		fx.m.mu.Unlock()
+		_ = fx.m.Lock(context.Background())
+	}
+	fx.do(func(m *Manager) {
+		m.collector = &multiCollector{from: map[string]*collectPart{}, now: m.now,
+			parts: []*collectPart{{mailbox: cur, c: p, main: true}}}
+		m.handoffs = nil
+	})
+	_, _ = fx.m.Step(context.Background())
+	if p.closed != 1 {
+		t.Fatalf("closed %d times", p.closed)
 	}
 }

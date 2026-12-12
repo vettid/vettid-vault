@@ -283,7 +283,7 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	m.mu.Lock()
 	m.collecting = nil
 	var closeAfter Collector
-	if m.collector != c && !m.locked { // a lock closed it, and cleared what it held
+	if m.collector != c && !m.locked { // a lock closed it (zeroize), and cleared what it held
 		// Dropped while it collected (a new set of mailboxes, a rotation):
 		// what it collected since stays owed to the drain, and what it
 		// holds is adopted by the next collector or processed (handOff);

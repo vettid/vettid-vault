@@ -1556,6 +1556,10 @@ func (m *Manager) zeroize() {
 	// so the secrets below are destroyed at once; the wait for the
 	// cancelled calls (one deadline for all) and the wipe of those copies
 	// come last.
+	if m.collecting != nil && m.collecting != m.collector {
+		_ = m.collecting.Close() // dropped while Step collected with it (dropCollector left it to Step)
+	}
+	m.collecting = nil
 	if m.collector != nil {
 		_ = m.collector.Close()
 		m.collector = nil

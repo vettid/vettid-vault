@@ -16,17 +16,21 @@ import (
 // key, names the vault's current key.
 func (fx *rotFx) ackKey(id string) {
 	fx.t.Helper()
-	fx.do(func(m *Manager) {
-		p := m.peer(id)
-		if p == nil {
-			fx.t.Fatalf("no peer %s", id)
-		}
-		exp := fx.clk.Add(30 * 24 * time.Hour)
-		tok := rkTok(fx.t, rkKey(0x61), pubOf(m.keys.relay), exp, "ack-"+id)
-		p.Standing = HeldToken{Token: tok, Exp: exp}
-		m.s2Advance(p, tok, m.now())
-		m.retryPeer(id)
-	})
+	fx.do(func(m *Manager) { fx.ackKeyLocked(m, id) })
+}
+
+// ackKeyLocked is ackKey under the vault's lock (fx.do).
+func (fx *rotFx) ackKeyLocked(m *Manager, id string) {
+	fx.t.Helper()
+	p := m.peer(id)
+	if p == nil {
+		fx.t.Fatalf("no peer %s", id)
+	}
+	exp := fx.clk.Add(30 * 24 * time.Hour)
+	tok := rkTok(fx.t, rkKey(0x61), pubOf(m.keys.relay), exp, "ack-"+id)
+	p.Standing = HeldToken{Token: tok, Exp: exp}
+	m.s2Advance(p, tok, m.now())
+	m.retryPeer(id)
 }
 
 // ackAll is ackKey for every recipient still in S1.
@@ -66,13 +70,18 @@ func (fx *rotFx) typesTo(id string, f func()) []string {
 // waitingTo counts the outbox entries to id not done, of type typ ("" any).
 func (fx *rotFx) waitingTo(id, typ string) int {
 	n := 0
-	fx.do(func(m *Manager) {
-		for _, e := range m.st.Outbox {
-			if !e.Done && e.PeerID == id && (typ == "" || e.Type == typ) {
-				n++
-			}
+	fx.do(func(m *Manager) { n = waitingToLocked(m, id, typ) })
+	return n
+}
+
+// waitingToLocked is waitingTo under the vault's lock (fx.do).
+func waitingToLocked(m *Manager, id, typ string) int {
+	n := 0
+	for _, e := range m.st.Outbox {
+		if !e.Done && e.PeerID == id && (typ == "" || e.Type == typ) {
+			n++
 		}
-	})
+	}
 	return n
 }
 
@@ -204,17 +213,21 @@ func TestRelayS2EndsTheUpdates(t *testing.T) {
 	}
 	c := fx.connID()
 	fx.drain()
-	queued := false
+	queued, waiting, after := false, 0, 0
 	fx.do(func(m *Manager) {
-		// An update queued and not yet tried (under the lock: no drain).
+		// An update queued and not yet tried, then the key acknowledged:
+		// all under one hold of the lock, so the collect loop's drain
+		// cannot try the update in between.
 		queued = m.depositAddressUpdate(m.peer(c), m.st.Relay.Recipients[c], m.now())
+		waiting = waitingToLocked(m, c, peerwire.TypeRelayAddressUpdate)
+		fx.ackKeyLocked(m, c)
+		after = waitingToLocked(m, c, peerwire.TypeRelayAddressUpdate)
 	})
-	if !queued || fx.waitingTo(c, peerwire.TypeRelayAddressUpdate) == 0 {
+	if !queued || waiting == 0 {
 		t.Fatal("setup: no update queued")
 	}
-	fx.ackKey(c)
-	if n := fx.waitingTo(c, peerwire.TypeRelayAddressUpdate); n != 0 {
-		t.Fatalf("%d untried updates still queued once the connection holds the current key", n)
+	if after != 0 {
+		t.Fatalf("%d untried updates still queued once the connection holds the current key", after)
 	}
 	fx.setClk(fx.clk.Add(2 * time.Hour))
 	got := fx.typesTo(c, func() {

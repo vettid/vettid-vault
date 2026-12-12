@@ -41,7 +41,7 @@ func (m *Manager) initAccepted(e *OutboxEntry, now time.Time) {
 func (m *Manager) rekeyUnanswered(og *OutgoingHS, now time.Time) bool {
 	// A replaced line's rekey (kept, verify-only, as fork evidence during
 	// the watch, §6.6) is no rekey waiting for an answer (§6.5).
-	return m.unlockDrain && m.fallbackOwns(og) && now.Sub(og.Accepted) >= RekeyFallbackAfter
+	return m.judging() && m.fallbackOwns(og) && now.Sub(og.Accepted) >= RekeyFallbackAfter
 }
 
 // fallbackOwns reports whether the rekey fallback, not the handshake

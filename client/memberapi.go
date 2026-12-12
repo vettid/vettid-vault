@@ -173,13 +173,20 @@ func (a *MemberAPI) EnclaveWait(ctx context.Context, release string) (*EnclaveIn
 		if !errors.As(err, &ae) || ae.Code != "release_starting" {
 			return e, err
 		}
-		wait := time.Duration(max(ae.RetryAfter, 1)) * time.Second
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(min(wait, 2*time.Second)):
+		case <-time.After(startingWait(ae.RetryAfter)):
 		}
 	}
+}
+
+// startingWait is the wait before asking again while the release starts:
+// its retry_after (at least 1 s, at most maxRetryAfter, so it never
+// overflows time.Duration), polled at least every 2 s.
+func startingWait(retryAfter int) time.Duration {
+	wait := time.Duration(min(max(retryAfter, 1), maxRetryAfter)) * time.Second
+	return min(wait, 2*time.Second)
 }
 
 type posted struct {

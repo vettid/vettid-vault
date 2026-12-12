@@ -1284,18 +1284,49 @@ func (d *Device) waitUntil(ctx context.Context, done func() bool) error {
 			fails = 0
 			continue
 		}
-		// A failed Poll (relay or Persist error): back off as Run does.
+		// A failed Poll (relay or Persist error): back off as Run does,
+		// but not past what it waits for: another caller's Poll may
+		// handle it meanwhile (its end wakes the waiters), and a Run
+		// started meanwhile takes the polls over.
 		fails++
-		delay := outboxBackoff(fails)
+		delay := PollBackoff(fails, err)
 		if testBackoff > 0 {
 			delay = testBackoff
 		}
+		// The wake read with done and running in one locked section: a
+		// Poll ending between them would otherwise be missed.
+		d.mu.Lock()
+		wake, hit, running := d.wake, done(), d.running
+		d.mu.Unlock()
+		if hit {
+			return nil
+		}
+		if running {
+			continue // Run polls now: wait for it above
+		}
 		t := time.NewTimer(delay)
-		select {
-		case <-t.C:
-		case <-ctx.Done():
-			t.Stop()
-			return d.waitErr(ctx)
+	backoff:
+		for {
+			select {
+			case <-t.C:
+				break backoff
+			case <-wake:
+				d.mu.Lock()
+				hit, running := done(), d.running
+				wake = d.wake
+				d.mu.Unlock()
+				if hit {
+					t.Stop()
+					return nil
+				}
+				if running {
+					t.Stop()
+					break backoff
+				}
+			case <-ctx.Done():
+				t.Stop()
+				return d.waitErr(ctx)
+			}
 		}
 	}
 }
@@ -1658,7 +1689,7 @@ func (d *Device) Run(ctx context.Context) (err error) {
 			d.inCallback(func() { f(err) })
 		}
 		fails++
-		t := time.NewTimer(outboxBackoff(fails))
+		t := time.NewTimer(PollBackoff(fails, err))
 		select {
 		case <-t.C:
 		case <-ctx.Done():
@@ -1723,7 +1754,7 @@ func (d *Device) poll(ctx context.Context, skip func() bool) error {
 	ferr := d.flushOutboxLocked(ctx) // a state saved under Persist may still hold some
 	msgs, err := d.own.Collect(ctx, d.cfg.PollWait, 32)
 	if err != nil {
-		return errors.Join(ferr, err)
+		return errors.Join(ferr, &collectError{err})
 	}
 	d.mu.Lock()
 	before := d.refused
@@ -1782,7 +1813,7 @@ func (d *Device) pollPersist(ctx context.Context) error {
 	ferr := d.flushOutboxLocked(ctx)
 	msgs, err := d.own.Collect(ctx, d.cfg.PollWait, 32)
 	if err != nil {
-		return errors.Join(ferr, err)
+		return errors.Join(ferr, &collectError{err})
 	}
 	if len(msgs) == 0 {
 		return ferr
@@ -2126,6 +2157,32 @@ loop:
 		d.outboxFails, d.outboxNext = 0, time.Time{}
 	}
 	return errors.Join(errs...)
+}
+
+// collectError marks a poll's error from its collect (beside any from the
+// outbox flush it joins): PollBackoff takes the relay's wait from it only.
+type collectError struct{ err error }
+
+func (e *collectError) Error() string { return e.err.Error() }
+func (e *collectError) Unwrap() error { return e.err }
+
+// PollBackoff is the wait after n consecutive failed polls (n from 1),
+// err the last poll's error: the backoff, or the retry_after of the
+// poll's collect when the relay refused it with a 429 or 5xx (at most
+// maxRetryAfter), when that is longer. An outbox deposit's refusal in the
+// same poll does not set it: it concerns another mailbox. The relay
+// client waits out only a short retry_after itself and returns a longer
+// one, so a caller that loops on Poll waits this between failures.
+func PollBackoff(n int, err error) time.Duration {
+	var ce *collectError
+	if !errors.As(err, &ce) {
+		return outboxBackoff(n)
+	}
+	var re *relayclient.Error
+	if !errors.As(ce.err, &re) || re.Status != http.StatusTooManyRequests && re.Status < 500 {
+		return outboxBackoff(n)
+	}
+	return max(outboxBackoff(n), retryAfter(re))
 }
 
 // retryAfter is a relay error's retry_after, at most maxRetryAfter

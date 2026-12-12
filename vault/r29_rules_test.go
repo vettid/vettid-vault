@@ -1,7 +1,6 @@
 package vault
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -183,7 +182,7 @@ func TestR29D1DeviceRekeyAtB(t *testing.T) {
 	}
 	g.clk = g.clk.Add(PendingLife + time.Hour)
 	for i := 0; i < 2; i++ {
-		if err := g.d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+		if err := g.d.batch(nil); err != nil {
 			t.Fatal(err)
 		}
 	}

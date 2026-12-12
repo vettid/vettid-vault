@@ -234,7 +234,7 @@ func TestR29F13BAfterShortCollect(t *testing.T) {
 	f.advance(PendingLife + 24*time.Hour)
 	m := f.m(0)
 	m.mu.Lock()
-	m.drainedOnce = false // a fresh unlock: no short collect yet
+	m.unlockDrain = false // a fresh unlock: its drain not complete yet
 	m.housekeeping(f.clk)
 	m.mu.Unlock()
 	if f.p(0).Pending == nil {

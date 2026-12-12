@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -55,9 +56,12 @@ type fakeRelay struct {
 	longPoll bool
 	changed  chan struct{}
 	// collects in progress, and the most seen at once; collectCalls
-	// counts them; failCollect answers every collect 400.
+	// counts them; failCollect answers every collect 400, collectRetryAfter
+	// (when set) every collect 429 with that retry_after, counted in
+	// retryAfterCalls.
 	collects, maxCollects, collectCalls int
 	failCollect                         bool
+	collectRetryAfter, retryAfterCalls  int
 }
 
 func newFakeRelay(t *testing.T) *fakeRelay {
@@ -160,6 +164,13 @@ func (r *fakeRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if r.failCollect {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"code":"injected"}`))
+			return
+		}
+		if r.collectRetryAfter != 0 {
+			r.retryAfterCalls++
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprintf(w, `{"code":"rate_limited","message":"x","retry_after":%d}`, r.collectRetryAfter)
 			return
 		}
 		r.collects++

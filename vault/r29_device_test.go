@@ -142,7 +142,7 @@ func TestR29D4AtB(t *testing.T) {
 		g.d.withLock(func(*Manager) { p.PeerFeatures, p.Heard, p.UpdateNoticed = nil, heard, false })
 		g.clk = g.clk.Add(PendingLife + time.Hour)
 		for i := 0; i < 2; i++ {
-			if err := g.d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+			if err := g.d.batch(nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -183,7 +183,7 @@ func TestR29DeviceConfirmedInTheBatchThatReachesB(t *testing.T) {
 	e1 := g.finish(resp)
 	g.d.withLock(func(m *Manager) {
 		p.PeerFeatures, p.Heard, p.UpdateNoticed = nil, true, false // would raise it at B
-		m.drainedOnce = true
+		m.drainedOnce, m.unlockDrain = true, true
 	})
 	g.clk = g.clk.Add(PendingLife + time.Hour)
 	g.sendUnder(e1, "vault.status", []byte(`{}`))
@@ -208,7 +208,7 @@ func TestR29DeviceKidThatDoesNotOpenEndsAtBInTheBatch(t *testing.T) {
 	e1 := g.finish(resp)
 	g.d.withLock(func(m *Manager) {
 		p.PeerFeatures, p.Heard, p.UpdateNoticed = nil, true, false
-		m.drainedOnce = true
+		m.drainedOnce, m.unlockDrain = true, true
 	})
 	g.clk = g.clk.Add(PendingLife + time.Hour)
 	id, _ := envelope.NewULID(g.clk)

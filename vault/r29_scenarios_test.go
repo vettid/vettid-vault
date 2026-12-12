@@ -85,6 +85,9 @@ func newR29Fx(t *testing.T) *r29Fx {
 		d.appInbox()
 	}
 	f.settle()
+	// From here on the scenario's batches drain as a vault's do (0.100.6
+	// §12.2): the first one completes the unlock's drain.
+	f.d[0].liveDrain, f.d[1].liveDrain = true, true
 	return f
 }
 
@@ -235,7 +238,7 @@ func (f *r29Fx) settle() {
 // as the first short collect after an unlock.
 func (f *r29Fx) tick(s int) {
 	f.t.Helper()
-	if err := f.m(s).ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+	if err := f.d[s].batch(nil); err != nil {
 		f.t.Fatal(err)
 	}
 }

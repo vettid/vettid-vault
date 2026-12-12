@@ -389,6 +389,10 @@ type Manager struct {
 	relay     Relay
 	limits    Limits
 	collector Collector
+	// runWake, made by Run, is closed by zeroize: a lock the collect loop
+	// did not ask for (the idle lock, a crash) ends its wait after a
+	// failed poll, which a relay's retry_after can make an hour long.
+	runWake chan struct{}
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
 	// destroys the keys.
@@ -474,14 +478,11 @@ type Manager struct {
 	// state.
 	splitBrained bool
 	// drainedOnce: a collect has returned less than a full batch since
-	// this unlock; holdAnswers: housekeeping keeps back the due held
-	// neutral answers until then (0.80.0, §10.4.1).
+	// this unlock, all given (of several mailboxes: each, with nothing of
+	// the unlock's backlog still held; drainingCollect); holdAnswers:
+	// housekeeping keeps back the due held neutral answers until then
+	// (0.80.0, §10.4.1).
 	drainedOnce, holdAnswers bool
-	// s1Drained: as drainedOnce, and every old mailbox still collected has
-	// been collected to its end too (a failed or not yet collected one
-	// holds the batch back, which would read as drained): S1's tick waits
-	// for it (RK13).
-	s1Drained bool
 	// unlockDrain: the unlock's drain is complete (0.100.6 §12.2,
 	// unlockdrain.go), until the vault locks: the rekey fallback is judged
 	// only from then on. drainPoints: the mailboxes whose drain point is
@@ -492,6 +493,43 @@ type Manager struct {
 	drainPoints map[string]bool
 	drainOwed   map[string]bool
 	toStream    bool
+	// shortAt: for each mailbox, when its latest short long-poll collect
+	// since this unlock started; s9Owed: the collected messages not yet
+	// processed this unlock (an entry stays until processed), with their
+	// deposited_at
+	// (zero: none given); toPoll: an S9 wait began while a stream collects,
+	// so the stream gives way to the long-poll (§3.4.1 S9, 0.100.6 §12.2).
+	shortAt map[string]time.Time
+	s9Owed  map[string]time.Time
+	toPoll  bool
+	// obls: the collected messages not acked or dropped this unlock, with
+	// their deposited_at, first collect and mailbox; leftFor: those left
+	// for redelivery by a rule of the specification, with the rule;
+	// leftIDs: per rule, the distinct IDs it left (the cap); capDrops: per
+	// peer, the messages dropped past the cap this unlock (0.100.7 §12.2).
+	obls     map[string]obligation
+	leftFor  map[string]leftRule
+	leftIDs  map[leftRule]map[string]bool
+	capDrops map[string]int
+	// handoffs: dropped collectors whose held messages are still to be
+	// processed (handOff), closed after.
+	handoffs []*multiCollector
+	// notBatch: the round being processed is not a batch (realBatch): the
+	// idle collector's, or one in which nothing was collected (judging).
+	notBatch bool
+	// collecting: the collector Step's Next is running on (dropCollector
+	// leaves it to Step).
+	collecting Collector
+	// inHandOff: the batch being processed is a dropped collector's
+	// (handOff), not a collect.
+	inHandOff bool
+	// collectorStream: the collector was opened as a stream.
+	collectorStream bool
+	// oldWaits: an old mailbox whose relay asked to wait (a 429 or 5xx's
+	// retry_after) is not collected before then. Kept here, not in a
+	// collector, so a collector dropped after a failed collect (Step)
+	// does not forget it.
+	oldWaits map[string]time.Time
 	// collectorMailbox: the current mailbox when the collector was made,
 	// the one a collector of one mailbox polls: its drain point is that
 	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.
@@ -1511,15 +1549,27 @@ func (m *Manager) splitBrain() {
 // its key until it ends.
 func (m *Manager) zeroize() {
 	m.locked = true
+	if m.runWake != nil {
+		close(m.runWake)
+		m.runWake = nil
+	}
 	// The relay cut off first: the collector, then every relay's calls
 	// refused and cancelled. The relays sign with key copies of their own,
 	// so the secrets below are destroyed at once; the wait for the
 	// cancelled calls (one deadline for all) and the wipe of those copies
 	// come last.
+	if m.collecting != nil && m.collecting != m.collector {
+		_ = m.collecting.Close() // dropped while Step collected with it (dropCollector left it to Step)
+	}
+	m.collecting = nil
 	if m.collector != nil {
 		_ = m.collector.Close()
 		m.collector = nil
 	}
+	for _, h := range m.handoffs {
+		_ = h.Close() // what they held is redelivered after the unlock
+	}
+	m.handoffs = nil
 	finishRelays := m.cutRelays()
 	defer finishRelays() // last: wait for the cancelled calls, wipe their key copies
 	// m.relay and m.rk's relays are kept, closed: the workers that run

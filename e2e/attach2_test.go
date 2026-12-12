@@ -85,9 +85,8 @@ func rawSend(t *testing.T, tv *testVault, conn, typ string, body []byte) {
 // a photo is refused (type), as is a blob that is not one.
 func TestAttachmentMaliciousPeer(t *testing.T) {
 	r := relaytest.Start(t, nil)
-	cb := &shiftClock{}
 	evil := newTestVault(t, r.URL, "evil", fastAttach)
-	b := newTestVault(t, r.URL, "b", withClock(cb))
+	b := newTestVault(t, r.URL, "b", fastAttach)
 	eConn, bConn := connect(t, evil, b, 3600)
 	jpeg := photo(t, 4096)
 
@@ -123,7 +122,12 @@ func TestAttachmentMaliciousPeer(t *testing.T) {
 		},
 	}
 	for i, mk := range bad {
-		cb.Add(25 * time.Hour) // past the backoff: b asks again
+		// b asks again at once after a failed fetch: an accepted upload
+		// restarts the missing backoff. b's clock is not moved: a jump of
+		// a day would make b's orphan purge due and, to b's clock, evil's
+		// fresh upload a day old, so the purge could delete it before its
+		// deliver named it, and evil, which answers only here, would never
+		// upload again.
 		waitEntry(t, b, msg, func(e vault.AttEntry) bool { return e.Asked && e.Blob == nil })
 		x := mk()
 		rawSend(t, evil, eConn, vault.TypeAttDeliver, rawDeliver(msg, "", peerView(x, len(jpeg), testThumb, "")))

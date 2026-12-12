@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -87,12 +88,19 @@ type attRunner struct {
 	fetching map[string]int // device id -> content fetches in progress
 	discards []attDiscard
 	drops    []string // blob ids of the own mailbox to delete
+	// owed: drops queued again, each with the own mailboxes whose relay
+	// asked to wait before it got the delete (only those are asked again)
+	owed []attOwedDrop
 	// lastRun is when each entry's last transfer ended: none starts again
 	// within attMinGap, whatever path left it due (no hot loop).
 	lastRun map[string]time.Time
 	// drained: the collect loop drained the mailbox once since the
 	// unlock; purged: the orphan purge ran since then.
 	drained, purged bool
+	// relayWait: an own mailbox (by id) whose relay asked to wait (a 429
+	// or 5xx's retry_after) gets no blob maintenance call (list, delete,
+	// purge) before then; kept across passes, under m.mu.
+	relayWait map[string]time.Time
 }
 
 func (r *attRunner) fetchesOf(device string) int {
@@ -453,7 +461,7 @@ func attRetry(e *AttEntry, now time.Time, retryAfter int) {
 	if now.Sub(e.SentAt) > time.Hour {
 		d = 10 * time.Minute
 	}
-	if ra := time.Duration(retryAfter) * time.Second; ra > d {
+	if ra := relayWait(retryAfter); ra > d {
 		d = ra
 	}
 	e.NotBefore = now.Add(d)
@@ -466,6 +474,23 @@ func attBackoff(e *AttEntry) time.Duration {
 	d := time.Duration(250*(1<<min(e.Attempts, 7))) * time.Millisecond
 	d = min(d, outboxMaxBackoff)
 	return time.Duration(rand.Int64N(int64(d)) + 1)
+}
+
+// maxRelayRetryAfter bounds a relay's retry_after (seconds), as the
+// client's maxRetryAfter and the push gateway's MaxRetryAfter do: a
+// relay cannot hold a deposit, an upload or a restart back for longer.
+const maxRelayRetryAfter = 3600
+
+// relayWait is a relay's retry_after of s seconds as a wait: none for
+// s <= 0, at most maxRelayRetryAfter, so the multiplication never
+// overflows time.Duration. Every retry_after the vault schedules from a
+// relay goes through it; the relay client itself waits out only one of at
+// most relayclient.MaxRetrySleepSeconds and returns a longer one at once.
+func relayWait(s int) time.Duration {
+	if s <= 0 {
+		return 0
+	}
+	return time.Duration(min(s, maxRelayRetryAfter)) * time.Second
 }
 
 // relayRetryAfter is a relay error's retry_after in seconds (0 if none).
@@ -1274,10 +1299,17 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 
 // --- maintenance (no transfer slot) ---
 
+// attOwedDrop is a blob drop still owed to some own mailboxes.
+type attOwedDrop struct {
+	id  string
+	mbs []string
+}
+
 type attWork struct {
 	thumbs   []attThumbWork
 	erase    []attEraseWork
 	drops    []string
+	owed     []attOwedDrop
 	discards []attDiscard
 	missing  []string // entry ids that are due a missing (room checked)
 	purge    bool
@@ -1299,8 +1331,8 @@ type attEraseWork struct {
 // attMaintenanceWork collects the pass's work that moves no blob.
 func (m *Manager) attMaintenanceWork(now time.Time) *attWork {
 	r := m.att
-	w := &attWork{drops: r.drops, discards: r.discards}
-	r.drops, r.discards = nil, nil
+	w := &attWork{drops: r.drops, owed: r.owed, discards: r.discards}
+	r.drops, r.owed, r.discards = nil, nil, nil
 	if a := m.st.Attach; a != nil {
 		for _, e := range sortedEntries(a) {
 			if r.running[e.ID] {
@@ -1399,17 +1431,46 @@ func (m *Manager) attMissingDue(now time.Time) []string {
 }
 
 // attMaintain does the pass's maintenance outside the lock and applies
-// its results.
+// its results. An own relay that asked to wait (a 429 or 5xx's
+// retry_after) is asked nothing (no list, delete or purge) until it has
+// run out, across passes; the drops and discards it did not get are
+// queued again for the pass after.
 func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 	ctx := r.ctx
+	rels, mbs := m.ownRelayMailboxes()
+	drops := make([]attOwedDrop, 0, len(w.drops)+len(w.owed))
 	for _, id := range w.drops {
+		drops = append(drops, attOwedDrop{id: id}) // owed to every own mailbox
+	}
+	drops = append(drops, w.owed...)
+	var keep []attOwedDrop // the mailboxes a waiting relay kept from each: queued again
+	for _, d := range drops {
 		if ctx.Err() != nil {
 			return
 		}
-		for _, rel := range m.ownRelays() { // in whichever own mailbox holds it
-			_ = rel.DeleteBlob(ctx, id)
+		var still []string
+		for i, rel := range rels { // in whichever own mailbox holds it
+			if d.mbs != nil && !slices.Contains(d.mbs, mbs[i]) {
+				continue // done there already
+			}
+			// A blob named again meanwhile (a later message names it) is
+			// not deleted, nor queued again.
+			m.mu.Lock()
+			named := m.st != nil && m.attBlobNamed(d.id)
+			m.mu.Unlock()
+			if named {
+				still = nil
+				break
+			}
+			if m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], rel.DeleteBlob(ctx, d.id)) {
+				still = append(still, mbs[i])
+			}
+		}
+		if len(still) > 0 {
+			keep = append(keep, attOwedDrop{id: d.id, mbs: still})
 		}
 	}
+	m.attRequeue(r, keep, nil)
 	for _, t := range w.thumbs {
 		obj, err := attwire.SealObject(t.key, t.vid, t.id, attwire.PartThumb, t.thumb)
 		suite.Wipe(t.thumb)
@@ -1459,15 +1520,26 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 	}
 	// The current mailbox and the old ones still collected (§3.4 (a)),
 	// read once: a second write meanwhile changes neither for this pass.
-	own := m.ownRelays()
+	own, mbs := m.ownRelayMailboxes()
 	cur, olds := own[0], own[1:]
-	list, err := cur.ListBlobs(ctx)
+	listOf := func(i int) (BlobList, error) {
+		if m.attWaiting(r, mbs[i]) {
+			return BlobList{}, errAttRelayWaiting
+		}
+		l, err := own[i].ListBlobs(ctx)
+		m.attAsked(r, mbs[i], err)
+		return l, err
+	}
+	list, err := listOf(0)
 	listed := err == nil
 	oldLists := make([]BlobList, len(olds))
-	for i, rel := range olds {
-		oldLists[i], _ = rel.ListBlobs(ctx)
+	oldListed := make([]bool, len(olds))
+	for i := range olds {
+		var oerr error
+		oldLists[i], oerr = listOf(i + 1)
+		oldListed[i] = oerr == nil
 	}
-	if err != nil && w.purge {
+	if err != nil && w.purge && !errors.Is(err, errAttRelayWaiting) {
 		m.mu.Lock()
 		if m.att == r {
 			r.purged = true // a relay without the list: nothing to purge from
@@ -1475,32 +1547,48 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 		m.mu.Unlock()
 	}
 	// Discards: only a blob this device uploaded that nothing names
-	// (without the list nothing is deleted).
+	// (without the current list nothing is deleted). One a waiting relay
+	// did not get (or whose list it did not give) is queued again.
+	var keepD []attDiscard
 	for _, d := range w.discards {
 		if !listed {
-			break
+			if errors.Is(err, errAttRelayWaiting) || m.attWaiting(r, mbs[0]) {
+				keepD = append(keepD, d)
+			}
+			continue
 		}
-		lists, rels := append([]BlobList{list}, oldLists...), own
+		lists, okList := append([]BlobList{list}, oldLists...), append([]bool{true}, oldListed...)
+		kept := false
 		for i, l := range lists {
+			if !okList[i] {
+				kept = kept || m.attWaiting(r, mbs[i])
+				continue
+			}
 			for _, b := range l.Blobs {
 				if b.BlobID == d.blob && b.Sender != "" && b.Sender == d.sender {
 					m.mu.Lock()
 					named := m.st != nil && m.attBlobNamed(d.blob)
 					m.mu.Unlock()
-					if !named {
-						_ = rels[i].DeleteBlob(ctx, d.blob)
+					if !named && (m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], own[i].DeleteBlob(ctx, d.blob))) {
+						kept = true
 					}
 				}
 			}
 		}
+		if kept {
+			keepD = append(keepD, d)
+		}
 	}
+	m.attRequeue(r, nil, keepD)
 	if len(w.missing) > 0 {
 		m.attAskMissing(ctx, r, w.missing, listed, list)
 	}
 	if w.purge && listed {
-		m.attPurge(r, list, cur)
+		m.attPurge(r, list, cur, mbs[0])
 		for i, rel := range olds {
-			m.attPurge(r, oldLists[i], rel)
+			if oldListed[i] {
+				m.attPurge(r, oldLists[i], rel, mbs[i+1])
+			}
 		}
 	}
 }
@@ -1538,14 +1626,72 @@ func (m *Manager) attAskMissing(ctx context.Context, r *attRunner, missing []str
 
 // attPurge deletes every blob of the own mailbox older than 24 hours that
 // no entry names (§10.5.1 "Orphan blobs").
-func (m *Manager) attPurge(r *attRunner, list BlobList, rel Relay) {
+func (m *Manager) attPurge(r *attRunner, list BlobList, rel Relay, mb string) {
 	del, ok := m.attPurgeList(r, list)
 	if !ok {
 		return
 	}
 	for _, id := range del {
-		_ = rel.DeleteBlob(r.ctx, id)
+		if m.attWaiting(r, mb) || m.attAsked(r, mb, rel.DeleteBlob(r.ctx, id)) {
+			return // the rest at the next purge
+		}
 	}
+}
+
+// errAttRelayWaiting: a blob list not asked for, its relay having asked
+// to wait.
+var errAttRelayWaiting = errors.New("vault: the relay asked to wait")
+
+// attRequeueMax bounds the drops and discards queued again for a relay
+// that asked to wait: past it the oldest are left to the orphan purge.
+const attRequeueMax = 1024
+
+// attWaiting reports whether own mailbox mb's relay asked the runner to
+// wait past now.
+func (m *Manager) attWaiting(r *attRunner, mb string) bool {
+	m.mu.Lock()
+	defer m.unlockOnPanic()
+	return m.attNow().Before(r.relayWait[mb])
+}
+
+// attAsked records err's retry_after for own mailbox mb when it is a 429
+// or 5xx's (at most an hour); it reports whether the relay asked to wait.
+func (m *Manager) attAsked(r *attRunner, mb string, err error) bool {
+	ra := relayWait(busyRetryAfter(err))
+	if ra <= 0 {
+		return false
+	}
+	m.mu.Lock()
+	defer m.unlockOnPanic()
+	if r.relayWait == nil {
+		r.relayWait = map[string]time.Time{}
+	}
+	r.relayWait[mb] = m.attNow().Add(ra)
+	return true
+}
+
+// attRequeue queues again the drops and discards a waiting relay did not
+// get, ahead of any queued since, for the next pass (no wake: the pass
+// after the wait takes them). At most attRequeueMax of each are kept.
+func (m *Manager) attRequeue(r *attRunner, drops []attOwedDrop, discards []attDiscard) {
+	if len(drops) == 0 && len(discards) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.unlockOnPanic()
+	if m.att != r {
+		return
+	}
+	r.owed = lastN(append(drops, r.owed...), attRequeueMax)
+	r.discards = lastN(append(discards, r.discards...), attRequeueMax)
+}
+
+// lastN is the last n of s.
+func lastN[T any](s []T, n int) []T {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
 }
 
 // attPurgeList is attPurge's part under m.mu (a deferred unlock, as

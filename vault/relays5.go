@@ -79,11 +79,12 @@ func (m *Manager) s1Tick(now time.Time) {
 	if !m.relayRotation() || m.st == nil || m.locked || m.Panicked() || m.st.Relay.Recipients == nil {
 		return
 	}
-	if !m.s1Drained {
-		// Not before every mailbox collected, the old ones too, has been
-		// collected to its end since the unlock: a token or a counted
-		// message waiting there would come too late for the recipient it
-		// would have kept.
+	if !m.judging() {
+		// 0.100.7 §12.2: S1's end, and S9's 24 hours with it, are judged
+		// only once the unlock's drain is complete, every mailbox in the
+		// set (the old ones too) collected to its drain point, at the end
+		// of a real batch: a token or a counted message waiting there would
+		// come too late for the recipient it would have kept.
 		return
 	}
 	for _, id := range sortedKeys(m.st.Relay.Recipients) {
@@ -98,7 +99,9 @@ func (m *Manager) s1Tick(now time.Time) {
 			continue
 		}
 		m.s1Bring(p, rec, now)
-		m.s9Tick(p, rec, now)
+		fed := m.s9Tick(p, rec, now)
+		// A refusal's fork warning that fell due while the vault was locked
+		// comes first, and RK9's S9 at S1's end is judged with it.
 		if !m.s1Ended(p, rec, now) {
 			continue
 		}
@@ -114,7 +117,7 @@ func (m *Manager) s1Tick(now time.Time) {
 		}
 		rec.Stale, m.dirty = true, true
 		if p.Kind == KindConnection {
-			m.s1EndStale(p, rec, now) // with RK9's S9 at S1's end
+			m.s1EndStale(p, rec, fed, now) // with RK9's S9 at S1's end
 		} else if p.State == PeerActive {
 			// §3.4.1 S1: device.list shows it "stale"; the member pairs it
 			// again. Nothing more is sent to it.

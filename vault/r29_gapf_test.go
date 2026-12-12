@@ -47,6 +47,7 @@ func newGapF(t *testing.T) *gapF {
 	d := newDevFixture(t)
 	g := &gapF{t: t, d: d, clk: time.Now().UTC().Truncate(time.Millisecond)}
 	d.m.now = func() time.Time { return g.clk }
+	d.liveDrain = true // its batches drain as a vault's do (0.100.6 §12.2)
 	g.sink = sinkOf(d)
 	const seed = 0x51
 	g.td = d.addDevice(t, "desk1", KindDesktop, seed)

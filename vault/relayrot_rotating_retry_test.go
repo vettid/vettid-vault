@@ -68,8 +68,9 @@ func TestRelayRotSoonerRetriesBackOff(t *testing.T) {
 	}
 }
 
-// A 429's retry_after is stored with the pending key: a lock and an unlock
-// do not reset it; the unlock makes no attempt while it runs and audits
+// A 429's retry_after (2 h asked, held to the hour) is stored with the
+// pending key: a lock and an unlock do not reset it; the unlock makes no
+// attempt while it runs and audits
 // identity.rotation_failed (with its feed item), and the next attempt is
 // made when it has run out.
 func TestRelayRotRetryAfterKeptAcrossTheUnlock(t *testing.T) {
@@ -79,10 +80,10 @@ func TestRelayRotRetryAfterKeptAcrossTheUnlock(t *testing.T) {
 	if err := fx.credRotate(); err != nil {
 		t.Fatal(err)
 	}
-	if pr := fx.pending(); pr == nil || !pr.RetryAfter.Equal(fx.clk.Add(2*time.Hour)) {
+	if pr := fx.pending(); pr == nil || !pr.RetryAfter.Equal(fx.clk.Add(time.Hour)) {
 		t.Fatalf("retry_after %+v", pr)
 	}
-	fx.setClk(fx.clk.Add(time.Hour))
+	fx.setClk(fx.clk.Add(30 * time.Minute))
 	fx.restart()
 	if rot, _ := fx.w.log(); len(rot) != 1 {
 		t.Fatalf("attempted while retry_after runs: %v", rot)

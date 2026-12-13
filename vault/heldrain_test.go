@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -179,11 +178,16 @@ func TestHeldAnswersGoAtTheBoundWithoutADrain(t *testing.T) {
 // answers go after its messages (a withdraw in it still drops its answer),
 // not at the next batch.
 func TestHeldAnswersGoAtTheEndOfTheBatchThatPassesTheBound(t *testing.T) {
-	d, td := heldFixture(t, refA, refB)
+	d, td := heldFixture(t, refA, refB, refC)
 	msg := d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB)))
 	start := time.Now()
 	calls := 0
 	d.m.mu.Lock()
+	for i := range d.m.st.Connections["c1"].Asks.Held {
+		if h := &d.m.st.Connections["c1"].Asks.Held[i]; h.Ref == refC {
+			h.Due = start.Add(time.Millisecond) // falls due during the batch: sent at its end too
+		}
+	}
 	d.m.openedAt = start.Add(-HeldAnswerHoldBound + time.Millisecond)
 	d.m.now = func() time.Time { // each read 1 ms later: the batch's start is within the bound, its end is not
 		calls++
@@ -191,8 +195,8 @@ func TestHeldAnswersGoAtTheEndOfTheBatchThatPassesTheBound(t *testing.T) {
 	}
 	d.m.mu.Unlock()
 	batch(t, d.m, liveCollector(d.m, &pollFake{start: start, short: false}), msg)
-	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
-		t.Fatalf("sent %v at the end of the batch that passed the bound, want [%s]", got, refA)
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 2 || got[0] != refA || got[1] != refC {
+		t.Fatalf("sent %v at the end of the batch that passed the bound, want [%s %s]", got, refA, refC)
 	}
 	if h := heldRefs(d); len(h) != 0 {
 		t.Fatalf("still held %v", h)
@@ -243,17 +247,16 @@ func TestAHeldAnswerPastItsExpIsDropped(t *testing.T) {
 	if h := heldRefs(d); len(h) != 0 {
 		t.Fatalf("still held %v", h)
 	}
-	// Silently: no activity (audit, feed) and no sync names the dropped
-	// answer's ask; nothing is audited by the vault itself.
+	// Silently: no activity at all (audit, feed) for the connection, no
+	// message to the member's devices from that batch, and nothing
+	// audited by the vault itself.
 	for _, a := range acts.acts {
-		if a.Ref == refA {
-			t.Fatalf("the drop recorded %+v", a)
+		if a.ConnectionID == "c1" || a.Ref == refA {
+			t.Fatalf("the batch recorded %+v", a)
 		}
 	}
-	for _, e := range in[d.devPeer.ID] {
-		if strings.Contains(string(e.Body), refA) {
-			t.Fatalf("the drop synced %s %s", e.Type, e.Body)
-		}
+	if e := in[d.devPeer.ID]; len(e) != 0 {
+		t.Fatalf("the batch sent the devices %d messages, the first %s", len(e), e[0].Type)
 	}
 	d.m.mu.Lock()
 	n := len(d.m.st.Audit)
@@ -350,7 +353,7 @@ func TestAFailedCollectsWaitEndsTheHoldOnlyAtTheBound(t *testing.T) {
 	if released {
 		t.Fatal("released before the bound")
 	}
-	if ok, err := d.m.waitAfterFailure(t.Context(), nil, 50*time.Millisecond); !ok || err != nil {
+	if ok, err := d.m.waitWithoutBatch(t.Context(), nil, 50*time.Millisecond); !ok || err != nil {
 		t.Fatalf("wait ended (%v)", err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
@@ -360,7 +363,7 @@ func TestAFailedCollectsWaitEndsTheHoldOnlyAtTheBound(t *testing.T) {
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 20*time.Millisecond)
 	d.m.mu.Unlock()
 	start := time.Now()
-	if ok, err := d.m.waitAfterFailure(t.Context(), nil, 100*time.Millisecond); !ok || err != nil {
+	if ok, err := d.m.waitWithoutBatch(t.Context(), nil, 100*time.Millisecond); !ok || err != nil {
 		t.Fatalf("wait ended (%v)", err)
 	}
 	if w := time.Since(start); w < 100*time.Millisecond || w > 2*time.Second {
@@ -443,7 +446,7 @@ func TestNoReleaseAtTheBoundAcrossALock(t *testing.T) {
 	d.m.mu.Unlock()
 	done := make(chan error, 1)
 	go func() {
-		_, err := d.m.waitAfterFailure(t.Context(), wake, time.Second)
+		_, err := d.m.waitWithoutBatch(t.Context(), wake, time.Second)
 		done <- err
 	}()
 	time.Sleep(50 * time.Millisecond)
@@ -485,7 +488,13 @@ func TestASplitBrainAtTheBoundEndsRun(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- d.m.Run(ctx) }()
 	for cc.n.Load() == 0 {
-		time.Sleep(5 * time.Millisecond)
+		select {
+		case err := <-done:
+			t.Fatalf("Run returned %v before its first collect", err)
+		case <-ctx.Done():
+			t.Fatal("no collect")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 	// Into the retry_after's wait: another instance writes the state.
 	second, _, err := d.unlock(testPIN, 0, 0)
@@ -503,5 +512,162 @@ func TestASplitBrainAtTheBoundEndsRun(t *testing.T) {
 	}
 	if n := cc.n.Load(); n != 1 {
 		t.Fatalf("fixture: %d collects, want 1", n)
+	}
+}
+
+// The bound release sets the latch: an answer due later goes at its due
+// time, at the next batch's start, before a withdraw in that batch (the
+// hold does not start again).
+func TestTheBoundReleaseEndsTheHoldForGood(t *testing.T) {
+	d, td := heldFixture(t, refA, refB)
+	d.m.mu.Lock()
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound)
+	for i := range d.m.st.Connections["c1"].Asks.Held {
+		if h := &d.m.st.Connections["c1"].Asks.Held[i]; h.Ref == refB {
+			h.Due = time.Now().Add(time.Hour)
+		}
+	}
+	d.m.mu.Unlock()
+	if ok, err := d.m.waitWithoutBatch(t.Context(), nil, 10*time.Millisecond); !ok || err != nil {
+		t.Fatalf("wait ended (%v)", err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+		t.Fatalf("sent %v at the bound, want [%s]", got, refA)
+	}
+	d.m.mu.Lock()
+	for i := range d.m.st.Connections["c1"].Asks.Held {
+		if h := &d.m.st.Connections["c1"].Asks.Held[i]; h.Ref == refB {
+			h.Due = time.Now().Add(-time.Millisecond)
+		}
+	}
+	d.m.mu.Unlock()
+	msg := d.connMsg(t, td, peerwire.TypeConnAuthWithdraw, string(peerwire.ConnAuthWithdrawBody(refB)))
+	batch(t, d.m, liveCollector(d.m, &pollFake{start: time.Now(), short: false}), msg)
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refB {
+		t.Fatalf("sent %v at its due time, want [%s]", got, refB)
+	}
+}
+
+// A wait that ends exactly at the bound ends the hold at its end, before
+// the next collect; one that ends before it does not; a release with ctx
+// ended does nothing.
+func TestAWaitEndingAtTheBoundEndsTheHold(t *testing.T) {
+	d, td := heldFixture(t, refA)
+	clk := heldClock(d.m, time.Now())
+	d.m.mu.Lock()
+	d.m.openedAt = clk.Add(-HeldAnswerHoldBound + 20*time.Millisecond + time.Nanosecond)
+	d.m.mu.Unlock()
+	if ok, err := d.m.waitWithoutBatch(t.Context(), nil, 20*time.Millisecond); !ok || err != nil {
+		t.Fatalf("wait ended (%v)", err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
+		t.Fatalf("sent before the bound: %v", got)
+	}
+	// The bound is the wait's end: the fixed clock moves to it once the
+	// wait has read it at its start.
+	var moved bool
+	d.m.mu.Lock()
+	d.m.openedAt = clk.Add(-HeldAnswerHoldBound + 20*time.Millisecond)
+	d.m.now = func() time.Time { return clk.Add(20 * time.Millisecond) }
+	d.m.mu.Unlock()
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := d.m.releaseHeldAtBound(ended); err != nil { // at the bound, ctx ended: nothing
+		t.Fatal(err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
+		t.Fatalf("sent with ctx ended: %v", got)
+	}
+	d.m.mu.Lock()
+	d.m.now = func() time.Time {
+		if moved {
+			return clk.Add(20 * time.Millisecond)
+		}
+		moved = true // the wait's first read; later ones are at its end
+		return *clk
+	}
+	d.m.mu.Unlock()
+	if ok, err := d.m.waitWithoutBatch(t.Context(), nil, 20*time.Millisecond); !ok || err != nil {
+		t.Fatalf("wait ended (%v)", err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+		t.Fatalf("sent %v at a wait's end at the bound, want [%s]", got, refA)
+	}
+}
+
+// The idle collector's wait, and a round of several mailboxes with none
+// long-polled, are no batch: the hold ends at the bound within them, not
+// at the end of the batch that follows (an answer valid at the bound would
+// expire meanwhile).
+func TestTheBoundEndsTheHoldDuringAnIdleWait(t *testing.T) {
+	for _, kind := range []string{"idle collector", "no long-poll"} {
+		t.Run(kind, func(t *testing.T) {
+			d, td := heldFixture(t, refA)
+			d.m.mu.Lock()
+			d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 50*time.Millisecond)
+			now := d.m.now
+			d.m.mu.Unlock()
+			var c Collector = idleCollector{wait: 300 * time.Millisecond, vault: d.m}
+			if kind == "no long-poll" {
+				c = &multiCollector{parts: []*collectPart{{mailbox: "old", c: &fakeCollector{}, to: time.Now()}},
+					from: map[string]*collectPart{}, now: now, idle: 300 * time.Millisecond, vault: d.m,
+					stopped: func(string) bool { return false }, given: func(string, []string) {}}
+			}
+			start := time.Now()
+			if out, err := c.Next(t.Context()); err != nil || len(out) != 0 {
+				t.Fatalf("collected %v (%v)", out, err)
+			}
+			if w := time.Since(start); w < 300*time.Millisecond {
+				t.Fatalf("waited %v, want the idle wait", w)
+			}
+			if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+				t.Fatalf("sent %v during the wait, want [%s]", got, refA)
+			}
+		})
+	}
+}
+
+// The vault's collectors that wait with no collect in progress wait
+// through it (idleWait, the held answers' bound): the idle collector, and
+// one of several mailboxes.
+func TestTheVaultsIdleWaitsKnowTheBound(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	ic, ok := d.m.rotationCollector(context.Background(), nil).(idleCollector)
+	d.m.mu.Unlock()
+	if !ok || ic.vault != d.m {
+		t.Fatalf("idle collector %+v", ic)
+	}
+	fx := newRotFx(t)
+	if err := fx.credRotate(); err != nil {
+		t.Fatal(err)
+	}
+	fx.do(func(m *Manager) {
+		mc, ok := m.rotationCollector(context.Background(), &fakeCollector{}).(*multiCollector)
+		if !ok || mc.vault != m {
+			t.Fatal("the collector of several mailboxes does not wait through the vault")
+		}
+	})
+}
+
+// §12.3 in an idle wait: the bound's write finding another writer ends the
+// collect with ErrSplitBrain (Run returns it).
+func TestASplitBrainAtTheBoundInAnIdleWait(t *testing.T) {
+	d, _ := heldFixture(t, refA)
+	second, _, err := d.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Crash()
+	second.mu.Lock()
+	if err := second.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	second.mu.Unlock()
+	d.m.mu.Lock()
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 20*time.Millisecond)
+	d.m.mu.Unlock()
+	if _, err := (idleCollector{wait: 50 * time.Millisecond, vault: d.m}).Next(t.Context()); !errors.Is(err, ErrSplitBrain) {
+		t.Fatalf("idle wait returned %v, want ErrSplitBrain", err)
 	}
 }

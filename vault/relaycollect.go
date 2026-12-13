@@ -370,6 +370,9 @@ type multiCollector struct {
 	from  map[string]*collectPart
 	now   func() time.Time
 	idle  time.Duration // the wait of a round with no long-poll
+	// vault, if set, waits it (idleWait: the held neutral answers' bound
+	// within it); nil: a plain sleep.
+	vault *Manager
 	// gone reports a mailbox_unknown from an old mailbox; stopped whether
 	// a mailbox's collects have ended. Both take the vault's lock.
 	gone    func(mailbox string)
@@ -541,8 +544,8 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 	if len(out) == 0 && !c.hasMain() {
 		// No long-poll in this round (the current mailbox is not
 		// collected): wait as one would, so that the loop does not spin.
-		if !sleep(ctx, c.idle) {
-			return nil, ctx.Err()
+		if err := idlePause(ctx, c.vault, c.idle); err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
@@ -893,14 +896,31 @@ func (c *multiCollector) Close() error {
 
 // idleCollector collects nothing (the current mailbox's collects ended
 // while a key is pending, and no other is collected): the vault receives
-// nothing until its key completes (§3.4.2 RK14 step 1).
-type idleCollector struct{ wait time.Duration }
+// nothing until its key completes (§3.4.2 RK14 step 1). vault, if set,
+// waits (idleWait).
+type idleCollector struct {
+	wait  time.Duration
+	vault *Manager
+}
 
 func (c idleCollector) Next(ctx context.Context) ([]Message, error) {
-	if !sleep(ctx, c.wait) {
-		return nil, ctx.Err()
+	if err := idlePause(ctx, c.vault, c.wait); err != nil {
+		return nil, err
 	}
 	return nil, nil
+}
+
+// idlePause is a collector's wait d with no collect in progress: the
+// vault's idleWait (the held neutral answers' bound within it), or with
+// none a plain sleep.
+func idlePause(ctx context.Context, m *Manager, d time.Duration) error {
+	if m != nil {
+		return m.idleWait(ctx, d)
+	}
+	if !sleep(ctx, d) {
+		return ctx.Err()
+	}
+	return nil
 }
 func (idleCollector) Ack(context.Context, string) error { return nil }
 func (idleCollector) Close() error                      { return nil }
@@ -940,14 +960,14 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	}
 	switch {
 	case len(parts) == 0:
-		return idleCollector{wait: wait}
+		return idleCollector{wait: wait, vault: m}
 	case len(parts) == 1 && main != nil && !m.handOffsHold():
 		return main // while a dropped collector's messages wait, one of several holds them (handOff)
 	}
 	// Old mailboxes first: each is polled without waiting before the
 	// current one's long-poll.
 	sort.SliceStable(parts, func(i, j int) bool { return !parts[i].main && parts[j].main })
-	return &multiCollector{parts: parts, from: map[string]*collectPart{}, now: m.now, idle: wait,
+	return &multiCollector{parts: parts, from: map[string]*collectPart{}, now: m.now, idle: wait, vault: m,
 		drainAfter: m.openedAt.Add(DrainPointAfter),
 		gone: func(mb string) {
 			m.mu.Lock()

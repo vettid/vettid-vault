@@ -169,7 +169,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 			}
 		}
 		// A lock meanwhile ends the wait: the next Step reports it.
-		ok, werr := m.waitAfterFailure(ctx, wake, collectWait(refused, err))
+		ok, werr := m.waitWithoutBatch(ctx, wake, collectWait(refused, err))
 		if werr != nil {
 			return werr // §12.3: the bound's write found another writer
 		}
@@ -397,6 +397,20 @@ func (m *Manager) wantStream() bool {
 // (releaseHeldAtBound).
 const HeldAnswerHoldBound = 240 * time.Second
 
+// idleWait is a collector's wait d with no collect in progress
+// (waitWithoutBatch): the idle collector's, or a round of several
+// mailboxes with none long-polled. Not with m.mu held.
+func (m *Manager) idleWait(ctx context.Context, d time.Duration) error {
+	ok, err := m.waitWithoutBatch(ctx, nil, d)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ctx.Err()
+	}
+	return nil
+}
+
 // heldHoldEnds reports whether the unlock's hold of the held neutral
 // answers ends at t, the end of a batch or a wait between collects: the
 // unlock's drain complete, or t at or past HeldAnswerHoldBound after the
@@ -407,17 +421,19 @@ func (m *Manager) heldHoldEnds(t time.Time) bool {
 	return m.unlockDrain || !t.Before(m.openedAt.Add(HeldAnswerHoldBound))
 }
 
-// waitAfterFailure is Run's wait d after a failed step. No batch is being
-// processed during it, so the unlock's hold of the held neutral answers
-// ends at its bound within it (0.100.8 §10.4.1: "or then if no batch is
-// being processed"); the wait then goes on. False if ctx ended first;
-// ErrSplitBrain if the bound's write found another writer (§12.3).
-func (m *Manager) waitAfterFailure(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
+// waitWithoutBatch is a wait d with no batch being processed and no
+// collect in progress: Run's after a failed step, the idle collector's,
+// a round of several mailboxes with none long-polled (idleWait). The
+// unlock's hold of the held neutral answers ends at its bound within it,
+// or at its end if that is the bound (0.100.8 §10.4.1: "or then if no
+// batch is being processed"); the wait then goes on. False if ctx ended
+// first; ErrSplitBrain if the bound's write found another writer (§12.3).
+func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	m.mu.Lock()
 	pending := !m.locked && !m.heldReleased
 	until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
 	m.mu.Unlock()
-	if !pending || until >= d {
+	if !pending || until > d {
 		return sleepUnless(ctx, wake, d), nil
 	}
 	start := time.Now()
@@ -431,7 +447,7 @@ func (m *Manager) waitAfterFailure(ctx context.Context, wake <-chan struct{}, d 
 }
 
 // releaseHeldAtBound ends the unlock's hold of the held neutral answers
-// at its bound while no batch is being processed (waitAfterFailure): the
+// at its bound while no batch is being processed (waitWithoutBatch): the
 // answers due by then are sent, stored and deposited. Not while a lock or
 // a deletion a batch asked for is still owed (the next batch carries it
 // out), nor once ctx ended. A failed write leaves them to the next

@@ -26,7 +26,7 @@ func TestConnectionAsksE2E(t *testing.T) {
 	// A's neutral answers wait the minimum delay (1 minute).
 	a := newTestVault(t, r.URL, "a", func(o *vault.Options) { o.AskRand = func(int64) int64 { return 0 } })
 	b := newTestVault(t, r.URL, "b", nil)
-	ctx := ctxT(t, 240*time.Second)
+	ctx := ctxT(t, 480*time.Second)
 	aConn, bConn := connect(t, a, b, 600)
 	ask := func() string {
 		t.Helper()
@@ -46,10 +46,12 @@ func TestConnectionAsksE2E(t *testing.T) {
 	if err != nil || st.Muted || st.Paused || st.Cooldowns != 1 {
 		t.Fatalf("asks after a decline: %+v %v", st, err)
 	}
-	// The same request again: suppressed, answered later as declined.
+	// The same request again: suppressed, answered later as declined. A
+	// was unlocked just before: its neutral answers wait for the unlock's
+	// drain, at most 240 s after the unlock (0.100.8 §10.4.1).
 	sent := time.Now()
 	rid2 := ask()
-	ev, err := b.app.WaitEvent(ctxT(t, 150*time.Second), "grant.event", func(m json.RawMessage) bool {
+	ev, err := b.app.WaitEvent(ctxT(t, vault.HeldAnswerHoldBound+90*time.Second), "grant.event", func(m json.RawMessage) bool {
 		return has("event", "denied")(m) && has("request_id", rid2)(m)
 	})
 	if err != nil {

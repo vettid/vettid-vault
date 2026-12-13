@@ -823,9 +823,9 @@ func TestWithdrawDropsHeldAnswer(t *testing.T) {
 	if len(held) != 1 || held[0].Ref != second {
 		t.Fatalf("held after the withdraw: %+v", held)
 	}
-	// Due later: only the other answer goes out.
+	// Due later (before the challenge's exp): only the other answer goes out.
 	b.h.Reset()
-	rel := b.h.ReleaseAsks(t0.Add(time.Hour))
+	rel := b.h.ReleaseAsks(t0.Add(2 * time.Minute))
 	if len(rel) != 1 || rel[0].Ref != second || len(b.h.SentOfType("connection.authenticate.response")) != 1 {
 		t.Fatalf("released %+v", rel)
 	}

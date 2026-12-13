@@ -433,7 +433,14 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// with or without links leading back to it, is refused (ancestor_ik)
 	// and the reconnect also reconnect_refused (§6.6), here, before its
 	// features are noted and before any token is minted or answer sent.
-	if reason := p.initRefused(body.From.IK, body.Rotations); reason != "" {
+	// Then the Unknown row (§6.6, 0.100.3): from.ik neither the stored ik
+	// nor reached from it through the carried links is refused
+	// (unknown_ik), and only that, at the hs.init, likewise.
+	reason := p.initRefused(body.From.IK, body.Rotations)
+	if reason == "" && !p.knownIK(body.From.IK, body.Rotations) {
+		reason = "unknown_ik"
+	}
+	if reason != "" {
 		m.refusePeerKey(p, reason, now)
 		if reason == "ancestor_ik" {
 			m.audit(now, "reconnect_refused", p.ID)
@@ -815,8 +822,8 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	namedConf := false
 	precheck := m.rekeyPrecheck(p, in, ep, sender, now)
 	// §10.8: a connection's rekey hs.init gives its features (left here by
-	// inbound) unless Table B refused it (rejected_ik); a device's were
-	// taken in inbound.
+	// inbound) unless Table B's Rejected or Ancestor row refused it (an
+	// unknown_ik one still gives them); a device's were taken in inbound.
 	if p.Kind == KindConnection && !errors.Is(precheck, errPeerKeyRefused) {
 		m.noteFeatures(p, in.Features)
 	}
@@ -824,7 +831,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		// Refused before anything changes: a malformed or forged hs.init
 		// (no opening under ep alone vouches for its body) moves nothing.
 		// One refused by Table B is audited once, as drop.peer_key.
-		if !errors.Is(err, errPeerKeyRefused) {
+		if !peerKeyAudited(err) {
 			m.audit(now, "rekey_rejected", p.ID)
 		}
 		return ackAfterFlush

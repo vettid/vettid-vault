@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -99,7 +100,9 @@ func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
 // hs.init from p whose from.ik is from and whose carried links are links:
 // rejected_ik (the Rejected row, rejectedLinks), then ancestor_ik when from
 // is an ancestor of p's current ik, with or without links leading back to
-// it; "" else. It is judged after the init's links are recorded as seen
+// it; "" else. (The Unknown row is respondReconnect's and rekeyPrecheck's,
+// knownIK.)
+// It is judged after the init's links are recorded as seen
 // (§3.4.1 rule C) and before features are noted or anything is minted or
 // sent (tokens, an epoch, an awaiting answer, the hs.resp): an old copy at
 // an ancestor ik is answered nothing. Its backward links otherwise are judged at its
@@ -112,6 +115,22 @@ func (p *Peer) initRefused(from []byte, links []*handshake.Rotation) string {
 		return "ancestor_ik"
 	}
 	return ""
+}
+
+// knownIK reports whether ik is p's current ik, or the ik p's current one
+// reaches through links (Table B's Current and Reached rows). It judges as
+// the responder library does (ResolveChainKnown), on the ik alone: a bad
+// chain under the stored ik, or a bad KEM, is left to the library's
+// checks, so a known ik is never taken as unknown.
+func (p *Peer) knownIK(ik []byte, links []*handshake.Rotation) bool {
+	if len(ik) == ed25519.PublicKeySize && bytes.Equal(ik, p.IK) {
+		return true
+	}
+	if len(links) == 0 {
+		return false
+	}
+	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), links)
+	return err == nil && bytes.Equal(final, ik)
 }
 
 // rejectedLinks is linksRefused's Rejected row alone (initRefused's first
@@ -1118,16 +1137,31 @@ func (m *Manager) rekeyOtherEpoch(p *Peer, ep *handshake.Epoch, rots []*handshak
 	}
 }
 
-// errPeerKeyRefused is a rekey hs.init refused by §3.4.1 Table B: already
-// audited as drop.peer_key (refusePeerKey), so not also rekey_rejected.
+// errPeerKeyRefused is a rekey hs.init refused by §3.4.1 Table B's
+// Rejected or Ancestor row: already audited as drop.peer_key
+// (refusePeerKey), so not also rekey_rejected, and its features are not
+// taken.
 var errPeerKeyRefused = errors.New("vault: peer key refused")
+
+// errPeerKeyUnknown is a rekey hs.init refused by Table B's Unknown row
+// (unknown_ik, owner decision a, GC #26790): already audited as
+// drop.peer_key, so not also rekey_rejected. A rekey is authenticated
+// under its epoch, so its features are still taken (§10.8).
+var errPeerKeyUnknown = errors.New("vault: peer key unknown")
+
+// peerKeyAudited reports whether a rekeyPrecheck error was already
+// audited as drop.peer_key.
+func peerKeyAudited(err error) bool {
+	return errors.Is(err, errPeerKeyRefused) || errors.Is(err, errPeerKeyUnknown)
+}
 
 // rekeyPrecheck applies, before anything is changed, every check of a
 // rekey hs.init that does not depend on the outcome (what AcceptRekey and
 // the responder's initiator check would refuse): it parses, is a rekey,
 // names the epoch it travels under, is within the durable ts window,
 // comes from the relay key on record (= from.relay.pk), and its from.ik
-// is the stored ik or reached through the links it carries.
+// is the stored ik or reached through the links it carries (Table B's
+// Unknown row else: unknown_ik, judged as a reconnect's, knownIK).
 func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch, sender []byte, now time.Time) error {
 	body, err := handshake.ParseInit(in.Body)
 	if err != nil {
@@ -1154,11 +1188,15 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 		m.refusePeerKey(p, reason, now)
 		return errPeerKeyRefused
 	}
+	// The Unknown row: from.ik neither the stored ik nor reached from it
+	// through the carried links. A known ik whose links do not resolve is
+	// left to the identity checks below (rekey_rejected).
+	if !p.knownIK(body.From.IK, body.Rotations) {
+		m.refusePeerKey(p, "unknown_ik", now)
+		return errPeerKeyUnknown
+	}
 	if len(body.Rotations) == 0 {
-		if !bytes.Equal(body.From.IK, p.IK) {
-			return handshake.ErrIdentity
-		}
-		return nil
+		return nil // knownIK: the stored ik
 	}
 	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
 	if err != nil || !bytes.Equal(final, body.From.IK) {

@@ -279,7 +279,9 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	m.collecting = c
 	m.mu.Unlock()
 	msgs, err := c.Next(ctx)
-	m.collectedCurrent()
+	if collectsCurrent(c) {
+		m.collectedCurrent()
+	}
 	m.mu.Lock()
 	m.collecting = nil
 	var closeAfter Collector

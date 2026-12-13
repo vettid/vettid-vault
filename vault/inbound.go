@@ -403,9 +403,14 @@ const HeldAnswerHoldBound = 240 * time.Second
 // (waitWithoutBatch): the idle collector's, or a round of several
 // mailboxes with none long-polled. A lock ends it at once, as it ends
 // Run's (runWake), and the collect returns nothing: the next step reports
-// the lock. Not with m.mu held, nor a collector's own lock.
+// the lock. A lock before it, whose runWake is gone, skips it. Not with
+// m.mu held, nor a collector's own lock.
 func (m *Manager) idleWait(ctx context.Context, d time.Duration) error {
 	m.mu.Lock()
+	if m.locked {
+		m.mu.Unlock()
+		return nil
+	}
 	wake := m.runWake
 	m.mu.Unlock()
 	ok, err := m.waitWithoutBatch(ctx, wake, d)

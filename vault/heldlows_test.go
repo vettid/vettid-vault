@@ -85,3 +85,22 @@ func TestALockDuringAnIdleWaitEndsItAndReleasesNothing(t *testing.T) {
 		t.Fatalf("the next unlock's hold: released %v, from %v (locked at %v)", m.heldReleased, m.openedAt, locked)
 	}
 }
+
+// A lock just before an idle wait, its runWake already closed and gone,
+// skips the wait: it does not sleep the collector's whole wait.
+func TestALockBeforeAnIdleWaitSkipsIt(t *testing.T) {
+	d, _ := heldFixture(t, refA)
+	d.m.mu.Lock()
+	d.m.runWake = make(chan struct{}) // as Run makes it
+	d.m.mu.Unlock()
+	if err := d.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := (idleCollector{wait: 3 * time.Second, vault: d.m}).Next(t.Context()); err != nil {
+		t.Fatalf("the idle wait returned %v", err)
+	}
+	if w := time.Since(start); w > time.Second {
+		t.Fatalf("the idle wait took %v after a lock before it", w)
+	}
+}

@@ -401,10 +401,19 @@ const HeldAnswerHoldBound = 240 * time.Second
 
 // idleWait is a collector's wait d with no collect in progress
 // (waitWithoutBatch): the idle collector's, or a round of several
-// mailboxes with none long-polled. Not with m.mu held, nor a collector's
-// own lock.
+// mailboxes with none long-polled. A lock ends it at once, as it ends
+// Run's (runWake), and the collect returns nothing: the next step reports
+// the lock. A lock before it, whose runWake is gone, skips it. Not with
+// m.mu held, nor a collector's own lock.
 func (m *Manager) idleWait(ctx context.Context, d time.Duration) error {
-	ok, err := m.waitWithoutBatch(ctx, nil, d)
+	m.mu.Lock()
+	if m.locked {
+		m.mu.Unlock()
+		return nil
+	}
+	wake := m.runWake
+	m.mu.Unlock()
+	ok, err := m.waitWithoutBatch(ctx, wake, d)
 	if err != nil {
 		return err
 	}
@@ -432,18 +441,22 @@ func (m *Manager) heldHoldEnds(t time.Time) bool {
 // batch is being processed"); the wait then goes on. Messages a collector
 // of several mailboxes holds only for their order are not a batch being
 // processed: a withdraw among them that is processed after the release
-// cannot recall the answer (§12.2 Residual). False if ctx ended first;
-// ErrSplitBrain if the bound's write found another writer (§12.3).
+// cannot recall the answer (§12.2 Residual). The bound is judged again
+// when the first part of the wait ends (up to the bound, or all of it), by
+// the vault's clock: a timer that fires a moment past the bound releases
+// then, not at the next batch's end, and nothing is released before it.
+// False if ctx ended first; ErrSplitBrain if the bound's write found
+// another writer (§12.3).
 func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	m.mu.Lock()
 	pending := !m.locked && !m.heldReleased
 	until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
 	m.mu.Unlock()
-	if !pending || until > d {
+	if !pending {
 		return sleepUnless(ctx, wake, d), nil
 	}
 	start := time.Now()
-	if until > 0 && !sleepUnless(ctx, wake, until) {
+	if !sleepUnless(ctx, wake, min(max(until, 0), d)) {
 		return false, nil
 	}
 	if err := m.releaseHeldAtBound(ctx); err != nil {

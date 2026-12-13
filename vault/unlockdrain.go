@@ -44,9 +44,24 @@ func collectReturned(c Collector) bool {
 	return true
 }
 
+// collectsCurrent reports whether c's latest round collected the current
+// mailbox, or failed to: every round of a lone collector of it, a round of
+// several mailboxes that reached its long poll; never the idle collector's.
+func collectsCurrent(c Collector) bool {
+	if isIdle(c) {
+		return false
+	}
+	if mc, ok := c.(*multiCollector); ok {
+		return mc.polledCurrentRound()
+	}
+	return true
+}
+
 // drainingCollect reports whether msgs from c ends the first drain: a
 // collect that returned fewer than max, all given. Of several mailboxes,
-// every one in the set collected so in the latest round that polled, and
+// every one in the set collected so in the latest round that polled (in a
+// round that let messages go before the current mailbox's long poll, the
+// current one at its latest collect), and
 // nothing of the unlock's backlog (deposited by t) still held: the batch
 // that gives the last of it ends the drain, one released with no collect
 // included. Messages held only for their order are later traffic, which no

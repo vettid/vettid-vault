@@ -283,7 +283,9 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	m.collecting = c
 	m.mu.Unlock()
 	msgs, err := c.Next(ctx)
-	m.collectedCurrent()
+	if collectsCurrent(c) {
+		m.collectedCurrent()
+	}
 	m.mu.Lock()
 	m.collecting = nil
 	var closeAfter Collector
@@ -399,7 +401,8 @@ const HeldAnswerHoldBound = 240 * time.Second
 
 // idleWait is a collector's wait d with no collect in progress
 // (waitWithoutBatch): the idle collector's, or a round of several
-// mailboxes with none long-polled. Not with m.mu held.
+// mailboxes with none long-polled. Not with m.mu held, nor a collector's
+// own lock.
 func (m *Manager) idleWait(ctx context.Context, d time.Duration) error {
 	ok, err := m.waitWithoutBatch(ctx, nil, d)
 	if err != nil {
@@ -426,8 +429,11 @@ func (m *Manager) heldHoldEnds(t time.Time) bool {
 // a round of several mailboxes with none long-polled (idleWait). The
 // unlock's hold of the held neutral answers ends at its bound within it,
 // or at its end if that is the bound (0.100.8 §10.4.1: "or then if no
-// batch is being processed"); the wait then goes on. False if ctx ended
-// first; ErrSplitBrain if the bound's write found another writer (§12.3).
+// batch is being processed"); the wait then goes on. Messages a collector
+// of several mailboxes holds only for their order are not a batch being
+// processed: a withdraw among them that is processed after the release
+// cannot recall the answer (§12.2 Residual). False if ctx ended first;
+// ErrSplitBrain if the bound's write found another writer (§12.3).
 func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	m.mu.Lock()
 	pending := !m.locked && !m.heldReleased

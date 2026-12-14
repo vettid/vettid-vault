@@ -13,6 +13,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/altchan"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/invite"
 	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 	"github.com/vettid/vettid-vault/vms/suite"
@@ -443,10 +444,17 @@ func (m *Manager) hInviteCreate(ctx context.Context, s *Session, in *envelope.In
 	}
 	inv, link, err := m.createInvite(ctx, KindConnection, time.Duration(secs)*time.Second, s.peer.ID, s.now)
 	if err != nil {
-		if _, ok := err.(*HandlerError); ok {
-			return nil, err
+		var he *HandlerError
+		switch {
+		case errors.As(err, &he):
+			return nil, he
+		case errors.Is(err, invite.ErrTTL):
+			// The TTL is not one of §6.4's or is above the relay's limits.
+			return nil, NewError("ttl_not_allowed", "")
+		default:
+			// The relay refused or did not answer (a 429, a 5xx, the network): the TTL was not the fault.
+			return nil, NewError("relay_error", "")
 		}
-		return nil, NewError("ttl_not_allowed", "")
 	}
 	return strictjson.NewBuilder().String("invite_id", inv.ID).String("link", link).
 		String("exp", inv.Exp.UTC().Format(time.RFC3339)).Bool("remote", inv.Remote).Bytes(), nil

@@ -51,7 +51,7 @@ type rotWorld struct {
 	onBlob      func()           // runs during each blob upload, outside the lock (relays9b_test.go)
 	blobTo      []string         // each blob upload's mailbox (relays9b_test.go)
 	deleteErr   map[string]error // a mailbox's answer to its deletion (nil: deleted, then in deleted)
-	deletedOnce []string         // the mailboxes asked to be deleted with one attempt (withOneAttempt)
+	deletedOnce []string         // the mailboxes asked to be deleted with one attempt (no withRetries)
 	deleteStall map[string]bool  // mailboxes whose deletion never answers (until its context ends)
 	wsAsked     map[string]bool
 	depositErr  map[string]error     // a recipient mailbox's answer to every deposit (nil: deposited)
@@ -282,7 +282,7 @@ func (r *rotRelay) MintToken(sub ed25519.PublicKey, ttl time.Duration, jti strin
 func (r *rotRelay) DeleteMailbox(ctx context.Context) error {
 	r.w.mu.Lock()
 	defer r.w.mu.Unlock()
-	if ctx.Value(oneAttemptKey{}) != nil {
+	if ctx.Value(retriesKey{}) == nil {
 		r.w.deletedOnce = append(r.w.deletedOnce, mailboxOf(r.key))
 	}
 	if r.w.deleteStall[mailboxOf(r.key)] {

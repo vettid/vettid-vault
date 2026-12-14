@@ -171,16 +171,21 @@ type ClientRelay struct {
 	// for a plain goroutine.
 	goFn func(func())
 
-	mu      sync.Mutex
+	mu sync.Mutex
+	// clients make relayclient's retries (up to three attempts, each
+	// waiting out a retry_after of up to 30 s): only for a call whose
+	// context is from withRetries.
 	clients map[string]*relayclient.Client
-	// deposits are the clients the outbox's deposits go through
-	// (withOneAttempt): one attempt each (0.88.7 §8.3, §8.6). The outbox
+	// onceClients make one attempt a call: every other call. Most relay
+	// calls are made with the vault's lock (m.mu) held, and a relay, a
+	// peer's too, that answered with waits would otherwise hold that lock
+	// for up to a minute a call, the idle lock (idleWatchOnce) with it.
+	// Deposits are always one attempt (0.88.7 §8.3, §8.6): the outbox
 	// retries with its own backoff, and an in-client retry could hide that
 	// an earlier attempt was stored (its answer lost) behind a later
 	// attempt's refusal, so that the entry would not be marked as one that
-	// may have reached the relay (Tried). Other deposits (volatile ones,
-	// vault.locking), which judge no Tried, keep relayclient's retries.
-	deposits map[string]*relayclient.Client
+	// may have reached the relay (Tried).
+	onceClients map[string]*relayclient.Client
 }
 
 // NewClientRelay returns a Relay for the vault whose relay key is key and
@@ -203,7 +208,7 @@ func newClientRelay(baseURL string, key ed25519.PrivateKey, httpClient *http.Cli
 	own := append(ed25519.PrivateKey(nil), key...)
 	g := newRelayGuard(own)
 	r := &ClientRelay{base: strings.TrimRight(baseURL, "/"), key: own, http: httpClient, now: now, g: g, fam: fam,
-		clients: map[string]*relayclient.Client{}, deposits: map[string]*relayclient.Client{}}
+		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}}
 	g.drop = r.dropKey // set before the family can close it
 	fam.add(g)
 	return r
@@ -222,7 +227,7 @@ func (r *ClientRelay) dropKey() {
 	for _, c := range r.clients {
 		c.Key = nil
 	}
-	for _, c := range r.deposits {
+	for _, c := range r.onceClients {
 		c.Key = nil
 	}
 }
@@ -490,24 +495,44 @@ func (r *ClientRelay) client(url string) *relayclient.Client {
 	return c
 }
 
-// depositClient is client with one attempt per call (deposits).
-func (r *ClientRelay) depositClient(url string) *relayclient.Client {
+// onceClient is client with one attempt per call.
+func (r *ClientRelay) onceClient(url string) *relayclient.Client {
 	url = strings.TrimRight(url, "/")
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	c, ok := r.deposits[url]
+	c, ok := r.onceClients[url]
 	if !ok {
 		c = relayclient.New(url, r.key)
 		c.HTTP, c.Now, c.MaxAttempts = r.http, r.now, 1
-		r.deposits[url] = c
+		r.onceClients[url] = c
 	}
 	return c
+}
+
+// pick is the client for a call with context ctx at url: relayclient's
+// retries only for a context from withRetries, else one attempt.
+func (r *ClientRelay) pick(ctx context.Context, url string) *relayclient.Client {
+	if ctx.Value(retriesKey{}) != nil {
+		return r.client(url)
+	}
+	return r.onceClient(url)
+}
+
+// retriesKey marks a context whose relay calls may retry (withRetries).
+type retriesKey struct{}
+
+// withRetries is ctx for relay calls made without the vault's lock (m.mu)
+// held, which may make relayclient's retries and wait out its short
+// retry_after. Any other call makes one attempt (onceClients): the caller
+// retries, by its outbox, its requester or its next pass.
+func withRetries(ctx context.Context) context.Context {
+	return context.WithValue(ctx, retriesKey{}, true)
 }
 
 func (r *ClientRelay) BaseURL() string { return r.base }
 
 func (r *ClientRelay) Register(ctx context.Context) (Limits, error) {
-	reg, err := guarded(r, ctx, func(c context.Context) (relayclient.Registration, error) { return r.client(r.base).Register(c) })
+	reg, err := guarded(r, ctx, func(c context.Context) (relayclient.Registration, error) { return r.pick(c, r.base).Register(c) })
 	return normalLimits(reg.Limits), err
 }
 
@@ -573,25 +598,13 @@ func (r *ClientRelay) WithKey(key ed25519.PrivateKey) Relay {
 
 func (r *ClientRelay) Deposit(ctx context.Context, relayURL, mailbox, token string, payload []byte) (string, error) {
 	return guarded(r, ctx, func(c context.Context) (string, error) {
-		if c.Value(oneAttemptKey{}) != nil {
-			return r.depositClient(relayURL).Deposit(c, mailbox, token, payload)
-		}
-		return r.client(relayURL).Deposit(c, mailbox, token, payload)
+		return r.onceClient(relayURL).Deposit(c, mailbox, token, payload) // always one attempt (onceClients)
 	})
-}
-
-// oneAttemptKey marks a context whose deposit makes one attempt.
-type oneAttemptKey struct{}
-
-// withOneAttempt is ctx for an outbox deposit: one relayclient attempt
-// (ClientRelay.depositClient), so that its answer is that attempt's.
-func withOneAttempt(ctx context.Context) context.Context {
-	return context.WithValue(ctx, oneAttemptKey{}, true)
 }
 
 func (r *ClientRelay) Revoke(ctx context.Context, kind, value string) error {
 	return guardedErr(r, ctx, func(c context.Context) error {
-		return r.client(r.base).Revoke(c, relayclient.Revocation{Kind: kind, Value: value})
+		return r.pick(c, r.base).Revoke(c, relayclient.Revocation{Kind: kind, Value: value})
 	})
 }
 
@@ -601,29 +614,22 @@ func (r *ClientRelay) PutClaim(ctx context.Context, data []byte, ttl time.Durati
 		exp time.Time
 	}
 	v, err := guarded(r, ctx, func(c context.Context) (claim, error) {
-		id, exp, err := r.client(r.base).PutClaim(c, data, ttl)
+		id, exp, err := r.pick(c, r.base).PutClaim(c, data, ttl)
 		return claim{id, exp}, err
 	})
 	return v.id, v.exp, err
 }
 
 func (r *ClientRelay) GetClaim(ctx context.Context, relayURL, claimID string) ([]byte, error) {
-	return guarded(r, ctx, func(c context.Context) ([]byte, error) { return r.client(relayURL).GetClaim(c, claimID) })
+	return guarded(r, ctx, func(c context.Context) ([]byte, error) { return r.pick(c, relayURL).GetClaim(c, claimID) })
 }
 
 func (r *ClientRelay) DeleteClaim(ctx context.Context, claimID string) error {
-	return guardedErr(r, ctx, func(c context.Context) error { return r.client(r.base).DeleteClaim(c, claimID) })
+	return guardedErr(r, ctx, func(c context.Context) error { return r.pick(c, r.base).DeleteClaim(c, claimID) })
 }
 
-// DeleteMailbox makes one attempt for a ctx from withOneAttempt (the
-// deletion's old and pending mailboxes, best effort).
 func (r *ClientRelay) DeleteMailbox(ctx context.Context) error {
-	return guardedErr(r, ctx, func(c context.Context) error {
-		if c.Value(oneAttemptKey{}) != nil {
-			return r.once().DeleteMailbox(c)
-		}
-		return r.client(r.base).DeleteMailbox(c)
-	})
+	return guardedErr(r, ctx, func(c context.Context) error { return r.pick(c, r.base).DeleteMailbox(c) })
 }
 
 func (r *ClientRelay) MintToken(sub ed25519.PublicKey, ttl time.Duration, jti string, quota *relayauth.Quota, ownerDevice bool) (string, error) {
@@ -638,18 +644,18 @@ func (r *ClientRelay) PutBlob(ctx context.Context, relayURL, mailbox, token stri
 		exp time.Time
 	}
 	v, err := guarded(r, ctx, func(c context.Context) (put, error) {
-		id, exp, err := r.client(relayURL).PutBlob(c, mailbox, token, data)
+		id, exp, err := r.pick(c, relayURL).PutBlob(c, mailbox, token, data)
 		return put{id, exp}, err
 	})
 	return v.id, v.exp, err
 }
 
 func (r *ClientRelay) GetBlob(ctx context.Context, id string) ([]byte, error) {
-	return guarded(r, ctx, func(c context.Context) ([]byte, error) { return r.client(r.base).GetBlob(c, id) })
+	return guarded(r, ctx, func(c context.Context) ([]byte, error) { return r.pick(c, r.base).GetBlob(c, id) })
 }
 
 func (r *ClientRelay) DeleteBlob(ctx context.Context, id string) error {
-	return guardedErr(r, ctx, func(c context.Context) error { return r.client(r.base).DeleteBlob(c, id) })
+	return guardedErr(r, ctx, func(c context.Context) error { return r.pick(c, r.base).DeleteBlob(c, id) })
 }
 
 // maxBlobPages bounds a listing (500 a page): a mailbox's blobs are bounded
@@ -662,7 +668,7 @@ func (r *ClientRelay) ListBlobs(ctx context.Context) (BlobList, error) {
 }
 
 func (r *ClientRelay) listBlobs(ctx context.Context) (BlobList, error) {
-	c := r.client(r.base)
+	c := r.pick(ctx, r.base)
 	var out BlobList
 	after := ""
 	for range maxBlobPages {
@@ -700,12 +706,13 @@ const (
 )
 
 func (r *ClientRelay) Collector(ctx context.Context, websocket bool) (Collector, error) {
-	c := r.client(r.base)
 	if !websocket {
-		return &pollCollector{r: r, c: c, wait: LongPollWait, spread: LongPollSpread}, nil
+		return &pollCollector{r: r, c: r.client(r.base), once: r.onceClient(r.base), wait: LongPollWait, spread: LongPollSpread}, nil
 	}
 	// Only the stream's opening is signed; its messages and acks are not.
-	s, err := guarded(r, ctx, c.OpenStream)
+	// It is opened with the vault's lock held (getCollector): one attempt
+	// unless ctx says otherwise (pick).
+	s, err := guarded(r, ctx, r.pick(ctx, r.base).OpenStream)
 	if err != nil {
 		return nil, err
 	}
@@ -721,14 +728,17 @@ func (r *ClientRelay) newWSCollector(s *relayclient.Stream) *wsCollector {
 // NewPollCollector returns a long-poll collector with a custom wait (tests
 // use short waits).
 func (r *ClientRelay) NewPollCollector(wait time.Duration) Collector {
-	return &pollCollector{r: r, c: r.client(r.base), wait: wait}
+	return &pollCollector{r: r, c: r.client(r.base), once: r.onceClient(r.base), wait: wait}
 }
 
 type pollCollector struct {
-	r      *ClientRelay // its calls run under r's guard: Close ends a long poll
-	c      *relayclient.Client
-	wait   time.Duration
-	spread time.Duration // 0: every poll waits the same
+	r *ClientRelay // its calls run under r's guard: Close ends a long poll
+	// c makes relayclient's retries, for the collect, which Step makes
+	// without the vault's lock; once makes one attempt, for the acks,
+	// which a batch's processing makes with it held.
+	c, once *relayclient.Client
+	wait    time.Duration
+	spread  time.Duration // 0: every poll waits the same
 	// start, short: the last collect (Next's caller reads them after it).
 	start time.Time
 	short bool
@@ -764,7 +774,7 @@ func pollWait(wait, spread time.Duration) time.Duration {
 	return wait - time.Duration(rand.Int64N(int64(spread/time.Second)+1))*time.Second
 }
 func (p *pollCollector) Ack(ctx context.Context, id string) error {
-	return guardedErr(p.r, ctx, func(c context.Context) error { return p.c.Ack(c, id) })
+	return guardedErr(p.r, ctx, func(c context.Context) error { return p.once.Ack(c, id) })
 }
 func (p *pollCollector) Close() error { return nil }
 
@@ -859,11 +869,11 @@ func noLimits(l Limits) bool { return reflect.DeepEqual(l, Limits{}) }
 
 // The code claim calls (RELAY-PROTOCOL 0.14.0 §6.9.1; PairCodeRelay): on
 // the vault's own relay, signed by its key (the salts read is not), each
-// one attempt.
+// one attempt (they are made with the vault's lock held).
 
 func (r *ClientRelay) PairCodeSalts(ctx context.Context) ([]paircode.Salt, error) {
 	return guarded(r, ctx, func(c context.Context) ([]paircode.Salt, error) {
-		got, err := r.client(r.base).PairCodeSalts(c)
+		got, err := r.pick(c, r.base).PairCodeSalts(c)
 		if err != nil {
 			return nil, err
 		}
@@ -877,12 +887,12 @@ func (r *ClientRelay) PairCodeSalts(ctx context.Context) ([]paircode.Salt, error
 
 func (r *ClientRelay) PutPairCode(ctx context.Context, claimID, saltID string, tag, salt, blob []byte) (time.Time, error) {
 	return guarded(r, ctx, func(c context.Context) (time.Time, error) {
-		return r.client(r.base).PutPairCode(c, claimID, relayclient.PairCodePut{SaltID: saltID, Tag: tag, Salt: salt, Blob: blob})
+		return r.pick(c, r.base).PutPairCode(c, claimID, relayclient.PairCodePut{SaltID: saltID, Tag: tag, Salt: salt, Blob: blob})
 	})
 }
 
 func (r *ClientRelay) DeletePairCode(ctx context.Context, claimID string) error {
-	return guardedErr(r, ctx, func(c context.Context) error { return r.client(r.base).DeletePairCode(c, claimID) })
+	return guardedErr(r, ctx, func(c context.Context) error { return r.pick(c, r.base).DeletePairCode(c, claimID) })
 }
 
 var _ PairCodeRelay = (*ClientRelay)(nil)

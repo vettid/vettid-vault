@@ -608,7 +608,7 @@ func (m *Manager) finishOpen(ctx context.Context, p RecoveryOpenParams, mv *Mani
 		if pr := m.st.Relay.Pending; pr != nil && pr.Limits != nil && noLimits(m.limits) {
 			m.limits = normalLimits(*pr.Limits)
 		}
-	} else if m.limits, err = m.relay.Register(ctx); err != nil {
+	} else if m.limits, err = m.relay.Register(withRetries(ctx)); err != nil { // not shared yet: no lock to hold up
 		m.zeroize()
 		return nil, out.fail(OpenRetry)
 	}

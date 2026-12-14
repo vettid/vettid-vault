@@ -161,7 +161,7 @@ func keyFixture(t *testing.T, d *devFixture) keyHolders {
 	derived := cr.WithKey(f.m.keys.pendingRelay).(*ClientRelay)
 	olds := []*ClientRelay{cr.WithKey(f.m.keys.oldRelay[0]).(*ClientRelay), cr.WithKey(f.m.keys.oldRelay[1]).(*ClientRelay)}
 	h := keyHolders{cr: cr, derived: derived, olds: olds, clients: []*relayclient.Client{cr.client("https://relay.example"),
-		cr.depositClient("https://other.example"), derived.client("https://relay.example"), olds[1].client("https://relay.example")}}
+		cr.onceClient("https://other.example"), derived.client("https://relay.example"), olds[1].client("https://relay.example")}}
 	for _, r := range append([]*ClientRelay{cr, derived}, olds...) {
 		f.m.track(r)
 	}

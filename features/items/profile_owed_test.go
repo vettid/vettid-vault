@@ -2,6 +2,7 @@ package items_test
 
 import (
 	"context"
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -27,19 +28,31 @@ func batchEnds(e *env, s *vault.Session, id string, n int) int {
 }
 
 // An epoch activation's update (ConnectionRotated) that fails while the connection's names already match is owed:
-// the next batch end sends it, once.
+// the next batch end sends it, once, with the version the ik rotation counted (above the last cA got) and the new ik.
 func TestOwedAfterAFailedRotatedSend(t *testing.T) {
 	e, s := owedEnv(t)
+	c := e.h.Conns["cA"]
+	c.RotationPending = true // its epoch predates the rotation: sendAll skips it
+	e.h.Conns["cA"] = c
+	e.h.SetIdentity(0x5a) // the vault's ik rotates
+	e.set.Items.ProfileCoreChanged(s)
+	if n := len(e.sentTo("cA", "profile.update")); n != 0 {
+		t.Fatalf("setup: %d sent to cA while its rotation was pending", n)
+	}
+	c.RotationPending = false // its epoch under the new ik is active
+	e.h.Conns["cA"] = c
 	e.h.DownConns["cA"] = true
 	if !e.set.Items.ConnectionRotated(s, "cA") {
 		t.Fatal("setup: the names already match, so it is reported told")
 	}
-	if n := len(e.sentTo("cA", "profile.update")); n != 0 {
-		t.Fatalf("setup: %d sent while down", n)
-	}
 	e.h.DownConns["cA"] = false
 	if n := batchEnds(e, s, "cA", 3); n != 1 {
 		t.Fatalf("%d updates at three batch ends, want 1", n)
+	}
+	sent := e.sentTo("cA", "profile.update")
+	b := string(sent[len(sent)-1].Body)
+	if !strings.Contains(b, `"version":2`) || !strings.Contains(b, base64.StdEncoding.EncodeToString(e.h.IK)) {
+		t.Fatalf("the retry is not version 2 with the new ik: %s", b)
 	}
 }
 
@@ -213,5 +226,67 @@ func TestOwedServiceSendAndAdvertiseClears(t *testing.T) {
 				t.Fatalf("not the service's profile with the new core: %s", b)
 			}
 		}
+	}
+}
+
+// The mark is the feature's state: it survives a save and a load, and the batch end after the load sends it.
+func TestOwedSurvivesAReload(t *testing.T) {
+	e, s := owedEnv(t)
+	e.h.DownConns["cA"] = true
+	e.set.Items.ConnectionRotated(s, "cA")
+	raw, err := e.set.Items.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"owed":{"cA":true}`) {
+		t.Fatalf("not saved: %s", raw)
+	}
+	e2 := newEnv(t)
+	if err := e2.set.Items.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	s2 := vault.NewSession(context.Background(), e2.h, vault.PeerInfo{}, e2.clk.T, nil)
+	if n := batchEnds(e2, s2, "cA", 2); n != 1 {
+		t.Fatalf("%d updates after the reload, want 1", n)
+	}
+}
+
+// A connection suspended on fork evidence is not tried by a change to every connection, so it is never owed: once
+// the suspension ends (a new invitation replaces it) nothing is sent for the change it missed at the batch ends.
+func TestForkSuspendedNotOwedBySendAll(t *testing.T) {
+	e, s := owedEnv(t)
+	c := e.h.Conns["cA"]
+	c.ForkSuspended = true
+	e.h.Conns["cA"] = c
+	e.h.DownConns["cA"] = true // as the vault: nothing is sent to it
+	changed := e.h.Changed
+	e.h.FirstName = "Augusta"
+	e.set.Items.ProfileCoreChanged(s)
+	if e.h.Changed-changed > 1 {
+		t.Fatalf("%d state writes for one change: the suspended connection was marked", e.h.Changed-changed)
+	}
+	c.ForkSuspended = false
+	e.h.Conns["cA"] = c
+	e.h.DownConns["cA"] = false
+	if n := batchEnds(e, s, "cA", 2); n != 0 {
+		t.Fatalf("%d updates to a connection never tried", n)
+	}
+}
+
+// While the core is incomplete the batch ends send nothing and audit nothing; the marks wait, and go out once it is
+// back.
+func TestOwedWaitsForTheCore(t *testing.T) {
+	e, s := owedEnv(t)
+	e.h.DownConns["cA"] = true
+	e.set.Items.ConnectionRotated(s, "cA")
+	e.h.DownConns["cA"] = false
+	first := e.h.FirstName
+	e.h.FirstName = ""
+	if n := batchEnds(e, s, "cA", 3); n != 0 || coreMissing(e) != 0 {
+		t.Fatalf("with no core: %d sent, %d audits", n, coreMissing(e))
+	}
+	e.h.FirstName = first
+	if n := batchEnds(e, s, "cA", 2); n != 1 {
+		t.Fatalf("%d updates once the core is back, want 1", n)
 	}
 }

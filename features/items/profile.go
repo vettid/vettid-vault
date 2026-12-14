@@ -164,7 +164,9 @@ func (f *Feature) noteSend(s *vault.Session, id string, ok bool) {
 func (f *Feature) BatchEnd(s *vault.Session) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.st.Profile.Owed) == 0 || f.st.Profile.Core == nil {
+	// Without the complete core nothing could be sent (sendTo would audit profile.core_missing at every batch end):
+	// the marks wait for it.
+	if len(f.st.Profile.Owed) == 0 || f.st.Profile.Core == nil || currentCore(s) == nil {
 		return
 	}
 	for _, id := range sortedKeys(f.st.Profile.Owed) {
@@ -387,7 +389,8 @@ func (f *Feature) sendAll(s *vault.Session, toServices bool) {
 	}
 	sbody, _ := f.serviceBody(s, f.st.Profile.Shared)
 	for _, c := range s.Connections() {
-		if c.State != vault.PeerActive || c.RotationPending {
+		// One suspended on fork evidence is sent nothing (§6.6): not tried, so never owed.
+		if c.State != vault.PeerActive || c.RotationPending || c.ForkSuspended {
 			continue
 		}
 		if c.IsService() {

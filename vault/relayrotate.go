@@ -797,7 +797,7 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 		lim, c, rerr := pending.RegisterCreated(ctx)
 		switch {
 		case rerr == nil:
-			m.limits, created = lim, c
+			m.limits, created = normalLimits(lim), c
 		case mayHaveBeenCarriedOut(rerr):
 			// No answer (a cut call, which carries no status, a transport
 			// failure, a 5xx): the
@@ -827,7 +827,7 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 	m.mailboxGone(m.st.Relay.Mailbox, m.now())
 	lim, c, err := pending.RegisterCreated(ctx)
 	if err == nil {
-		m.limits = lim
+		m.limits = normalLimits(lim)
 		return relayDone, true, c, nil // a 201 received restarts the wait; a 200 leaves a stored one
 	}
 	if ctx.Err() == nil && definiteRefusal(err) {
@@ -1304,7 +1304,7 @@ func (m *Manager) makePendingCurrent(created bool, now time.Time) bool {
 	m.keys.relay, m.keys.pendingRelay = m.keys.pendingRelay, nil
 	m.relay, m.rk.pending = newRelay, nil
 	if noLimits(m.limits) && pr.Limits != nil {
-		m.limits = *pr.Limits
+		m.limits = normalLimits(*pr.Limits) // stored before the bound: bounded as read
 	}
 	m.st.Relay.Pending = nil // its retry_after and refused mark go with it
 	m.resetCollector()

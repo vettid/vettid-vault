@@ -216,7 +216,7 @@ func (m *Manager) freshKeyAtOpen(ctx context.Context, pr *PendingRelay, now time
 	// inherited key's place, with every mark owed: it meets the relay-key
 	// rotation owed and is the recovery's own relay key, so the
 	// recovery's rotation generates none.
-	m.limits = lim
+	m.limits = normalLimits(lim)
 	marks := unionMarks(unionMarks(pr.Marks, pr.Next), m.st.RotationOwed)
 	named := pr.Named
 	m.meetRelayMark()

@@ -21,7 +21,7 @@ import (
 
 // Outbox retry backoff for transport errors and 5xx (§8.6: full jitter,
 // 0.25 s × 2ⁿ, capped at 30 s). (0.88.7) A deposit is one relayclient
-// attempt (ClientRelay.depositClient): the outbox's backoff is the retry.
+// attempt (ClientRelay.onceClients): the outbox's backoff is the retry.
 const outboxMaxBackoff = 30 * time.Second
 
 func (m *Manager) queueDeposit(e *OutboxEntry, now time.Time) {
@@ -232,7 +232,7 @@ func retryAfter(err error) time.Duration {
 // stored by the relay (0.88.7 §8.3): accepted, no answer (a transport
 // error, a lost answer) or any 5xx, coded or not (the relay may have
 // committed it before failing). A 4xx, 429 included, is a refusal. An
-// outbox deposit is one attempt (withOneAttempt), so the answer is that
+// outbox deposit is one attempt (ClientRelay.Deposit), so the answer is that
 // attempt's.
 func mayHaveStored(err error) bool {
 	if err == nil {
@@ -981,7 +981,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	}
 	// Signed with the key the token was issued to: an old relay key while
 	// the recipient holds none for the current one (§3.4 (a)).
-	msgID, err := m.relayFor(tok).Deposit(withOneAttempt(ctx), e.RelayURL, e.Mailbox, tok, payload)
+	msgID, err := m.relayFor(tok).Deposit(ctx, e.RelayURL, e.Mailbox, tok, payload)
 	if mayHaveStored(err) {
 		e.Tried = true // 0.88.7 §8.3: it may have reached the relay
 	}

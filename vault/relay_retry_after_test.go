@@ -128,17 +128,24 @@ func TestCollectWaitHonoursRetryAfter(t *testing.T) {
 type deleteCounter struct {
 	Relay
 	n, lists     int
+	once         int // calls whose context has no withRetries
 	err, listErr error
 	list         BlobList
 }
 
-func (r *deleteCounter) ListBlobs(context.Context) (BlobList, error) {
+func (r *deleteCounter) ListBlobs(ctx context.Context) (BlobList, error) {
 	r.lists++
+	if ctx.Value(retriesKey{}) == nil {
+		r.once++
+	}
 	return r.list, r.listErr
 }
 
-func (r *deleteCounter) DeleteBlob(context.Context, string) error {
+func (r *deleteCounter) DeleteBlob(ctx context.Context, _ string) error {
 	r.n++
+	if ctx.Value(retriesKey{}) == nil {
+		r.once++
+	}
 	return r.err
 }
 

@@ -206,7 +206,7 @@ func TestDeleteMailboxOneAttempt(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := NewClientRelay(srv.URL, ed25519.NewKeyFromSeed(make([]byte, 32)), srv.Client(), nil)
-	if err := r.DeleteMailbox(withOneAttempt(context.Background())); err == nil {
+	if err := r.DeleteMailbox(context.Background()); err == nil {
 		t.Fatal("a 503 answered as deleted")
 	}
 	if got := n.Load(); got != 1 {
@@ -215,7 +215,7 @@ func TestDeleteMailboxOneAttempt(t *testing.T) {
 	n.Store(0)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := r.DeleteMailbox(ctx); err == nil {
+	if err := r.DeleteMailbox(withRetries(ctx)); err == nil {
 		t.Fatal("a 503 answered as deleted")
 	}
 	if got := n.Load(); got < 2 {

@@ -873,7 +873,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 			m.attRetryApply(r, id)
 			return
 		}
-		bid, exp, err := up.PutBlob(ctx, relayURL, mailbox, token, data)
+		bid, exp, err := up.PutBlob(withRetries(ctx), relayURL, mailbox, token, data) // without m.mu
 		suite.Wipe(data)
 		if err == nil {
 			blob = &attwire.Blob{ID: bid, Key: bkey, SHA256: sum, Size: len(content)}
@@ -1278,7 +1278,7 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				answer(nil, "internal")
 				return len(content)
 			}
-			bid, exp, err := up.PutBlob(ctx, url, mailbox, token, data)
+			bid, exp, err := up.PutBlob(withRetries(ctx), url, mailbox, token, data) // without m.mu
 			suite.Wipe(data)
 			if err != nil {
 				suite.Wipe(bkey)
@@ -1438,11 +1438,13 @@ func (m *Manager) attMissingDue(now time.Time) []string {
 func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 	ctx := r.ctx
 	rels, mbs := m.ownRelayMailboxes()
-	drops := make([]attOwedDrop, 0, len(w.drops)+len(w.owed))
+	// Oldest first: the drops owed from earlier passes, then this pass's
+	// fresh ones, so that a full queue (attRequeue's lastN) loses the
+	// oldest, never the newest.
+	drops := append(make([]attOwedDrop, 0, len(w.owed)+len(w.drops)), w.owed...)
 	for _, id := range w.drops {
 		drops = append(drops, attOwedDrop{id: id}) // owed to every own mailbox
 	}
-	drops = append(drops, w.owed...)
 	var keep []attOwedDrop // the mailboxes a waiting relay kept from each: queued again
 	for _, d := range drops {
 		if ctx.Err() != nil {
@@ -1462,7 +1464,7 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 				still = nil
 				break
 			}
-			if m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], rel.DeleteBlob(ctx, d.id)) {
+			if m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], rel.DeleteBlob(withRetries(ctx), d.id)) {
 				still = append(still, mbs[i])
 			}
 		}
@@ -1526,7 +1528,7 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 		if m.attWaiting(r, mbs[i]) {
 			return BlobList{}, errAttRelayWaiting
 		}
-		l, err := own[i].ListBlobs(ctx)
+		l, err := own[i].ListBlobs(withRetries(ctx)) // without m.mu
 		m.attAsked(r, mbs[i], err)
 		return l, err
 	}
@@ -1569,7 +1571,7 @@ func (m *Manager) attMaintain(r *attRunner, w *attWork) {
 					m.mu.Lock()
 					named := m.st != nil && m.attBlobNamed(d.blob)
 					m.mu.Unlock()
-					if !named && (m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], own[i].DeleteBlob(ctx, d.blob))) {
+					if !named && (m.attWaiting(r, mbs[i]) || m.attAsked(r, mbs[i], own[i].DeleteBlob(withRetries(ctx), d.blob))) {
 						kept = true
 					}
 				}
@@ -1632,7 +1634,7 @@ func (m *Manager) attPurge(r *attRunner, list BlobList, rel Relay, mb string) {
 		return
 	}
 	for _, id := range del {
-		if m.attWaiting(r, mb) || m.attAsked(r, mb, rel.DeleteBlob(r.ctx, id)) {
+		if m.attWaiting(r, mb) || m.attAsked(r, mb, rel.DeleteBlob(withRetries(r.ctx), id)) {
 			return // the rest at the next purge
 		}
 	}

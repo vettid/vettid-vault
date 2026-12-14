@@ -432,14 +432,15 @@ func TestR30MayHaveStored(t *testing.T) {
 }
 
 // H1: a deposit is one relayclient attempt, so the answer the outbox sees
-// is that attempt's; other calls keep relayclient's retries.
+// is that attempt's; a call made with withRetries keeps relayclient's
+// retries.
 func TestR30DepositOneAttempt(t *testing.T) {
 	r := NewClientRelay("https://relay.example", ed25519.NewKeyFromSeed(make([]byte, 32)), nil, nil)
-	if n := r.depositClient("https://relay.example/").MaxAttempts; n != 1 {
+	if n := r.onceClient("https://relay.example/").MaxAttempts; n != 1 {
 		t.Fatalf("deposit attempts %d, want 1", n)
 	}
 	if n := r.client("https://relay.example").MaxAttempts; n != 3 {
-		t.Fatalf("other calls' attempts %d, want relayclient's 3", n)
+		t.Fatalf("withRetries calls' attempts %d, want relayclient's 3", n)
 	}
 }
 
@@ -467,15 +468,16 @@ func TestR30StoredThen429OneAttempt(t *testing.T) {
 	}))
 	defer srv.Close()
 	r := NewClientRelay(srv.URL, ed25519.NewKeyFromSeed(make([]byte, 32)), srv.Client(), nil)
-	_, err := r.Deposit(withOneAttempt(context.Background()), srv.URL, "mbox", "v4.public.x", []byte("payload"))
+	// Even a context that allows retries: a deposit never retries.
+	_, err := r.Deposit(withRetries(context.Background()), srv.URL, "mbox", "v4.public.x", []byte("payload"))
 	mu.Lock()
 	n := stored
 	mu.Unlock()
 	if n != 1 || !mayHaveStored(err) {
 		t.Fatalf("%d attempts, answer %v (possibly stored %v): want 1 attempt, possibly stored", n, err, mayHaveStored(err))
 	}
-	// L-c: a deposit outside the outbox (volatile, vault.locking) judges no
-	// Tried and keeps relayclient's retries.
+	// A deposit outside the outbox (volatile, vault.locking) is one attempt
+	// too: it is made with the vault's lock held.
 	mu.Lock()
 	stored = 0
 	mu.Unlock()
@@ -483,8 +485,8 @@ func TestR30StoredThen429OneAttempt(t *testing.T) {
 	mu.Lock()
 	n = stored
 	mu.Unlock()
-	if n != 2 || RelayCode(err) != CodeQuotaExceeded {
-		t.Fatalf("outside the outbox: %d attempts, answer %v: want the retry (2) and its 429", n, err)
+	if n != 1 || !mayHaveStored(err) {
+		t.Fatalf("outside the outbox: %d attempts, answer %v: want 1 attempt", n, err)
 	}
 }
 
@@ -910,14 +912,15 @@ func TestR30NoteOracle(t *testing.T) {
 	}
 }
 
-// ctxRelay records whether each deposit's context asked for one attempt.
+// ctxRelay records whether each deposit's context leaves it one attempt
+// (no withRetries).
 type ctxRelay struct {
 	Relay
 	once []bool
 }
 
 func (r *ctxRelay) Deposit(ctx context.Context, url, mailbox, token string, payload []byte) (string, error) {
-	r.once = append(r.once, ctx.Value(oneAttemptKey{}) != nil)
+	r.once = append(r.once, ctx.Value(retriesKey{}) == nil)
 	return r.Relay.Deposit(ctx, url, mailbox, token, payload)
 }
 

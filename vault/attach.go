@@ -1169,7 +1169,7 @@ func (m *Manager) MailboxBlobs(ctx context.Context) (BlobList, error) {
 	}
 	r := m.relay
 	m.mu.Unlock()
-	return r.ListBlobs(ctx)
+	return r.ListBlobs(withRetries(ctx))
 }
 
 // AttachEntries returns a copy of the attachment index without keys or
@@ -1263,5 +1263,5 @@ func (m *Manager) PutBlobTo(ctx context.Context, conn string, data []byte) (stri
 	}
 	url, mb, tok, r := p.Relay.URL, p.Relay.Mailbox, p.Standing.Token, m.relayFor(p.Standing.Token)
 	m.mu.Unlock()
-	return r.PutBlob(ctx, url, mb, tok, data)
+	return r.PutBlob(withRetries(ctx), url, mb, tok, data)
 }

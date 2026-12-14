@@ -4,6 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -137,5 +141,49 @@ func TestTheVaultKeepsBoundedLimits(t *testing.T) {
 	}
 	if !bounded(u) {
 		t.Fatalf("unlocked: %+v", u.limits)
+	}
+}
+
+// Every assignment of the vault's relay limits (m.limits) goes through normalLimits: on the same line, or by a
+// m.limits = normalLimits(m.limits) a few lines after (the if-assign forms). A site added later without it fails
+// here.
+func TestEveryLimitsAssignmentIsBounded(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assign := regexp.MustCompile(`\bm\.limits(, *\w+)? *= `)
+	seen := 0
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(raw), "\n")
+		for i, l := range lines {
+			if !assign.MatchString(l) {
+				continue
+			}
+			seen++
+			if strings.Contains(l, "normalLimits(") {
+				continue
+			}
+			ok := false
+			for _, next := range lines[i+1 : min(i+8, len(lines))] {
+				if strings.Contains(next, "m.limits = normalLimits(m.limits)") {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				t.Errorf("%s:%d: m.limits set without normalLimits: %s", f, i+1, strings.TrimSpace(l))
+			}
+		}
+	}
+	if seen < 9 {
+		t.Fatalf("found %d assignments of m.limits; the scan no longer sees them", seen)
 	}
 }

@@ -852,11 +852,15 @@ func (m *Manager) resume(ctx context.Context, p AltUnlockParams, out *AltUnlockO
 		// old mailbox again); Start calls the rotate instead, with the
 		// limits last registered.
 		if pr.Limits != nil {
-			m.limits = *pr.Limits
+			m.limits = normalLimits(*pr.Limits)
 		}
 	} else if m.limits, err = m.relay.Register(ctx); err != nil {
+		// The relay's retry_after of a 429 or 5xx (taken as at most 3,600 s, §12.2), so the phone does not ask again
+		// into the same refusal: the relay client returns a long one at once instead of waiting it out.
+		out.RetryAfter = relayWait(busyRetryAfter(err))
 		return fail(CodeRetry, err)
 	}
+	m.limits = normalLimits(m.limits) // registered or stored (perhaps before the bound): bounded
 	// §3.4, §11.14.6 "A lost ok": the recovered phone's bundle names the
 	// mailbox the unlock's relay-key attempt made current. Not in an
 	// unlock whose answer carries what only an ok reports (a release move

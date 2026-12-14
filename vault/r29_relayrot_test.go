@@ -391,6 +391,9 @@ func (w *rpWorld) rrCheck(s int, mailbox, token string) (ed25519.PublicKey, erro
 
 // rrExpire ends each mailbox whose grace is over, dropping what waits in
 // it (counted: a note dropped so is lost unless delivered another way).
+// The queue is judged at the grace's end; the tombstone's bound runs from
+// the sweep's time, as the relay's sweep sets it (its now, never before
+// the grace's end: such a mailbox is skipped here).
 func (w *rpWorld) rrExpire() {
 	rr := w.rr
 	rr.mu.Lock()
@@ -400,7 +403,7 @@ func (w *rpWorld) rrExpire() {
 		if x.removed || x.removeAt.IsZero() || w.f.clk.Before(x.removeAt) {
 			continue
 		}
-		rr.remove(mb, x.removeAt)
+		rr.remove(mb, w.f.clk)
 		w.rrDrop(mb, x, x.removeAt)
 		w.logf("relay: %s removed (its grace over)", short(mb))
 	}

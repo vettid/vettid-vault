@@ -524,7 +524,9 @@ type retriesKey struct{}
 // withRetries is ctx for relay calls made without the vault's lock (m.mu)
 // held, which may make relayclient's retries and wait out its short
 // retry_after. Any other call makes one attempt (onceClients): the caller
-// retries, by its outbox, its requester or its next pass.
+// retries, by its outbox, its requester or its next pass. Mark only a
+// context local to the call: one passed on into code that takes m.mu would
+// bring the waits back under the lock.
 func withRetries(ctx context.Context) context.Context {
 	return context.WithValue(ctx, retriesKey{}, true)
 }

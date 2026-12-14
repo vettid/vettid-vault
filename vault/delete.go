@@ -450,9 +450,10 @@ func (m *Manager) deleteMailbox(ctx context.Context) {
 	if m.holdForMark() {
 		return
 	}
-	// Relayclient's retries (withRetries): the vault locks once this ends,
-	// so no idle lock waits behind it, and the current mailbox is the one
-	// that matters most.
+	// Relayclient's retries (withRetries), with the lock held: the call goes
+	// to the vault's own relay, step 2's bound (step2For) caps it, and the
+	// vault locks once this ends, so no idle lock waits behind it; the
+	// current mailbox is the one that matters most.
 	curErr := m.relay.DeleteMailbox(withRetries(ctx))
 	now := m.now()
 	gone := map[string]bool{m.st.Relay.Mailbox: true}

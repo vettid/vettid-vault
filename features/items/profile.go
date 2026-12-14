@@ -124,11 +124,59 @@ func (f *Feature) sendTo(s *vault.Session, id string) {
 	}
 	if c, ok := s.Connection(id); ok && c.IsService() {
 		body, _ = f.serviceBody(s, f.st.Profile.Shared)
-		f.sendService(s, id, body)
+		f.noteSend(s, id, f.sendService(s, id, body))
 		return
 	}
-	if s.SendToConnection(id, "profile.update", body) == nil {
+	sent := s.SendToConnection(id, "profile.update", body) == nil
+	f.noteSend(s, id, sent)
+	if sent {
 		f.setAdvertisedNames(id, vault.CoreFeatures())
+	}
+}
+
+// noteSend records whether a profile.update to connection id went out: a
+// failed one marks the connection owed (BatchEnd sends it again), one that
+// went out clears the mark.
+func (f *Feature) noteSend(s *vault.Session, id string, ok bool) {
+	if ok {
+		if f.st.Profile.Owed[id] {
+			delete(f.st.Profile.Owed, id)
+			s.StateChanged()
+		}
+		return
+	}
+	if !f.st.Profile.Owed[id] {
+		if f.st.Profile.Owed == nil {
+			f.st.Profile.Owed = map[string]bool{}
+		}
+		f.st.Profile.Owed[id] = true
+		s.StateChanged()
+	}
+}
+
+// BatchEnd implements vault.BatchEndObserver: each connection a
+// profile.update failed to is sent the current shared profile again. One
+// whose rotation is pending gets it in its epoch under the new ik
+// (ConnectionRotated), and one not active may come back: both are skipped
+// and stay owed. One that is gone, or suspended on fork evidence (only a new
+// invitation, which replaces it, ends that, §6.6), is never sent it: its mark
+// goes.
+func (f *Feature) BatchEnd(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.st.Profile.Owed) == 0 || f.st.Profile.Core == nil {
+		return
+	}
+	for _, id := range sortedKeys(f.st.Profile.Owed) {
+		c, ok := s.Connection(id)
+		switch {
+		case !ok || c.ForkSuspended:
+			delete(f.st.Profile.Owed, id)
+			s.StateChanged()
+		case c.State != vault.PeerActive || c.RotationPending:
+		default:
+			f.sendTo(s, id)
+		}
 	}
 }
 
@@ -273,6 +321,11 @@ func (f *Feature) advertise(s *vault.Session) (allTold bool) {
 		} else if done = s.SendToConnection(c.ID, "profile.update", body) == nil; done {
 			f.setAdvertisedNames(c.ID, vault.CoreFeatures())
 		}
+		// An update that went out clears an owed mark; one that failed sets none: this pass has its own retry
+		// (AppDocumentPending), and a retry that reaches nobody writes nothing.
+		if done {
+			f.noteSend(s, c.ID, true)
+		}
 		if !done {
 			allTold = false // tried again at the next batch's end
 			continue
@@ -339,11 +392,13 @@ func (f *Feature) sendAll(s *vault.Session, toServices bool) {
 		}
 		if c.IsService() {
 			if toServices {
-				f.sendService(s, c.ID, sbody)
+				f.noteSend(s, c.ID, f.sendService(s, c.ID, sbody))
 			}
 			continue
 		}
-		if s.SendToConnection(c.ID, "profile.update", body) == nil {
+		ok := s.SendToConnection(c.ID, "profile.update", body) == nil
+		f.noteSend(s, c.ID, ok)
+		if ok {
 			f.setAdvertisedNames(c.ID, vault.CoreFeatures())
 		}
 	}

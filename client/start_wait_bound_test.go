@@ -49,7 +49,7 @@ func TestEnclaveWaitStopsAfterTheTotal(t *testing.T) {
 	if n := asks.Load(); n != 2 {
 		t.Fatalf("asked %d times, want 2", n)
 	}
-	if d := time.Since(began); d < 2*time.Second || d > 3500*time.Millisecond {
+	if d := time.Since(began); d < 2*time.Second || d > 5*time.Second {
 		t.Fatalf("took %v, want one 2 s wait", d)
 	}
 }

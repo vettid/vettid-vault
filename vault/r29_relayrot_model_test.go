@@ -101,8 +101,9 @@ func TestRRModelDeleteCascadesAndPurges(t *testing.T) {
 
 // A mailbox past its grace that rrExpire has not swept yet is deleted as
 // removed at its grace's end: its queue is judged then (a copy whose T
-// ends after the grace's end is a loss, not a TTL drop) and its tombstone
-// bound runs from then.
+// ends after the grace's end is a loss, not a TTL drop). Its tombstone
+// bound runs from the sweep's time, as the relay's sweep and deletion set
+// it, not from the grace's end.
 func TestRRModelDeletePastGraceSweptFirst(t *testing.T) {
 	w, r := rrModelWorld(t)
 	ctx := context.Background()
@@ -117,6 +118,7 @@ func TestRRModelDeletePastGraceSweptFirst(t *testing.T) {
 	// had the removal been judged at the deletion's time.
 	w.rrQueue(0, old, "m1", "n1", t0.Add(24*time.Hour), t0.Add(24*time.Hour).Add(rpTTL))
 	w.f.clk = end.Add(48 * time.Hour) // past the grace, and past the copy's T; not swept
+	swept := w.f.clk
 	if err := r.DeleteMailbox(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -126,8 +128,8 @@ func TestRRModelDeletePastGraceSweptFirst(t *testing.T) {
 	w.rr.mu.Lock()
 	nb := w.rr.mb[old].notBefore
 	w.rr.mu.Unlock()
-	if !nb.Equal(end.Add(rrTombstone)) {
-		t.Fatalf("tombstone bound %v, want %v (from the grace's end)", nb, end.Add(rrTombstone))
+	if !nb.Equal(swept.Add(rrTombstone)) {
+		t.Fatalf("tombstone bound %v, want %v (from the sweep's time, not the grace's end %v)", nb, swept.Add(rrTombstone), end)
 	}
 	// Deleting a mailbox already gone ends nothing else: its successor
 	// lives on.

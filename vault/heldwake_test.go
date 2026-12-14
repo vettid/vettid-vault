@@ -69,17 +69,20 @@ func heldWaitFixture(t *testing.T) (*devFixture, *tdev) {
 	return d, td
 }
 
-// signalNext is a collector whose collect fails with err, after closing
-// failed the first time.
+// signalNext is a collector whose collect fails with err. The first time,
+// it arms clockRead on vault and hands the channel over: nothing on Run's
+// goroutine reads the vault's clock between a failed collect and the retry
+// wait, so the channel closes as that wait starts (its first reading).
 type signalNext struct {
 	fakeCollector
-	err    error
-	failed chan struct{}
-	once   sync.Once
+	err   error
+	vault *Manager
+	armed chan (<-chan struct{})
+	once  sync.Once
 }
 
 func (c *signalNext) Next(context.Context) ([]Message, error) {
-	c.once.Do(func() { close(c.failed) })
+	c.once.Do(func() { c.armed <- clockRead(c.vault) })
 	return nil, c.err
 }
 
@@ -130,13 +133,20 @@ func TestALockDuringStepsIdleWaitEndsIt(t *testing.T) {
 // at a lock, and Run returns; nothing is released.
 func TestALockDuringRunsRetryWaitEndsIt(t *testing.T) {
 	d, td := heldWaitFixture(t)
-	c := &signalNext{err: &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}, failed: make(chan struct{})}
+	c := &signalNext{err: &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}, vault: d.m,
+		armed: make(chan (<-chan struct{}), 1)}
 	d.m.mu.Lock()
 	d.m.collector = c
 	d.m.mu.Unlock()
 	done := make(chan error, 1)
 	go func() { done <- d.m.Run(t.Context()) }()
-	if err := lockWhenStarted(t, d.m, c.failed, done); err != nil && !errors.Is(err, ErrLocked) {
+	var started <-chan struct{}
+	select {
+	case started = <-c.armed:
+	case <-time.After(heldWakeDeadline):
+		t.Fatal("Run did not collect")
+	}
+	if err := lockWhenStarted(t, d.m, started, done); err != nil && !errors.Is(err, ErrLocked) {
 		t.Fatalf("Run returned %v", err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
@@ -163,24 +173,23 @@ func TestALockDuringAMultiCollectorsPauseEndsIt(t *testing.T) {
 	}
 }
 
-// A clock that reads before the bound when the wait's first part ends (it
-// lost its monotonic reading) gets another first part: the hold ends within
-// this wait, at the bound by that clock, not at the next one.
-func TestAWaitWhoseClockLagsLoopsToTheBound(t *testing.T) {
+// A clock that still reads before the bound when the wait's first part ends
+// (it lost its monotonic reading) gets another part: the hold ends within
+// this wait, at the bound by that clock, not at the next wait.
+func TestHeldWaitWhoseClockLagsLoopsToTheBound(t *testing.T) {
 	d, td := heldFixture(t, refA)
 	clk := time.Now()
 	const part = 20 * time.Millisecond
-	var reads int
+	real := time.Now()
 	d.m.mu.Lock()
 	d.m.openedAt = clk.Add(-HeldAnswerHoldBound + part)
 	d.m.now = func() time.Time {
-		reads++
-		switch {
-		case reads <= 2: // the first part's reads: the bound one part away
+		switch e := time.Since(real); {
+		case e < part: // the first part: the bound one part away
 			return clk
-		case reads <= 4: // the part ended, but the clock still reads before the bound
+		case e < 3*part: // that part ended, but the clock lags: before the bound
 			return clk.Add(part / 2)
-		default: // the second part ended: past the bound
+		default:
 			return clk.Add(part + time.Millisecond)
 		}
 	}
@@ -193,14 +202,41 @@ func TestAWaitWhoseClockLagsLoopsToTheBound(t *testing.T) {
 	}
 }
 
-// A clock stuck before the bound never stretches the wait past d: the loop
-// gives up the hold with the wait's time, releasing nothing.
-func TestAWaitWhoseClockIsStuckEndsAfterD(t *testing.T) {
+// The release is decided on one reading of the vault's clock: a clock that
+// reads past the bound once and before it the next time (it stepped back)
+// still releases within the wait, never sleeping out the rest unreleased.
+func TestHeldReleaseDecidedOnOneReading(t *testing.T) {
 	d, td := heldFixture(t, refA)
 	clk := time.Now()
+	reads := 0
 	d.m.mu.Lock()
-	d.m.openedAt = clk
-	d.m.now = func() time.Time { return clk }
+	d.m.openedAt = clk.Add(-HeldAnswerHoldBound)
+	d.m.now = func() time.Time {
+		reads++
+		if reads%2 == 0 {
+			return clk.Add(-time.Second) // stepped back: before the bound
+		}
+		return clk.Add(time.Millisecond) // past the bound
+	}
+	d.m.mu.Unlock()
+	if ok, err := d.m.waitWithoutBatch(t.Context(), nil, 200*time.Millisecond); !ok || err != nil {
+		t.Fatalf("wait ended (%v)", err)
+	}
+	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 1 || got[0] != refA {
+		t.Fatalf("sent %v by the wait's end, want [%s]", got, refA)
+	}
+}
+
+// A clock stuck just before the bound never stretches the wait past d, nor
+// is it polled hard: each pass sleeps at least heldPollFloor, and the wait
+// ends after d, releasing nothing.
+func TestHeldWaitWhoseClockIsStuckEndsAfterD(t *testing.T) {
+	d, td := heldFixture(t, refA)
+	clk := time.Now()
+	reads := 0
+	d.m.mu.Lock()
+	d.m.openedAt = clk.Add(-HeldAnswerHoldBound + time.Nanosecond) // just before the bound, for good
+	d.m.now = func() time.Time { reads++; return clk }
 	d.m.mu.Unlock()
 	done := make(chan bool, 1)
 	start := time.Now()
@@ -221,5 +257,11 @@ func TestAWaitWhoseClockIsStuckEndsAfterD(t *testing.T) {
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
 		t.Fatalf("sent before the bound: %v", got)
+	}
+	d.m.mu.Lock()
+	n := reads
+	d.m.mu.Unlock()
+	if n > 20 { // a pass at least heldPollFloor: about 50 ms / 10 ms, two reads a pass
+		t.Fatalf("the clock was read %d times in a 50 ms wait", n)
 	}
 }

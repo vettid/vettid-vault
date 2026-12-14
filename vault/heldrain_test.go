@@ -346,7 +346,7 @@ func TestAFailedCollectsWaitEndsTheHoldOnlyAtTheBound(t *testing.T) {
 	d.m.mu.Lock()
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + time.Minute)
 	d.m.mu.Unlock()
-	_ = d.m.releaseHeldAtBound(t.Context()) // before the bound: nothing
+	_, _ = d.m.releaseHeldAtBound(t.Context()) // before the bound: nothing
 	d.m.mu.Lock()
 	released := d.m.heldReleased
 	d.m.mu.Unlock()
@@ -432,7 +432,7 @@ func TestNoReleaseAtTheBoundAcrossALock(t *testing.T) {
 		d.m.mu.Lock()
 		d.m.lockPending, d.m.deletePending = owed == "lock", owed == "deletion"
 		d.m.mu.Unlock()
-		if err := d.m.releaseHeldAtBound(t.Context()); err != nil {
+		if _, err := d.m.releaseHeldAtBound(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
@@ -455,7 +455,7 @@ func TestNoReleaseAtTheBoundAcrossALock(t *testing.T) {
 	d.m.mu.Lock()
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound)
 	d.m.mu.Unlock()
-	if err := d.m.releaseHeldAtBound(t.Context()); err != nil {
+	if _, err := d.m.releaseHeldAtBound(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
@@ -563,7 +563,7 @@ func TestAWaitEndingAtTheBoundEndsTheHold(t *testing.T) {
 	d.m.mu.Unlock()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := d.m.releaseHeldAtBound(ended); err != nil { // at the bound, ctx ended: nothing
+	if _, err := d.m.releaseHeldAtBound(ended); err != nil { // at the bound, ctx ended: nothing
 		t.Fatal(err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {

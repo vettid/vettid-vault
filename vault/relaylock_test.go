@@ -131,8 +131,8 @@ func TestLockedRelayCallDoesNotWaitOutRetryAfter(t *testing.T) {
 	if got := n.Load(); got != 1 {
 		t.Fatalf("%d requests, want 1", got)
 	}
-	if r := find(d.inbox(app)[app.peer.ID], reply(id)); errCode(r) == "" {
-		t.Fatalf("not refused: %+v", r)
+	if r := find(d.inbox(app)[app.peer.ID], reply(id)); errCode(r) != "relay_error" {
+		t.Fatalf("answer %+v, want relay_error", r)
 	}
 	if w := <-held; w > 10*time.Second {
 		t.Fatalf("the lock was held %v", w)

@@ -164,13 +164,19 @@ func (a *MemberAPI) Enclave(ctx context.Context, release string) (*EnclaveInfo, 
 	return &EnclaveInfo{InstanceID: r.InstanceID, Release: r.Release, Descriptor: d, Attestation: at}, nil
 }
 
+// startWaitTotal bounds EnclaveWait (§11.10.5): no wait begins once it
+// has passed since the first ask, as in the Android and iPhone apps.
+var startWaitTotal = 10 * time.Minute
+
 // EnclaveWait is Enclave retried while the release is starting (503
-// release_starting, §11.10.5).
+// release_starting, §11.10.5), for at most startWaitTotal; then the last
+// release_starting is returned.
 func (a *MemberAPI) EnclaveWait(ctx context.Context, release string) (*EnclaveInfo, error) {
+	began := time.Now()
 	for {
 		e, err := a.Enclave(ctx, release)
 		var ae *APIError
-		if !errors.As(err, &ae) || ae.Code != "release_starting" {
+		if !errors.As(err, &ae) || ae.Code != "release_starting" || time.Since(began) >= startWaitTotal {
 			return e, err
 		}
 		select {
@@ -183,7 +189,10 @@ func (a *MemberAPI) EnclaveWait(ctx context.Context, release string) (*EnclaveIn
 
 // startingWait is the wait before asking again while the release starts:
 // its retry_after (at least 1 s, at most maxRetryAfter, so it never
-// overflows time.Duration), polled at least every 2 s.
+// overflows time.Duration), and at most 2 s. §11.10.5 lets an app ask
+// again sooner than the retry_after of a release_starting, at most 2 s
+// later: the retry_after is the service's guess at the start time, and a
+// short poll lets the member in as soon as the release is up.
 func startingWait(retryAfter int) time.Duration {
 	wait := time.Duration(min(max(retryAfter, 1), maxRetryAfter)) * time.Second
 	return min(wait, 2*time.Second)

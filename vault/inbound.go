@@ -140,8 +140,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	defer stopWatch()
 	m.Go(func() { m.idleWatch(wctx) })
 	m.mu.Lock()
-	wake := make(chan struct{})
-	m.runWake = wake
+	wake := m.runWake // the Manager's: zeroize closes it, ending the waits below
 	m.mu.Unlock()
 	refused := 0
 	for {
@@ -450,14 +449,27 @@ func (m *Manager) heldHoldEnds(t time.Time) bool {
 func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	m.mu.Lock()
 	pending := !m.locked && !m.heldReleased
-	until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
 	m.mu.Unlock()
 	if !pending {
 		return sleepUnless(ctx, wake, d), nil
 	}
 	start := time.Now()
-	if !sleepUnless(ctx, wake, min(max(until, 0), d)) {
-		return false, nil
+	// The first part, until the bound by the vault's clock, again if that
+	// clock still reads before it when the part ends (a clock that lost its
+	// monotonic reading), so the hold does not run on to the next wait;
+	// never past d.
+	for {
+		m.mu.Lock()
+		ends := m.locked || m.heldReleased || m.heldHoldEnds(m.now())
+		until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
+		m.mu.Unlock()
+		left := d - time.Since(start)
+		if ends || left <= 0 {
+			break
+		}
+		if !sleepUnless(ctx, wake, min(until, left)) {
+			return false, nil
+		}
 	}
 	if err := m.releaseHeldAtBound(ctx); err != nil {
 		return false, err

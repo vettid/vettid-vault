@@ -855,6 +855,9 @@ func (m *Manager) resume(ctx context.Context, p AltUnlockParams, out *AltUnlockO
 			m.limits = normalLimits(*pr.Limits)
 		}
 	} else if m.limits, err = m.relay.Register(ctx); err != nil {
+		// The relay's retry_after of a 429 or 5xx (taken as at most 3,600 s, §12.2), so the phone does not ask again
+		// into the same refusal: the relay client returns a long one at once instead of waiting it out.
+		out.RetryAfter = relayWait(busyRetryAfter(err))
 		return fail(CodeRetry, err)
 	}
 	m.limits = normalLimits(m.limits) // registered or stored (perhaps before the bound): bounded

@@ -189,6 +189,10 @@ type Profile struct {
 	// the last profile.update applied (0.90.10, §10.8 "Receiving"):
 	// informational only.
 	Claimed map[string]string `json:"claimed,omitempty"`
+	// Owed marks each connection a profile.update to failed: it is sent the
+	// current shared profile again at the batch ends (BatchEnd), until one
+	// goes out to it.
+	Owed map[string]bool `json:"owed,omitempty"`
 }
 
 type state struct {

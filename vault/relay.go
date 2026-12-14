@@ -511,10 +511,19 @@ func (r *ClientRelay) Register(ctx context.Context) (Limits, error) {
 	return normalLimits(reg.Limits), err
 }
 
+// maxLimitSeconds bounds each of the relay's limits in seconds: the
+// relay's own largest (RELAY_MAX_TOKEN_LIFETIME's hard limit, 100 years;
+// a vault's message TTL is at most 14 days), so no real limit is cut. As
+// a time.Duration it is about 3.2e18 ns, so a site may double it and add
+// a margin without overflowing.
+const maxLimitSeconds int64 = 100 * 365 * 24 * 60 * 60
+
 // normalLimits keeps the relay's true-only flags (reports_tombstones,
 // pair_codes) as true or absent, never as the relay sent them: the limits
 // are kept in memory and in the stored state (PendingRelay.Limits), and a
-// relay's answer may be as large as its body.
+// relay's answer may be as large as its body. Each limit in seconds is
+// kept between 0 (a negative one counts as absent) and maxLimitSeconds,
+// so every site that makes a time.Duration of one can trust it.
 func normalLimits(l Limits) Limits {
 	flag := func(raw json.RawMessage) json.RawMessage {
 		var b bool
@@ -524,6 +533,16 @@ func normalLimits(l Limits) Limits {
 		return nil
 	}
 	l.ReportsTombstones, l.PairCodes = flag(l.ReportsTombstones), flag(l.PairCodes)
+	secs := func(v int64) int64 { return min(max(v, 0), maxLimitSeconds) }
+	l.MessageTTLSeconds = secs(l.MessageTTLSeconds)
+	l.VisibilityTimeoutSeconds = secs(l.VisibilityTimeoutSeconds)
+	l.MaxTokenLifetimeSeconds = secs(l.MaxTokenLifetimeSeconds)
+	l.OpenTokenMaxLifetimeSeconds = secs(l.OpenTokenMaxLifetimeSeconds)
+	l.ClaimTTLSeconds = secs(l.ClaimTTLSeconds)
+	if l.BlobTTLSeconds != nil {
+		v := secs(*l.BlobTTLSeconds)
+		l.BlobTTLSeconds = &v
+	}
 	return l
 }
 

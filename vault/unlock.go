@@ -857,6 +857,7 @@ func (m *Manager) resume(ctx context.Context, p AltUnlockParams, out *AltUnlockO
 	} else if m.limits, err = m.relay.Register(ctx); err != nil {
 		return fail(CodeRetry, err)
 	}
+	m.limits = normalLimits(m.limits) // registered or stored (perhaps before the bound): bounded
 	// §3.4, §11.14.6 "A lost ok": the recovered phone's bundle names the
 	// mailbox the unlock's relay-key attempt made current. Not in an
 	// unlock whose answer carries what only an ok reports (a release move

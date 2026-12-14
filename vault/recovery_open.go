@@ -612,6 +612,7 @@ func (m *Manager) finishOpen(ctx context.Context, p RecoveryOpenParams, mv *Mani
 		m.zeroize()
 		return nil, out.fail(OpenRetry)
 	}
+	m.limits = normalLimits(m.limits) // registered or stored (perhaps before the bound): bounded
 	if m.relayRotation() {
 		m.keepRelayLimits() // the recovery's pending key (§3.4)
 	}

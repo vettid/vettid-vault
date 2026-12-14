@@ -843,6 +843,7 @@ func Create(ctx context.Context, p CreateParams) (*Manager, error) {
 		m.zeroize()
 		return nil, err
 	}
+	m.limits = normalLimits(m.limits) // bounded whatever the Relay implementation
 	if len(p.Account) > 0 && !m.applyAccount(p.Account, now) {
 		m.zeroize()
 		return nil, ErrAccount

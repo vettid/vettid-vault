@@ -132,6 +132,7 @@ func TestTheVaultKeepsBoundedLimits(t *testing.T) {
 	if !bounded(m) {
 		t.Fatalf("created: %+v", m.limits)
 	}
+	m.Crash()
 	if err := f.m.Lock(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -142,6 +143,7 @@ func TestTheVaultKeepsBoundedLimits(t *testing.T) {
 	if !bounded(u) {
 		t.Fatalf("unlocked: %+v", u.limits)
 	}
+	u.Crash()
 }
 
 // Every assignment of the vault's relay limits (m.limits) goes through normalLimits: on the same line, or by a
@@ -152,7 +154,8 @@ func TestEveryLimitsAssignmentIsBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assign := regexp.MustCompile(`\bm\.limits(, *\w+)? *= `)
+	// Any receiver, any position on the left of the assignment (m.limits, x.limits, a, m.limits = ...).
+	assign := regexp.MustCompile(`^[^=]*\.limits\b[^=]*[^=!<>:]=[^=]`)
 	seen := 0
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
@@ -172,8 +175,11 @@ func TestEveryLimitsAssignmentIsBounded(t *testing.T) {
 				continue
 			}
 			ok := false
+			// The if-assign forms: the bounding line right after the if's block, at the assignment's indentation, with
+			// no return between them that would leave a path unbounded other than the error's.
+			indent := l[:len(l)-len(strings.TrimLeft(l, "\t"))]
 			for _, next := range lines[i+1 : min(i+8, len(lines))] {
-				if strings.Contains(next, "m.limits = normalLimits(m.limits)") {
+				if strings.HasPrefix(next, indent+"m.limits = normalLimits(m.limits)") {
 					ok = true
 					break
 				}

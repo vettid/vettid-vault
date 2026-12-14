@@ -852,7 +852,7 @@ func (m *Manager) resume(ctx context.Context, p AltUnlockParams, out *AltUnlockO
 		// old mailbox again); Start calls the rotate instead, with the
 		// limits last registered.
 		if pr.Limits != nil {
-			m.limits = *pr.Limits
+			m.limits = normalLimits(*pr.Limits)
 		}
 	} else if m.limits, err = m.relay.Register(ctx); err != nil {
 		return fail(CodeRetry, err)

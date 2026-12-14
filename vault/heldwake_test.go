@@ -83,6 +83,19 @@ func (c *signalNext) Next(context.Context) ([]Message, error) {
 	return nil, c.err
 }
 
+// armedIdle is an idle collector that arms clockRead as its collect
+// begins, so that only the idle wait's own clock read (not Step's, nor
+// Start's attachments loop's) signals that the wait has started.
+type armedIdle struct {
+	idleCollector
+	started chan (<-chan struct{})
+}
+
+func (c armedIdle) Next(ctx context.Context) ([]Message, error) {
+	c.started <- clockRead(c.vault)
+	return c.idleCollector.Next(ctx)
+}
+
 // A Manager driven by Start and Step, never Run, still has its wake: a lock
 // during a collector's idle wait ends it at once and releases nothing.
 func TestALockDuringStepsIdleWaitEndsIt(t *testing.T) {
@@ -90,15 +103,21 @@ func TestALockDuringStepsIdleWaitEndsIt(t *testing.T) {
 	if err := d.m.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	armed := make(chan (<-chan struct{}), 1)
 	d.m.mu.Lock()
-	d.m.collector = idleCollector{wait: heldWakeWait, vault: d.m}
+	d.m.collector = armedIdle{idleCollector: idleCollector{wait: heldWakeWait, vault: d.m}, started: armed}
 	d.m.mu.Unlock()
-	started := clockRead(d.m)
 	done := make(chan error, 1)
 	go func() {
 		_, err := d.m.Step(t.Context())
 		done <- err
 	}()
+	var started <-chan struct{}
+	select {
+	case started = <-armed:
+	case <-time.After(heldWakeDeadline):
+		t.Fatal("the collect did not start")
+	}
 	if err := lockWhenStarted(t, d.m, started, done); err != nil && !errors.Is(err, ErrLocked) {
 		t.Fatalf("the step returned %v", err)
 	}

@@ -460,8 +460,9 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 	// never past d.
 	for {
 		m.mu.Lock()
-		ends := m.locked || m.heldReleased || m.heldHoldEnds(m.now())
-		until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
+		now := m.now()
+		ends := m.locked || m.heldReleased || m.heldHoldEnds(now)
+		until := m.openedAt.Add(HeldAnswerHoldBound).Sub(now)
 		m.mu.Unlock()
 		left := d - time.Since(start)
 		if ends || left <= 0 {

@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"testing"
 	"time"
@@ -38,9 +39,11 @@ func TestRK7TableARefusalClosesNothing(t *testing.T) {
 	}
 	note.Sender = relayauth.EncodeKey(rkPub(k1)) // from K1, after its cut-off
 	f.process(0, note)
-	if f.superseded() != 1 || len(f.p(0).RelayClosures) != 0 {
-		t.Fatalf("setup: the note from K1 was not refused by Table A (%d refused), or it was recorded (%d closures)",
-			f.superseded(), len(f.p(0).RelayClosures))
+	if f.superseded() != 1 {
+		t.Fatalf("setup: the note from K1 was not refused by Table A (%d refused)", f.superseded())
+	}
+	if n := len(f.p(0).RelayClosures); n != 0 {
+		t.Fatalf("a message Table A refused was recorded as accepted (%d closures)", n)
 	}
 	f.process(0, confirm)
 	if f.superseded() != 1 || f.p(0).Pending != nil {
@@ -79,6 +82,18 @@ func (f *r29Fx) rk7Init(at time.Time) (th1 [32]byte) {
 	return th1
 }
 
+// rk7Recorded reports whether side 0 keeps an RK7 record of a message from
+// key accepted under epoch id (the message's own epoch, not a later one,
+// which would close the pass as well).
+func (f *r29Fx) rk7Recorded(id []byte, key ed25519.PublicKey) bool {
+	for _, r := range f.p(0).RelayClosures {
+		if bytes.Equal(r.Epoch, id) && suite.EqualPublic(r.Key, key) {
+			return true
+		}
+	}
+	return false
+}
+
 // rk7FromK1 makes side 0 follow side 1 from K to K' (rkKey(0xa7)) with
 // no RK6, and turns msg into a deposit with K' (later than K).
 func (f *r29Fx) rk7FromK1(msg *Message) {
@@ -107,12 +122,12 @@ func TestRK7ReplayedRekeyInitCloses(t *testing.T) {
 	if f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("setup: K's pass is already closed")
 	}
-	n := f.answerCount(0)
+	n, a := f.answerCount(0), f.auditCount(0, "rekey_init_replayed")
 	f.process(0, dup)
-	if !f.audited(0, "rekey_init_replayed") || f.answerCount(0) != n {
+	if f.auditCount(0, "rekey_init_replayed") != a+1 || f.answerCount(0) != n {
 		t.Fatal("setup: the copy from K' was not dropped as replayed")
 	}
-	if !f.rk7Closes(id[:], f.pk(1)) {
+	if !f.rk7Recorded(id[:], rkPub(rkKey(0xa7))) || !f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("a replayed rekey hs.init from K' did not close K's pass under its epoch")
 	}
 }
@@ -134,11 +149,12 @@ func TestRK7CrossingRekeyInitCloses(t *testing.T) {
 	if f.p(0).Pending == nil || f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("setup: side 0 holds no pending epoch, or K's pass is already closed")
 	}
+	a := f.auditCount(0, "rekey_crossing_pending")
 	f.process(0, cross)
-	if !f.audited(0, "rekey_crossing_pending") || f.p(0).Pending == nil {
+	if f.auditCount(0, "rekey_crossing_pending") != a+1 || f.p(0).Pending == nil {
 		t.Fatal("setup: the crossing rekey from K' was not dropped")
 	}
-	if !f.rk7Closes(id[:], f.pk(1)) {
+	if !f.rk7Recorded(id[:], rkPub(rkKey(0xa7))) || !f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("a crossing rekey hs.init from K' did not close K's pass under the current epoch")
 	}
 }
@@ -163,12 +179,12 @@ func TestRK7NotCurrentEpochRekeyInitCloses(t *testing.T) {
 	if f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("setup: K's pass is already closed")
 	}
-	n := f.answerCount(0)
+	n, a := f.answerCount(0), f.auditCount(0, "rekey_not_current_epoch")
 	f.process(0, old)
-	if !f.audited(0, "rekey_not_current_epoch") || f.answerCount(0) != n {
+	if f.auditCount(0, "rekey_not_current_epoch") != a+1 || f.answerCount(0) != n {
 		t.Fatal("setup: the rekey under the earlier epoch was not dropped rekey_not_current_epoch")
 	}
-	if !f.rk7Closes(id[:], f.pk(1)) {
+	if !f.rk7Recorded(id[:], rkPub(rkKey(0xa7))) || !f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("a rekey hs.init from K' under a non-current epoch did not close K's pass under it")
 	}
 }

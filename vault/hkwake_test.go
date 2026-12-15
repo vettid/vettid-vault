@@ -71,7 +71,7 @@ func (f *ocFixture) refuseAll(r *refusingRelay, every time.Duration, c *hkClock)
 // relay is asked to collect only once meanwhile.
 func TestHousekeepingRunsWhileCollectsAreRefused(t *testing.T) {
 	f := newOCFixture(t)
-	const every = 100 * time.Millisecond
+	const every = 200 * time.Millisecond
 	clk := newHKClock(time.Now())
 	f.m.mu.Lock()
 	rec := f.m.st.OwnerCheck

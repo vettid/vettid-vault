@@ -199,10 +199,16 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	deadline := time.Now().Add(d)
 	every := m.housekeepEvery()
+	var roundEnd time.Time
 	for {
 		m.mu.Lock()
 		locked, due := m.locked, m.batchedAt.Add(every)
 		m.mu.Unlock()
+		// A round that took longer than every (a slow outbox) is not
+		// followed by another at once: half an interval passes first.
+		if !roundEnd.IsZero() {
+			due = later(due, roundEnd.Add(every/2))
+		}
 		if locked {
 			return true, nil // the next Step reports it
 		}
@@ -214,6 +220,7 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 			if err := m.housekeepRound(ctx); err != nil {
 				return false, err
 			}
+			roundEnd = time.Now()
 			continue // the next round is due from this one's start
 		}
 		left := deadline.Sub(now)
@@ -242,14 +249,25 @@ func (m *Manager) housekeepEvery() time.Duration {
 // Its idle collector is never the vault's collector (Step's, or none), so
 // its obligation sweep (sweepObligations) ends only what expired: a
 // mailbox's leaving the collect set is judged by the collector's batches.
-// Its context is bounded as the idle lock's flush is (idleLockFlush). A
-// lock is left to the next Step to report and a failed write to the next
-// round or batch; another writer (§12.3), a crash, and any failure that
-// left the vault locked (a pending deletion whose erase failed, a lock
-// whose write failed) are returned.
+// Its context is bounded as the idle lock's flush is (idleLockFlush),
+// except while a deletion is pending: finishDelete has budgets of its own
+// (the mark's, step 2's, the erase's), as in a batch, which one bound would
+// cut short. A lock is left to the next Step to report and a failed write
+// to the next round or batch; another writer (§12.3), a crash, and any
+// failure that left the vault locked (a pending deletion whose erase
+// failed, a lock whose write failed) are returned, so that Run ends with
+// the cause. (After a batch the same failure ends Run as ErrLocked, at the
+// next Step; the marker stays either way, for the resume.)
 func (m *Manager) housekeepRound(ctx context.Context) error {
-	rctx, cancel := context.WithTimeout(ctx, idleLockFlush)
-	defer cancel()
+	m.mu.Lock()
+	deleting := m.deletePending
+	m.mu.Unlock()
+	rctx := ctx
+	if !deleting {
+		var cancel context.CancelFunc
+		rctx, cancel = context.WithTimeout(ctx, idleLockFlush)
+		defer cancel()
+	}
 	err := m.ProcessBatch(rctx, idleCollector{vault: m}, nil)
 	if err == nil || errors.Is(err, ErrLocked) {
 		return nil

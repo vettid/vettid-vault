@@ -128,9 +128,13 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	if err := m.Start(ctx); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	wake := m.runWake // the Manager's: zeroize closes it, ending the waits below
+	locked := m.locked
+	m.mu.Unlock()
 	// Vaults that start together do not send their first poll together
-	// (tests set PollWait and poll at once).
-	if m.opt.PollWait == 0 && !sleep(ctx, rand.N(firstPollSpread)) {
+	// (tests set PollWait and poll at once); a lock ends the spread too.
+	if m.opt.PollWait == 0 && !locked && !sleepUnless(ctx, wake, rand.N(firstPollSpread)) {
 		return ctx.Err()
 	}
 	// §3.6.8 (0.29.0, release L): the idle lock does not wait for the
@@ -139,10 +143,6 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	wctx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 	m.Go(func() { m.idleWatch(wctx) })
-	m.mu.Lock()
-	wake := make(chan struct{})
-	m.runWake = wake
-	m.mu.Unlock()
 	refused := 0
 	for {
 		_, err := m.Step(ctx)
@@ -450,20 +450,39 @@ func (m *Manager) heldHoldEnds(t time.Time) bool {
 func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	m.mu.Lock()
 	pending := !m.locked && !m.heldReleased
-	until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
 	m.mu.Unlock()
 	if !pending {
 		return sleepUnless(ctx, wake, d), nil
 	}
 	start := time.Now()
-	if !sleepUnless(ctx, wake, min(max(until, 0), d)) {
-		return false, nil
-	}
-	if err := m.releaseHeldAtBound(ctx); err != nil {
-		return false, err
+	// The first part, until the bound by the vault's clock: the release
+	// decides it (one reading of that clock), and the wait goes on to the
+	// bound again while it answers "not yet" (a clock that lost its
+	// monotonic reading may read before the bound when a part ends), so the
+	// hold does not run on to the next wait; never past d, each pass at
+	// least heldPollFloor so that a clock stuck just before the bound is not
+	// polled hard.
+	for {
+		early, err := m.releaseHeldAtBound(ctx)
+		if err != nil {
+			return false, err
+		}
+		left := d - time.Since(start)
+		if !early || left <= 0 {
+			break
+		}
+		m.mu.Lock()
+		until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
+		m.mu.Unlock()
+		if !sleepUnless(ctx, wake, min(max(until, heldPollFloor), left)) {
+			return false, nil
+		}
 	}
 	return sleepUnless(ctx, wake, max(d-time.Since(start), 0)), nil
 }
+
+// heldPollFloor is the shortest pass of waitWithoutBatch's first part.
+const heldPollFloor = 10 * time.Millisecond
 
 // releaseHeldAtBound ends the unlock's hold of the held neutral answers
 // at its bound while no batch is being processed (waitWithoutBatch): the
@@ -471,19 +490,25 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 // a deletion a batch asked for is still owed (the next batch carries it
 // out), nor once ctx ended. A failed write leaves them to the next
 // batch's; one that found another writer is returned (ErrSplitBrain).
-func (m *Manager) releaseHeldAtBound(ctx context.Context) error {
+// early reports "not yet": nothing else stops the release, but the
+// vault's clock reads before the bound (the one reading the decision is
+// made on).
+func (m *Manager) releaseHeldAtBound(ctx context.Context) (early bool, err error) {
 	m.mu.Lock()
 	defer m.unlockOnPanic()
+	if m.locked || m.lockPending || m.deletePending || ctx.Err() != nil || m.heldReleased {
+		return false, nil
+	}
 	now := m.now()
-	if m.locked || m.lockPending || m.deletePending || ctx.Err() != nil || m.heldReleased || !m.heldHoldEnds(now) {
-		return nil
+	if !m.heldHoldEnds(now) {
+		return true, nil
 	}
 	m.heldReleased = true
 	m.sendHeldAnswers(now)
 	if err := m.flushThenDrain(ctx); errors.Is(err, ErrSplitBrain) {
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 // ProcessBatch handles one batch as §8.3 prescribes: for each message, in

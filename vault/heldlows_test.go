@@ -33,37 +33,20 @@ func TestAWaitWakingPastTheBoundReleasesThen(t *testing.T) {
 }
 
 // A lock during an idle wait (the idle collector's) ends the wait at once
-// and releases nothing, though the bound passes; the next unlock starts
-// the 240 s again, the answer still held.
+// and releases nothing; the next unlock starts the 240 s again, the answer
+// still held. The Manager's own wake, never one set by hand.
 func TestALockDuringAnIdleWaitEndsItAndReleasesNothing(t *testing.T) {
-	d, td := heldFixture(t, refA)
-	d.m.mu.Lock()
-	d.m.runWake = make(chan struct{}) // as Run makes it
-	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 200*time.Millisecond)
-	d.m.mu.Unlock()
+	d, td := heldWaitFixture(t)
+	started := clockRead(d.m)
 	done := make(chan error, 1)
-	start := time.Now()
 	go func() {
-		_, err := (idleCollector{wait: 3 * time.Second, vault: d.m}).Next(t.Context())
+		_, err := (idleCollector{wait: heldWakeWait, vault: d.m}).Next(t.Context())
 		done <- err
 	}()
-	time.Sleep(50 * time.Millisecond) // into the wait, before the bound
-	if err := d.m.Lock(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := lockWhenStarted(t, d.m, started, done); err != nil {
+		t.Fatalf("the idle wait returned %v", err)
 	}
 	locked := time.Now()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("the idle wait returned %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the idle wait went on after the lock")
-	}
-	if w := time.Since(start); w > 2*time.Second {
-		t.Fatalf("the idle wait took %v after the lock", w)
-	}
-	time.Sleep(250 * time.Millisecond) // past the old bound
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
 		t.Fatalf("sent across the lock: %v", got)
 	}
@@ -82,7 +65,7 @@ func TestALockDuringAnIdleWaitEndsItAndReleasesNothing(t *testing.T) {
 		t.Fatalf("held after the next unlock %v, want [%s]", held, refA)
 	}
 	if m.heldReleased || m.openedAt.Before(locked) || m.heldHoldEnds(m.now()) {
-		t.Fatalf("the next unlock's hold: released %v, from %v (locked at %v)", m.heldReleased, m.openedAt, locked)
+		t.Fatalf("the next unlock's hold: released %v, from %v (locked by %v)", m.heldReleased, m.openedAt, locked)
 	}
 }
 
@@ -90,14 +73,11 @@ func TestALockDuringAnIdleWaitEndsItAndReleasesNothing(t *testing.T) {
 // skips the wait: it does not sleep the collector's whole wait.
 func TestALockBeforeAnIdleWaitSkipsIt(t *testing.T) {
 	d, _ := heldFixture(t, refA)
-	d.m.mu.Lock()
-	d.m.runWake = make(chan struct{}) // as Run makes it
-	d.m.mu.Unlock()
 	if err := d.m.Lock(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err := (idleCollector{wait: 3 * time.Second, vault: d.m}).Next(t.Context()); err != nil {
+	if _, err := (idleCollector{wait: heldWakeWait, vault: d.m}).Next(t.Context()); err != nil {
 		t.Fatalf("the idle wait returned %v", err)
 	}
 	if w := time.Since(start); w > time.Second {

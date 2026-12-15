@@ -389,11 +389,16 @@ type Manager struct {
 	relay     Relay
 	limits    Limits
 	collector Collector
-	// runWake, made by Run, is closed by zeroize: a lock the collect loop
-	// did not ask for (the idle lock, a crash) ends its wait after a
-	// failed poll, which a relay's retry_after can make an hour long, and
-	// a collector's idle wait (idleWait).
+	// runWake, made with the Manager (one per opening), is closed by
+	// zeroize: a lock the collect loop did not ask for (the idle lock, a
+	// crash) ends Run's wait after a failed poll, which a relay's
+	// retry_after can make an hour long, and a collector's idle wait
+	// (idleWait), whether the Manager is driven by Run or by Start and Step.
 	runWake chan struct{}
+	// batchedAt is when the latest batch or housekeeping round began (the
+	// monotonic clock): Run's wait after a failed collect runs one when
+	// housekeepEvery has passed since (waitWithHousekeeping).
+	batchedAt time.Time
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
 	// destroys the keys.
@@ -522,6 +527,9 @@ type Manager struct {
 	// notBatch: the round being processed is not a batch (realBatch): the
 	// idle collector's, or one in which nothing was collected (judging).
 	notBatch bool
+	// unpolled: the batch being processed followed no collect that
+	// returned (Session.Collected).
+	unpolled bool
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector
@@ -940,6 +948,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		awaiting: map[string]*handshake.Responder{}, outgoing: map[string]*handshake.Initiator{},
 		ephemeralSeen: map[string]time.Time{}, rates: map[string]*rateWindow{}, requests: map[string]string{}, requestTypes: map[string]string{},
 		unlockID: newUnlockID(),
+		runWake:  make(chan struct{}),
 	}
 	if o.Now != nil {
 		m.openedAt = o.Now()

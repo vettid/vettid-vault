@@ -857,6 +857,10 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 			return ackAfterFlush
 		}
 	}
+	// Not reached with an error after a passed precheck: AcceptRekey repeats
+	// rekeyPrecheck's checks on the same input and now, and the epoch's rk
+	// is nil only once it is not current or destroyed, which leaves this
+	// point only through namedConf (ep.HasRK). Kept fail-closed.
 	pi, err := handshake.AcceptRekey(raw, in, ep, now)
 	if err != nil {
 		m.audit(now, "rekey_rejected", p.ID)

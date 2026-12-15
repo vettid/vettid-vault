@@ -395,6 +395,10 @@ type Manager struct {
 	// retry_after can make an hour long, and a collector's idle wait
 	// (idleWait), whether the Manager is driven by Run or by Start and Step.
 	runWake chan struct{}
+	// batchedAt is when the latest batch or housekeeping round began (the
+	// monotonic clock): Run's wait after a failed collect runs one when
+	// housekeepEvery has passed since (waitWithHousekeeping).
+	batchedAt time.Time
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
 	// destroys the keys.
@@ -523,6 +527,9 @@ type Manager struct {
 	// notBatch: the round being processed is not a batch (realBatch): the
 	// idle collector's, or one in which nothing was collected (judging).
 	notBatch bool
+	// unpolled: the batch being processed followed no collect that
+	// returned (Session.Collected).
+	unpolled bool
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector

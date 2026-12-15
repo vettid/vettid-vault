@@ -410,3 +410,42 @@ func TestKeepalivePastTheCallLimit(t *testing.T) {
 		t.Fatal("a keep-alive past 12 h not answered with an ephemeral unavailable")
 	}
 }
+
+// (§10.10, a relay that refuses every collect) The housekeeping rounds the
+// vault makes while its collects are refused (every 25 s, Collected false)
+// are no collecting: 120 s of them neither end a watched call nor end the
+// gap, and at the first collect that returns its count starts again, as
+// after any gap in collecting.
+func TestRefusedCollectRoundsDoNotEndLiveCalls(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	collect(b, answered, answered.Add(20*time.Second))
+	last := answered.Add(20 * time.Second)
+	sent := len(b.h.Sent)
+	for at := last.Add(25 * time.Second); !at.After(last.Add(120 * time.Second)); at = at.Add(25 * time.Second) {
+		sess := vault.NewRoundSession(context.Background(), b.h, at)
+		b.f.Tick(sess)
+		b.f.BatchEnd(sess)
+	}
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("housekeeping rounds while collects were refused ended a live call")
+	}
+	for _, m := range b.h.Sent[sent:] {
+		if m.Type == "call.end" {
+			t.Fatalf("call.end sent during refused collects: to %s, %s", m.To, m.Body)
+		}
+	}
+	back := last.Add(125 * time.Second) // the first collect that returns
+	collect(b, back.Add(-20*time.Second), back)
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("the first collect after the refusals ended the call (the gap was not seen)")
+	}
+	collect(b, back, back.Add(90*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("ended within 90 s of the collects' return")
+	}
+	tickAt(b, back.Add(91*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("not ended 90 s after the collects' return")
+	}
+}

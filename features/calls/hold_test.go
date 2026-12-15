@@ -419,3 +419,23 @@ func TestAPeerAnswerAfterTheDeadlineIsStampedAtItsHandling(t *testing.T) {
 		t.Fatal("a call answered after the deadline counts as answered before it (stamped with the batch's start)")
 	}
 }
+
+// The same for the owner device's own answer to an incoming call: stamped by the owner check's clock when handled.
+func TestADeviceAnswerAfterTheDeadlineIsStampedAtItsHandling(t *testing.T) {
+	b := newSide("cA")
+	sk, _ := callwire.NewOfferKey()
+	id := newCallID("cA")
+	featuretest.CallExp(b.f, b.h, t0, t0.Add(OfferTTL), "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
+	enc, _, err := callwire.Answer(sk.Public().Bytes(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := t0.Add(10 * time.Second)
+	b.h.Clock = deadline.Add(time.Second) // the batch began before the deadline; its handling is after it
+	if r := featuretest.Call(b.f, b.h, t0.Add(2*time.Second), "desktop", "call.answer", answerBody("dev-desktop", id, enc)); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	if b.f.CallAnsweredBefore("dev-desktop", id, deadline, deadline.Add(time.Minute)) {
+		t.Fatal("a call answered after the deadline counts as answered before it (stamped with the batch's start)")
+	}
+}

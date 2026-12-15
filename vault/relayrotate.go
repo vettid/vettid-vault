@@ -321,8 +321,10 @@ func (m *Manager) blobRelays(mb string) []Relay {
 }
 
 // getBlobAny fetches a blob of the own mailbox mb, looking in the others
-// still collected when that one does not have it (blobRelays).
+// still collected when that one does not have it (blobRelays). Called
+// without m.mu (attachment transfers): with relayclient's retries.
 func (m *Manager) getBlobAny(ctx context.Context, mb, id string) ([]byte, error) {
+	ctx = withRetries(ctx)
 	var err error = errBlobGone
 	for _, rel := range m.blobRelays(mb) {
 		var data []byte
@@ -334,8 +336,10 @@ func (m *Manager) getBlobAny(ctx context.Context, mb, id string) ([]byte, error)
 }
 
 // deleteBlobIn deletes a blob of the own mailbox mb, best effort, in every
-// own mailbox it may lie in (blobRelays).
+// own mailbox it may lie in (blobRelays). Called without m.mu
+// (attachment transfers): with relayclient's retries.
 func (m *Manager) deleteBlobIn(ctx context.Context, mb, id string) {
+	ctx = withRetries(ctx)
 	for _, rel := range m.blobRelays(mb) {
 		_ = rel.DeleteBlob(ctx, id)
 	}

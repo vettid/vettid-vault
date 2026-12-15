@@ -840,7 +840,9 @@ func Create(ctx context.Context, p CreateParams) (*Manager, error) {
 	}
 	st.Relay.Mailbox = mailboxOf(m.keys.relay)
 	m.relay = m.track(p.Relay(p.RelayURL, m.keys.relay))
-	if m.limits, err = m.relay.Register(ctx); err != nil {
+	// Relayclient's retries (withRetries): the vault is not unlocked yet, so
+	// no idle lock or other caller waits on this manager's lock.
+	if m.limits, err = m.relay.Register(withRetries(ctx)); err != nil {
 		m.zeroize()
 		return nil, err
 	}

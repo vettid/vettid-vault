@@ -450,7 +450,11 @@ func (m *Manager) deleteMailbox(ctx context.Context) {
 	if m.holdForMark() {
 		return
 	}
-	curErr := m.relay.DeleteMailbox(ctx)
+	// Relayclient's retries (withRetries), with the lock held: the call goes
+	// to the vault's own relay, step 2's bound (step2For) caps it, and the
+	// vault locks once this ends, so no idle lock waits behind it; the
+	// current mailbox is the one that matters most.
+	curErr := m.relay.DeleteMailbox(withRetries(ctx))
 	now := m.now()
 	gone := map[string]bool{m.st.Relay.Mailbox: true}
 	if m.relayRotation() && m.keys != nil {
@@ -462,13 +466,12 @@ func (m *Manager) deleteMailbox(ctx context.Context) {
 		// A mailbox never made answers 204 too.
 		if m.keys.pendingRelay != nil {
 			if r := m.pendingRelayClient(); r != nil {
-				_ = r.DeleteMailbox(octx)
+				_ = r.DeleteMailbox(withRetries(octx))
 			}
 		}
 		if curErr != nil {
 			return // the revocations and claim deletions remain the fallback
 		}
-		once := withOneAttempt(octx)
 		for i := range m.st.Relay.Old {
 			if octx.Err() != nil {
 				break // cut off: the rest stay queued
@@ -482,7 +485,7 @@ func (m *Manager) deleteMailbox(ctx context.Context) {
 			}
 			// Our relay answers 204 for a mailbox already gone;
 			// mailbox_unknown is tolerated from one that does not.
-			if err := r.DeleteMailbox(once); err == nil || RelayCode(err) == CodeMailboxUnknown {
+			if err := r.DeleteMailbox(octx); err == nil || RelayCode(err) == CodeMailboxUnknown { // one attempt each
 				gone[m.st.Relay.Old[i].Mailbox] = true
 			}
 		}

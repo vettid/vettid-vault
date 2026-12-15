@@ -51,7 +51,7 @@ func TestRelayCallsOneAttemptUnlessWithRetries(t *testing.T) {
 		{"DeleteBlob", true, func(ctx context.Context) error { return r.DeleteBlob(ctx, "blob") }},
 		{"ListBlobs", true, func(ctx context.Context) error { _, err := r.ListBlobs(ctx); return err }},
 		{"PairCodeSalts", false, func(ctx context.Context) error { _, err := r.PairCodeSalts(ctx); return err }},
-		{"Ack", true, func(ctx context.Context) error { return poll.Ack(ctx, "msg") }},
+		{"Ack", false, func(ctx context.Context) error { return poll.Ack(ctx, "msg") }}, // a poll collector's acks are one attempt (pollCollector.once)
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			n.Store(0)
@@ -60,9 +60,6 @@ func TestRelayCallsOneAttemptUnlessWithRetries(t *testing.T) {
 			}
 			if got := n.Load(); got != 1 {
 				t.Fatalf("%d requests without withRetries, want 1", got)
-			}
-			if c.name == "Ack" {
-				return // a poll collector's acks are always one attempt (pollCollector.once)
 			}
 			n.Store(0)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -153,7 +150,7 @@ func (r registerCtx) Register(ctx context.Context) (Limits, error) {
 
 // An unlock's registration, made before the vault is shared (no lock to
 // hold up), keeps relayclient's retries.
-func TestUnlockRegisterKeepsRetries(t *testing.T) {
+func TestUnlockRegisterKeepsRetry(t *testing.T) {
 	d := newDevFixture(t)
 	if err := d.m.Lock(context.Background()); err != nil {
 		t.Fatal(err)

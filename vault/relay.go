@@ -526,7 +526,10 @@ type retriesKey struct{}
 // retry_after. Any other call makes one attempt (onceClients): the caller
 // retries, by its outbox, its requester or its next pass. Mark only a
 // context local to the call: one passed on into code that takes m.mu would
-// bring the waits back under the lock.
+// bring the waits back under the lock. One exception holds the lock: a
+// deletion's current and pending mailboxes (deleteMailbox) retry under m.mu,
+// at the vault's own relay and within step 2's bound (step2For), since the
+// vault locks once it ends and no idle lock waits behind it.
 func withRetries(ctx context.Context) context.Context {
 	return context.WithValue(ctx, retriesKey{}, true)
 }

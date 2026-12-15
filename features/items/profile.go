@@ -174,8 +174,8 @@ func (f *Feature) noteSend(s *vault.Session, id string, ok bool) {
 // One whose rotation is pending gets it in its epoch under the new ik
 // (ConnectionRotated), one not active may come back, and one suspended on a
 // rotation conflict may be resolved: they are skipped and stay owed, as
-// every mark does without the complete core. Nothing is sent while the
-// vault's deletion is pending (§12.5).
+// every mark does without the complete core. A pending deletion (§12.5)
+// returns first: nothing is sent, and every mark is kept.
 func (f *Feature) BatchEnd(s *vault.Session) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

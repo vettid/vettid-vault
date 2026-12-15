@@ -124,7 +124,7 @@ func (f *Feature) keepalive(s *vault.Session, body []byte) error {
 		_ = s.SendCallSignal(s.From().ID, "call.end", endJSON(id, "unavailable"), eph(s.Now()))
 		return nil
 	}
-	f.alive[id] = s.Now()
+	f.alive[id] = s.HandledAt() // as the answer's: when handled, not at the batch's start
 	return nil
 }
 

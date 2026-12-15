@@ -684,8 +684,8 @@ func TestPushWhileHeld(t *testing.T) {
 		t.Fatalf("device.list while held: %+v", r.Error)
 	}
 	f.withLock(func(m *Manager) {
-		if !m.holdDelivers(f.devPeer, TypePushTokenNeeded, json.RawMessage(`{}`), time.Now()) ||
-			m.holdDelivers(f.devPeer, "feed.event", json.RawMessage(`{"kind":"message.received","priority":"high"}`), time.Now()) {
+		if !m.holdDelivers(f.devPeer, TypePushTokenNeeded, json.RawMessage(`{}`)) ||
+			m.holdDelivers(f.devPeer, "feed.event", json.RawMessage(`{"kind":"message.received","priority":"high"}`)) {
 			t.Error("hold delivery rules")
 		}
 	})

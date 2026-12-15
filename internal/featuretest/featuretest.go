@@ -266,6 +266,10 @@ func (h *Host) RequestAccountName(first, last, _ string, now time.Time) json.Raw
 // CheckTime implements vault.OwnerCheckHost: Clock (zero: the session's time).
 func (h *Host) CheckTime() time.Time { return h.Clock }
 
+// HandledAt implements vault.HandlingClock: Clock too, the vault's clock when a message is handled (zero: the
+// session's time); in production the owner check's clock is the vault's.
+func (h *Host) HandledAt() time.Time { return h.Clock }
+
 // OwnerCheckState implements vault.OwnerCheckHost.
 func (h *Host) OwnerCheckState() string {
 	if h.Hold == "" {

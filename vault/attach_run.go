@@ -1192,6 +1192,30 @@ func (m *Manager) inFetchJob(r *attRunner, e *AttEntry) attJob {
 	}
 }
 
+// ownerFetchGated reports whether the owner check refuses owner device p's
+// fetch now (§3.6.3), judged as dispatch and runBlobCall judge it: the vault
+// may have gone due or held since the request, which is answered up to
+// 120 s later. Under m.mu.
+func (m *Manager) ownerFetchGated(p *Peer, typ string) bool {
+	if p.Recovering {
+		return false
+	}
+	st := m.ownerCheckState()
+	return st != OwnerCheckOK && !m.holdAllows(p, typ, nil, st)
+}
+
+// ownerFetchGatedNow is ownerFetchGated for f's device, taking m.mu; a
+// device gone or a vault locked counts as refused.
+func (m *Manager) ownerFetchGatedNow(f *attFetch) bool {
+	m.mu.Lock()
+	defer m.unlockOnPanic()
+	if m.locked || m.st == nil {
+		return true
+	}
+	p := m.st.Devices[f.device]
+	return p == nil || m.ownerFetchGated(p, f.req.Type)
+}
+
 // ownerFetchJob: message.attachment.get{content} (§10.5.1 "Fetching"): a
 // fresh blob of the stored content in the device's mailbox, answered as a
 // volatile response.
@@ -1235,10 +1259,14 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 			}
 			var vid, mime, name, url, mailbox, token string
 			var up Relay
-			var hasName bool
+			var hasName, gated bool
 			var key []byte
 			found := m.attApply(r, f.att, func(e *AttEntry, _ time.Time) {
 				p := m.st.Devices[f.device]
+				if p != nil && m.ownerFetchGated(p, f.req.Type) {
+					gated = true
+					return
+				}
 				if e == nil || e.Erasing || !e.CW || p == nil || p.Standing.Token == "" {
 					return
 				}
@@ -1247,6 +1275,10 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				up = m.relayFor(token) // with the token, under the lock (§3.4 (a))
 			})
 			if !found {
+				return 0
+			}
+			if gated {
+				answer(nil, "owner_check_required")
 				return 0
 			}
 			if key == nil {
@@ -1276,6 +1308,14 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 			data, bkey, sum, err := envelope.SealBlob(content)
 			if err != nil {
 				answer(nil, "internal")
+				return len(content)
+			}
+			// The read may have taken most of the 120 s: judged again just
+			// before the content leaves the vault.
+			if m.ownerFetchGatedNow(f) {
+				suite.Wipe(data)
+				suite.Wipe(bkey)
+				answer(nil, "owner_check_required")
 				return len(content)
 			}
 			bid, exp, err := up.PutBlob(withRetries(ctx), url, mailbox, token, data) // without m.mu

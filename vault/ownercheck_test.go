@@ -585,20 +585,19 @@ func TestHoldAllowList(t *testing.T) {
 		t.Fatal("agent leash.status.get")
 	}
 	// What still reaches the owner's devices while held.
-	now := time.Now()
 	for _, typ := range []string{"vault.held", "vault.locking", "credential.alarm", "device.transfer.pending", "device.unlinked",
 		"relay.token.issued", "relay.token.refresh", "relay.address.update", "identity.rotate", "call.end", "call.ice", "call.update"} {
-		if !m.holdDelivers(app, typ, []byte(`{}`), now) {
+		if !m.holdDelivers(app, typ, []byte(`{}`)) {
 			t.Fatalf("%s not delivered", typ)
 		}
 	}
 	for _, typ := range []string{"call.offer", "message.new", "leash.grant.updated", "approval.pending", "device.pair.pending", "account.changed"} {
-		if m.holdDelivers(app, typ, []byte(`{}`), now) || m.holdDelivers(agent, typ, []byte(`{}`), now) {
+		if m.holdDelivers(app, typ, []byte(`{}`)) || m.holdDelivers(agent, typ, []byte(`{}`)) {
 			t.Fatalf("%s delivered", typ)
 		}
 	}
-	if m.holdDelivers(app, "sync.event", []byte(`{"kind":"account.changed","version":1}`), now) ||
-		!m.holdDelivers(app, "feed.event", []byte(`{"kind":"credential.alarm"}`), now) {
+	if m.holdDelivers(app, "sync.event", []byte(`{"kind":"account.changed","version":1}`)) ||
+		!m.holdDelivers(app, "feed.event", []byte(`{"kind":"credential.alarm"}`)) {
 		t.Fatal("sync/feed filter")
 	}
 	// The location feature's sync events (§10.16, 0.35.0) are withheld
@@ -611,13 +610,13 @@ func TestHoldAllowList(t *testing.T) {
 		`{"kind":"location.request.closed","request_id":"01JB2Z6V9K3M4N5P6Q7R8S9T0V","reason":"expired"}`,
 	} {
 		for _, p := range []*Peer{app, desk, agent} {
-			if m.holdDelivers(p, "sync.event", []byte(body), now) {
+			if m.holdDelivers(p, "sync.event", []byte(body)) {
 				t.Fatalf("%s: %s delivered while held", p.ID, body)
 			}
 		}
 	}
 	for _, typ := range []string{"location.event", "location.update", "location.request.pending"} {
-		if m.holdDelivers(app, typ, []byte(`{}`), now) || m.holdDelivers(desk, typ, []byte(`{}`), now) {
+		if m.holdDelivers(app, typ, []byte(`{}`)) || m.holdDelivers(desk, typ, []byte(`{}`)) {
 			t.Fatalf("%s delivered while held", typ)
 		}
 	}

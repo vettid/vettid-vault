@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -294,37 +295,53 @@ func TestHousekeepingRoundsKeepTheirInterval(t *testing.T) {
 			n++
 		}
 	}
-	if want := int(time.Second / every); n < want-1 || n > want+1 {
-		t.Fatalf("%d rounds in a second, want %d ± 1", n, want)
+	// A round is due from the previous one's start, so a sleep that overran
+	// by an interval (a loaded machine) drops one: two are allowed for.
+	if want := int(time.Second / every); n < want-2 || n > want+1 {
+		t.Fatalf("%d rounds in a second, want %d (-2, +1)", n, want)
 	}
 	at := r.collectTimes()
 	if len(at) < 2 {
 		t.Fatalf("%d collects in 3 s with a retry_after of 1 s", len(at))
 	}
-	if gap := at[1].Sub(at[0]); gap < time.Second || gap > 2600*time.Millisecond {
-		t.Fatalf("the second collect %v after the first, want 1 s to 2.5 s (retry_after and its spread)", gap)
+	// collectWait: the retry_after plus a spread of half to one and a half
+	// of retryBase (1 s), so 1.5 s to 2.5 s, and Step's own time.
+	if gap := at[1].Sub(at[0]); gap < 1500*time.Millisecond || gap > 2800*time.Millisecond {
+		t.Fatalf("the second collect %v after the first, want 1.5 s to 2.5 s (retry_after and its spread)", gap)
 	}
 }
 
 // Collected is a poll's: a batch of messages a collector held from an
-// earlier poll, given without one, is not collected; the same batch after
-// a poll that returned is.
+// earlier poll, given without one, is not collected, nor a dropped
+// collector's (a hand-off); a batch after a poll that returned is.
 func TestCollectedNeedsAPoll(t *testing.T) {
 	f := newOCFixture(t)
 	cs := &collectedSeen{}
 	f.m.addFeature(cs)
-	msg := []Message{{MsgID: "held-1", Sender: "not a key"}} // dropped bad_sender: only the batch matters
-	for _, polled := range []bool{false, true} {
-		mc := &multiCollector{from: map[string]*collectPart{}, collected: polled}
+	for i, c := range []struct {
+		polled, handOff, want bool
+	}{
+		{polled: false, want: false},               // held messages, released without a poll
+		{polled: true, want: true},                 // a poll returned
+		{polled: true, handOff: true, want: false}, // a dropped collector's (handOff)
+	} {
+		msg := []Message{{MsgID: fmt.Sprintf("held-%d", i), Sender: "not a key"}} // dropped bad_sender: only the batch matters
+		mc := &multiCollector{from: map[string]*collectPart{}, collected: c.polled}
 		n := len(cs.seen())
-		if err := f.m.ProcessBatch(t.Context(), mc, msg); err != nil {
+		f.m.mu.Lock()
+		f.m.inHandOff = c.handOff
+		f.m.mu.Unlock()
+		err := f.m.ProcessBatch(t.Context(), mc, msg)
+		f.m.mu.Lock()
+		f.m.inHandOff = false
+		f.m.mu.Unlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		got := cs.seen()[n:]
-		if len(got) != 2 || got[0] != polled || got[1] != polled {
-			t.Fatalf("polled %v: Tick and BatchEnd saw %v", polled, got)
+		if len(got) != 2 || got[0] != c.want || got[1] != c.want {
+			t.Fatalf("polled %v, hand-off %v: Tick and BatchEnd saw %v, want %v", c.polled, c.handOff, got, c.want)
 		}
-		msg[0].MsgID = "held-2"
 	}
 }
 

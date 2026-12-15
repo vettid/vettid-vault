@@ -482,6 +482,10 @@ type Host interface {
 	// call outlives the session (§6.8, 0.88.13). The hold's and a
 	// suspension's rules still apply.
 	SendCallSignal(to, typ string, body json.RawMessage, o SendOptions, now time.Time) error
+	// DeletionPending reports whether the vault's deletion is marked and not
+	// yet finished (§12.5). Every host answers it, so no feature sends
+	// during a deletion for want of the method.
+	DeletionPending() bool
 	// SendRequest sends a request to an active connection and registers it,
 	// so that its response reaches the feature as a ResponseObserver
 	// (0.81.2, the vote feature's vote.cast and vote.status). It returns the
@@ -587,6 +591,10 @@ type PeerInfo struct {
 	// ForkSuspended: a connection suspended on fork evidence (§6.6). It is
 	// sent nothing, and only a new invitation, which replaces it, ends it.
 	ForkSuspended bool
+	// ConflictSuspended: a connection suspended on a rotation conflict
+	// (two successors of one key, release R, §3.4): nothing is sent to or
+	// accepted from it until the conflict is resolved, which it can be.
+	ConflictSuspended bool
 	// Alias is a connection's owner alias (connection.update, §10.4).
 	Alias string
 	// PeerKind is a connection's stored peer_kind ("service" or "", §6.4).
@@ -608,6 +616,7 @@ func info(p *Peer) PeerInfo {
 		i.Alias = p.Meta.Alias
 	}
 	i.ForkSuspended = p.Kind == KindConnection && p.Fork != nil
+	i.ConflictSuspended = p.Kind == KindConnection && p.Conflict != nil
 	if needsAccess(p.Kind) && p.Access != nil {
 		i.SessionExpires = p.Access.Expires
 	}
@@ -1075,6 +1084,10 @@ func (s *Session) StateChanged() {
 		h.StateChanged()
 	}
 }
+
+// DeletionPending reports whether the vault's deletion is marked and not
+// yet finished (§12.5): features send nothing more of their own.
+func (s *Session) DeletionPending() bool { return s.host.DeletionPending() }
 
 // AppFeature reports whether the last features list of the member's app carries name (0.89.0; false on a host
 // that does not know).

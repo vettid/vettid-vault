@@ -394,6 +394,10 @@ type Manager struct {
 	// failed poll, which a relay's retry_after can make an hour long, and
 	// a collector's idle wait (idleWait).
 	runWake chan struct{}
+	// batchedAt is when the latest batch or housekeeping round began (the
+	// monotonic clock): Run's wait after a failed collect runs one when
+	// housekeepEvery has passed since (waitWithHousekeeping).
+	batchedAt time.Time
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
 	// destroys the keys.

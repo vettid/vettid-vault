@@ -168,8 +168,10 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 				return err
 			}
 		}
-		// A lock meanwhile ends the wait: the next Step reports it.
-		ok, werr := m.waitWithoutBatch(ctx, wake, collectWait(refused, err))
+		// A lock meanwhile ends the wait: the next Step reports it. The
+		// batch's housekeeping does not wait for a collect that succeeds
+		// (waitWithHousekeeping).
+		ok, werr := m.waitWithHousekeeping(ctx, wake, collectWait(refused, err))
 		if werr != nil {
 			return werr // §12.3: the bound's write found another writer
 		}
@@ -177,6 +179,61 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 			return ctx.Err()
 		}
 	}
+}
+
+// waitWithHousekeeping is Run's wait d after a failed collect, with a
+// housekeeping round (housekeepRound) whenever housekeepEvery has passed
+// since the last batch or round: what a batch's start does (the owner
+// check's tick, expiries, the held answers, their notices, then the
+// outbox) does not wait for a collect that succeeds, so a relay that
+// refuses every collect, with a retry_after of up to an hour, does not hold
+// it back. The wait is cut into parts that end when a round is due. False
+// if ctx ended; another writer (§12.3) or a crash is returned.
+func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
+	start := time.Now()
+	every := m.housekeepEvery()
+	for {
+		m.mu.Lock()
+		locked, since := m.locked, time.Since(m.batchedAt)
+		m.mu.Unlock()
+		if locked {
+			return true, nil // the next Step reports it
+		}
+		if since >= every {
+			if err := m.housekeepRound(ctx); err != nil {
+				return false, err
+			}
+			since = 0
+		}
+		left := d - time.Since(start)
+		if left <= 0 {
+			return true, nil
+		}
+		if ok, err := m.waitWithoutBatch(ctx, wake, min(left, every-since)); err != nil || !ok {
+			return ok, err
+		}
+	}
+}
+
+// housekeepEvery is the longest Run goes without a batch or a housekeeping
+// round while its collects fail: one idle round (the long-poll's wait).
+func (m *Manager) housekeepEvery() time.Duration {
+	if m.opt.PollWait > 0 {
+		return m.opt.PollWait
+	}
+	return LongPollWait
+}
+
+// housekeepRound is a round of the idle collector's kind: no messages, the
+// batch's housekeeping, flush and outbox (ProcessBatch). A lock is left to
+// the next Step to report and a failed write to the next round or batch;
+// another writer (§12.3) and a crash are returned.
+func (m *Manager) housekeepRound(ctx context.Context) error {
+	err := m.ProcessBatch(ctx, idleCollector{vault: m}, nil)
+	if errors.Is(err, ErrSplitBrain) || errors.Is(err, ErrCrash) {
+		return err
+	}
+	return nil
 }
 
 // collectWait is the wait after a failed poll: retryWait, or the
@@ -495,6 +552,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	if m.locked {
 		return ErrLocked
 	}
+	m.batchedAt = time.Now() // a batch or a housekeeping round (waitWithHousekeeping)
 	now := m.now()
 	m.refreshOwnerCred()
 	// Held neutral answers due while the vault was locked, or since the

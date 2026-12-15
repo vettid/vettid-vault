@@ -90,11 +90,16 @@ type probe struct {
 func (p *probe) run(s *Session) {
 	p.state, p.at = s.OwnerCheckState(), s.CheckTime()
 	s.Record(Activity{Kind: "message.received", Ref: "probe", Feed: true})
-	s.NotifyDevices("feed.event", json.RawMessage(`{"kind":"message.received"}`))
+	s.NotifyAllDevices("feed.event", json.RawMessage(`{"kind":"message.received"}`)) // the app sent test.cross: all, so it is offered too
 }
 
 // crossingFixture is an owner-check fixture whose clock test.cross moves past the deadline, then probes.
 func crossingFixture(t *testing.T) (*ocFixture, *probe, func() time.Time) {
+	return crossingFixtureOf(t, true)
+}
+
+// crossingFixtureOf is crossingFixture; with cross false test.cross leaves the clock before the deadline (a control).
+func crossingFixtureOf(t *testing.T, cross bool) (*ocFixture, *probe, func() time.Time) {
 	t.Helper()
 	f := newOCFixture(t)
 	var mu sync.Mutex
@@ -104,7 +109,14 @@ func crossingFixture(t *testing.T) (*ocFixture, *probe, func() time.Time) {
 	rec.LastAt, rec.Deadline = cur.Add(-23*time.Hour), cur.Add(time.Minute)
 	crossed := rec.Deadline.Add(time.Second)
 	p := &probe{}
-	f.m.addFeature(&crossFeature{cross: func() { mu.Lock(); cur = crossed; mu.Unlock() }, then: p.run})
+	move := func() {
+		if cross {
+			mu.Lock()
+			cur = crossed
+			mu.Unlock()
+		}
+	}
+	f.m.addFeature(&crossFeature{cross: move, then: p.run})
 	return f, p, func() time.Time { return crossed }
 }
 
@@ -162,17 +174,32 @@ func TestAMidBatchCrossingIsSeenByEveryJudgment(t *testing.T) {
 // §3.6.3: a connection request that completes after a crossing in the middle of a batch is not approved
 // automatically, even from an in-person invite with auto-approval on: it waits for the member.
 func TestAMidBatchCrossingHoldsAnInPersonRequest(t *testing.T) {
-	f, _, _ := crossingFixture(t)
+	for _, cross := range []bool{true, false} {
+		t.Run(fmt.Sprintf("crossed=%v", cross), func(t *testing.T) { inPersonInABatch(t, cross) })
+	}
+}
+
+// inPersonInABatch completes an in-person request in a batch whose test.cross crosses the deadline or (the
+// control) does not: approved automatically only before the deadline.
+func inPersonInABatch(t *testing.T, cross bool) {
+	f, _, _ := crossingFixtureOf(t, cross)
 	f.m.st.Settings.AutoApproveInPerson = true
 	inv := f.invite(t, KindConnection, 10*time.Minute)
 	n := newNewcomer(t, 0x91)
 	n.hsInit(t, f.m, handshake.PurposeConnection, inv.ID, "c2")
 	fin := n.finishPayload(t, f.devFixture)
-	_, cross := f.sealAs(t, f.app, "test.cross", `{}`)
-	if err := f.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{cross, n.message(f.devFixture, fin)}); err != nil {
+	_, crossMsg := f.sealAs(t, f.app, "test.cross", `{}`)
+	if err := f.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{crossMsg, n.message(f.devFixture, fin)}); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.received(f.devFixture); len(got) != 0 {
+	got := n.received(f.devFixture)
+	if !cross {
+		if len(got) != 1 || got[0].Type != "connection.approved" {
+			t.Fatalf("the control was not approved automatically: %+v", got)
+		}
+		return
+	}
+	if len(got) != 0 {
 		t.Fatalf("approved automatically after the crossing: %+v", got)
 	}
 	if len(f.m.st.Requests) != 1 {
@@ -232,18 +259,37 @@ func (c *crossStore) Get(ctx context.Context, key string) ([]byte, store.Version
 	return c.Store.Get(ctx, key)
 }
 
+// putRelay counts blob uploads, moves the clock during one (cross) and accepts it.
+type putRelay struct {
+	Relay
+	puts  atomic.Int32
+	cross func()
+}
+
+func (r *putRelay) PutBlob(context.Context, string, string, string, []byte) (string, time.Time, error) {
+	r.puts.Add(1)
+	if r.cross != nil {
+		r.cross()
+	}
+	return "01JB2Z6V9K3M4N5P6Q7R8S9T7B", time.Now().Add(time.Hour), nil
+}
+
 // §3.6.3, §10.5.1: an owner's message.attachment.get{content} is answered up to 120 s after the gate let it in. The
-// owner check is judged again before the content is read and again before it is uploaded: past the deadline the
-// answer is owner_check_required, and nothing of the content leaves the vault.
+// owner check is judged again before the content is read, before it is uploaded and with the answer, which carries
+// the blob's key: past the deadline the answer is owner_check_required, with no blob, and before the read or the
+// upload nothing is uploaded. The control, never past the deadline, is answered with the blob.
 func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 	for _, c := range []struct {
-		name  string
-		past  bool // the deadline passed between the request and its turn
-		cross bool // it passes during the read
-		gets  int32
+		name        string
+		past        bool // the deadline passed between the request and its turn
+		cross, upld bool // it passes during the read, during the upload
+		gets, puts  int32
+		code        string
 	}{
-		{"before the read", true, false, 0},
-		{"during the read", false, true, 1},
+		{"before the read", true, false, false, 0, 0, "owner_check_required"},
+		{"during the read", false, true, false, 1, 0, "owner_check_required"},
+		{"during the upload", false, false, true, 1, 1, "owner_check_required"},
+		{"never (control)", false, false, false, 1, 1, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newOCFixture(t)
@@ -254,14 +300,21 @@ func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 			if c.past {
 				cur = rec.Deadline.Add(time.Second)
 			}
+			crossNow := func() { mu.Lock(); cur = rec.Deadline.Add(time.Second); mu.Unlock() }
 			cs := &crossStore{Store: f.store}
 			if c.cross {
-				cs.cross = func() { mu.Lock(); cur = rec.Deadline.Add(time.Second); mu.Unlock() }
+				cs.cross = crossNow
+			}
+			pr := &putRelay{}
+			if c.upld {
+				pr.cross = crossNow
 			}
 			id, reqID := "01JB2Z6V9K3M4N5P6Q7R8S9T70", "01JB2Z6V9K3M4N5P6Q7R8S9T72"
 			f.withLock(func(m *Manager) {
 				m.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return cur }
 				m.opt.Store = cs
+				pr.Relay = m.relay
+				m.relay = pr
 				key := make([]byte, 32)
 				obj, err := attwire.SealObject(key, m.st.VaultID, id, attwire.PartContent, []byte("the photo"))
 				if err != nil {
@@ -284,11 +337,17 @@ func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 			if r == nil {
 				t.Fatal("the fetch was not answered")
 			}
-			if errCode(r) != "owner_check_required" {
-				t.Fatalf("a fetch past the deadline answered %q (%s)", errCode(r), r.Body)
+			if errCode(r) != c.code {
+				t.Fatalf("answered %q, want %q (%s)", errCode(r), c.code, r.Body)
+			}
+			if has := strings.Contains(string(r.Body), `"blob"`); has != (c.code == "") {
+				t.Fatalf("the answer's blob (with its key): %s", r.Body)
 			}
 			if n := cs.gets.Load(); n != c.gets {
 				t.Fatalf("content read %d times, want %d", n, c.gets)
+			}
+			if n := pr.puts.Load(); n != c.puts {
+				t.Fatalf("content uploaded %d times, want %d", n, c.puts)
 			}
 		})
 	}

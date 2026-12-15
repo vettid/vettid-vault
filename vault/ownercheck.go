@@ -127,6 +127,9 @@ type OwnerCheckHost interface {
 	// OwnerCheckState is "ok", "due" or "held" (§3.6.3, §3.6.7), by the
 	// vault's clock when asked.
 	OwnerCheckState() string
+	// CheckTime is the time the owner check compares when asked: the
+	// vault's clock (zero: the host has none, the session's time is used).
+	CheckTime() time.Time
 	// OwnerCheckPassed records a successful check (or what starts the
 	// clock like one: a completed transfer or recovery, §3.6.1), applies
 	// a hold change and ends a hold. audit: audit owner_check.passed.
@@ -190,6 +193,19 @@ func (s *Session) OwnerCheckState() string {
 	return OwnerCheckOK
 }
 
+// CheckTime is the time the owner check judges against now, not the
+// batch's start: a time a feature records to be compared with the deadline
+// later (a call's answer) is taken with it. The session's time on a host
+// without the owner check.
+func (s *Session) CheckTime() time.Time {
+	if h, ok := s.ownerHost(); ok {
+		if t := h.CheckTime(); !t.IsZero() {
+			return t
+		}
+	}
+	return s.now
+}
+
 // OwnerHeld reports whether the vault is held (the hold on, past the
 // deadline).
 func (s *Session) OwnerHeld() bool { return s.OwnerCheckState() == OwnerCheckHeld }
@@ -224,6 +240,9 @@ func IsCode(err error, code string) bool {
 }
 
 func (h managerHost) OwnerCheckState() string { return h.m.ownerCheckState() }
+
+// CheckTime implements OwnerCheckHost: the vault's clock as the owner check reads it.
+func (h managerHost) CheckTime() time.Time { return h.m.ocTime(h.m.now()) }
 
 func (h managerHost) OwnerCheckPassed(c *HoldChange, audit bool, by string, now time.Time) OwnerCheckInfo {
 	return h.m.ownerCheckPassed(c, audit, by, now)

@@ -1118,7 +1118,8 @@ func (f *Feature) answerFromDevice(s *vault.Session, body []byte) error {
 		f.finish(s, c, "unavailable")
 		return unavailable(s, a.CallID)
 	}
-	c.State, c.Device, c.Answered, c.Watched = StateActive, s.From().ID, now, a.Keepalive
+	// Answered by the owner check's clock: compared with the deadline later (CallAnsweredBefore, EndCallsAnsweredFrom).
+	c.State, c.Device, c.Answered, c.Watched = StateActive, s.From().ID, s.CheckTime(), a.Keepalive
 	c.Form2 = c.Offer2 && a.Form2 != nil // (0.98.0) form 2 both ways: only such a call can be updated
 	f.notRinging(c.ID)
 	f.clearUnanswered(s, c.Conn, now) // an answered call from the connection clears the counts
@@ -1171,7 +1172,7 @@ func (f *Feature) answerFromPeer(s *vault.Session, body []byte) error {
 		endToDevices(s, c, "unavailable", "")
 		return nil
 	}
-	c.State, c.Answered = StateActive, s.Now()
+	c.State, c.Answered = StateActive, s.CheckTime() // by the owner check's clock, as the device's own answer
 	// (0.98.0) The form the call was set up in, and the device_ik that signed
 	// the answer, kept with the call for its updates.
 	c.Form2, c.PeerDeviceIK = c.Offer2 && a.Form2 != nil, append([]byte(nil), a.DeviceIK...)

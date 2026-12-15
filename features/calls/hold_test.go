@@ -385,3 +385,37 @@ func TestStaleConnectionRemovedNotSentToTheDevice(t *testing.T) {
 	}
 	a.sent(t, "devices", "call.end")
 }
+
+// §3.6.3: a call the peer answers after the deadline, in a batch that began before it, is answered by the owner
+// check's clock when handled, not the batch's start: with the hold off it goes on, but never counts as answered
+// before the deadline (its device's later messages are not let through on that ground).
+func TestAPeerAnswerAfterTheDeadlineIsStampedAtItsHandling(t *testing.T) {
+	a, b := newSide("cB"), newSide("cA")
+	link(a, b)
+	sk, _ := callwire.NewOfferKey()
+	r := featuretest.Call(a.f, a.h, t0, "app", "call.start", startBody("cB", sk.Public().Bytes()))
+	if !r.OK() {
+		t.Fatal(r.Code)
+	}
+	callID := str(t, r.Body, "call_id")
+	off := a.sent(t, "cB", "call.offer")
+	featuretest.CallExp(b.f, b.h, t0, off.Opt.Exp, "connection:cA", "call.offer", string(off.Body))
+	ring := b.sent(t, "devices", "call.offer")
+	ek, _ := obj(t, ring.Body).Base64("ek", callwire.EKSize)
+	enc, _, err := callwire.Answer(ek, callID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	featuretest.Call(b.f, b.h, t0.Add(5*time.Second), "app", "call.answer", answerBody("dev-app", callID, enc))
+	fwd := b.sent(t, "cA", "call.answer")
+	deadline := t0.Add(10 * time.Second)
+	a.h.Hold = vault.OwnerCheckDue        // past the deadline, the hold off: the call may go on
+	a.h.Clock = deadline.Add(time.Second) // the batch began before the deadline; its handling is after it
+	featuretest.Call(a.f, a.h, t0.Add(5*time.Second), "connection:cB", "call.answer", string(fwd.Body))
+	if c, _ := a.f.Get(callID); c.State != StateActive {
+		t.Fatalf("not active: %+v", c)
+	}
+	if a.f.CallAnsweredBefore("dev-app", callID, deadline, deadline.Add(time.Minute)) {
+		t.Fatal("a call answered after the deadline counts as answered before it (stamped with the batch's start)")
+	}
+}

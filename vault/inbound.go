@@ -82,6 +82,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 	m.ownerCheckTick(now) // past the deadline: held from the unlock on (§3.6.3)
+	// The unlock did a batch start's housekeeping: Run's first round is due
+	// one idle round on.
+	m.batchedAt = time.Now()
 	m.attLateAtUnlock(m.attNow())
 	m.relayOwedAtUnlock(now) // §3.4.1 "The gate": checked again at each unlock, the key stored by this write
 	if err := m.persist(ctx, false); err != nil {
@@ -225,7 +228,8 @@ func (m *Manager) housekeepEvery() time.Duration {
 }
 
 // housekeepRound is a round of the idle collector's kind: no messages, the
-// batch's housekeeping, flush and outbox (ProcessBatch). A lock is left to
+// batch's housekeeping, flush and outbox (ProcessBatch), so a round can
+// also finish a pending lock or delete, as an idle batch does. A lock is left to
 // the next Step to report and a failed write to the next round or batch;
 // another writer (§12.3) and a crash are returned.
 func (m *Manager) housekeepRound(ctx context.Context) error {

@@ -191,46 +191,79 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 // (the owner check's tick, expiries, the held answers, their notices, then
 // the outbox) does not wait for a collect that succeeds, so a relay that
 // refuses every collect, with a retry_after of up to an hour, does not hold
-// it back. Rounds are due from each one's recorded start (batchedAt), not
-// from the end of the one before, and a round overdue by more than one
-// interval is one round; the wait still ends at d, the relay's. False if
+// it back. When each round is due is hkNext's: from the recorded start
+// (batchedAt) of the latest batch or round, an overdue round being one
+// round, half an interval after a round that overran; the wait still ends
+// at d, the relay's. False if
 // ctx ended; another writer (§12.3), a crash, or a failure that ended the
 // vault in a round (housekeepRound) is returned.
 func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
 	deadline := time.Now().Add(d)
 	every := m.housekeepEvery()
-	var roundEnd time.Time
+	var roundStart, roundEnd time.Time // the latest round's, in this wait
 	for {
 		m.mu.Lock()
-		locked, due := m.locked, m.batchedAt.Add(every)
+		locked, last := m.locked, m.batchedAt
 		m.mu.Unlock()
-		// A round that took longer than every (a slow outbox) is not
-		// followed by another at once: half an interval passes first.
-		if !roundEnd.IsZero() {
-			due = later(due, roundEnd.Add(every/2))
-		}
 		if locked {
 			return true, nil // the next Step reports it
 		}
 		if ctx.Err() != nil {
 			return false, nil
 		}
-		now := time.Now()
-		if !now.Before(due) {
+		var end time.Time
+		if !roundStart.IsZero() && last.Equal(roundStart) {
+			end = roundEnd // no batch since
+		}
+		act, w := hkNext(time.Now(), deadline, last, end, every)
+		switch act {
+		case hkDone:
+			return true, nil
+		case hkRound:
 			if err := m.housekeepRound(ctx); err != nil {
 				return false, err
 			}
+			m.mu.Lock()
+			roundStart = m.batchedAt
+			m.mu.Unlock()
 			roundEnd = time.Now()
-			continue // the next round is due from this one's start
+			continue
 		}
-		left := deadline.Sub(now)
-		if left <= 0 {
-			return true, nil
-		}
-		if ok, err := m.waitWithoutBatch(ctx, wake, min(left, due.Sub(now))); err != nil || !ok {
+		if ok, err := m.waitWithoutBatch(ctx, wake, w); err != nil || !ok {
 			return ok, err
 		}
 	}
+}
+
+// hkAction is waitWithHousekeeping's next step (hkNext).
+type hkAction int
+
+const (
+	hkWait  hkAction = iota // wait, then decide again
+	hkRound                 // run a housekeeping round now
+	hkDone                  // the wait's deadline (the relay's retry_after) came
+)
+
+// hkNext decides waitWithHousekeeping's next step at now: the wait ends at
+// deadline, checked first, so that a round due at the same moment does not
+// delay the next collect; otherwise a round is due every after last, the
+// start of the latest batch or round, however late (an overdue round is
+// one round). After a round that overran its interval (end, its end, at
+// least every after last; zero after a batch) half an interval passes
+// first, so that slow rounds do not follow each other at once. With
+// hkWait, the wait is until the earlier of the round and the deadline.
+func hkNext(now, deadline, last, end time.Time, every time.Duration) (hkAction, time.Duration) {
+	if !now.Before(deadline) {
+		return hkDone, 0
+	}
+	due := last.Add(every)
+	if !end.IsZero() && !end.Before(due) {
+		due = end.Add(every / 2)
+	}
+	if !now.Before(due) {
+		return hkRound, 0
+	}
+	return hkWait, min(deadline.Sub(now), due.Sub(now))
 }
 
 // housekeepEvery is the longest Run goes without a batch or a housekeeping
@@ -242,6 +275,9 @@ func (m *Manager) housekeepEvery() time.Duration {
 	return LongPollWait
 }
 
+// hkRoundBound bounds a housekeeping round's context (tests shorten it).
+var hkRoundBound = idleLockFlush
+
 // housekeepRound is a round of the idle collector's kind: no messages, the
 // batch's housekeeping, flush and outbox (ProcessBatch), so a round can
 // also finish a pending lock or delete, as an idle batch does. Features
@@ -249,10 +285,11 @@ func (m *Manager) housekeepEvery() time.Duration {
 // Its idle collector is never the vault's collector (Step's, or none), so
 // its obligation sweep (sweepObligations) ends only what expired: a
 // mailbox's leaving the collect set is judged by the collector's batches.
-// Its context is bounded as the idle lock's flush is (idleLockFlush),
-// except while a deletion is pending: finishDelete has budgets of its own
-// (the mark's, step 2's, the erase's), as in a batch, which one bound would
-// cut short. A lock is left to the next Step to report and a failed write
+// Its context is bounded as the idle lock's flush is (hkRoundBound,
+// idleLockFlush), a pending lock's write included, which is that same
+// flush's; except while a deletion is pending: finishDelete has budgets of
+// its own (the mark's, step 2's, the erase's), as in a batch, which one
+// bound would cut short. A lock is left to the next Step to report and a failed write
 // to the next round or batch; another writer (§12.3), a crash, and any
 // failure that left the vault locked (a pending deletion whose erase
 // failed, a lock whose write failed) are returned, so that Run ends with
@@ -265,7 +302,7 @@ func (m *Manager) housekeepRound(ctx context.Context) error {
 	rctx := ctx
 	if !deleting {
 		var cancel context.CancelFunc
-		rctx, cancel = context.WithTimeout(ctx, idleLockFlush)
+		rctx, cancel = context.WithTimeout(ctx, hkRoundBound)
 		defer cancel()
 	}
 	err := m.ProcessBatch(rctx, idleCollector{vault: m}, nil)
@@ -600,6 +637,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	if m.locked {
 		return ErrLocked
 	}
+	if isIdle(c) && len(msgs) == 0 && ctx.Err() != nil {
+		return ctx.Err() // a round whose wait ended meanwhile (Run's end): nothing of it is owed
+	}
 	m.batchedAt = time.Now() // a batch or a housekeeping round (waitWithHousekeeping)
 	now := m.now()
 	m.refreshOwnerCred()
@@ -609,7 +649,11 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// hold sends them after its messages (0.100.8 §10.4.1).
 	m.holdAnswers = !m.heldReleased
 	m.notBatch = !realBatch(c, msgs)
-	defer func() { m.notBatch = false }()
+	// Features' Tick and BatchEnd (Session.Collected): a poll returned for
+	// this batch; not messages a collector held from an earlier poll, nor a
+	// dropped collector's (handOff), nor a round.
+	m.unpolled = !collectReturned(c) || m.inHandOff
+	defer func() { m.notBatch, m.unpolled = false, false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)

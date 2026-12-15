@@ -20,6 +20,9 @@ type refusingRelay struct {
 	Relay
 	collects atomic.Int64
 	first    func()
+	ra       int // retry_after in seconds; 0 for an hour
+	mu       sync.Mutex
+	at       []time.Time // each collect's time
 }
 
 type refusedCollector struct {
@@ -28,10 +31,23 @@ type refusedCollector struct {
 }
 
 func (c *refusedCollector) Next(context.Context) ([]Message, error) {
+	c.r.mu.Lock()
+	c.r.at = append(c.r.at, time.Now())
+	c.r.mu.Unlock()
 	if c.r.collects.Add(1) == 1 && c.r.first != nil {
 		c.r.first()
 	}
-	return nil, &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}
+	ra := c.r.ra
+	if ra == 0 {
+		ra = 3600
+	}
+	return nil, &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: ra}
+}
+
+func (r *refusingRelay) collectTimes() []time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]time.Time(nil), r.at...)
 }
 
 func (r *refusingRelay) Collector(context.Context, bool) (Collector, error) {
@@ -128,6 +144,7 @@ type collectedSeen struct {
 	recSink
 	mu  sync.Mutex
 	got []bool
+	at  []time.Time // each Tick's time
 }
 
 func (c *collectedSeen) Name() string { return "collected-seen" }
@@ -135,8 +152,18 @@ func (c *collectedSeen) Tick(s *Session) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.got = append(c.got, s.Collected())
+	c.at = append(c.at, time.Now())
 }
-func (c *collectedSeen) BatchEnd(s *Session) { c.Tick(s) }
+func (c *collectedSeen) BatchEnd(s *Session) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.got = append(c.got, s.Collected())
+}
+func (c *collectedSeen) ticks() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.at...)
+}
 func (c *collectedSeen) seen() []bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -203,5 +230,130 @@ func TestHousekeepingRoundReturnsAFailedErase(t *testing.T) {
 	}
 	if exists, marked := f.headerDeleting(); !exists || !marked {
 		t.Fatal("the marker did not stay")
+	}
+}
+
+// hkNext, with a clock the test sets: when a round is due and when the
+// wait ends (every 100 ms; times in ms from the latest batch or round).
+func TestHousekeepingSchedule(t *testing.T) {
+	base := time.Unix(1_000_000, 0)
+	ms := func(n int) time.Time { return base.Add(time.Duration(n) * time.Millisecond) }
+	const every = 100 * time.Millisecond
+	for _, c := range []struct {
+		name               string
+		now, deadline, end int // end -1: the latest was a batch
+		act                hkAction
+		wait               int
+	}{
+		{"before the round: wait until it", 30, 10_000, -1, hkWait, 70},
+		{"the round's time", 100, 10_000, -1, hkRound, 0},
+		{"overdue by several intervals: one round now", 450, 10_000, -1, hkRound, 0},
+		{"due from the start, not the end, of a quick round", 100, 10_000, 30, hkRound, 0},
+		{"a round of 75 ms adds no wait", 100, 10_000, 75, hkRound, 0},
+		{"after a round that overran: half an interval", 160, 10_000, 150, hkWait, 40},
+		{"half an interval after the overrun", 200, 10_000, 150, hkRound, 0},
+		{"the deadline first, before the round", 100, 100, -1, hkDone, 0},
+		{"the deadline past", 5_000, 1_000, -1, hkDone, 0},
+		{"waits until the deadline when it comes first", 30, 60, -1, hkWait, 30},
+	} {
+		var end time.Time
+		if c.end >= 0 {
+			end = ms(c.end)
+		}
+		act, w := hkNext(ms(c.now), ms(c.deadline), base, end, every)
+		if act != c.act || w != time.Duration(c.wait)*time.Millisecond {
+			t.Errorf("%s: %v %v, want %v %v ms", c.name, act, w, c.act, c.wait)
+		}
+	}
+}
+
+// Through Run: rounds keep their interval while collects are refused (one
+// per interval over a window, give or take one), and the wait ends at a
+// short retry_after: the second collect comes after it (with collectWait's
+// spread), not an interval or an hour late.
+func TestHousekeepingRoundsKeepTheirInterval(t *testing.T) {
+	f := newOCFixture(t)
+	cs := &collectedSeen{}
+	f.m.addFeature(cs)
+	const every = 100 * time.Millisecond
+	r := &refusingRelay{ra: 1}
+	f.refuseAll(r, every, newHKClock(time.Now()))
+	ctx, cancel := context.WithCancel(t.Context())
+	done := f.runAsync(ctx)
+	time.Sleep(3 * time.Second)
+	cancel()
+	<-done
+	ticks := cs.ticks()
+	if len(ticks) < 3 {
+		t.Fatalf("%d rounds", len(ticks))
+	}
+	from, to := ticks[0], ticks[0].Add(time.Second)
+	n := 0
+	for _, at := range ticks {
+		if !at.Before(from) && at.Before(to) {
+			n++
+		}
+	}
+	if want := int(time.Second / every); n < want-1 || n > want+1 {
+		t.Fatalf("%d rounds in a second, want %d ± 1", n, want)
+	}
+	at := r.collectTimes()
+	if len(at) < 2 {
+		t.Fatalf("%d collects in 3 s with a retry_after of 1 s", len(at))
+	}
+	if gap := at[1].Sub(at[0]); gap < time.Second || gap > 2600*time.Millisecond {
+		t.Fatalf("the second collect %v after the first, want 1 s to 2.5 s (retry_after and its spread)", gap)
+	}
+}
+
+// Collected is a poll's: a batch of messages a collector held from an
+// earlier poll, given without one, is not collected; the same batch after
+// a poll that returned is.
+func TestCollectedNeedsAPoll(t *testing.T) {
+	f := newOCFixture(t)
+	cs := &collectedSeen{}
+	f.m.addFeature(cs)
+	msg := []Message{{MsgID: "held-1", Sender: "not a key"}} // dropped bad_sender: only the batch matters
+	for _, polled := range []bool{false, true} {
+		mc := &multiCollector{from: map[string]*collectPart{}, collected: polled}
+		n := len(cs.seen())
+		if err := f.m.ProcessBatch(t.Context(), mc, msg); err != nil {
+			t.Fatal(err)
+		}
+		got := cs.seen()[n:]
+		if len(got) != 2 || got[0] != polled || got[1] != polled {
+			t.Fatalf("polled %v: Tick and BatchEnd saw %v", polled, got)
+		}
+		msg[0].MsgID = "held-2"
+	}
+}
+
+// A round that finishes a pending deletion is not bounded as other rounds
+// are (hkRoundBound): finishDelete keeps its own budgets, and with a bound
+// already past the deletion still completes (deleted reported).
+func TestHousekeepingRoundDeletionUnbounded(t *testing.T) {
+	old := hkRoundBound
+	hkRoundBound = time.Nanosecond
+	t.Cleanup(func() { hkRoundBound = old })
+	f := newOCFixture(t)
+	var events eventLog
+	f.m.mu.Lock()
+	f.m.opt.Lifecycle = events.add
+	f.m.opt.DeleteRetry = fastRetry
+	f.m.mu.Unlock()
+	r := &refusingRelay{}
+	r.first = func() {
+		f.m.mu.Lock()
+		defer f.m.mu.Unlock()
+		f.m.beginDelete("app", time.Now())
+	}
+	f.refuseAll(r, 50*time.Millisecond, newHKClock(time.Now()))
+	select {
+	case <-f.runAsync(t.Context()):
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not end")
+	}
+	if ev := events.all(); !containsStr(ev, "deleted") {
+		t.Fatalf("the deletion did not complete in a round: lifecycle %v", ev)
 	}
 }

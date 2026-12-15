@@ -247,8 +247,9 @@ type Session struct {
 	// heldNote to the note its referral was held with (HeldNote).
 	approved bool
 	heldNote json.RawMessage
-	// round: built for a batch in which no collect returned (a housekeeping
-	// round, the idle collector's, or one whose every collect failed).
+	// round: built for a batch that followed no collect that returned (a
+	// housekeeping round, the idle collector's, one whose every collect
+	// failed, held messages released without a poll, a hand-off).
 	round bool
 }
 
@@ -562,9 +563,10 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 // Collected reports whether the batch this session's Tick or BatchEnd
 // belongs to followed a collect that returned (an empty poll counts). It
 // is false for a round the vault runs while its collects fail (Run's
-// housekeeping rounds, the idle collector's): the vault received nothing,
-// so work that judges a device's silence by what was received (call
-// liveness) must not count it.
+// housekeeping rounds, the idle collector's), and for a batch of messages
+// an earlier poll brought (a collector's held ones, a hand-off): no poll
+// returned, so work that judges a device's silence by how recently the
+// vault collected (call liveness) must not count it.
 func (s *Session) Collected() bool { return !s.round }
 
 // PeerInfo is a read-only view of a principal.

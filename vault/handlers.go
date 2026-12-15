@@ -247,6 +247,9 @@ type Session struct {
 	// heldNote to the note its referral was held with (HeldNote).
 	approved bool
 	heldNote json.RawMessage
+	// round: built for a batch in which no collect returned (a housekeeping
+	// round, the idle collector's, or one whose every collect failed).
+	round bool
 }
 
 // Approval is what an agent request's referral is held with besides the
@@ -549,6 +552,20 @@ type SendOptions struct {
 func NewSession(ctx context.Context, h Host, from PeerInfo, now time.Time, in *envelope.Inner) *Session {
 	return &Session{host: h, from: from, ctx: ctx, now: now, inner: in}
 }
+
+// NewRoundSession returns the session of a housekeeping round on h, one in
+// which no collect returned (Collected is false): for feature tests.
+func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
+	return &Session{host: h, ctx: ctx, now: now, round: true}
+}
+
+// Collected reports whether the batch this session's Tick or BatchEnd
+// belongs to followed a collect that returned (an empty poll counts). It
+// is false for a round the vault runs while its collects fail (Run's
+// housekeeping rounds, the idle collector's): the vault received nothing,
+// so work that judges a device's silence by what was received (call
+// liveness) must not count it.
+func (s *Session) Collected() bool { return !s.round }
 
 // PeerInfo is a read-only view of a principal.
 type PeerInfo struct {
@@ -863,7 +880,9 @@ type ResponseObserver interface {
 
 // TickObserver is implemented by features with work that is due by the
 // clock (the vote feature's sending schedule, its checks). Tick is called
-// each time the vault processes a batch, held included, locked never.
+// each time the vault processes a batch, held included, locked never, and
+// in the housekeeping rounds Run makes while its collects fail
+// (Session.Collected is false there).
 type TickObserver interface {
 	Tick(s *Session)
 }
@@ -872,7 +891,8 @@ type TickObserver interface {
 // see the batch's messages first (call liveness: a keep-alive in the batch
 // counts before the silence is judged). BatchEnd is called after a batch's
 // messages are handled and before the state is written, held included,
-// locked never.
+// locked never; also in housekeeping rounds, with no messages
+// (Session.Collected false).
 type BatchEndObserver interface {
 	BatchEnd(s *Session)
 }

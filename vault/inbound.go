@@ -82,8 +82,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 	m.ownerCheckTick(now) // past the deadline: held from the unlock on (§3.6.3)
-	// The unlock did a batch start's housekeeping: Run's first round is due
-	// one idle round on.
+	// The unlock ticked the owner check (the first batch does the rest of a
+	// batch start's housekeeping): Run's first round is due one idle round
+	// on, as a collect that returned at once would put its next batch.
 	m.batchedAt = time.Now()
 	m.attLateAtUnlock(m.attNow())
 	m.relayOwedAtUnlock(now) // §3.4.1 "The gate": checked again at each unlock, the key stored by this write
@@ -186,33 +187,40 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 
 // waitWithHousekeeping is Run's wait d after a failed collect, with a
 // housekeeping round (housekeepRound) whenever housekeepEvery has passed
-// since the last batch or round: what a batch's start does (the owner
-// check's tick, expiries, the held answers, their notices, then the
-// outbox) does not wait for a collect that succeeds, so a relay that
+// since the start of the last batch or round: what a batch's start does
+// (the owner check's tick, expiries, the held answers, their notices, then
+// the outbox) does not wait for a collect that succeeds, so a relay that
 // refuses every collect, with a retry_after of up to an hour, does not hold
-// it back. The wait is cut into parts that end when a round is due. False
-// if ctx ended; another writer (§12.3) or a crash is returned.
+// it back. Rounds are due from each one's recorded start (batchedAt), not
+// from the end of the one before, and a round overdue by more than one
+// interval is one round; the wait still ends at d, the relay's. False if
+// ctx ended; another writer (§12.3), a crash, or a failure that ended the
+// vault in a round (housekeepRound) is returned.
 func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
-	start := time.Now()
+	deadline := time.Now().Add(d)
 	every := m.housekeepEvery()
 	for {
 		m.mu.Lock()
-		locked, since := m.locked, time.Since(m.batchedAt)
+		locked, due := m.locked, m.batchedAt.Add(every)
 		m.mu.Unlock()
 		if locked {
 			return true, nil // the next Step reports it
 		}
-		if since >= every {
+		if ctx.Err() != nil {
+			return false, nil
+		}
+		now := time.Now()
+		if !now.Before(due) {
 			if err := m.housekeepRound(ctx); err != nil {
 				return false, err
 			}
-			since = 0
+			continue // the next round is due from this one's start
 		}
-		left := d - time.Since(start)
+		left := deadline.Sub(now)
 		if left <= 0 {
 			return true, nil
 		}
-		if ok, err := m.waitWithoutBatch(ctx, wake, min(left, every-since)); err != nil || !ok {
+		if ok, err := m.waitWithoutBatch(ctx, wake, min(left, due.Sub(now))); err != nil || !ok {
 			return ok, err
 		}
 	}
@@ -229,12 +237,30 @@ func (m *Manager) housekeepEvery() time.Duration {
 
 // housekeepRound is a round of the idle collector's kind: no messages, the
 // batch's housekeeping, flush and outbox (ProcessBatch), so a round can
-// also finish a pending lock or delete, as an idle batch does. A lock is left to
-// the next Step to report and a failed write to the next round or batch;
-// another writer (§12.3) and a crash are returned.
+// also finish a pending lock or delete, as an idle batch does. Features
+// see it as a round in which nothing was collected (Session.Collected).
+// Its idle collector is never the vault's collector (Step's, or none), so
+// its obligation sweep (sweepObligations) ends only what expired: a
+// mailbox's leaving the collect set is judged by the collector's batches.
+// Its context is bounded as the idle lock's flush is (idleLockFlush). A
+// lock is left to the next Step to report and a failed write to the next
+// round or batch; another writer (§12.3), a crash, and any failure that
+// left the vault locked (a pending deletion whose erase failed, a lock
+// whose write failed) are returned.
 func (m *Manager) housekeepRound(ctx context.Context) error {
-	err := m.ProcessBatch(ctx, idleCollector{vault: m}, nil)
+	rctx, cancel := context.WithTimeout(ctx, idleLockFlush)
+	defer cancel()
+	err := m.ProcessBatch(rctx, idleCollector{vault: m}, nil)
+	if err == nil || errors.Is(err, ErrLocked) {
+		return nil
+	}
 	if errors.Is(err, ErrSplitBrain) || errors.Is(err, ErrCrash) {
+		return err
+	}
+	m.mu.Lock()
+	locked := m.locked
+	m.mu.Unlock()
+	if locked {
 		return err
 	}
 	return nil

@@ -122,12 +122,23 @@ func (f *Feature) sendTo(s *vault.Session, id string) {
 	if f.st.Profile.Shared == 0 {
 		return // not reached: syncCore counted the core
 	}
-	if c, ok := s.Connection(id); ok && c.IsService() {
-		body, _ = f.serviceBody(s, f.st.Profile.Shared)
-		f.noteSend(s, id, f.sendService(s, id, body))
+	c, _ := s.Connection(id)
+	var service []byte
+	if c.IsService() {
+		service, _ = f.serviceBody(s, f.st.Profile.Shared)
+	}
+	f.sendBody(s, c, id, body, service)
+}
+
+// sendBody sends connection id (c, its record) the shared profile's
+// update: service to a service connection, person to any other, and
+// records whether it went out (noteSend).
+func (f *Feature) sendBody(s *vault.Session, c vault.PeerInfo, id string, person, service []byte) {
+	if c.IsService() {
+		f.noteSend(s, id, f.sendService(s, id, service))
 		return
 	}
-	sent := s.SendToConnection(id, "profile.update", body) == nil
+	sent := s.SendToConnection(id, "profile.update", person) == nil
 	f.noteSend(s, id, sent)
 	if sent {
 		f.setAdvertisedNames(id, vault.CoreFeatures())
@@ -155,30 +166,51 @@ func (f *Feature) noteSend(s *vault.Session, id string, ok bool) {
 }
 
 // BatchEnd implements vault.BatchEndObserver: each connection a
-// profile.update failed to is sent the current shared profile again. One
-// whose rotation is pending gets it in its epoch under the new ik
-// (ConnectionRotated), and one not active may come back: both are skipped
-// and stay owed. One that is gone, or suspended on fork evidence (only a new
-// invitation, which replaces it, ends that, §6.6), is never sent it: its mark
-// goes.
+// profile.update failed to is sent the current shared profile again. A
+// changed core is counted first (syncCore, a defence: ProfileCoreChanged
+// normally has), which sends it to every connection. One that is gone, or
+// suspended on fork evidence (only a new invitation, which replaces it,
+// ends that, §6.6), is never sent it: its mark goes, whatever else waits.
+// One whose rotation is pending gets it in its epoch under the new ik
+// (ConnectionRotated), one not active may come back, and one suspended on a
+// rotation conflict may be resolved: they are skipped and stay owed, as
+// every mark does without the complete core. A pending deletion (§12.5)
+// returns first: nothing is sent, and every mark is kept.
 func (f *Feature) BatchEnd(s *vault.Session) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// Without the complete core nothing could be sent (sendTo would audit profile.core_missing at every batch end):
-	// the marks wait for it.
-	if len(f.st.Profile.Owed) == 0 || f.st.Profile.Core == nil || currentCore(s) == nil {
+	if s.DeletionPending() {
 		return
 	}
+	f.syncCore(s)
 	for _, id := range sortedKeys(f.st.Profile.Owed) {
-		c, ok := s.Connection(id)
-		switch {
-		case !ok || c.ForkSuspended:
+		if c, ok := s.Connection(id); !ok || c.ForkSuspended {
 			delete(f.st.Profile.Owed, id)
 			s.StateChanged()
-		case c.State != vault.PeerActive || c.RotationPending:
-		default:
-			f.sendTo(s, id)
 		}
+	}
+	// Without the complete core nothing could be sent (sendTo would audit profile.core_missing at every batch end):
+	// the marks wait for it.
+	if len(f.st.Profile.Owed) == 0 || f.st.Profile.Core == nil || f.st.Profile.Shared == 0 {
+		return
+	}
+	person, ok := f.updateBody(s, f.st.Profile.Shared)
+	if !ok {
+		return
+	}
+	var service []byte // built once, for the first service connection
+	for _, id := range sortedKeys(f.st.Profile.Owed) {
+		c, _ := s.Connection(id)
+		if c.State != vault.PeerActive || c.RotationPending || c.ConflictSuspended {
+			continue
+		}
+		if c.IsService() && service == nil {
+			// Not reached: the core gate above returned when there is no current core.
+			if service, ok = f.serviceBody(s, f.st.Profile.Shared); !ok {
+				continue
+			}
+		}
+		f.sendBody(s, c, id, person, service)
 	}
 }
 
@@ -281,9 +313,13 @@ func (f *Feature) Unlocked(s *vault.Session) {
 // whose last sent `contract` differs from this image's, a value never sent
 // included. Both at one unlock go in one update.
 func (f *Feature) advertise(s *vault.Session) (allTold bool) {
+	if s.DeletionPending() {
+		return true // §12.5: the vault is being deleted; nothing more is owed to a connection
+	}
 	// The next version is taken only by an update that went out: a pass whose sends all fail (a connection with no
-	// session, tried again at the next batch's end) changes nothing, the version included, so a retry writes
-	// nothing either.
+	// session) changes nothing, the version included, so a retry writes nothing either. Only AppFeaturesChanged's
+	// pass is tried again (its false, at the next batch's end); Unlocked's is not, and a connection it failed to is
+	// told at the next unlock, or by an update sent for another cause.
 	next := f.st.Profile.Shared + 1
 	sent := false
 	allTold = true
@@ -323,13 +359,13 @@ func (f *Feature) advertise(s *vault.Session) (allTold bool) {
 		} else if done = s.SendToConnection(c.ID, "profile.update", body) == nil; done {
 			f.setAdvertisedNames(c.ID, vault.CoreFeatures())
 		}
-		// An update that went out clears an owed mark; one that failed sets none: this pass has its own retry
-		// (AppDocumentPending), and a retry that reaches nobody writes nothing.
+		// An update that went out clears an owed mark; one that failed sets none: AppFeaturesChanged's pass has its
+		// own retry (AppDocumentPending), and a retry that reaches nobody writes nothing.
 		if done {
 			f.noteSend(s, c.ID, true)
 		}
 		if !done {
-			allTold = false // tried again at the next batch's end
+			allTold = false // AppFeaturesChanged's pass is tried again at the next batch's end
 			continue
 		}
 		if !sent {

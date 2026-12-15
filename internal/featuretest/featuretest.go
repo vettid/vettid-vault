@@ -45,6 +45,8 @@ type Host struct {
 	Activities []vault.Activity
 	// AppFeatures is the member's app's last features list (Session.AppFeature).
 	AppFeatures []string
+	// Deleting: the vault's deletion is pending (Session.DeletionPending).
+	Deleting bool
 	// Changed counts Session.StateChanged.
 	Changed   int
 	Profiles  map[string]json.RawMessage
@@ -183,6 +185,9 @@ func (h *Host) StateChanged() { h.Changed++ }
 
 // AppFeature implements Session.AppFeature from AppFeatures.
 func (h *Host) AppFeature(name string) bool { return slices.Contains(h.AppFeatures, name) }
+
+// DeletionPending implements Session.DeletionPending (Deleting).
+func (h *Host) DeletionPending() bool { return h.Deleting }
 
 // Ask implements vault.AskHost.
 func (h *Host) Ask(conn string, a vault.Ask, now time.Time) vault.AskVerdict {

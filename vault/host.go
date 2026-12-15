@@ -25,6 +25,12 @@ func (h managerHost) VaultID() string { return h.m.st.VaultID }
 // AppFeature implements Session.AppFeature.
 func (h managerHost) AppFeature(name string) bool { return h.m.appFeature(name) }
 
+// DeletionPending reports whether the vault's deletion is marked and not yet
+// finished (§12.5): nothing more goes to connections but its notices.
+func (h managerHost) DeletionPending() bool {
+	return h.m.deletePending || h.m.st != nil && h.m.st.Deleting != nil
+}
+
 func (h managerHost) Connection(id string) (PeerInfo, bool) {
 	p, ok := h.m.st.Connections[id]
 	if !ok {

@@ -389,10 +389,11 @@ type Manager struct {
 	relay     Relay
 	limits    Limits
 	collector Collector
-	// runWake, made by Run, is closed by zeroize: a lock the collect loop
-	// did not ask for (the idle lock, a crash) ends its wait after a
-	// failed poll, which a relay's retry_after can make an hour long, and
-	// a collector's idle wait (idleWait).
+	// runWake, made with the Manager (one per opening), is closed by
+	// zeroize: a lock the collect loop did not ask for (the idle lock, a
+	// crash) ends Run's wait after a failed poll, which a relay's
+	// retry_after can make an hour long, and a collector's idle wait
+	// (idleWait), whether the Manager is driven by Run or by Start and Step.
 	runWake chan struct{}
 	// relays are every Relay the Manager made (track): zeroize closes
 	// them, ending their requests and wiping their key copies, before it
@@ -940,6 +941,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		awaiting: map[string]*handshake.Responder{}, outgoing: map[string]*handshake.Initiator{},
 		ephemeralSeen: map[string]time.Time{}, rates: map[string]*rateWindow{}, requests: map[string]string{}, requestTypes: map[string]string{},
 		unlockID: newUnlockID(),
+		runWake:  make(chan struct{}),
 	}
 	if o.Now != nil {
 		m.openedAt = o.Now()

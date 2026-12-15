@@ -346,7 +346,7 @@ func TestAFailedCollectsWaitEndsTheHoldOnlyAtTheBound(t *testing.T) {
 	d.m.mu.Lock()
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + time.Minute)
 	d.m.mu.Unlock()
-	_ = d.m.releaseHeldAtBound(t.Context()) // before the bound: nothing
+	_, _ = d.m.releaseHeldAtBound(t.Context()) // before the bound: nothing
 	d.m.mu.Lock()
 	released := d.m.heldReleased
 	d.m.mu.Unlock()
@@ -424,16 +424,15 @@ func TestHeldAnswerExpKeptAndBoundary(t *testing.T) {
 // pending.
 func TestNoReleaseAtTheBoundAcrossALock(t *testing.T) {
 	d, td := heldFixture(t, refA)
-	wake := make(chan struct{})
 	d.m.mu.Lock()
-	d.m.runWake = wake
+	wake := d.m.runWake // the Manager's own, which zeroize closes
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound)
 	d.m.mu.Unlock()
 	for _, owed := range []string{"lock", "deletion"} {
 		d.m.mu.Lock()
 		d.m.lockPending, d.m.deletePending = owed == "lock", owed == "deletion"
 		d.m.mu.Unlock()
-		if err := d.m.releaseHeldAtBound(t.Context()); err != nil {
+		if _, err := d.m.releaseHeldAtBound(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
@@ -442,29 +441,21 @@ func TestNoReleaseAtTheBoundAcrossALock(t *testing.T) {
 	}
 	d.m.mu.Lock()
 	d.m.lockPending, d.m.deletePending = false, false
-	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 200*time.Millisecond)
+	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + heldWakeBound)
 	d.m.mu.Unlock()
+	started := clockRead(d.m)
 	done := make(chan error, 1)
 	go func() {
-		_, err := d.m.waitWithoutBatch(t.Context(), wake, time.Second)
+		_, err := d.m.waitWithoutBatch(t.Context(), wake, heldWakeWait)
 		done <- err
 	}()
-	time.Sleep(50 * time.Millisecond)
-	if err := d.m.Lock(context.Background()); err != nil {
+	if err := lockWhenStarted(t, d.m, started, done); err != nil {
 		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the wait went on after the lock")
 	}
 	d.m.mu.Lock()
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound)
 	d.m.mu.Unlock()
-	if err := d.m.releaseHeldAtBound(t.Context()); err != nil {
+	if _, err := d.m.releaseHeldAtBound(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {
@@ -572,7 +563,7 @@ func TestAWaitEndingAtTheBoundEndsTheHold(t *testing.T) {
 	d.m.mu.Unlock()
 	ended, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := d.m.releaseHeldAtBound(ended); err != nil { // at the bound, ctx ended: nothing
+	if _, err := d.m.releaseHeldAtBound(ended); err != nil { // at the bound, ctx ended: nothing
 		t.Fatal(err)
 	}
 	if got := sentRefs(d.inbox(td)["c1"]); len(got) != 0 {

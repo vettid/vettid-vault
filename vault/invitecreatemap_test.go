@@ -8,13 +8,17 @@ import (
 	"github.com/vettid/vettid-relay/relayclient"
 )
 
-// mintRefusing is a relay that cannot mint an open token.
+// mintRefusing is a relay whose open-token minting fails. It hands back a real token with its error, so only the
+// vault's check of the error stops the create (an empty token would also be refused when the bundle is built).
 type mintRefusing struct {
 	Relay
 	err error
 }
 
-func (r mintRefusing) MintOpenToken(time.Duration, string) (string, error) { return "", r.err }
+func (r mintRefusing) MintOpenToken(ttl time.Duration, jti string) (string, error) {
+	tok, _ := r.Relay.MintOpenToken(ttl, jti)
+	return tok, r.err
+}
 
 // connection.invite.create's error mapping (§6.4): ttl_not_allowed for a TTL outside §6.4's set or above the relay's
 // open-token lifetime; relay_error for a failure of the open token's minting or the claim's upload, with an empty
@@ -32,7 +36,7 @@ func TestInviteCreateErrorMapping(t *testing.T) {
 		{"above the relay's open-token lifetime", "600", nil, 300, "ttl_not_allowed"},
 		{"the open token not minted", "600", func(r Relay) Relay { return mintRefusing{r, errors.New("mint failed")} }, 0, "relay_error"},
 		{"the claim refused", "600", func(r Relay) Relay {
-			return claimRefusing{r, &relayclient.Error{Status: 503, Code: "unavailable"}}
+			return claimRefusing{r, &relayclient.Error{Status: 400, Code: "bad_request"}}
 		}, 0, "relay_error"},
 		{"a control", "600", nil, 0, ""},
 	} {
@@ -60,7 +64,7 @@ func TestInviteCreateErrorMapping(t *testing.T) {
 				}
 				return
 			}
-			if r.Error.Message != "" || len(r.Body) != 0 && string(r.Body) != "{}" {
+			if r.Error.Message != "" || (len(r.Body) != 0 && string(r.Body) != "{}") {
 				t.Fatalf("%s carries a message %q or a body %s", c.want, r.Error.Message, r.Body)
 			}
 			if len(d.m.st.Invites) != invites || len(d.m.st.Issued) != issued {

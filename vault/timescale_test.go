@@ -88,7 +88,7 @@ func TestTimeScaleOwnerCheck(t *testing.T) {
 		}
 		// Due exactly at the scaled deadline.
 		f.m.mu.Lock()
-		before, at := f.m.ownerCheckState(want.Add(-time.Second)), f.m.ownerCheckState(want)
+		before, at := f.m.ownerCheckStateAt(want.Add(-time.Second)), f.m.ownerCheckStateAt(want)
 		f.m.mu.Unlock()
 		if before != OwnerCheckOK || at == OwnerCheckOK {
 			t.Fatalf("scale %d: %s before, %s at the deadline", scale, before, at)
@@ -112,7 +112,7 @@ func TestTimeScaleOwnerCheckTransition(t *testing.T) {
 	f.m.mu.Lock()
 	f.m.ownerCheckInit(t0.Add(time.Minute))
 	f.m.ownerCheckTick(t0.Add(2 * time.Hour))
-	state := f.m.ownerCheckState(t0.Add(2 * time.Hour))
+	state := f.m.ownerCheckStateAt(t0.Add(2 * time.Hour))
 	f.m.mu.Unlock()
 	if !f.m.st.OwnerCheck.Deadline.Equal(old) || state != OwnerCheckOK {
 		t.Fatalf("a deadline set before the move changed: %v %s", f.m.st.OwnerCheck.Deadline, state)

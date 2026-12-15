@@ -648,6 +648,24 @@ func (s *Session) SetRelayTime(t time.Time) { s.relayAt = t }
 // Now returns the processing time.
 func (s *Session) Now() time.Time { return s.now }
 
+// HandledAt is the vault's clock read now, while this message is handled; Now is the batch's start. For a time a
+// feature compares with times taken the same way (a call's silence, from its answer and keep-alives), so a long
+// batch does not shorten it. A session no Manager built asks its host (HandlingClock), else has only Now.
+func (s *Session) HandledAt() time.Time {
+	if s.m != nil && s.m.now != nil {
+		return s.m.now()
+	}
+	if h, ok := s.host.(HandlingClock); ok {
+		if t := h.HandledAt(); !t.IsZero() {
+			return t
+		}
+	}
+	return s.now
+}
+
+// HandlingClock is a test host's clock for Session.HandledAt (zero: the session's time).
+type HandlingClock interface{ HandledAt() time.Time }
+
 // CallsIssuer is the channel's calling-service issuer (Options.Calls); nil without one, or for a session no
 // Manager built.
 func (s *Session) CallsIssuer() CallsIssuer {

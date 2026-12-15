@@ -98,7 +98,9 @@ type Host struct {
 	// OwnerCheckState reports ("" = ok), the checks passed (with their
 	// hold changes, nil for none), the failures by ref, and how often the
 	// clock was started at enrollment.
-	Hold        string
+	Hold string
+	// Clock is the owner check's clock when asked (CheckTime); zero: the session's time.
+	Clock       time.Time
 	Passed      []*vault.HoldChange
 	PassedAudit []bool
 	CheckFailed []string
@@ -266,8 +268,15 @@ func (h *Host) RequestAccountName(first, last, _ string, now time.Time) json.Raw
 	return r.JSON()
 }
 
+// CheckTime implements vault.OwnerCheckHost: Clock (zero: the session's time).
+func (h *Host) CheckTime() time.Time { return h.Clock }
+
+// HandledAt implements vault.HandlingClock: Clock too, the vault's clock when a message is handled (zero: the
+// session's time); in production the owner check's clock is the vault's.
+func (h *Host) HandledAt() time.Time { return h.Clock }
+
 // OwnerCheckState implements vault.OwnerCheckHost.
-func (h *Host) OwnerCheckState(time.Time) string {
+func (h *Host) OwnerCheckState() string {
 	if h.Hold == "" {
 		return vault.OwnerCheckOK
 	}

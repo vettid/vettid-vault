@@ -124,8 +124,12 @@ func (i OwnerCheckInfo) Members(b *strictjson.Builder) {
 // (the credential feature runs vault.owner_check; calls, presence and
 // LEASH consult the hold). The Manager implements it.
 type OwnerCheckHost interface {
-	// OwnerCheckState is "ok", "due" or "held" (§3.6.3, §3.6.7).
-	OwnerCheckState(now time.Time) string
+	// OwnerCheckState is "ok", "due" or "held" (§3.6.3, §3.6.7), by the
+	// vault's clock when asked.
+	OwnerCheckState() string
+	// CheckTime is the time the owner check compares when asked: the
+	// vault's clock (zero: the host has none, the session's time is used).
+	CheckTime() time.Time
 	// OwnerCheckPassed records a successful check (or what starts the
 	// clock like one: a completed transfer or recovery, §3.6.1), applies
 	// a hold change and ends a hold. audit: audit owner_check.passed.
@@ -184,9 +188,22 @@ func (s *Session) ownerHost() (OwnerCheckHost, bool) {
 // without the owner check.
 func (s *Session) OwnerCheckState() string {
 	if h, ok := s.ownerHost(); ok {
-		return h.OwnerCheckState(s.now)
+		return h.OwnerCheckState()
 	}
 	return OwnerCheckOK
+}
+
+// CheckTime is the time the owner check judges against now, not the
+// batch's start: a time a feature records to be compared with the deadline
+// later (a call's answer) is taken with it. The session's time on a host
+// without the owner check.
+func (s *Session) CheckTime() time.Time {
+	if h, ok := s.ownerHost(); ok {
+		if t := h.CheckTime(); !t.IsZero() {
+			return t
+		}
+	}
+	return s.now
 }
 
 // OwnerHeld reports whether the vault is held (the hold on, past the
@@ -222,7 +239,10 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &he) && he.Code == code
 }
 
-func (h managerHost) OwnerCheckState(now time.Time) string { return h.m.ownerCheckState(now) }
+func (h managerHost) OwnerCheckState() string { return h.m.ownerCheckState() }
+
+// CheckTime implements OwnerCheckHost: the vault's clock as the owner check reads it.
+func (h managerHost) CheckTime() time.Time { return h.m.ocTime(h.m.now()) }
 
 func (h managerHost) OwnerCheckPassed(c *HoldChange, audit bool, by string, now time.Time) OwnerCheckInfo {
 	return h.m.ownerCheckPassed(c, audit, by, now)
@@ -246,15 +266,21 @@ func (m *Manager) refreshOwnerCred() {
 	m.ocCred = m.st != nil && m.hasGate() && m.credentialExists()
 }
 
-// ownerCheckState is "ok", "due" or "held" at now (§3.6.3). A vault
-// without a credential is never gated: the check needs the credential, and
-// a restricted vault (§3.5.7) must still be able to create one.
-func (m *Manager) ownerCheckState(now time.Time) string {
-	now = m.ocTime(now)
-	if !m.ownerCheckRunning() || now.Before(m.st.OwnerCheck.Deadline) {
+// ownerCheckState is "ok", "due" or "held" (§3.6.3), by the vault's clock
+// when it is asked, not a batch's start: a restricted request handled late
+// in a long batch is judged at its own time, so none is served after the
+// deadline. A vault without a credential is never gated: the check needs
+// the credential, and a restricted vault (§3.5.7) must still be able to
+// create one.
+func (m *Manager) ownerCheckState() string { return m.ownerCheckStateOn(m.ocTime(m.now())) }
+
+// ownerCheckStateOn is the state at oc, a time already read as the owner
+// check reads it (ocTime): for the tick, which judges everything at one time.
+func (m *Manager) ownerCheckStateOn(oc time.Time) string {
+	if !m.ownerCheckRunning() || oc.Before(m.st.OwnerCheck.Deadline) {
 		return OwnerCheckOK
 	}
-	if m.st.Settings.HoldOn(now) {
+	if m.st.Settings.HoldOn(oc) {
 		return OwnerCheckHeld
 	}
 	return OwnerCheckDue
@@ -398,29 +424,35 @@ func (m *Manager) ownerCheckFailed(ref string, now time.Time) {
 }
 
 // ownerCheckTick compares the time with the deadline and hold_off_until
-// (§3.6.3, §3.6.7): before each batch (at most 30 s apart), at the start
-// and after a settings change.
+// (§3.6.3, §3.6.7): before each batch or housekeeping round (at most
+// housekeepEvery apart, also while collects are refused), at the start and
+// after a settings change. The gate does not wait for it: each request is
+// judged by the clock when it is handled (ownerCheckState).
 func (m *Manager) ownerCheckTick(now time.Time) {
 	if m.st == nil || m.st.OwnerCheck == nil {
 		return
 	}
 	rec := m.st.OwnerCheck
 	set := &m.st.Settings
-	if set.HoldOff && set.HoldOffUntil != nil && !m.ocTime(now).Before(*set.HoldOffUntil) {
+	oc := m.ocTime(now) // one time for every judgment of this tick
+	if set.HoldOff && set.HoldOffUntil != nil && !oc.Before(*set.HoldOffUntil) {
 		set.HoldOff, set.HoldOffUntil = false, nil
 		set.Version++
 		m.dirty = true
 		m.record(Activity{Kind: "owner_check.hold_changed", Ref: "on:expired", Audit: true, Feed: true, Priority: "high"}, now)
 		m.notifyDevices("sync.event", strictjson.NewBuilder().String("kind", "settings.changed").Uint("version", set.Version).Bytes(), "", now)
 	}
-	gate := m.ownerCheckState(now)
+	gate := m.ownerCheckStateOn(oc)
 	if gate == OwnerCheckOK {
 		gate = ""
 	}
 	force := false
 	if gate != rec.Gate {
 		if rec.Gate == "" {
-			rec.Waiting, rec.Notices = HeldCounts{}, nil // counted from the deadline
+			// Waiting is not reset here: it counts from the deadline, and
+			// events after a crossing in the batch before this tick are
+			// counted already (countHeld). A passed check resets it.
+			rec.Notices = nil
 		}
 		rec.Gate = gate
 		m.dirty = true
@@ -430,7 +462,7 @@ func (m *Manager) ownerCheckTick(now time.Time) {
 		}
 	}
 	if rec.Gate != "" {
-		m.heldNotices(now, m.ocTime(now), force)
+		m.heldNotices(now, oc, force)
 	}
 	m.idleLockTick(now) // §3.6.8 (0.29.0, release L)
 }
@@ -510,10 +542,13 @@ func (m *Manager) heldNotices(now, oc time.Time, force bool) {
 }
 
 // countHeld counts an event that would have created a feed item while the
-// owner's devices are gated (vault.held, §3.6.3).
+// owner's devices are gated (vault.held, §3.6.3). Gated is judged by the
+// clock now, not only by the tick's last reading (rec.Gate): an event after
+// a crossing in the middle of a batch is held from the app (holdDelivers),
+// so it is counted too.
 func (m *Manager) countHeld(a Activity) {
 	rec := m.st.OwnerCheck
-	if rec == nil || rec.Gate == "" || !a.Feed {
+	if rec == nil || !a.Feed || rec.Gate == "" && m.ownerCheckState() == OwnerCheckOK {
 		return
 	}
 	switch a.Kind {
@@ -577,11 +612,11 @@ func (m *Manager) holdAllows(p *Peer, typ string, body []byte, state string) boo
 // owner's devices"). Responses are not filtered. relay.address.update is
 // listed as one the vault sends (its own relay-key rotation, §3.4); an
 // incoming one is refused whatever the hold (hAddressUpdate).
-func (m *Manager) holdDelivers(p *Peer, typ string, body json.RawMessage, now time.Time) bool {
+func (m *Manager) holdDelivers(p *Peer, typ string, body json.RawMessage) bool {
 	if p.Kind == KindConnection || p.Recovering {
 		return true
 	}
-	state := m.ownerCheckState(now)
+	state := m.ownerCheckState()
 	if state == OwnerCheckOK || state == OwnerCheckDue && p.Kind != KindApp {
 		return true
 	}
@@ -668,7 +703,7 @@ func bodyCallID(body []byte) string {
 // state alone to agents; since 0.19.0 with waiting (the vault.held
 // counts) while due or held, for a device that receives vault.held.
 func (m *Manager) ownerCheckStatus(p *Peer, now time.Time) []byte {
-	state := m.ownerCheckState(now)
+	state := m.ownerCheckState()
 	b := strictjson.NewBuilder().String("state", state)
 	if p.Kind == KindAgent {
 		return b.Bytes()

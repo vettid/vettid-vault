@@ -116,7 +116,7 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
 	}
-	if !m.holdDelivers(p, typ, body, now) {
+	if !m.holdDelivers(p, typ, body) {
 		return "" // the owner check's hold (§3.6.3): no fan-out
 	}
 	in := &envelope.Inner{ID: m.newID(now), Type: typ, TS: now, Exp: o.Exp, Body: body}

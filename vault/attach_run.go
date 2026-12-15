@@ -1192,6 +1192,39 @@ func (m *Manager) inFetchJob(r *attRunner, e *AttEntry) attJob {
 	}
 }
 
+// ownerFetchRefusal is the code that refuses owner device p's fetch now,
+// "" when none does, judged as dispatch and runBlobCall judge it (§3.6.3):
+// the vault may have gone due or held since the request, which is answered
+// up to 120 s later. Under m.mu.
+func (m *Manager) ownerFetchRefusal(p *Peer, typ string) string {
+	m.refreshOwnerCred()
+	if p.Recovering {
+		if !recoveryAllowed[typ] {
+			return "forbidden"
+		}
+		return ""
+	}
+	if st := m.ownerCheckState(); st != OwnerCheckOK && !m.holdAllows(p, typ, nil, st) {
+		return "owner_check_required"
+	}
+	return ""
+}
+
+// ownerFetchRefusalNow is ownerFetchRefusal for f's device, taking m.mu; a
+// device gone or a vault locked is refused (nothing is answered then).
+func (m *Manager) ownerFetchRefusalNow(f *attFetch) string {
+	m.mu.Lock()
+	defer m.unlockOnPanic()
+	if m.locked || m.st == nil {
+		return "unavailable"
+	}
+	p := m.st.Devices[f.device]
+	if p == nil {
+		return "unavailable"
+	}
+	return m.ownerFetchRefusal(p, f.req.Type)
+}
+
 // ownerFetchJob: message.attachment.get{content} (§10.5.1 "Fetching"): a
 // fresh blob of the stored content in the device's mailbox, answered as a
 // volatile response.
@@ -1221,6 +1254,15 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				if p == nil {
 					return
 				}
+				// Judged again under the lock the answer is sent under: the
+				// blob's key is in the answer, so it is what must not reach
+				// the owner after the deadline (the upload may have taken
+				// most of the 120 s).
+				if body != nil {
+					if c := m.ownerFetchRefusal(p, f.req.Type); c != "" {
+						body, code = nil, c
+					}
+				}
 				req := f.req
 				out := &envelope.Inner{Type: req.Type, Re: req.ID, Status: envelope.StatusOK, Body: body}
 				if code != "" {
@@ -1236,9 +1278,15 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 			var vid, mime, name, url, mailbox, token string
 			var up Relay
 			var hasName bool
+			var refused string
 			var key []byte
 			found := m.attApply(r, f.att, func(e *AttEntry, _ time.Time) {
 				p := m.st.Devices[f.device]
+				if p != nil {
+					if refused = m.ownerFetchRefusal(p, f.req.Type); refused != "" {
+						return
+					}
+				}
 				if e == nil || e.Erasing || !e.CW || p == nil || p.Standing.Token == "" {
 					return
 				}
@@ -1247,6 +1295,10 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				up = m.relayFor(token) // with the token, under the lock (§3.4 (a))
 			})
 			if !found {
+				return 0
+			}
+			if refused != "" {
+				answer(nil, refused)
 				return 0
 			}
 			if key == nil {
@@ -1276,6 +1328,14 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 			data, bkey, sum, err := envelope.SealBlob(content)
 			if err != nil {
 				answer(nil, "internal")
+				return len(content)
+			}
+			// The read may have taken most of the 120 s: judged again before
+			// the upload (and once more with the answer, which carries the key).
+			if c := m.ownerFetchRefusalNow(f); c != "" {
+				suite.Wipe(data)
+				suite.Wipe(bkey)
+				answer(nil, c)
 				return len(content)
 			}
 			bid, exp, err := up.PutBlob(withRetries(ctx), url, mailbox, token, data) // without m.mu

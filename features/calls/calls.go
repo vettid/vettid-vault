@@ -65,19 +65,22 @@ var Reasons = map[string]bool{"hangup": true, "decline": true, "busy": true, "ti
 
 // Call is one call record.
 type Call struct {
-	ID       string    `json:"id"`
-	Conn     string    `json:"conn"`
-	Dir      string    `json:"dir"`
-	Media    string    `json:"media"`
-	State    string    `json:"state"`
-	Device   string    `json:"device,omitempty"` // the local device of the call
-	Reason   string    `json:"reason,omitempty"`
-	Created  time.Time `json:"created"`
-	Exp      time.Time `json:"exp"` // the offer's exp
+	ID      string    `json:"id"`
+	Conn    string    `json:"conn"`
+	Dir     string    `json:"dir"`
+	Media   string    `json:"media"`
+	State   string    `json:"state"`
+	Device  string    `json:"device,omitempty"` // the local device of the call
+	Reason  string    `json:"reason,omitempty"`
+	Created time.Time `json:"created"`
+	Exp     time.Time `json:"exp"` // the offer's exp
+	// Answered is read from the owner check's clock (Session.CheckTime) when the answer is handled, for its
+	// comparisons with the deadline (CallAnsweredBefore, EndCallsAnsweredFrom); the vault's clock in production.
 	Answered time.Time `json:"answered,omitempty"`
-	Ended    time.Time `json:"ended,omitempty"`
-	Rang     bool      `json:"rang,omitempty"`
-	ICE      int       `json:"ice,omitempty"`
+	// Ended is when the end was handled (Session.HandledAt), never before Answered: the history's ended_at.
+	Ended time.Time `json:"ended,omitempty"`
+	Rang  bool      `json:"rang,omitempty"`
+	ICE   int       `json:"ice,omitempty"`
 	// Watched: its device said it sends call.keepalive (keepalive: true in
 	// its call.start or call.answer, C2): the 90 s rule applies to it.
 	Watched bool `json:"watched,omitempty"`
@@ -970,7 +973,10 @@ func (f *Feature) busyExcept(id string, now time.Time) bool {
 }
 
 func (f *Feature) finish(s *vault.Session, c *Call, reason string) {
-	c.State, c.Reason, c.Ended = StateEnded, reason, s.Now()
+	c.State, c.Reason, c.Ended = StateEnded, reason, s.HandledAt()
+	if c.Ended.Before(c.Answered) {
+		c.Ended = c.Answered // an end handled in the answer's batch is not stamped before it
+	}
 	f.notRinging(c.ID)
 	delete(f.alive, c.ID)
 	f.forgetUpdates(c.ID)
@@ -1118,11 +1124,12 @@ func (f *Feature) answerFromDevice(s *vault.Session, body []byte) error {
 		f.finish(s, c, "unavailable")
 		return unavailable(s, a.CallID)
 	}
-	c.State, c.Device, c.Answered, c.Watched = StateActive, s.From().ID, now, a.Keepalive
+	// Answered by the owner check's clock: compared with the deadline later (CallAnsweredBefore, EndCallsAnsweredFrom).
+	c.State, c.Device, c.Answered, c.Watched = StateActive, s.From().ID, s.CheckTime(), a.Keepalive
 	c.Form2 = c.Offer2 && a.Form2 != nil // (0.98.0) form 2 both ways: only such a call can be updated
 	f.notRinging(c.ID)
 	f.clearUnanswered(s, c.Conn, now) // an answered call from the connection clears the counts
-	f.alive[c.ID] = now               // the 90 s count from the answer until the first keep-alive
+	f.alive[c.ID] = s.HandledAt()     // the 90 s count from the answer's handling until the first keep-alive
 	s.NotifyDevicesWith("call.end", endJSON(c.ID, "answered_elsewhere"), s.From().ID, vault.SendOptions{})
 	s.Record(vault.Activity{Kind: "call.answered", ConnectionID: c.Conn, Ref: c.ID, Direction: DirIn, Audit: true})
 	return nil
@@ -1171,12 +1178,12 @@ func (f *Feature) answerFromPeer(s *vault.Session, body []byte) error {
 		endToDevices(s, c, "unavailable", "")
 		return nil
 	}
-	c.State, c.Answered = StateActive, s.Now()
+	c.State, c.Answered = StateActive, s.CheckTime() // by the owner check's clock, as the device's own answer
 	// (0.98.0) The form the call was set up in, and the device_ik that signed
 	// the answer, kept with the call for its updates.
 	c.Form2, c.PeerDeviceIK = c.Offer2 && a.Form2 != nil, append([]byte(nil), a.DeviceIK...)
 	f.notRinging(c.ID)
-	f.alive[c.ID] = c.Answered // the 90 s count from the answer until the first keep-alive
+	f.alive[c.ID] = s.HandledAt() // the 90 s count from the answer's handling until the first keep-alive
 	s.Record(vault.Activity{Kind: "call.answered", ConnectionID: c.Conn, Ref: c.ID, Direction: DirOut, Audit: true})
 	return nil
 }

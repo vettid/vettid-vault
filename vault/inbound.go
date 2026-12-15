@@ -1225,7 +1225,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// The daily owner check (§3.6.3): past the deadline the app, and
 		// with the hold on every owner device, may send only the hold's
 		// allow list. A recovering app keeps its own set (§11.11.5).
-		if st := m.ownerCheckState(now); st != OwnerCheckOK && !m.holdAllows(p, in.Type, in.Body, st) {
+		if st := m.ownerCheckState(); st != OwnerCheckOK && !m.holdAllows(p, in.Type, in.Body, st) {
 			if req {
 				m.respondError(p, in, rkey, "owner_check_required", "", now)
 			} else {

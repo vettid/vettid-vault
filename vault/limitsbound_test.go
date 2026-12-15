@@ -86,6 +86,9 @@ func TestEverySiteWithHostileLimits(t *testing.T) {
 		if m.limits.MessageTTLSeconds > maxMessageTTLSeconds {
 			t.Errorf("%d: message TTL %d kept above 14 days", v, m.limits.MessageTTLSeconds)
 		}
+		if r := m.retention(); r <= 0 || r > 14*24*time.Hour {
+			t.Errorf("%d: retention %v", v, r)
+		}
 		if b, ok := m.leaseBound(); ok && b <= 0 {
 			t.Errorf("%d: leaseBound %v", v, b)
 		}

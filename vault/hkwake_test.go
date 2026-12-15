@@ -31,14 +31,17 @@ func (r *refusingRelay) Collector(context.Context, bool) (Collector, error) {
 }
 
 // A relay that refuses every collect with an hour's retry_after holds back
-// no housekeeping: past the owner check's deadline, Run enters the held
+// no housekeeping: once the owner check's deadline passes, Run enters the held
 // state and its vault.held reaches the app within an idle round, not after
 // the hour; and the relay is asked to collect only once meanwhile.
 func TestHousekeepingRunsWhileCollectsAreRefused(t *testing.T) {
 	f := newOCFixture(t)
 	r := &refusingRelay{Relay: f.m.relay}
 	f.m.mu.Lock()
-	f.pastDeadline() // not yet ticked: nothing held, nothing told
+	// The deadline passes only once Run waits out the refused collect (Start's
+	// tick at the unlock sees it ahead).
+	rec := f.m.st.OwnerCheck
+	rec.LastAt, rec.Deadline = time.Now().Add(-24*time.Hour), time.Now().Add(300*time.Millisecond)
 	f.m.relay, f.m.collector = r, nil
 	f.m.opt.PollWait = 100 * time.Millisecond // an idle round
 	f.m.mu.Unlock()

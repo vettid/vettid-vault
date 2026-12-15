@@ -124,8 +124,9 @@ func (i OwnerCheckInfo) Members(b *strictjson.Builder) {
 // (the credential feature runs vault.owner_check; calls, presence and
 // LEASH consult the hold). The Manager implements it.
 type OwnerCheckHost interface {
-	// OwnerCheckState is "ok", "due" or "held" (§3.6.3, §3.6.7).
-	OwnerCheckState(now time.Time) string
+	// OwnerCheckState is "ok", "due" or "held" (§3.6.3, §3.6.7), by the
+	// vault's clock when asked.
+	OwnerCheckState() string
 	// OwnerCheckPassed records a successful check (or what starts the
 	// clock like one: a completed transfer or recovery, §3.6.1), applies
 	// a hold change and ends a hold. audit: audit owner_check.passed.
@@ -184,7 +185,7 @@ func (s *Session) ownerHost() (OwnerCheckHost, bool) {
 // without the owner check.
 func (s *Session) OwnerCheckState() string {
 	if h, ok := s.ownerHost(); ok {
-		return h.OwnerCheckState(s.now)
+		return h.OwnerCheckState()
 	}
 	return OwnerCheckOK
 }
@@ -222,7 +223,7 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &he) && he.Code == code
 }
 
-func (h managerHost) OwnerCheckState(now time.Time) string { return h.m.ownerCheckState(now) }
+func (h managerHost) OwnerCheckState() string { return h.m.ownerCheckState() }
 
 func (h managerHost) OwnerCheckPassed(c *HoldChange, audit bool, by string, now time.Time) OwnerCheckInfo {
 	return h.m.ownerCheckPassed(c, audit, by, now)
@@ -246,11 +247,14 @@ func (m *Manager) refreshOwnerCred() {
 	m.ocCred = m.st != nil && m.hasGate() && m.credentialExists()
 }
 
-// ownerCheckState is "ok", "due" or "held" at now (§3.6.3). A vault
-// without a credential is never gated: the check needs the credential, and
-// a restricted vault (§3.5.7) must still be able to create one.
-func (m *Manager) ownerCheckState(now time.Time) string {
-	now = m.ocTime(now)
+// ownerCheckState is "ok", "due" or "held" (§3.6.3), by the vault's clock
+// when it is asked, not a batch's start: a restricted request handled late
+// in a long batch is judged at its own time, so none is served after the
+// deadline. A vault without a credential is never gated: the check needs
+// the credential, and a restricted vault (§3.5.7) must still be able to
+// create one.
+func (m *Manager) ownerCheckState() string {
+	now := m.ocTime(m.now())
 	if !m.ownerCheckRunning() || now.Before(m.st.OwnerCheck.Deadline) {
 		return OwnerCheckOK
 	}
@@ -398,8 +402,10 @@ func (m *Manager) ownerCheckFailed(ref string, now time.Time) {
 }
 
 // ownerCheckTick compares the time with the deadline and hold_off_until
-// (§3.6.3, §3.6.7): before each batch (at most 30 s apart), at the start
-// and after a settings change.
+// (§3.6.3, §3.6.7): before each batch or housekeeping round (at most
+// housekeepEvery apart, also while collects are refused), at the start and
+// after a settings change. The gate does not wait for it: each request is
+// judged by the clock when it is handled (ownerCheckState).
 func (m *Manager) ownerCheckTick(now time.Time) {
 	if m.st == nil || m.st.OwnerCheck == nil {
 		return
@@ -413,7 +419,7 @@ func (m *Manager) ownerCheckTick(now time.Time) {
 		m.record(Activity{Kind: "owner_check.hold_changed", Ref: "on:expired", Audit: true, Feed: true, Priority: "high"}, now)
 		m.notifyDevices("sync.event", strictjson.NewBuilder().String("kind", "settings.changed").Uint("version", set.Version).Bytes(), "", now)
 	}
-	gate := m.ownerCheckState(now)
+	gate := m.ownerCheckState()
 	if gate == OwnerCheckOK {
 		gate = ""
 	}
@@ -581,7 +587,7 @@ func (m *Manager) holdDelivers(p *Peer, typ string, body json.RawMessage, now ti
 	if p.Kind == KindConnection || p.Recovering {
 		return true
 	}
-	state := m.ownerCheckState(now)
+	state := m.ownerCheckState()
 	if state == OwnerCheckOK || state == OwnerCheckDue && p.Kind != KindApp {
 		return true
 	}
@@ -668,7 +674,7 @@ func bodyCallID(body []byte) string {
 // state alone to agents; since 0.19.0 with waiting (the vault.held
 // counts) while due or held, for a device that receives vault.held.
 func (m *Manager) ownerCheckStatus(p *Peer, now time.Time) []byte {
-	state := m.ownerCheckState(now)
+	state := m.ownerCheckState()
 	b := strictjson.NewBuilder().String("state", state)
 	if p.Kind == KindAgent {
 		return b.Bytes()

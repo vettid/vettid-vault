@@ -381,7 +381,7 @@ func TestOwnerCheckSettings(t *testing.T) {
 	if c := set(f.app, 2, `"owner_check.interval_seconds":3600`); c != "" {
 		t.Fatal(c)
 	}
-	if f.m.ownerCheckState(time.Now()) != OwnerCheckHeld || f.oc.started != 1 {
+	if f.m.ownerCheckState() != OwnerCheckHeld || f.oc.started != 1 {
 		t.Fatal("not held at once")
 	}
 	if r := f.req(t, f.app, TypeOwnerCheck, `{"ok":true,"hold":false,"until":"`+time.Now().Add(48*time.Hour).UTC().Format(time.RFC3339)+`"}`); errCode(r) != "" {
@@ -472,19 +472,19 @@ func TestOwnerCheckClockStart(t *testing.T) {
 		t.Fatalf("clock started without a credential: %+v", rec)
 	}
 	d.m.ownerCheckEnrolled(time.Now().Add(-48 * time.Hour))
-	if d.m.ownerCheckState(time.Now()) != OwnerCheckOK {
+	if d.m.ownerCheckState() != OwnerCheckOK {
 		t.Fatal("a vault without a credential is gated")
 	}
 	oc.noCred = false
 	d.m.refreshOwnerCred()
-	if d.m.ownerCheckState(time.Now()) != OwnerCheckHeld {
+	if d.m.ownerCheckState() != OwnerCheckHeld {
 		t.Fatal("not held")
 	}
 	d.m.ownerCheckTick(time.Now())
 	d.m.st.OwnerCheck.Failures = 3
 	d.m.ownerCheckEnrolled(time.Now())
 	if rec := d.m.st.OwnerCheck; rec.Deadline.Before(time.Now().Add(23*time.Hour)) || rec.Failures != 0 || rec.Gate != "" ||
-		d.m.ownerCheckState(time.Now()) != OwnerCheckOK {
+		d.m.ownerCheckState() != OwnerCheckOK {
 		t.Fatalf("a new credential did not start the clock fresh: %+v", rec)
 	}
 	d2 := newDevFixture(t)
@@ -1021,4 +1021,12 @@ func TestShorterIntervalMidCall(t *testing.T) {
 	if len(k.endsAt) != 1 || !k.endsAt[0].Equal(want) {
 		t.Fatalf("the hold's calls ended from %v, want the new deadline %v", k.endsAt, want)
 	}
+}
+
+// ownerCheckStateAt is ownerCheckState with the vault's clock reading t, for a test that judges a given time.
+func (m *Manager) ownerCheckStateAt(t time.Time) string {
+	saved := m.now
+	m.now = func() time.Time { return t }
+	defer func() { m.now = saved }()
+	return m.ownerCheckState()
 }

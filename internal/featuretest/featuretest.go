@@ -262,7 +262,7 @@ func (h *Host) RequestAccountName(first, last, _ string, now time.Time) json.Raw
 }
 
 // OwnerCheckState implements vault.OwnerCheckHost.
-func (h *Host) OwnerCheckState(time.Time) string {
+func (h *Host) OwnerCheckState() string {
 	if h.Hold == "" {
 		return vault.OwnerCheckOK
 	}

@@ -16,7 +16,7 @@ const (
 	// collect after the 90 s, at least every 25 s, §12.2).
 	KeepaliveEvery   = 30 * time.Second
 	KeepaliveSilence = 90 * time.Second
-	// CollectGap: a longer time between two housekeepings is time the
+	// CollectGap: a longer time between two collects that returned is time the
 	// vault was not collecting (a relay blip, a task swap). The device's
 	// keep-alives may not have reached it, so the count starts again, as
 	// at the unlock.

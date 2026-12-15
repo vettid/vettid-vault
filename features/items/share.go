@@ -1154,6 +1154,7 @@ func (f *Feature) ConnectionRemoved(_ *vault.Session, conn string) {
 	delete(f.st.Profile.Peers, conn)
 	delete(f.st.Profile.Contract, conn)
 	delete(f.st.Profile.Claimed, conn)
+	delete(f.st.Profile.Owed, conn) // never sent: no mark lingers until a batch end finds it gone
 }
 
 // DeviceRemoved implements vault.DeviceRemovedObserver: an unlinked

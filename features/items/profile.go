@@ -205,6 +205,7 @@ func (f *Feature) BatchEnd(s *vault.Session) {
 			continue
 		}
 		if c.IsService() && service == nil {
+			// Not reached: the core gate above returned when there is no current core.
 			if service, ok = f.serviceBody(s, f.st.Profile.Shared); !ok {
 				continue
 			}

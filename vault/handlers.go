@@ -1059,8 +1059,6 @@ func (s *Session) StateChanged() {
 	}
 }
 
-// AppFeature reports whether the last features list of the member's app carries name (0.89.0; false on a host
-// that does not know).
 // DeletionPending reports whether the vault's deletion is marked and not
 // yet finished (§12.5): features send nothing more of their own.
 func (s *Session) DeletionPending() bool {
@@ -1070,6 +1068,8 @@ func (s *Session) DeletionPending() bool {
 	return false
 }
 
+// AppFeature reports whether the last features list of the member's app carries name (0.89.0; false on a host
+// that does not know).
 func (s *Session) AppFeature(name string) bool {
 	if h, ok := s.host.(interface{ AppFeature(string) bool }); ok {
 		return h.AppFeature(name)

@@ -38,8 +38,8 @@ func markOwed(t *testing.T, e *env, s *vault.Session, id string) {
 	}
 }
 
-// A removed connection's mark goes with its record (ConnectionRemoved): a connection that comes back under the same
-// id (a new invitation) is not sent the old update.
+// A removed connection's mark goes with its record (ConnectionRemoved). A new invitation gets a new id, so this is a
+// guard: nothing owed is left behind under an id that is gone.
 func TestOwedMarkGoesWithTheConnection(t *testing.T) {
 	e, s := owedEnv(t)
 	markOwed(t, e, s, "cA")

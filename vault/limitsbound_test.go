@@ -46,8 +46,12 @@ func TestNormalLimitsBoundsEverySecondsLimit(t *testing.T) {
 			var l Limits
 			*field(&l) = c.in
 			got := normalLimits(l)
-			if v := *field(&got); v != c.want {
-				t.Errorf("%s %d: %d, want %d", name, c.in, v, c.want)
+			want := c.want
+			if name == "message_ttl_seconds" {
+				want = min(want, maxMessageTTLSeconds) // also at most 14 days (TestMessageTTLIsCappedAt14Days)
+			}
+			if v := *field(&got); v != want {
+				t.Errorf("%s %d: %d, want %d", name, c.in, v, want)
 			}
 		}
 	}
@@ -79,8 +83,8 @@ func TestEverySiteWithHostileLimits(t *testing.T) {
 			MessageTTLSeconds: v, VisibilityTimeoutSeconds: v, MaxTokenLifetimeSeconds: v,
 			OpenTokenMaxLifetimeSeconds: v, ClaimTTLSeconds: v,
 		})}
-		if r := m.staleReach(); r < StaleReach {
-			t.Errorf("%d: staleReach %v below StaleReach", v, r)
+		if m.limits.MessageTTLSeconds > maxMessageTTLSeconds {
+			t.Errorf("%d: message TTL %d kept above 14 days", v, m.limits.MessageTTLSeconds)
 		}
 		if b, ok := m.leaseBound(); ok && b <= 0 {
 			t.Errorf("%d: leaseBound %v", v, b)
@@ -114,7 +118,7 @@ func (r hostileLimits) Register(ctx context.Context) (Limits, error) {
 func TestTheVaultKeepsBoundedLimits(t *testing.T) {
 	bounded := func(m *Manager) bool {
 		l := m.limits
-		return l.MessageTTLSeconds == maxLimitSeconds && l.VisibilityTimeoutSeconds == maxLimitSeconds &&
+		return l.MessageTTLSeconds == maxMessageTTLSeconds && l.VisibilityTimeoutSeconds == maxLimitSeconds &&
 			l.MaxTokenLifetimeSeconds == maxLimitSeconds && l.OpenTokenMaxLifetimeSeconds == 0 && l.ClaimTTLSeconds == 0
 	}
 	f := newFixture(t)

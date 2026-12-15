@@ -1087,20 +1087,17 @@ func TestR30ResealedUnstored(t *testing.T) {
 	}
 }
 
-// #217 review 5: a relay holding messages longer than 14 days lengthens the
-// stale bound to its TTL plus the skew.
+// #217 review 5, as the owner decided since (GC #27485): a relay that reports a message TTL above 14 days does not
+// lengthen the stale bound. Its TTL is taken as 14 days, and the bound is the last token's exp plus StaleReach.
 func TestR30StaleReachRelayTTL(t *testing.T) {
-	m := &Manager{}
-	if got := m.staleReach(); got != StaleReach {
-		t.Fatalf("no TTL: %v, want %v", got, StaleReach)
-	}
-	m.limits.MessageTTLSeconds = 14 * 24 * 3600
-	if got := m.staleReach(); got != StaleReach {
-		t.Fatalf("14 days: %v, want %v", got, StaleReach)
-	}
-	m.limits.MessageTTLSeconds = 20 * 24 * 3600
-	if got := m.staleReach(); got != 20*24*time.Hour+envelope.MaxClockSkewFuture {
-		t.Fatalf("20 days: %v", got)
+	exp := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	p := &Peer{ID: "c1", Kind: KindConnection}
+	for _, ttl := range []int64{0, 14 * 24 * 3600, 20 * 24 * 3600} {
+		m := &Manager{st: &State{Issued: []IssuedToken{{JTI: "j1", PeerID: p.ID, Exp: exp}}}}
+		m.limits = normalLimits(Limits{MessageTTLSeconds: ttl})
+		if got := m.staleReachUntil(p); !got.Equal(exp.Add(StaleReach)) {
+			t.Fatalf("relay TTL %d s: until %v, want %v", ttl, got, exp.Add(StaleReach))
+		}
 	}
 }
 

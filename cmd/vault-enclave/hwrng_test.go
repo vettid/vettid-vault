@@ -7,6 +7,8 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"io"
+	"io/fs"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -66,11 +68,97 @@ func TestCheckHWRNGDevelopment(t *testing.T) {
 	}
 }
 
-// A long value is cut in the error, so a strange file cannot flood the log.
+// A long value is cut in the error, rng_available's too, so a strange file cannot flood the log.
 func TestCheckHWRNGCutsALongValue(t *testing.T) {
-	err := checkHWRNG(fstest.MapFS{hwrngPath: {Data: bytes.Repeat([]byte("x"), 4096)}}, false, &bytes.Buffer{})
-	if err == nil || len(err.Error()) > 200 {
+	long := &fstest.MapFile{Data: bytes.Repeat([]byte("x"), 4096)}
+	err := checkHWRNG(fstest.MapFS{hwrngPath: long, hwrngAvailablePath: long}, false, &bytes.Buffer{})
+	if err == nil || len(err.Error()) > 400 {
 		t.Fatalf("error %d bytes long: %v", len(err.Error()), err)
+	}
+}
+
+// A refusal names what the kernel has (rng_available), or why it cannot be read: a non-debug enclave has no shell,
+// so the console's line is the record.
+func TestARefusalNamesTheAvailableRNGs(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		root fstest.MapFS
+		want string
+	}{
+		{"another RNG", fstest.MapFS{
+			hwrngPath:          {Data: []byte("smccc_trng\n")},
+			hwrngAvailablePath: {Data: []byte("smccc_trng nsm-hwrng\n")},
+		}, `rng_available reads "smccc_trng nsm-hwrng\n"`},
+		{"rng_current missing", fstest.MapFS{
+			hwrngAvailablePath: {Data: []byte("nsm-hwrng\n")},
+		}, `rng_available reads "nsm-hwrng\n"`},
+		{"rng_available missing", fstest.MapFS{
+			hwrngPath: {Data: []byte("none\n")},
+		}, "rng_available cannot be read"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := checkHWRNG(c.root, false, &bytes.Buffer{})
+			if err == nil || !strings.Contains(err.Error(), c.want) {
+				t.Fatalf("checkHWRNG = %v, want it to contain %s", err, c.want)
+			}
+		})
+	}
+}
+
+// countingFS serves one file whose reads fail the test past max bytes (or which fails after its data with err).
+type countingFS struct {
+	t    *testing.T
+	data []byte
+	max  int
+	err  error
+}
+
+func (c *countingFS) Open(name string) (fs.File, error) {
+	if name != hwrngPath {
+		return nil, fs.ErrNotExist
+	}
+	return &countingFile{fs: c}, nil
+}
+
+type countingFile struct {
+	fs  *countingFS
+	off int
+}
+
+func (f *countingFile) Stat() (fs.FileInfo, error) { return nil, errors.New("no stat") }
+func (f *countingFile) Close() error               { return nil }
+func (f *countingFile) Read(p []byte) (int, error) {
+	if f.off >= len(f.fs.data) {
+		if f.fs.err != nil {
+			return 0, f.fs.err
+		}
+		return 0, io.EOF
+	}
+	n := copy(p, f.fs.data[f.off:])
+	f.off += n
+	if f.fs.max > 0 && f.off > f.fs.max {
+		f.fs.t.Errorf("read %d bytes of rng_current, more than %d", f.off, f.fs.max)
+	}
+	return n, nil
+}
+
+// The read stops one byte past the cap (hwrngReadMax+1), whatever the file's size: a huge or endless file is never read
+// whole.
+func TestTheReadIsCapped(t *testing.T) {
+	root := &countingFS{t: t, data: append([]byte("nsm-hwrng\n"), bytes.Repeat([]byte("x"), 1<<20)...), max: hwrngReadMax + 1}
+	if err := checkHWRNG(root, false, &bytes.Buffer{}); err == nil {
+		t.Fatal("an oversized rng_current was accepted")
+	}
+}
+
+// A read that returns the right name and then an I/O error is refused: the value is not known whole.
+func TestAReadErrorAfterTheNameIsRefused(t *testing.T) {
+	for _, data := range []string{"nsm-hwrng\n", "nsm-hwrng"} {
+		root := &countingFS{t: t, data: []byte(data), err: errors.New("EIO")}
+		err := checkHWRNG(root, false, &bytes.Buffer{})
+		if err == nil || !errors.Is(err, errHWRNG) || !strings.Contains(err.Error(), "EIO") {
+			t.Fatalf("%q then EIO: checkHWRNG = %v, want a refusal naming the error", data, err)
+		}
 	}
 }
 

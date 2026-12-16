@@ -444,21 +444,26 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    6.6.158 for the test EIF; `/proc/cmdline` equals `cmdline`.
 3. NSM built in: `/dev/nsm` exists without any module load; no `nsm.ko`
    left in `/`; `nsm.measurements` and `nsm.attestation_verifies` pass;
-   attested PCR0 equals CI's; the NSM hwrng feeds entropy (no blocking
-   `getrandom`, time to first hello). That the kernel's selected hardware
-   RNG is the NSM's is now checked in code: a release enclave reads
+   attested PCR0 equals CI's; record whether `getrandom` blocks, and the
+   time to first hello, as a startup-readiness check (neither shows which
+   source supplied the entropy, and selection is a separate fact). That
+   the kernel's selected hardware RNG is the NSM's is now checked in code:
+   a release enclave reads
    `/sys/devices/virtual/misc/hw_random/rng_current` at start, before the
-   NSM is opened and before any key is made, and refuses to start unless it
-   reads exactly `nsm-hwrng` (`checkHWRNG`, cmd/vault-enclave; a
+   NSM is opened and before any key is made, and refuses to start unless
+   it reads exactly `nsm-hwrng` (`checkHWRNG`, cmd/vault-enclave; a
    development build is not checked and logs so). It is a selection check:
    it names the provider selected at that instant, and shows neither that
-   the NSM's bytes reached the CSPRNG before the first key nor that the NSM
-   is its only source (`random.trust_cpu=on`). **Record `rng_current` and
-   `rng_available` on a real staging enclave before any release carries
-   the check:** the config also enables `HW_RANDOM_ARM_SMCCC_TRNG`,
-   `VIRTIO` and `CN10K`, and one of them at the default quality (1024)
-   would outrank `nsm-hwrng` (1000), so every release enclave would refuse
-   to start. If `rng_current` is not `nsm-hwrng`, the fix is the kernel
+   the NSM's bytes reached the CSPRNG before the first key nor that the
+   NSM is its only source (`random.trust_cpu=on`). **Record `rng_current`
+   and `rng_available` on a real staging enclave before any release
+   carries the check** (the self-test's `kernel.hwrng` line,
+   docs/SMOKE.md, which every release's smoke test records; a non-debug
+   enclave has no shell, and an enclave that refuses names both on its
+   console): the config also enables `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO`
+   and `CN10K`, and one of them at the default quality (1024) would
+   outrank `nsm-hwrng` (1000), so every release enclave would refuse to
+   start. If `rng_current` is not `nsm-hwrng`, the fix is the kernel
    config, not a looser check.
 4. vsock, TLS egress, KMS with attestation, S3 checks; the capacity run
    with no stall (the vsock patch rebased onto 6.6.158).

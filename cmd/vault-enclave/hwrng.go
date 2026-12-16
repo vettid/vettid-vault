@@ -11,6 +11,10 @@ import (
 // a device that feeds the kernel CSPRNG every key is drawn from (getrandom).
 const hwrngPath = "sys/devices/virtual/misc/hw_random/rng_current"
 
+// hwrngAvailablePath lists the hardware RNGs the kernel has (rng_available):
+// named in a refusal, so the console shows what could have been selected.
+const hwrngAvailablePath = "sys/devices/virtual/misc/hw_random/rng_available"
+
 // wantHWRNG is the Nitro Security Module's RNG (docs/KERNEL.md): the
 // hardware RNG a release enclave requires.
 const wantHWRNG = "nsm-hwrng"
@@ -20,8 +24,30 @@ const wantHWRNG = "nsm-hwrng"
 var errHWRNG = errors.New("the hardware RNG check failed (nsm-hwrng required)")
 
 // hwrngReadMax caps the read: the kernel writes the provider's name and a
-// newline, a few bytes; more is no provider's name.
+// newline, a few bytes; more is no provider's name. rng_available, a list,
+// is read to the same cap: it is only reported.
 const hwrngReadMax = 64
+
+// readHWRNG reads root's path, at most hwrngReadMax+1 bytes (one more than
+// any value checkHWRNG accepts, so a longer file is seen as longer).
+func readHWRNG(root fs.FS, path string) ([]byte, error) {
+	f, err := root.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, hwrngReadMax+1))
+}
+
+// hwrngAvailable is rng_available for a refusal's message, cut to
+// hwrngReadMax bytes, or why it cannot be read.
+func hwrngAvailable(root fs.FS) string {
+	b, err := readHWRNG(root, hwrngAvailablePath)
+	if err != nil {
+		return fmt.Sprintf("/%s cannot be read: %v", hwrngAvailablePath, err)
+	}
+	return fmt.Sprintf("/%s reads %q", hwrngAvailablePath, b[:min(len(b), hwrngReadMax)])
+}
 
 // checkHWRNG is the enclave's first check at start, before the first ETK or
 // any other key is generated: the kernel's current hardware RNG (root's
@@ -40,17 +66,12 @@ func checkHWRNG(root fs.FS, dev bool, log io.Writer) error {
 		fmt.Fprintln(log, "vault-enclave: DEVELOPMENT build: the hardware RNG is not checked (a release enclave requires nsm-hwrng)")
 		return nil
 	}
-	f, err := root.Open(hwrngPath)
+	b, err := readHWRNG(root, hwrngPath)
 	if err != nil {
-		return fmt.Errorf("%w: /%s cannot be read: %v", errHWRNG, hwrngPath, err)
-	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, hwrngReadMax+1))
-	if err != nil {
-		return fmt.Errorf("%w: /%s cannot be read: %v", errHWRNG, hwrngPath, err)
+		return fmt.Errorf("%w: /%s cannot be read: %v; %s", errHWRNG, hwrngPath, err, hwrngAvailable(root))
 	}
 	if got := string(b); got != wantHWRNG && got != wantHWRNG+"\n" {
-		return fmt.Errorf("%w: /%s reads %q", errHWRNG, hwrngPath, b[:min(len(b), hwrngReadMax)])
+		return fmt.Errorf("%w: /%s reads %q; %s", errHWRNG, hwrngPath, b[:min(len(b), hwrngReadMax)], hwrngAvailable(root))
 	}
 	return nil
 }

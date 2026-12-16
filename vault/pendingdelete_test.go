@@ -61,3 +61,20 @@ func TestAPendingMailboxDeletionEndsWithin5s(t *testing.T) {
 		t.Fatalf("the old mailbox was not asked after 5 s: %q", got)
 	}
 }
+
+// The pending mailbox's cap is derived from step 2's Others context, not from Background or the deletion's own: with
+// Others shorter than Pending, the stalled pending deletion is given at most Others (its context's deadline, as the
+// relay saw it), and the deletion ends within a small multiple of it.
+func TestAPendingMailboxsCapIsWithinOthers(t *testing.T) {
+	const others = 300 * time.Millisecond
+	fx, _, pmb, el := pendingStalls(t, others, 5*time.Second)
+	fx.w.mu.Lock()
+	budget, asked := fx.w.stallBudget[pmb]
+	fx.w.mu.Unlock()
+	if !asked || budget > others {
+		t.Fatalf("the pending deletion was given %v (asked %v), want at most Others %v", budget, asked, others)
+	}
+	if el > 2*time.Second {
+		t.Fatalf("the deletion took %v with Others %v", el, others)
+	}
+}

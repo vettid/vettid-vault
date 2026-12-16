@@ -9,15 +9,16 @@ import (
 )
 
 // hwrngPath is the kernel's current hardware RNG, under the root (sysfs):
-// the device that feeds the entropy pool every key is drawn from.
+// a device that feeds the kernel CSPRNG every key is drawn from (getrandom).
 const hwrngPath = "sys/devices/virtual/misc/hw_random/rng_current"
 
-// wantHWRNG is the Nitro Security Module's RNG (docs/KERNEL.md): the only
-// source a release enclave takes its keys from.
+// wantHWRNG is the Nitro Security Module's RNG (docs/KERNEL.md): the
+// hardware RNG a release enclave requires.
 const wantHWRNG = "nsm-hwrng"
 
-// errHWRNG: the hardware RNG is not the NSM's, or cannot be read.
-var errHWRNG = errors.New("the hardware RNG is not nsm-hwrng")
+// errHWRNG: the hardware RNG is not known to be the NSM's (another one, or
+// the file cannot be read).
+var errHWRNG = errors.New("the hardware RNG check failed (nsm-hwrng required)")
 
 // checkHWRNG is the enclave's first check at start, before the first ETK or
 // any other key is generated: the kernel's current hardware RNG (root's

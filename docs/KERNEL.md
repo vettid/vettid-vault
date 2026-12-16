@@ -446,7 +446,7 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    left in `/`; `nsm.measurements` and `nsm.attestation_verifies` pass;
    attested PCR0 equals CI's; the NSM hwrng feeds entropy (no blocking
    `getrandom`, time to first hello). That the kernel's current hardware
-   RNG is the NSM's is no longer a manual step: a release enclave reads
+   RNG is the NSM's is now checked in code: a release enclave reads
    `/sys/devices/virtual/misc/hw_random/rng_current` at start, before the
    NSM is opened and before any key is made, and refuses to start unless it
    reads `nsm-hwrng` (`checkHWRNG`, cmd/vault-enclave; a development build

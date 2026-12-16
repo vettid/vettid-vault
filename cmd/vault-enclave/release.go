@@ -40,7 +40,8 @@ func platform() (supervisor.Config, error) {
 		return supervisor.Config{}, errTestCost
 	}
 	// Before the NSM is opened and before any key is made (the ETKs are the
-	// supervisor's, after this): the keys' entropy is the NSM's RNG.
+	// supervisor's, after this): the kernel CSPRNG every key is drawn from
+	// (getrandom) is fed by the current hardware RNG, which must be the NSM's.
 	if err := checkHWRNG(os.DirFS("/"), false, os.Stderr); err != nil {
 		return supervisor.Config{}, err
 	}

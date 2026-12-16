@@ -62,19 +62,27 @@ func TestCheckHWRNGCutsALongValue(t *testing.T) {
 	}
 }
 
-// The release platform makes the check first: before the NSM is opened and before the supervisor (which makes the
-// ETKs) exists. platform() needs the NSM device, so its order is read from the source.
+// The release platform makes the check first, and stops on its error: before the NSM is opened and before the
+// supervisor (which makes the ETKs) exists. platform() needs the NSM device, so its order is read from the source.
 func TestTheReleasePlatformChecksTheRNGFirst(t *testing.T) {
 	src, err := os.ReadFile("release.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(src)
-	body := s[strings.Index(s, "func platform() (supervisor.Config, error) {"):]
-	body = body[:strings.Index(body, "\n}\n")]
-	check := strings.Index(body, `checkHWRNG(os.DirFS("/"), false, os.Stderr)`)
+	start := strings.Index(s, "func platform() (supervisor.Config, error) {")
+	if start < 0 {
+		t.Fatal("release.go: no func platform()")
+	}
+	body := s[start:]
+	end := strings.Index(body, "\n}\n")
+	if end < 0 {
+		t.Fatal("release.go: platform() does not end")
+	}
+	body = body[:end]
+	check := strings.Index(body, "if err := checkHWRNG(os.DirFS(\"/\"), false, os.Stderr); err != nil {\n\t\treturn supervisor.Config{}, err\n\t}")
 	open := strings.Index(body, "nsm.Open()")
 	if check < 0 || open < 0 || check > open {
-		t.Fatalf("release platform(): the RNG check at %d, the NSM opened at %d: the check must come first", check, open)
+		t.Fatalf("release platform(): the RNG check (returning its error) at %d, the NSM opened at %d: the check must come first", check, open)
 	}
 }

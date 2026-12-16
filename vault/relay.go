@@ -548,12 +548,21 @@ func (r *ClientRelay) Register(ctx context.Context) (Limits, error) {
 // a margin without overflowing.
 const maxLimitSeconds int64 = 100 * 365 * 24 * 60 * 60
 
+// maxMessageTTLSeconds is the most of a relay's message_ttl_seconds the vault
+// relies on: 14 days, which RELAY-PROTOCOL §6.1 promises for a relay that
+// serves vaults (VAULT-MESSAGING §8.3 case 6, §3.4.2 RK14; owner decision a,
+// GC #27485). A non-conforming relay's longer TTL is taken as 14 days, so it
+// cannot make the vault keep a stale connection's messages, hold the unlock's
+// drain or prune nothing for longer.
+const maxMessageTTLSeconds int64 = 14 * 24 * 60 * 60
+
 // normalLimits keeps the relay's true-only flags (reports_tombstones,
 // pair_codes) as true or absent, never as the relay sent them: the limits
 // are kept in memory and in the stored state (PendingRelay.Limits), and a
 // relay's answer may be as large as its body. Each limit in seconds is
 // kept between 0 (a negative one counts as absent) and maxLimitSeconds,
-// so every site that makes a time.Duration of one can trust it.
+// so every site that makes a time.Duration of one can trust it; the message
+// TTL at most maxMessageTTLSeconds.
 func normalLimits(l Limits) Limits {
 	flag := func(raw json.RawMessage) json.RawMessage {
 		var b bool
@@ -564,7 +573,7 @@ func normalLimits(l Limits) Limits {
 	}
 	l.ReportsTombstones, l.PairCodes = flag(l.ReportsTombstones), flag(l.PairCodes)
 	secs := func(v int64) int64 { return min(max(v, 0), maxLimitSeconds) }
-	l.MessageTTLSeconds = secs(l.MessageTTLSeconds)
+	l.MessageTTLSeconds = min(secs(l.MessageTTLSeconds), maxMessageTTLSeconds)
 	l.VisibilityTimeoutSeconds = secs(l.VisibilityTimeoutSeconds)
 	l.MaxTokenLifetimeSeconds = secs(l.MaxTokenLifetimeSeconds)
 	l.OpenTokenMaxLifetimeSeconds = secs(l.OpenTokenMaxLifetimeSeconds)

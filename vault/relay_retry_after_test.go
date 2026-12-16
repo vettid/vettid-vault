@@ -224,6 +224,9 @@ func TestBlobMaintenanceWaitsTheRelay(t *testing.T) {
 				if calls != want {
 					t.Fatalf("first pass: %d calls, want %d", calls, want)
 				}
+				if rel.once != 0 { // each maintenance site keeps relayclient's retries (withRetries)
+					t.Fatalf("%d blob calls without relayclient's retries", rel.once)
+				}
 				if !c.waits {
 					return
 				}

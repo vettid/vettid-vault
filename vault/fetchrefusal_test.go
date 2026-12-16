@@ -54,6 +54,9 @@ func TestOwnerFetchRefusal(t *testing.T) {
 	if c := judgeAs("vault.status"); c != "" {
 		t.Fatalf("a recovering device's allowed request, holder gone: %q", c)
 	}
+	if c := judgeAs("message.attachment.get"); c != "credential_required" {
+		t.Fatalf("a recovering device's request recovery does not allow, holder gone: %q, want credential_required (dispatch's)", c)
+	}
 	f.oc.noHolder, f.oc.noCred = false, true
 	if c := judgeAs("vault.status"); c != "credential_required" {
 		t.Fatalf("a recovering device, no credential at all: %q, want credential_required", c)

@@ -114,7 +114,9 @@ func (m *Manager) staleReachUntil(p *Peer) time.Time {
 		return last
 	}
 	// A relay's message TTL is taken as at most 14 days (normalLimits), so
-	// StaleReach covers anything deposited under the last token.
+	// StaleReach covers anything deposited under the last token on a
+	// conforming relay (RELAY-PROTOCOL §6.1); one that keeps messages
+	// longer can still deliver after it (VAULT-MESSAGING §8.3 case 6).
 	return last.Add(StaleReach)
 }
 

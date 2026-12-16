@@ -1192,13 +1192,19 @@ func (m *Manager) inFetchJob(r *attRunner, e *AttEntry) attJob {
 	}
 }
 
-// ownerFetchRefusal is the code that refuses owner device p's fetch now,
-// "" when none does, judged as dispatch and runBlobCall judge it (§3.6.3):
-// the vault may have gone due or held since the request, which is answered
-// up to 120 s later. Under m.mu.
+// ownerFetchRefusal is the code that refuses owner device p's request of
+// typ now, "" when none does, judged as dispatch judges it: the vault may
+// have lost its credential's holder (credential_required), gone due or
+// held (§3.6.3), or p's recovery may not allow typ, since the request was
+// taken. The one rule for both answers given after their request: an
+// attachment's fetch (up to 120 s later) and a blob call (runBlobCall).
+// Under m.mu.
 func (m *Manager) ownerFetchRefusal(p *Peer, typ string) string {
 	m.refreshOwnerCred()
-	if p.Recovering {
+	switch {
+	case !m.credentialReady() && !(p.Recovering && m.credentialExists()):
+		return "credential_required"
+	case p.Recovering:
 		if !recoveryAllowed[typ] {
 			return "forbidden"
 		}
@@ -1257,7 +1263,12 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				// Judged again under the lock the answer is sent under: the
 				// blob's key is in the answer, so it is what must not reach
 				// the owner after the deadline (the upload may have taken
-				// most of the 120 s).
+				// most of the 120 s). A blob already put in the device's
+				// mailbox stays there: the vault can delete only its own
+				// mailbox's blobs, and this one is sealed with a key that is
+				// never sent, so it is unreadable and ends with the relay's
+				// blob TTL (counted against the vault's sender share until
+				// then).
 				if body != nil {
 					if c := m.ownerFetchRefusal(p, f.req.Type); c != "" {
 						body, code = nil, c

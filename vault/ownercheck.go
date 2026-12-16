@@ -454,6 +454,12 @@ func (m *Manager) ownerCheckTick(now time.Time) {
 			// counted already (countHeld). A passed check resets it.
 			rec.Notices = nil
 		}
+		if gate == "" {
+			// The gate cleared without a passed check (the credential
+			// gone, so the check no longer runs): the counts were the
+			// gate's and go with it, as a passed check resets them.
+			rec.Waiting = HeldCounts{}
+		}
 		rec.Gate = gate
 		m.dirty = true
 		force = gate != ""

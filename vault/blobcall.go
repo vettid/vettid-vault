@@ -178,19 +178,10 @@ func (m *Manager) runBlobCall(r *attRunner, deviceID string, req envelope.Inner,
 	now := m.now()
 	ctx := context.Background()
 	if code == "" {
-		// The hold and recovery are checked again as dispatch does: the
-		// vault may have gone overdue or into recovery during the fetch.
-		m.refreshOwnerCred()
-		switch {
-		case !m.credentialReady() && !(p.Recovering && m.credentialExists()):
-			code = "credential_required"
-		case !p.Recovering:
-			if st := m.ownerCheckState(); st != OwnerCheckOK && !m.holdAllows(p, req.Type, nil, st) {
-				code = "owner_check_required"
-			}
-		case !recoveryAllowed[req.Type]:
-			code = "forbidden"
-		}
+		// The credential, the hold and recovery are checked again as
+		// dispatch does: the vault may have gone overdue or into recovery
+		// during the fetch.
+		code = m.ownerFetchRefusal(p, req.Type)
 	}
 	if code != "" {
 		m.respondError(p, &req, rkey, code, "", now)

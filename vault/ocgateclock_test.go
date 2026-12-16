@@ -83,12 +83,13 @@ func TestTheOwnerCheckGateReadsTheClockAtTheRequest(t *testing.T) {
 // probe reads, in the handler that crossed the deadline, what the owner check says to a feature now; it then
 // records an event that would make a feed item and offers the app a feed.event, as a message arriving then would.
 type probe struct {
-	state string
-	at    time.Time
+	state   string
+	at      time.Time
+	handled time.Time // Session.HandledAt, the Manager's clock now
 }
 
 func (p *probe) run(s *Session) {
-	p.state, p.at = s.OwnerCheckState(), s.CheckTime()
+	p.state, p.at, p.handled = s.OwnerCheckState(), s.CheckTime(), s.HandledAt()
 	s.Record(Activity{Kind: "message.received", Ref: "probe", Feed: true})
 	s.NotifyAllDevices("feed.event", json.RawMessage(`{"kind":"message.received"}`)) // the app sent test.cross: all, so it is offered too
 }
@@ -135,6 +136,9 @@ func TestAMidBatchCrossingIsSeenByEveryJudgment(t *testing.T) {
 	}
 	if !probe.at.Equal(crossed()) {
 		t.Fatalf("a feature's CheckTime is %v, not the clock after the crossing %v", probe.at, crossed())
+	}
+	if !probe.handled.Equal(crossed()) {
+		t.Fatalf("a feature's HandledAt is %v, not the vault's clock when it handled the message %v", probe.handled, crossed())
 	}
 	in := f.inbox(f.app)[f.app.peer.ID]
 	r := find(in, reply(status))

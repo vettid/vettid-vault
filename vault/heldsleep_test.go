@@ -7,11 +7,10 @@ import (
 	"time"
 )
 
-// releasedWithin waits for the held answer to reach c1 while wait runs, and says how long after the start it was
-// seen; false if not within limit.
-func releasedWithin(t *testing.T, d *devFixture, td *tdev, wait func(), limit time.Duration) (time.Duration, bool) {
+// releasedWithin waits for the held answer to reach c1 while wait runs, and says how long after start it was seen;
+// false if not within limit.
+func releasedWithin(t *testing.T, d *devFixture, td *tdev, start time.Time, wait func(), limit time.Duration) (time.Duration, bool) {
 	t.Helper()
-	start := time.Now()
 	go wait()
 	for time.Since(start) < limit {
 		if len(sentRefs(d.inbox(td)["c1"])) > 0 {
@@ -42,14 +41,41 @@ func TestAClockPastTheBoundBySleepTimeReleasesAtOnce(t *testing.T) {
 	}
 	d.m.mu.Unlock()
 	done := make(chan struct{})
-	at, ok := releasedWithin(t, d, td, func() {
+	at, ok := releasedWithin(t, d, td, time.Now(), func() {
 		defer close(done)
-		_, _ = d.m.waitWithoutBatch(t.Context(), nil, 5*time.Second)
-	}, 2*time.Second)
+		_, _ = d.m.waitWithoutBatch(t.Context(), nil, time.Second)
+	}, 500*time.Millisecond)
 	if !ok {
-		t.Fatal("not released within 2 s: the sleep was not sized to a clock already past the bound")
+		t.Fatal("not released within 500 ms: the sleep was not sized to a clock already past the bound")
 	}
 	t.Logf("released after %v", at)
+	<-done
+}
+
+// The common case: the vault's clock (real time here) reads the bound a few milliseconds ahead when the wait
+// starts. The first sleep is exactly that time, with no floor (codex, #388's review): with the floor widened to an
+// hour, the release still comes at the bound, not at the wait's end.
+func TestABoundAFewMillisecondsAheadReleasesAtIt(t *testing.T) {
+	floor := heldPollFloor
+	heldPollFloor = time.Hour
+	t.Cleanup(func() { heldPollFloor = floor })
+	d, td := heldFixture(t, refA)
+	start := time.Now()
+	d.m.mu.Lock()
+	d.m.openedAt = start.Add(-HeldAnswerHoldBound + 3*time.Millisecond)
+	d.m.now = time.Now
+	d.m.mu.Unlock()
+	done := make(chan struct{})
+	at, ok := releasedWithin(t, d, td, start, func() {
+		defer close(done)
+		_, _ = d.m.waitWithoutBatch(t.Context(), nil, time.Second)
+	}, 500*time.Millisecond)
+	if !ok {
+		t.Fatal("not released within 500 ms of a bound 3 ms ahead: the first sleep was floored")
+	}
+	if at < 3*time.Millisecond {
+		t.Fatalf("released after %v, before the bound", at)
+	}
 	<-done
 }
 
@@ -70,7 +96,7 @@ func TestALaggingClocksReleaseLandsWhenItPassesTheBound(t *testing.T) {
 	}
 	d.m.mu.Unlock()
 	done := make(chan struct{})
-	at, ok := releasedWithin(t, d, td, func() {
+	at, ok := releasedWithin(t, d, td, real, func() { // measured from the clock's own start
 		defer close(done)
 		_, _ = d.m.waitWithoutBatch(t.Context(), nil, 3*time.Second)
 	}, 2*time.Second)

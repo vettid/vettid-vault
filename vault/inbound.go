@@ -603,14 +603,13 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 	// decides it (one reading of that clock), and the wait goes on to the
 	// bound again while it answers "not yet" (a clock that lost its
 	// monotonic reading may read before the bound when a part ends), so the
-	// hold does not run on to the next wait; never past d. Each pass sleeps
-	// the time left to the bound, at least heldPollFloor while the clock
-	// still reads before it, so that a clock stuck just before the bound is
-	// not polled hard. A clock that reads at or past the bound by then (it
-	// moved on since the release's reading) is looked at again at once, so
-	// the release is not a floor late; once only, so that a clock that
-	// alternates is not polled hard either.
-	again := false
+	// hold does not run on to the next wait; never past d. The first pass
+	// sleeps exactly the time left to the bound (none if the clock has
+	// reached it since the release's reading), so the release is not late;
+	// a later pass, which the clock still read before the bound after a
+	// sleep that should have reached it, sleeps at least heldPollFloor, so
+	// that a clock stuck just before the bound is not polled hard.
+	slept := false
 	for {
 		early, err := m.releaseHeldAtBound(ctx)
 		if err != nil {
@@ -623,19 +622,20 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 		m.mu.Lock()
 		until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
 		m.mu.Unlock()
-		if until <= 0 && !again {
-			again = true
-			continue // past the bound already: released at once, not a floor later
+		wait := max(until, 0)
+		if slept {
+			wait = max(until, heldPollFloor)
 		}
-		if !sleepUnless(ctx, wake, min(max(until, heldPollFloor), left)) {
+		slept = true
+		if !sleepUnless(ctx, wake, min(wait, left)) {
 			return false, nil
 		}
 	}
 	return sleepUnless(ctx, wake, max(d-time.Since(start), 0)), nil
 }
 
-// heldPollFloor is the shortest pass of waitWithoutBatch's first part while
-// the vault's clock reads before the bound (a var so that a test can widen it).
+// heldPollFloor is the shortest pass of waitWithoutBatch's first part after
+// its first sleep (a var so that a test can widen it).
 var heldPollFloor = 10 * time.Millisecond
 
 // releaseHeldAtBound ends the unlock's hold of the held neutral answers

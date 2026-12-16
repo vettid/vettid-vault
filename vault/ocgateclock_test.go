@@ -388,8 +388,8 @@ func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 				t.Fatalf("the refusal's answer went out with no state written since the crossing (%d, %d): its latch not stored first",
 					mark.Load(), atAnswer.Load())
 			}
-			if c.code == "" {
-				return
+			if c.code != "owner_check_required" {
+				return // no refusal, or one that never read the clock (the holder gone): nothing latched
 			}
 			// The refusal's reading latched the deadline, and it was written before the answer left: after a
 			// crash (nothing more written) the stored record still has it.

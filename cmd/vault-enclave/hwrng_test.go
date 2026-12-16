@@ -72,7 +72,7 @@ func TestCheckHWRNGDevelopment(t *testing.T) {
 func TestCheckHWRNGCutsALongValue(t *testing.T) {
 	long := &fstest.MapFile{Data: bytes.Repeat([]byte("x"), 4096)}
 	err := checkHWRNG(fstest.MapFS{hwrngPath: long, hwrngAvailablePath: long}, false, &bytes.Buffer{})
-	if err == nil || len(err.Error()) > 400 {
+	if err == nil || len(err.Error()) > 400 || strings.Contains(err.Error(), strings.Repeat("x", hwrngReadMax+1)) {
 		t.Fatalf("error %d bytes long: %v", len(err.Error()), err)
 	}
 }

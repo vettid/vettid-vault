@@ -39,6 +39,11 @@ func platform() (supervisor.Config, error) {
 	if recovery.TestCost || paircode.TestCost {
 		return supervisor.Config{}, errTestCost
 	}
+	// Before the NSM is opened and before any key is made (the ETKs are the
+	// supervisor's, after this): the keys' entropy is the NSM's RNG.
+	if err := checkHWRNG(os.DirFS("/"), false, os.Stderr); err != nil {
+		return supervisor.Config{}, err
+	}
 	kernelRelease, kernelHardened := toolchain.Kernel()
 	dev, err := nsm.Open()
 	if err != nil {

@@ -162,9 +162,12 @@ func TestMaxConns(t *testing.T) {
 	if _, err := c.Do(req); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("request at the bound: %v", err)
 	}
+	// Its wait is counted (WaitMax above zero). Not "at least 100 ms": its wait begins a moment after its context's
+	// clock starts, so on a loaded machine it ends a little short of it. The waits that run until the release, below,
+	// are past it whatever the load.
 	st := tr.Stats("relay.example")
 	if st.Conns != conns || st.Dialed != conns || int(s.conns.Load()) != conns || st.InFlight != streams*conns ||
-		st.RefusedMaxConns != extra+1 || st.RefusedMinStreams != 0 || st.WaitMax < 100*time.Millisecond {
+		st.RefusedMaxConns != extra+1 || st.RefusedMinStreams != 0 || st.WaitMax <= 0 {
 		t.Errorf("stats at the bound: %+v, %d connections at the server", st, s.conns.Load())
 	}
 	// The waiting requests run as streams become free.

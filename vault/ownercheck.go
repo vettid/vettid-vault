@@ -64,6 +64,14 @@ type OwnerCheck struct {
 	// successful check (§3.6.8): a longer value applies only from the
 	// next one. 0 in a record from before release L.
 	IdleAfter uint64 `json:"idle_after,omitempty"`
+	// Reached latches the deadline: a reading of the clock at or past it
+	// (ownerCheckStateOn) sets it, and only a successful check (a new
+	// interval, startClock) clears it. While it is set the vault is at
+	// least due whatever the clock reads later, so a wall clock stepped
+	// back below the deadline does not serve restricted owner requests
+	// again (§3.6.3: none after the deadline until a check succeeds). It
+	// is part of the record, so a restart keeps it.
+	Reached bool `json:"reached,omitempty"`
 }
 
 // HeldCounts are vault.held's content-free counts (§3.6.3).
@@ -272,13 +280,32 @@ func (m *Manager) refreshOwnerCred() {
 // deadline. A vault without a credential is never gated: the check needs
 // the credential, and a restricted vault (§3.5.7) must still be able to
 // create one.
+//
+// The clock is the enclave's wall clock as Go reads it (Options.Now,
+// time.Now: the enclave kernel's CLOCK_REALTIME). The vault neither sets
+// nor checks it: whatever keeps the enclave's time, outside the vault, can
+// step it back or forward, slew it or stop it. A step back is closed by
+// the deadline's latch (OwnerCheck.Reached). A step forward ends the
+// interval early, which only asks for a check sooner. A clock slowed or
+// stopped puts the deadline off, which the vault cannot tell from its own
+// clock.
 func (m *Manager) ownerCheckState() string { return m.ownerCheckStateOn(m.ocTime(m.now())) }
 
 // ownerCheckStateOn is the state at oc, a time already read as the owner
 // check reads it (ocTime): for the tick, which judges everything at one time.
+// The first reading at or past the deadline latches it (OwnerCheck.Reached):
+// a later reading before the deadline never lowers the state below due.
 func (m *Manager) ownerCheckStateOn(oc time.Time) string {
-	if !m.ownerCheckRunning() || oc.Before(m.st.OwnerCheck.Deadline) {
+	if !m.ownerCheckRunning() {
 		return OwnerCheckOK
+	}
+	rec := m.st.OwnerCheck
+	if !rec.Reached {
+		if oc.Before(rec.Deadline) {
+			return OwnerCheckOK
+		}
+		rec.Reached = true
+		m.dirty = true
 	}
 	if m.st.Settings.HoldOn(oc) {
 		return OwnerCheckHeld
@@ -323,6 +350,7 @@ func (m *Manager) ocTime(now time.Time) time.Time {
 func (m *Manager) startClock(rec *OwnerCheck, now time.Time) {
 	now = m.ocTime(now).UTC().Truncate(time.Millisecond)
 	rec.LastAt, rec.Deadline, rec.Failures = now, now.Add(m.opt.scale(m.st.Settings.OwnerCheckInterval())), 0
+	rec.Reached = false // a new interval: the latch is the old deadline's
 	// §3.6.8: the idle lock's setting as of this check.
 	rec.IdleAfter = uint64(m.st.Settings.IdleLockAfter() / time.Second)
 }

@@ -251,8 +251,16 @@ func (n *newcomer) message(d *devFixture, payload []byte) Message {
 // crossStore moves the clock (cross) when content is read: the 120 s an owner fetch may take crossing the deadline.
 type crossStore struct {
 	store.Store
-	gets  atomic.Int32
-	cross func()
+	gets   atomic.Int32
+	cross  func()
+	states atomic.Int32 // writes of the vault's state
+}
+
+func (c *crossStore) Put(ctx context.Context, key string, data []byte, ifMatch store.Version) (store.Version, error) {
+	if strings.Contains(key, "state") {
+		c.states.Add(1)
+	}
+	return c.Store.Put(ctx, key, data, ifMatch)
 }
 
 func (c *crossStore) Get(ctx context.Context, key string) ([]byte, store.Version, error) {
@@ -268,6 +276,15 @@ type putRelay struct {
 	Relay
 	puts  atomic.Int32
 	cross func()
+	// seen, if set, runs at each deposit after the upload (the answer's among them).
+	seen func()
+}
+
+func (r *putRelay) Deposit(ctx context.Context, relayURL, mailbox, token string, payload []byte) (string, error) {
+	if r.seen != nil && r.puts.Load() > 0 {
+		r.seen()
+	}
+	return r.Relay.Deposit(ctx, relayURL, mailbox, token, payload)
 }
 
 func (r *putRelay) PutBlob(context.Context, string, string, string, []byte) (string, time.Time, error) {
@@ -313,8 +330,13 @@ func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 				cs.cross = crossNow
 			}
 			pr := &putRelay{}
+			// The upload's crossing: the answer's reading is the first past the deadline, so its latch is new
+			// then; the state written at the crossing (mark) and at the first deposit after it (atAnswer).
+			var mark, atAnswer atomic.Int32
+			atAnswer.Store(-1)
 			if c.upld {
-				pr.cross = crossNow
+				pr.cross = func() { crossNow(); mark.Store(cs.states.Load()) }
+				pr.seen = func() { atAnswer.CompareAndSwap(-1, cs.states.Load()) }
 			}
 			if c.holderGone {
 				pr.cross = func() { f.m.mu.Lock(); f.oc.noHolder = true; f.m.mu.Unlock() }
@@ -361,6 +383,10 @@ func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 			}
 			if n := pr.puts.Load(); n != c.puts {
 				t.Fatalf("content uploaded %d times, want %d", n, c.puts)
+			}
+			if c.upld && c.code != "" && atAnswer.Load() <= mark.Load() {
+				t.Fatalf("the refusal's answer went out with no state written since the crossing (%d, %d): its latch not stored first",
+					mark.Load(), atAnswer.Load())
 			}
 			if c.code == "" {
 				return

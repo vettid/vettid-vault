@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
 // ocClock is an owner-check clock the test steps (Options.OwnerCheckClock).
@@ -314,7 +316,11 @@ func TestOnlyASuccessfulCheckClearsTheLatch(t *testing.T) {
 	next.IdleLockSeconds = 600
 	next.OwnerCheckSeconds = uint64(time.Hour / time.Second) // shorter: the deadline-moving branch runs too
 	f.m.settingsOwnerCheck(prev, next, clk.now())
+	nd := f.m.st.OwnerCheck.Deadline
 	f.m.mu.Unlock()
+	if want := lastAt.Add(time.Hour); !nd.Equal(want) {
+		t.Fatalf("setup: the shorter interval's deadline %v, want the last check plus an hour %v", nd, want)
+	}
 	latched("a start's init or a settings change")
 	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
 	latched("a tick on the stepped-back clock")
@@ -428,7 +434,11 @@ func TestAPlainCheckEndsAnExpiredHoldOff(t *testing.T) {
 		// The check, handled before any tick (as in the batch whose request read the end): what every successful
 		// check runs (a transfer's approval, a recovery and a new credential too).
 		f.m.mu.Lock()
+		v := f.m.st.Settings.Version
+		f.oc.got = nil
 		f.m.ownerCheckPassed(change, true, "", clk.now())
+		f.m.flushThenDrain(context.Background())
+		v2 := f.m.st.Settings.Version
 		f.m.mu.Unlock()
 		holdOff, ended := f.holdOff()
 		if ended {
@@ -436,6 +446,19 @@ func TestAPlainCheckEndsAnExpiredHoldOff(t *testing.T) {
 		}
 		if holdOff != newHoldOff {
 			t.Fatalf("new hold-off %v: hold off %v after the check", newHoldOff, holdOff)
+		}
+		if !newHoldOff {
+			// The hold-off's end is the settings' change, as the tick makes it: audited and in the feed, a new
+			// version, and the devices told.
+			if !f.oc.hasActivity("owner_check.hold_changed", "on:expired") {
+				t.Fatal("the expired hold-off's end was not recorded (on:expired)")
+			}
+			if v2 != v+1 {
+				t.Fatalf("settings version %d after the check, want %d", v2, v+1)
+			}
+			if !f.gotSettingsChanged(t, v2) {
+				t.Fatal("no settings.changed sync event for the hold-off's end")
+			}
 		}
 		nd := f.ocDeadline()
 		if !nd.Before(until) {
@@ -454,6 +477,31 @@ func TestAPlainCheckEndsAnExpiredHoldOff(t *testing.T) {
 				t.Fatalf("a desktop served past the new deadline: %q", errCode(r))
 			}
 		}
+	}
+}
+
+// A check handled when the clock is past hold_off_until, before any reading of it (no tick, no request between), ends
+// the hold-off as the tick would: a clock then stepped back below hold_off_until leaves the hold on.
+func TestACheckPastTheHoldOffsEndEndsItUnread(t *testing.T) {
+	f, clk, until := holdOffFixture(t)
+	if _, ended := f.holdOff(); ended {
+		t.Fatal("setup: the hold-off's end latched before any reading past it")
+	}
+	clk.set(until.Add(time.Minute)) // no reading at this time but the check's own
+	f.m.mu.Lock()
+	f.m.ownerCheckPassed(nil, true, "", clk.now())
+	f.m.mu.Unlock()
+	if holdOff, _ := f.holdOff(); holdOff {
+		t.Fatal("a check past the hold-off's end kept it")
+	}
+	clk.set(until.Add(-time.Hour)) // stepped back below the old hold_off_until
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+	if holdOff, _ := f.holdOff(); holdOff {
+		t.Fatal("a clock stepped back brought the ended hold-off back")
+	}
+	clk.set(f.ocDeadline().Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q past the new deadline, want held", st)
 	}
 }
 
@@ -510,4 +558,31 @@ func TestTheHoldOffLatchIsStoredAndKept(t *testing.T) {
 	if st := m.ownerCheckStateOn(until.Add(-time.Hour)); st != OwnerCheckHeld {
 		t.Fatalf("state %q after the reload on a clock stepped back below hold_off_until", st)
 	}
+}
+
+// hasActivity: the hold's change recorded as the tick records an expired hold-off's end (audit, feed, high).
+func (o *ocFeature) hasActivity(kind, ref string) bool {
+	for _, a := range o.got {
+		if a.Kind == kind && a.Ref == ref && a.Audit && a.Feed && a.Priority == "high" {
+			return true
+		}
+	}
+	return false
+}
+
+// gotSettingsChanged: the desktop got a settings.changed sync event for version v.
+func (f *ocFixture) gotSettingsChanged(t *testing.T, v uint64) bool {
+	t.Helper()
+	for _, in := range f.inbox(f.desk)["desk1"] {
+		if in.Type == "sync.event" && bodyStr(t, in, "kind") == "settings.changed" {
+			o, err := strictjson.ParseObject(in.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := o.Uint("version", 0, ^uint64(0)); err == nil && got == v {
+				return true
+			}
+		}
+	}
+	return false
 }

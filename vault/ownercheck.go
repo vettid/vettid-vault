@@ -412,15 +412,16 @@ func (m *Manager) ownerCheckEnrolled(now time.Time) {
 func (m *Manager) ownerCheckPassed(c *HoldChange, audit bool, by string, now time.Time) OwnerCheckInfo {
 	rec := m.ownerCheckRecord()
 	was := rec.Gate
-	// A hold-off whose end a reading already reached (HoldOffEnded) is over,
-	// whatever the clock reads now: the new interval must not take it on.
-	expired := rec.HoldOffEnded && m.st.Settings.HoldOff
+	// A hold-off whose end a reading already reached (HoldOffEnded), or the
+	// clock reaches now, is over, as the tick judges it (ownerCheckTick):
+	// the new interval must not take it on, whatever the clock reads later.
+	set := &m.st.Settings
+	expired := set.HoldOff && (rec.HoldOffEnded || set.HoldOffUntil != nil && !m.ocTime(now).Before(*set.HoldOffUntil))
 	m.startClock(rec, now)
 	// The gate goes with the latch, before anything below records or
 	// notifies: a feed item or a notice judged now (holdDelivers) must not
 	// latch the old deadline again from a Gate left behind.
 	rec.Gate, rec.Waiting, rec.Notices = "", HeldCounts{}, nil
-	set := &m.st.Settings
 	changed := false
 	switch {
 	case c == nil:

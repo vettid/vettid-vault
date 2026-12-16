@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -227,5 +228,158 @@ func TestTheTicksReadingLatchesAndNothingButACheckClearsIt(t *testing.T) {
 	}
 	if st := f.ocState(); st != OwnerCheckHeld {
 		t.Fatalf("state %q after the tick's crossing and a step back", st)
+	}
+}
+
+// stateReader is a feature that reads the owner check's state whenever an activity is recorded, as holdDelivers
+// does when a feed item is offered.
+type stateReader struct {
+	recSink
+	states []string
+}
+
+func (r *stateReader) Name() string { return "state-reader" }
+func (r *stateReader) RecordActivity(s *Session, a Activity) {
+	r.states = append(r.states, a.Kind+":"+s.OwnerCheckState())
+}
+
+// A passed check with a hold change clears the gate with the latch, before it records anything: the hold change's
+// feed item, judged as it is recorded, does not latch the old deadline again from a gate left behind.
+func TestAPassedChecksOwnRecordsDoNotLatchAgain(t *testing.T) {
+	f, clk := latchFixture(t)
+	sr := &stateReader{}
+	f.m.addFeature(sr)
+	clk.set(f.ocDeadline().Add(time.Minute))
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil) // the tick: gated
+	if r := f.req(t, f.app, TypeOwnerCheck, `{"ok":true,"hold":false}`); errCode(r) != "" {
+		t.Fatalf("check: %q", errCode(r))
+	}
+	f.m.mu.Lock()
+	rec := *f.m.st.OwnerCheck
+	f.m.mu.Unlock()
+	if rec.Reached || rec.Gate != "" {
+		t.Fatalf("after a passed check: latched %v, gate %q", rec.Reached, rec.Gate)
+	}
+	if st := f.ocState(); st != OwnerCheckOK {
+		t.Fatalf("state %q after a passed check", st)
+	}
+	judged := false
+	for _, s := range sr.states {
+		if strings.HasPrefix(s, "owner_check.hold_changed:") {
+			judged = true
+			if s != "owner_check.hold_changed:"+OwnerCheckOK {
+				t.Fatalf("the hold change was judged %q", s)
+			}
+		}
+	}
+	if !judged {
+		t.Fatal("setup: the hold change was not recorded")
+	}
+}
+
+// Only a successful check clears the latch. Set by a reading alone (no tick, so no gate to mask it), it survives a
+// failed check, a tick on a stepped-back clock, a settings change, a start's init, and a lock and unlock.
+func TestOnlyASuccessfulCheckClearsTheLatch(t *testing.T) {
+	f, clk := latchFixture(t)
+	d := f.ocDeadline()
+	latched := func(what string) {
+		t.Helper()
+		f.m.mu.Lock()
+		r := f.m.st.OwnerCheck.Reached
+		f.m.mu.Unlock()
+		if !r {
+			t.Fatalf("the latch was cleared by %s", what)
+		}
+	}
+	clk.set(d.Add(time.Second))
+	_ = f.ocState() // a request's reading
+	clk.set(d.Add(-time.Hour))
+	f.m.mu.Lock()
+	gate := f.m.st.OwnerCheck.Gate
+	f.m.ownerCheckFailed("pin", clk.now())
+	f.m.mu.Unlock()
+	if gate != "" {
+		t.Fatalf("setup: gate %q", gate)
+	}
+	latched("a failed check")
+	f.m.mu.Lock()
+	f.m.ownerCheckInit(clk.now())
+	prev := f.m.st.Settings
+	next := prev
+	next.IdleLockSeconds = 600
+	f.m.settingsOwnerCheck(prev, next, clk.now())
+	f.m.mu.Unlock()
+	latched("a start's init or a settings change")
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+	latched("a tick on the stepped-back clock")
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q after the tick on the stepped-back clock", st)
+	}
+	if err := f.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := f.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	m.mu.Lock()
+	reached := m.st.OwnerCheck.Reached
+	m.mu.Unlock()
+	if !reached {
+		t.Fatal("the latch was cleared by a lock and unlock")
+	}
+}
+
+// A step forward past the deadline latches too: back below it, before any tick, the vault still reads held.
+func TestAStepForwardLatchesUntilACheck(t *testing.T) {
+	f, clk := latchFixture(t)
+	d := f.ocDeadline()
+	clk.set(d.Add(72 * time.Hour))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q after a step forward", st)
+	}
+	clk.set(d.Add(-time.Hour))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q after a step forward and back", st)
+	}
+}
+
+// hold_off_until is latched the same way: a reading past it turns the hold on, a clock stepped back below it does
+// not turn it off again (before or after the tick), and a successful check clears that latch.
+func TestTheHoldOffsEndIsLatched(t *testing.T) {
+	f, clk := latchFixture(t)
+	until := clk.now().Add(48 * time.Hour).UTC().Truncate(time.Second)
+	if r := f.req(t, f.app, TypeOwnerCheck, `{"ok":true,"hold":false,"until":"`+until.Format(time.RFC3339)+`"}`); errCode(r) != "" {
+		t.Fatalf("check with a hold-off: %q", errCode(r))
+	}
+	d := f.ocDeadline()
+	if !d.Before(until) {
+		t.Fatalf("setup: deadline %v not before the hold-off's end %v", d, until)
+	}
+	clk.set(d.Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckDue {
+		t.Fatalf("state %q past the deadline, the hold off", st)
+	}
+	clk.set(until.Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q past the hold-off's end", st)
+	}
+	clk.set(until.Add(-time.Hour)) // stepped back below hold_off_until, still past the deadline
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("a clock stepped back below hold_off_until turned the hold off (%q)", st)
+	}
+	if r := f.req(t, f.desk, "test.req", `{}`); errCode(r) != "owner_check_required" {
+		t.Fatalf("a desktop served while the hold-off had ended: %q", errCode(r))
+	}
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil) // the tick ends the hold-off in the settings
+	f.m.mu.Lock()
+	holdOff, ended := f.m.st.Settings.HoldOff, f.m.st.OwnerCheck.HoldOffEnded
+	f.m.mu.Unlock()
+	if holdOff || ended {
+		t.Fatalf("after the tick: hold off %v, latch %v", holdOff, ended)
+	}
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q after the tick on the stepped-back clock", st)
 	}
 }

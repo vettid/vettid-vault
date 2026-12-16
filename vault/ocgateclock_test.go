@@ -362,6 +362,23 @@ func TestAnOwnerFetchIsJudgedAgainBeforeItsReadAndUpload(t *testing.T) {
 			if n := pr.puts.Load(); n != c.puts {
 				t.Fatalf("content uploaded %d times, want %d", n, c.puts)
 			}
+			if c.code == "" {
+				return
+			}
+			// The refusal's reading latched the deadline, and it was written before the answer left: after a
+			// crash (nothing more written) the stored record still has it.
+			f.m.Crash()
+			m2, _, err := f.unlock(testPIN, 0, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m2.Crash()
+			m2.mu.Lock()
+			reached := m2.st.OwnerCheck.Reached
+			m2.mu.Unlock()
+			if !reached {
+				t.Fatal("the refusal's latch was not written before its answer")
+			}
 		})
 	}
 }

@@ -1296,7 +1296,9 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				if code == "owner_check_required" {
 					// The reading that refused it may be the first past the
 					// deadline (OwnerCheck.Reached): stored before the answer
-					// leaves, as a batch's are, so a crash cannot drop it.
+					// leaves, as a batch's are. A write that fails leaves the
+					// latch in memory for the next write; the refusal is sent
+					// either way, as it is the safe answer.
 					_ = m.flushIfDirty(r.ctx)
 				}
 				m.sendResponse(p, &req, volatileKey, out, m.now())

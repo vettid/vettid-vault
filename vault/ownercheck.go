@@ -75,6 +75,11 @@ type OwnerCheck struct {
 	// deadline until a check succeeds). It is part of the record, so a
 	// restart keeps it.
 	Reached bool `json:"reached,omitempty"`
+	// HoldOffEnded latches hold_off_until the same way (§3.6.7): a reading
+	// at or past it while the hold is off sets it, and the hold is then on
+	// whatever the clock reads later, until the tick ends the hold-off in
+	// the settings or a successful check starts a new interval.
+	HoldOffEnded bool `json:"hold_off_ended,omitempty"`
 }
 
 // HeldCounts are vault.held's content-free counts (§3.6.3).
@@ -285,16 +290,23 @@ func (m *Manager) refreshOwnerCred() {
 // create one.
 //
 // The clock is the enclave's wall clock as Go reads it (Options.Now,
-// time.Now: the enclave kernel's CLOCK_REALTIME). The vault neither sets
-// nor checks it: whatever keeps the enclave's time, outside the vault, can
-// step it back or forward, slew it or stop it. A step back is closed by
-// the deadline's latch (OwnerCheck.Reached), not hold_off_until's: until
-// the tick ends a hold-off that has run out (at most a round), a step back
-// below it reads due again where it read held. A step forward ends the
-// interval early (asking for a check sooner, and latched), ends a hold-off
-// early and can bring the idle lock forward: it can deny service, not
-// serve a restricted request. A clock slowed or stopped puts the deadline
-// off, which the vault cannot tell from its own clock.
+// time.Now: the enclave kernel's CLOCK_REALTIME). It comes from the Nitro
+// hypervisor, not the parent (VAULT-PLAN §5.2, VAULT-HOST-PROTOCOL's trust
+// table): nothing in the enclave synchronises it, the parent cannot set it
+// (it can stop the enclave and launch it again), and the vault neither sets
+// nor checks it. What the hypervisor's clock does (a step back or forward, a
+// slew, a stop) is outside the vault:
+//   - A step back below the deadline or hold_off_until is closed by their
+//     latches (OwnerCheck.Reached, HoldOffEnded).
+//   - A step forward ends the interval (or a hold-off) early and is latched.
+//     But a check that then passes counts its next deadline from the
+//     stepped time, so a step forward, a check, then a step back leaves up
+//     to the step plus an interval without a check: the latches do not
+//     bound that.
+//   - A clock slowed or stopped puts the deadline off, which the vault
+//     cannot tell from its own clock.
+//   - The idle lock (§3.6.8) reads the clock as it is: a step back defers
+//     it.
 func (m *Manager) ownerCheckState() string { return m.ownerCheckStateOn(m.ocTime(m.now())) }
 
 // ownerCheckStateOn is the state at oc, a time already read as the owner
@@ -313,10 +325,29 @@ func (m *Manager) ownerCheckStateOn(oc time.Time) string {
 		rec.Reached = true
 		m.dirty = true
 	}
-	if m.st.Settings.HoldOn(oc) {
+	if m.holdOnAt(rec, oc) {
 		return OwnerCheckHeld
 	}
 	return OwnerCheckDue
+}
+
+// holdOnAt is Settings.HoldOn at oc with hold_off_until latched
+// (OwnerCheck.HoldOffEnded): once a reading reaches it, a clock stepped back
+// below it does not turn the hold off again.
+func (m *Manager) holdOnAt(rec *OwnerCheck, oc time.Time) bool {
+	set := &m.st.Settings
+	if !set.HoldOff {
+		return true
+	}
+	if rec.HoldOffEnded {
+		return true
+	}
+	if set.HoldOn(oc) {
+		rec.HoldOffEnded = true
+		m.dirty = true
+		return true
+	}
+	return false
 }
 
 func (m *Manager) ownerCheckRecord() *OwnerCheck {
@@ -356,7 +387,7 @@ func (m *Manager) ocTime(now time.Time) time.Time {
 func (m *Manager) startClock(rec *OwnerCheck, now time.Time) {
 	now = m.ocTime(now).UTC().Truncate(time.Millisecond)
 	rec.LastAt, rec.Deadline, rec.Failures = now, now.Add(m.opt.scale(m.st.Settings.OwnerCheckInterval())), 0
-	rec.Reached = false // a new interval: the latch is the old deadline's
+	rec.Reached, rec.HoldOffEnded = false, false // a new interval: the latches are the old ones
 	// §3.6.8: the idle lock's setting as of this check.
 	rec.IdleAfter = uint64(m.st.Settings.IdleLockAfter() / time.Second)
 }
@@ -382,6 +413,10 @@ func (m *Manager) ownerCheckPassed(c *HoldChange, audit bool, by string, now tim
 	rec := m.ownerCheckRecord()
 	was := rec.Gate
 	m.startClock(rec, now)
+	// The gate goes with the latch, before anything below records or
+	// notifies: a feed item or a notice judged now (holdDelivers) must not
+	// latch the old deadline again from a Gate left behind.
+	rec.Gate, rec.Waiting, rec.Notices = "", HeldCounts{}, nil
 	set := &m.st.Settings
 	changed := false
 	switch {
@@ -401,7 +436,6 @@ func (m *Manager) ownerCheckPassed(c *HoldChange, audit bool, by string, now tim
 			m.record(Activity{Kind: "owner_check.hold_changed", Ref: ref, Audit: true, Feed: true, Priority: "high"}, now)
 		}
 	}
-	rec.Gate, rec.Waiting, rec.Notices = "", HeldCounts{}, nil
 	m.dirty = true
 	if audit {
 		m.record(Activity{Kind: "owner_check.passed", DeviceID: by, Audit: true}, now)
@@ -469,8 +503,9 @@ func (m *Manager) ownerCheckTick(now time.Time) {
 	rec := m.st.OwnerCheck
 	set := &m.st.Settings
 	oc := m.ocTime(now) // one time for every judgment of this tick
-	if set.HoldOff && set.HoldOffUntil != nil && !oc.Before(*set.HoldOffUntil) {
+	if set.HoldOff && (rec.HoldOffEnded || set.HoldOffUntil != nil && !oc.Before(*set.HoldOffUntil)) {
 		set.HoldOff, set.HoldOffUntil = false, nil
+		rec.HoldOffEnded = false // the settings say it now
 		set.Version++
 		m.dirty = true
 		m.record(Activity{Kind: "owner_check.hold_changed", Ref: "on:expired", Audit: true, Feed: true, Priority: "high"}, now)

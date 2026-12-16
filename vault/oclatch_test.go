@@ -482,26 +482,31 @@ func TestAPlainCheckEndsAnExpiredHoldOff(t *testing.T) {
 
 // A check handled when the clock is past hold_off_until, before any reading of it (no tick, no request between), ends
 // the hold-off as the tick would: a clock then stepped back below hold_off_until leaves the hold on.
+//
+// The check is judged by the owner check's clock (here the test's, past the end), not the time the batch passes in
+// (here the real one, before it); at exactly hold_off_until the hold-off is over, as for the tick.
 func TestACheckPastTheHoldOffsEndEndsItUnread(t *testing.T) {
-	f, clk, until := holdOffFixture(t)
-	if _, ended := f.holdOff(); ended {
-		t.Fatal("setup: the hold-off's end latched before any reading past it")
-	}
-	clk.set(until.Add(time.Minute)) // no reading at this time but the check's own
-	f.m.mu.Lock()
-	f.m.ownerCheckPassed(nil, true, "", clk.now())
-	f.m.mu.Unlock()
-	if holdOff, _ := f.holdOff(); holdOff {
-		t.Fatal("a check past the hold-off's end kept it")
-	}
-	clk.set(until.Add(-time.Hour)) // stepped back below the old hold_off_until
-	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
-	if holdOff, _ := f.holdOff(); holdOff {
-		t.Fatal("a clock stepped back brought the ended hold-off back")
-	}
-	clk.set(f.ocDeadline().Add(time.Minute))
-	if st := f.ocState(); st != OwnerCheckHeld {
-		t.Fatalf("state %q past the new deadline, want held", st)
+	for _, past := range []time.Duration{0, time.Minute} {
+		f, clk, until := holdOffFixture(t)
+		if _, ended := f.holdOff(); ended {
+			t.Fatal("setup: the hold-off's end latched before any reading past it")
+		}
+		clk.set(until.Add(past)) // no reading at this time but the check's own
+		f.m.mu.Lock()
+		f.m.ownerCheckPassed(nil, true, "", time.Now())
+		f.m.mu.Unlock()
+		if holdOff, _ := f.holdOff(); holdOff {
+			t.Fatalf("%v past it: a check at the hold-off's end kept it", past)
+		}
+		clk.set(until.Add(-time.Hour)) // stepped back below the old hold_off_until
+		_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+		if holdOff, _ := f.holdOff(); holdOff {
+			t.Fatalf("%v past it: a clock stepped back brought the ended hold-off back", past)
+		}
+		clk.set(f.ocDeadline().Add(time.Minute))
+		if st := f.ocState(); st != OwnerCheckHeld {
+			t.Fatalf("%v past it: state %q past the new deadline, want held", past, st)
+		}
 	}
 }
 

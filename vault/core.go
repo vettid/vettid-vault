@@ -452,7 +452,8 @@ func (m *Manager) hInviteCreate(ctx context.Context, s *Session, in *envelope.In
 			// The TTL is not one of §6.4's or is above the relay's limits.
 			return nil, NewError("ttl_not_allowed", "")
 		default:
-			// The relay refused or did not answer (a 429, a 5xx, the network): the TTL was not the fault.
+			// The relay refused or did not answer (a 429, a 5xx, the network), or minting the open token failed, or a local
+			// step did (sealing the bundle, the link): the TTL was not the fault.
 			return nil, NewError("relay_error", "")
 		}
 	}

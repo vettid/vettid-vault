@@ -293,7 +293,12 @@ func TestOnlyASuccessfulCheckClearsTheLatch(t *testing.T) {
 	}
 	clk.set(d.Add(time.Second))
 	_ = f.ocState() // a request's reading
-	clk.set(d.Add(-time.Hour))
+	f.m.mu.Lock()
+	lastAt := f.m.st.OwnerCheck.LastAt
+	f.m.mu.Unlock()
+	// Stepped back to half an hour after the last check: before even the hour's deadline the settings change below
+	// moves it to, so no reading can latch again and only the latch keeps the vault held.
+	clk.set(lastAt.Add(30 * time.Minute))
 	f.m.mu.Lock()
 	gate := f.m.st.OwnerCheck.Gate
 	f.m.ownerCheckFailed("pin", clk.now())
@@ -474,14 +479,18 @@ func TestTheHoldOffLatchIsStoredAndKept(t *testing.T) {
 		t.Fatalf("state %q past the hold-off's end", st)
 	}
 	f.m.mu.Lock()
-	f.m.ownerCheckFailed("pin", clk.now())
-	f.m.ownerCheckInit(clk.now())
-	ended := f.m.st.OwnerCheck.HoldOffEnded
-	err := f.m.flushIfDirty(ctx)
+	err := f.m.flushIfDirty(ctx) // the reading's change alone
 	f.m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Back below hold_off_until (no reading can latch it again): a failed check and a start's init keep it.
+	clk.set(until.Add(-time.Hour))
+	f.m.mu.Lock()
+	f.m.ownerCheckFailed("pin", clk.now())
+	f.m.ownerCheckInit(clk.now())
+	ended := f.m.st.OwnerCheck.HoldOffEnded
+	f.m.mu.Unlock()
 	if !ended {
 		t.Fatal("a failed check or a start's init cleared the hold-off's latch")
 	}

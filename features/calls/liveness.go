@@ -27,8 +27,9 @@ const (
 // every 25 s, §12.2, before the batch's messages) ends a ringing call at its
 // exp, and (0.98.0) clears an open call.update offer at its limit. After a
 // gap in collecting it starts the watched calls' count again. A round in
-// which no collect returned (Session.Collected false: the relay refuses
-// collects) is no collecting: it neither ends a gap nor judges one, so a
+// which no collect of the current mailbox returned (Session.Collected false:
+// the relay refuses collects, or only an old mailbox was polled during a
+// relay-key rotation) is no collecting: it neither ends a gap nor judges one, so a
 // gap of refused collects is seen at the next collect that returns.
 func (f *Feature) Tick(s *vault.Session) {
 	f.mu.Lock()
@@ -58,9 +59,9 @@ func (f *Feature) Tick(s *vault.Session) {
 // BatchEnd implements vault.BatchEndObserver: after the batch's messages
 // (so its keep-alives count), a watched active call whose device has been
 // silent more than 90 s ends failed; the peer vault and the owner devices
-// are told. Not in a round in which no collect returned: the device's
-// keep-alives could not have arrived (the gap is judged at the next collect
-// that returns, Tick).
+// are told. Not in a round in which no collect of the current mailbox
+// returned: the device's keep-alives could not have arrived (the gap is
+// judged at the next collect that returns, Tick).
 func (f *Feature) BatchEnd(s *vault.Session) {
 	if !s.Collected() {
 		return

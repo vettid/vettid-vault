@@ -323,7 +323,10 @@ func TestTheBoundEndsTheHoldDuringAFailedCollectsWait(t *testing.T) {
 	d, td := heldFixture(t, refA)
 	cc := &raCollector{}
 	d.m.mu.Lock()
-	d.m.opt.PollWait = time.Millisecond // no first-poll spread
+	// No first-poll spread, and no housekeeping round within the test (one
+	// is due an idle round after the last batch): only the wait itself
+	// (waitWithoutBatch) can end the hold at the bound.
+	d.m.opt.PollWait = time.Hour
 	d.m.relay = &raRelay{Relay: d.m.relay, c: cc}
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + time.Second)
 	d.m.mu.Unlock()
@@ -470,7 +473,7 @@ func TestASplitBrainAtTheBoundEndsRun(t *testing.T) {
 	d, _ := heldFixture(t, refA)
 	cc := &raCollector{}
 	d.m.mu.Lock()
-	d.m.opt.PollWait = time.Millisecond
+	d.m.opt.PollWait = time.Hour // no first-poll spread, no housekeeping round: the wait's release at the bound
 	d.m.relay = &raRelay{Relay: d.m.relay, c: cc}
 	d.m.openedAt = time.Now().Add(-HeldAnswerHoldBound + 3*time.Second)
 	d.m.mu.Unlock()

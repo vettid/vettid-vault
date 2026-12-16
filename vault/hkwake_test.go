@@ -21,7 +21,8 @@ type refusingRelay struct {
 	Relay
 	collects atomic.Int64
 	first    func()
-	ra       int // retry_after in seconds; 0 for an hour
+	ra       int   // retry_after in seconds; 0 for an hour
+	err      error // if set, every collect fails with it instead (a transient error: retryWait's short wait)
 	mu       sync.Mutex
 	at       []time.Time // each collect's time
 }
@@ -37,6 +38,9 @@ func (c *refusedCollector) Next(context.Context) ([]Message, error) {
 	c.r.mu.Unlock()
 	if c.r.collects.Add(1) == 1 && c.r.first != nil {
 		c.r.first()
+	}
+	if c.r.err != nil {
+		return nil, c.r.err
 	}
 	ra := c.r.ra
 	if ra == 0 {
@@ -313,20 +317,24 @@ func TestHousekeepingRoundsKeepTheirInterval(t *testing.T) {
 
 // Collected is a poll's: a batch of messages a collector held from an
 // earlier poll, given without one, is not collected, nor a dropped
-// collector's (a hand-off); a batch after a poll that returned is.
+// collector's (a hand-off), nor one that only an old mailbox's poll
+// returned (a relay-key rotation's round that let them go before the
+// current mailbox's long poll, where keep-alives arrive); a batch after a
+// poll of the current mailbox that returned is.
 func TestCollectedNeedsAPoll(t *testing.T) {
 	f := newOCFixture(t)
 	cs := &collectedSeen{}
 	f.m.addFeature(cs)
 	for i, c := range []struct {
-		polled, handOff, want bool
+		polled, current, handOff, want bool
 	}{
-		{polled: false, want: false},               // held messages, released without a poll
-		{polled: true, want: true},                 // a poll returned
-		{polled: true, handOff: true, want: false}, // a dropped collector's (handOff)
+		{polled: false, want: false},                              // held messages, released without a poll
+		{polled: true, current: true, want: true},                 // a poll of the current mailbox returned
+		{polled: true, current: false, want: false},               // only an old mailbox's poll returned
+		{polled: true, current: true, handOff: true, want: false}, // a dropped collector's (handOff)
 	} {
 		msg := []Message{{MsgID: fmt.Sprintf("held-%d", i), Sender: "not a key"}} // dropped bad_sender: only the batch matters
-		mc := &multiCollector{from: map[string]*collectPart{}, collected: c.polled}
+		mc := &multiCollector{from: map[string]*collectPart{}, collected: c.polled, polledCurrent: c.current}
 		n := len(cs.seen())
 		f.m.mu.Lock()
 		f.m.inHandOff = c.handOff
@@ -340,7 +348,7 @@ func TestCollectedNeedsAPoll(t *testing.T) {
 		}
 		got := cs.seen()[n:]
 		if len(got) != 2 || got[0] != c.want || got[1] != c.want {
-			t.Fatalf("polled %v, hand-off %v: Tick and BatchEnd saw %v, want %v", c.polled, c.handOff, got, c.want)
+			t.Fatalf("polled %v, current %v, hand-off %v: Tick and BatchEnd saw %v, want %v", c.polled, c.current, c.handOff, got, c.want)
 		}
 	}
 }

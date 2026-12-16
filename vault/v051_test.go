@@ -192,11 +192,12 @@ func TestMarkDeletingBound(t *testing.T) {
 func TestDeleteRetryDefaults(t *testing.T) {
 	m := &Manager{}
 	if r := m.deleteRetry(); r != (DeleteRetry{First: time.Second, Cap: 15 * time.Second, Mark: 2 * time.Minute, Erase: 60 * time.Second,
-		Others: 10 * time.Second}) {
+		Others: 10 * time.Second, Pending: 5 * time.Second}) {
 		t.Fatalf("%+v", r)
 	}
 	m.opt.DeleteRetry = &DeleteRetry{Mark: time.Second}
-	if r := m.deleteRetry(); r.Mark != time.Second || r.First != time.Second || r.Erase != 60*time.Second || r.Others != 10*time.Second {
+	if r := m.deleteRetry(); r.Mark != time.Second || r.First != time.Second || r.Erase != 60*time.Second || r.Others != 10*time.Second ||
+		r.Pending != 5*time.Second {
 		t.Fatalf("%+v", r)
 	}
 }

@@ -155,19 +155,26 @@ func TestMaxConns(t *testing.T) {
 		st := tr.Stats("relay.example")
 		return s.parked.Load() == streams*conns && st.Waiting == extra && st.RefusedMaxConns == extra
 	})
-	// A request that cannot wait fails with its context's error.
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	// A request that cannot wait fails with its context's error, and its wait is counted. Its wait has begun once it
+	// is queued (Waiting is extra+1: its start is read before it queues), so a 100 ms wait from then, and the cancel,
+	// make it at least 100 ms whatever the load.
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://relay.example/quick", strings.NewReader("x"))
-	if _, err := c.Do(req); !errors.Is(err, context.DeadlineExceeded) {
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Do(req)
+		done <- err
+	}()
+	eventually(t, "the request at the bound to wait", func() bool { return tr.Stats("relay.example").Waiting == extra+1 })
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Errorf("request at the bound: %v", err)
 	}
-	// Its wait is counted (WaitMax above zero). Not "at least 100 ms": its wait begins a moment after its context's
-	// clock starts, so on a loaded machine it ends a little short of it. The waits that run until the release, below,
-	// are past it whatever the load.
 	st := tr.Stats("relay.example")
 	if st.Conns != conns || st.Dialed != conns || int(s.conns.Load()) != conns || st.InFlight != streams*conns ||
-		st.RefusedMaxConns != extra+1 || st.RefusedMinStreams != 0 || st.WaitMax <= 0 {
+		st.RefusedMaxConns != extra+1 || st.RefusedMinStreams != 0 || st.WaitMax < 100*time.Millisecond {
 		t.Errorf("stats at the bound: %+v, %d connections at the server", st, s.conns.Load())
 	}
 	// The waiting requests run as streams become free.

@@ -148,6 +148,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	defer stopWatch()
 	m.Go(func() { m.idleWatch(wctx) })
 	refused := 0
+	var pace hkPace // the latest housekeeping round's, across the waits
 	for {
 		_, err := m.Step(ctx)
 		if err == nil {
@@ -175,7 +176,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 		// A lock meanwhile ends the wait: the next Step reports it. The
 		// batch's housekeeping does not wait for a collect that succeeds
 		// (waitWithHousekeeping).
-		ok, werr := m.waitWithHousekeeping(ctx, wake, collectWait(refused, err))
+		ok, werr := m.waitWithHousekeeping(ctx, wake, collectWait(refused, err), &pace)
 		if werr != nil {
 			return werr // §12.3: the bound's write found another writer
 		}
@@ -194,13 +195,15 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 // it back. When each round is due is hkNext's: from the recorded start
 // (batchedAt) of the latest batch or round, an overdue round being one
 // round, half an interval after a round that overran; the wait still ends
-// at d, the relay's. False if
+// at d, the relay's. pace, Run's, keeps the latest round's start and end
+// across the waits, so that a round that overran is followed by half an
+// interval even when a refused poll comes between: until a batch, which
+// moves batchedAt past it. False if
 // ctx ended; another writer (§12.3), a crash, or a failure that ended the
 // vault in a round (housekeepRound) is returned.
-func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration) (bool, error) {
+func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration, pace *hkPace) (bool, error) {
 	deadline := time.Now().Add(d)
 	every := m.housekeepEvery()
-	var roundStart, roundEnd time.Time // the latest round's, in this wait
 	for {
 		m.mu.Lock()
 		locked, last := m.locked, m.batchedAt
@@ -212,8 +215,8 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 			return false, nil
 		}
 		var end time.Time
-		if !roundStart.IsZero() && last.Equal(roundStart) {
-			end = roundEnd // no batch since
+		if !pace.start.IsZero() && last.Equal(pace.start) {
+			end = pace.end // no batch since
 		}
 		act, w := hkNext(time.Now(), deadline, last, end, every)
 		switch act {
@@ -224,9 +227,9 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 				return false, err
 			}
 			m.mu.Lock()
-			roundStart = m.batchedAt
+			pace.start = m.batchedAt
 			m.mu.Unlock()
-			roundEnd = time.Now()
+			pace.end = time.Now()
 			continue
 		}
 		if ok, err := m.waitWithoutBatch(ctx, wake, w); err != nil || !ok {
@@ -234,6 +237,10 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 		}
 	}
 }
+
+// hkPace is the latest housekeeping round's start (its batchedAt) and end,
+// kept by Run across waitWithHousekeeping's waits.
+type hkPace struct{ start, end time.Time }
 
 // hkAction is waitWithHousekeeping's next step (hkNext).
 type hkAction int
@@ -275,7 +282,10 @@ func (m *Manager) housekeepEvery() time.Duration {
 	return LongPollWait
 }
 
-// hkRoundBound bounds a housekeeping round's context (tests shorten it).
+// hkRoundBound bounds a housekeeping round's context. A variable only so
+// that a test can shorten it (TestHousekeepingRoundDeletionUnbounded); a
+// test that sets it changes it for the whole package, so it must not run
+// in parallel with another Run (no vault test calls t.Parallel).
 var hkRoundBound = idleLockFlush
 
 // housekeepRound is a round of the idle collector's kind: no messages, the
@@ -674,10 +684,13 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// hold sends them after its messages (0.100.8 §10.4.1).
 	m.holdAnswers = !m.heldReleased
 	m.notBatch = !realBatch(c, msgs)
-	// Features' Tick and BatchEnd (Session.Collected): a poll returned for
-	// this batch; not messages a collector held from an earlier poll, nor a
-	// dropped collector's (handOff), nor a round.
-	m.unpolled = !collectReturned(c) || m.inHandOff
+	// Features' Tick and BatchEnd (Session.Collected): a poll of the current
+	// mailbox returned for this batch (collectsCurrent), where keep-alives
+	// arrive; not messages a collector held from an earlier poll, nor only
+	// an old mailbox's poll during a relay-key rotation (a round that let
+	// them go before the current mailbox's long poll), nor a dropped
+	// collector's (handOff), nor a round.
+	m.unpolled = !collectReturned(c) || !collectsCurrent(c) || m.inHandOff
 	defer func() { m.notBatch, m.unpolled = false, false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)

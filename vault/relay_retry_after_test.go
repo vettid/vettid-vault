@@ -378,7 +378,7 @@ func TestRunWaitsTheCollectRetryAfter(t *testing.T) {
 	f := newFixture(t)
 	cc := &raCollector{}
 	f.m.mu.Lock()
-	f.m.opt.PollWait = time.Millisecond // no first-poll spread
+	f.m.opt.PollWait = time.Hour // no first-poll spread, and no housekeeping round in the wait
 	f.m.relay = &raRelay{Relay: f.m.relay, c: cc}
 	f.m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 2500*time.Millisecond)
@@ -398,7 +398,10 @@ func TestALockEndsTheCollectRetryAfterWait(t *testing.T) {
 			f := newFixture(t)
 			cc := &raCollector{}
 			f.m.mu.Lock()
-			f.m.opt.PollWait = time.Millisecond // no first-poll spread
+			// No first-poll spread, and no housekeeping round in the wait (a
+			// round would see the lock within a millisecond): the lock's wake
+			// alone ends it.
+			f.m.opt.PollWait = time.Hour
 			f.m.relay = &raRelay{Relay: f.m.relay, c: cc}
 			f.m.mu.Unlock()
 			done := make(chan error, 1)

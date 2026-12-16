@@ -39,9 +39,11 @@ func platform() (supervisor.Config, error) {
 	if recovery.TestCost || paircode.TestCost {
 		return supervisor.Config{}, errTestCost
 	}
-	// Before the NSM is opened and before any key is made (the ETKs are the
-	// supervisor's, after this): the kernel CSPRNG every key is drawn from
-	// (getrandom) is fed by the current hardware RNG, which must be the NSM's.
+	// First, after the test-cost guard: before the NSM is opened and before
+	// any key is made (the ETKs are the supervisor's, after this). A
+	// selection check (checkHWRNG): the kernel's selected hardware RNG,
+	// one source of the CSPRNG every key is drawn from (getrandom), must be
+	// the NSM's.
 	if err := checkHWRNG(os.DirFS("/"), false, os.Stderr); err != nil {
 		return supervisor.Config{}, err
 	}

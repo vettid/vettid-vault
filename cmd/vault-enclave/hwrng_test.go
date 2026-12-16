@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"errors"
-	"os"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -23,6 +26,15 @@ func TestCheckHWRNG(t *testing.T) {
 		{"another RNG", file("virtio_rng.0\n"), false},
 		{"a prefix of it", file("nsm-hwrn\n"), false},
 		{"it and more", file("nsm-hwrng2\n"), false},
+		{"another name before it", file("xnsm-hwrng\n"), false},
+		{"another word before it", file("evil nsm-hwrng\n"), false},
+		{"a leading space", file(" nsm-hwrng\n"), false},
+		{"a trailing space", file("nsm-hwrng \n"), false},
+		{"CRLF", file("nsm-hwrng\r\n"), false},
+		{"two newlines", file("nsm-hwrng\n\n"), false},
+		{"another case", file("NSM-HWRNG\n"), false},
+		{"a NUL and more", file("nsm-hwrng\x00x"), false},
+		{"oversized", file("nsm-hwrng\n" + strings.Repeat("x", 1<<20)), false},
 		{"none", file("none\n"), false},
 		{"empty", file(""), false},
 		{"missing", fstest.MapFS{}, false},
@@ -62,27 +74,44 @@ func TestCheckHWRNGCutsALongValue(t *testing.T) {
 	}
 }
 
-// The release platform makes the check first, and stops on its error: before the NSM is opened and before the
-// supervisor (which makes the ETKs) exists. platform() needs the NSM device, so its order is read from the source.
+// The path is the kernel's own (Documentation/admin-guide/hw_random.rst): rng_current, the selected provider, not
+// rng_available or another file under it.
+func TestTheHWRNGPathIsRngCurrent(t *testing.T) {
+	if "/"+hwrngPath != "/sys/devices/virtual/misc/hw_random/rng_current" {
+		t.Fatalf("the RNG check reads /%s", hwrngPath)
+	}
+}
+
+// The release platform makes the check first: its first statement is the test-cost guard, and its second is the
+// RNG check returning its error, before every other call (the NSM, the egress transport, the supervisor that makes the
+// ETKs). platform() needs the NSM device, so its order is read from the source.
 func TestTheReleasePlatformChecksTheRNGFirst(t *testing.T) {
-	src, err := os.ReadFile("release.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "release.go", nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := string(src)
-	start := strings.Index(s, "func platform() (supervisor.Config, error) {")
-	if start < 0 {
-		t.Fatal("release.go: no func platform()")
+	var body []ast.Stmt
+	for _, d := range file.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == "platform" && fn.Recv == nil {
+			body = fn.Body.List
+		}
 	}
-	body := s[start:]
-	end := strings.Index(body, "\n}\n")
-	if end < 0 {
-		t.Fatal("release.go: platform() does not end")
+	if len(body) < 3 {
+		t.Fatalf("release.go: platform() has %d statements", len(body))
 	}
-	body = body[:end]
-	check := strings.Index(body, "if err := checkHWRNG(os.DirFS(\"/\"), false, os.Stderr); err != nil {\n\t\treturn supervisor.Config{}, err\n\t}")
-	open := strings.Index(body, "nsm.Open()")
-	if check < 0 || open < 0 || check > open {
-		t.Fatalf("release platform(): the RNG check (returning its error) at %d, the NSM opened at %d: the check must come first", check, open)
+	src := func(n ast.Node) string {
+		var b bytes.Buffer
+		if err := format.Node(&b, fset, n); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+	if g := src(body[0]); !strings.Contains(g, "recovery.TestCost || paircode.TestCost") {
+		t.Fatalf("platform()'s first statement is not the test-cost guard:\n%s", g)
+	}
+	want := "if err := checkHWRNG(os.DirFS(\"/\"), false, os.Stderr); err != nil {\n\treturn supervisor.Config{}, err\n}"
+	if g := src(body[1]); g != want {
+		t.Fatalf("platform()'s second statement is not the RNG check returning its error:\n%s", g)
 	}
 }

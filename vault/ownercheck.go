@@ -412,6 +412,9 @@ func (m *Manager) ownerCheckEnrolled(now time.Time) {
 func (m *Manager) ownerCheckPassed(c *HoldChange, audit bool, by string, now time.Time) OwnerCheckInfo {
 	rec := m.ownerCheckRecord()
 	was := rec.Gate
+	// A hold-off whose end a reading already reached (HoldOffEnded) is over,
+	// whatever the clock reads now: the new interval must not take it on.
+	expired := rec.HoldOffEnded && m.st.Settings.HoldOff
 	m.startClock(rec, now)
 	// The gate goes with the latch, before anything below records or
 	// notifies: a feed item or a notice judged now (holdDelivers) must not
@@ -421,6 +424,13 @@ func (m *Manager) ownerCheckPassed(c *HoldChange, audit bool, by string, now tim
 	changed := false
 	switch {
 	case c == nil:
+		if expired {
+			// As the tick ends it (ownerCheckTick): a check that leaves the
+			// hold as it is does not carry an expired hold-off into the new
+			// interval. A check that sets a new hold-off (below) wins.
+			set.HoldOff, set.HoldOffUntil, changed = false, nil, true
+			m.record(Activity{Kind: "owner_check.hold_changed", Ref: "on:expired", Audit: true, Feed: true, Priority: "high"}, now)
+		}
 	case c.On && set.HoldOff:
 		set.HoldOff, set.HoldOffUntil, changed = false, nil, true
 		m.record(Activity{Kind: "owner_check.hold_changed", Ref: "on", Audit: true, Feed: true, Priority: "high"}, now)

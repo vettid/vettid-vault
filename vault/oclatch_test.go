@@ -307,6 +307,7 @@ func TestOnlyASuccessfulCheckClearsTheLatch(t *testing.T) {
 	prev := f.m.st.Settings
 	next := prev
 	next.IdleLockSeconds = 600
+	next.OwnerCheckSeconds = uint64(time.Hour / time.Second) // shorter: the deadline-moving branch runs too
 	f.m.settingsOwnerCheck(prev, next, clk.now())
 	f.m.mu.Unlock()
 	latched("a start's init or a settings change")
@@ -381,5 +382,123 @@ func TestTheHoldOffsEndIsLatched(t *testing.T) {
 	}
 	if st := f.ocState(); st != OwnerCheckHeld {
 		t.Fatalf("state %q after the tick on the stepped-back clock", st)
+	}
+}
+
+// holdOffFixture is a latch fixture whose last check turned the hold off until 72 h from now (the deadline 24 h from
+// now); it returns the hold-off's end.
+func holdOffFixture(t *testing.T) (*ocFixture, *ocClock, time.Time) {
+	t.Helper()
+	f, clk := latchFixture(t)
+	until := clk.now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+	if r := f.req(t, f.app, TypeOwnerCheck, `{"ok":true,"hold":false,"until":"`+until.Format(time.RFC3339)+`"}`); errCode(r) != "" {
+		t.Fatalf("check with a hold-off: %q", errCode(r))
+	}
+	return f, clk, until
+}
+
+func (f *ocFixture) holdOff() (bool, bool) {
+	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	return f.m.st.Settings.HoldOff, f.m.st.OwnerCheck.HoldOffEnded
+}
+
+// A plain successful check (one that leaves the hold as it is) after a reading reached hold_off_until, on a clock
+// stepped back below it and before any tick, ends that hold-off: the new interval is held past its deadline, a desktop
+// refused. A check that sets a new hold-off instead is honored.
+func TestAPlainCheckEndsAnExpiredHoldOff(t *testing.T) {
+	for _, newHoldOff := range []bool{false, true} {
+		f, clk, until := holdOffFixture(t)
+		d := f.ocDeadline()
+		clk.set(until.Add(time.Minute))
+		if st := f.ocState(); st != OwnerCheckHeld {
+			t.Fatalf("state %q past the hold-off's end", st)
+		}
+		clk.set(d.Add(time.Minute)) // stepped back below hold_off_until
+		later := clk.now().Add(30 * 24 * time.Hour).UTC().Truncate(time.Second)
+		var change *HoldChange // a plain check: the hold as it is
+		if newHoldOff {
+			change = &HoldChange{On: false, Until: later}
+		}
+		// The check, handled before any tick (as in the batch whose request read the end): what every successful
+		// check runs (a transfer's approval, a recovery and a new credential too).
+		f.m.mu.Lock()
+		f.m.ownerCheckPassed(change, true, "", clk.now())
+		f.m.mu.Unlock()
+		holdOff, ended := f.holdOff()
+		if ended {
+			t.Fatal("the hold-off's latch outlived a successful check")
+		}
+		if holdOff != newHoldOff {
+			t.Fatalf("new hold-off %v: hold off %v after the check", newHoldOff, holdOff)
+		}
+		nd := f.ocDeadline()
+		if !nd.Before(until) {
+			t.Fatalf("setup: the new deadline %v is not before the old hold-off's end %v", nd, until)
+		}
+		clk.set(nd.Add(time.Minute))
+		want := OwnerCheckHeld
+		if newHoldOff {
+			want = OwnerCheckDue
+		}
+		if st := f.ocState(); st != want {
+			t.Fatalf("new hold-off %v: state %q past the new deadline, want %q", newHoldOff, st, want)
+		}
+		if !newHoldOff {
+			if r := f.req(t, f.desk, "test.req", `{}`); errCode(r) != "owner_check_required" {
+				t.Fatalf("a desktop served past the new deadline: %q", errCode(r))
+			}
+		}
+	}
+}
+
+// The hold-off latch is stored, by a reading alone (with the deadline latched already, so only it changes): after
+// a write and a crash, the reloaded record has it, and a clock stepped back below hold_off_until reads held. A failed
+// check and a start's init keep it.
+func TestTheHoldOffLatchIsStoredAndKept(t *testing.T) {
+	f, clk, until := holdOffFixture(t)
+	d := f.ocDeadline()
+	ctx := context.Background()
+	clk.set(d.Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckDue { // the deadline latched, the hold off
+		t.Fatalf("state %q past the deadline, the hold off", st)
+	}
+	f.m.mu.Lock()
+	if err := f.m.flushIfDirty(ctx); err != nil {
+		f.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.m.mu.Unlock()
+	clk.set(until.Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q past the hold-off's end", st)
+	}
+	f.m.mu.Lock()
+	f.m.ownerCheckFailed("pin", clk.now())
+	f.m.ownerCheckInit(clk.now())
+	ended := f.m.st.OwnerCheck.HoldOffEnded
+	err := f.m.flushIfDirty(ctx)
+	f.m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ended {
+		t.Fatal("a failed check or a start's init cleared the hold-off's latch")
+	}
+	f.m.Crash()
+	m, _, err := f.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	m.addFeature(&ocFeature{})
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshOwnerCred()
+	if !m.st.OwnerCheck.HoldOffEnded {
+		t.Fatal("the hold-off's latch was not stored")
+	}
+	if st := m.ownerCheckStateOn(until.Add(-time.Hour)); st != OwnerCheckHeld {
+		t.Fatalf("state %q after the reload on a clock stepped back below hold_off_until", st)
 	}
 }

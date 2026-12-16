@@ -38,8 +38,9 @@ var accessExempt = map[string]bool{"vault.status": true, "device.session.request
 	tokenIssuedType: true, tokenRefreshType: true, "relay.address.update": true, TypeDeviceFeatures: true}
 
 // callSignal are a call's own messages from its device, which pass an
-// expired access session while that device's call is active (§6.8).
-var callSignal = map[string]bool{"call.keepalive": true, "call.ice": true, "call.end": true}
+// expired access session while that device's call is active (§6.8;
+// (0.98.0) call.update too).
+var callSignal = map[string]bool{"call.keepalive": true, "call.ice": true, "call.update": true, "call.end": true}
 
 // callOutlivesSession reports whether a desktop's message without an
 // access session belongs to a call that outlives it (§6.8, 0.88.13): the

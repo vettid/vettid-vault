@@ -28,6 +28,12 @@ func TestVouchCallShareParties(t *testing.T) {
 		"answer, we answer":     {callwire.AnswerMessage2(id, 1, []int{1}, callwire.Parties{Caller: other, Callee: own}, enc), true},
 		"answer, another":       {callwire.AnswerMessage2(id, 1, []int{1}, callwire.Parties{Caller: own, Callee: other}, enc), false},
 		"form 1":                {callwire.ShareMessage(callwire.RoleOffer, id, "audio", ek), true},
+		// (0.98.0) An update: either side may send one, so this vault as
+		// the caller or the callee, never neither.
+		"update, we called":   {callwire.UpdateMessage(callwire.RoleUpdateOffer, id, 1, "video", callwire.Parties{Caller: own, Callee: other}), true},
+		"update, we answered": {callwire.UpdateMessage(callwire.RoleUpdateAnswer, id, 1, "audio", callwire.Parties{Caller: other, Callee: own}), true},
+		"update, neither":     {callwire.UpdateMessage(callwire.RoleUpdateOffer, id, 1, "video", callwire.Parties{Caller: other, Callee: dev}), false},
+		"update, malformed":   {append(callwire.UpdateMessage(callwire.RoleUpdateOffer, id, 1, "video", callwire.Parties{Caller: own, Callee: other}), 0), false},
 	} {
 		d.m.mu.Lock()
 		_, err := h.VouchCallShare(dev, c.m)

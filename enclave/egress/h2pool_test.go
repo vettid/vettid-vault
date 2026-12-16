@@ -157,7 +157,16 @@ func TestMaxConns(t *testing.T) {
 	})
 	// A request that cannot wait fails with its context's error, and its wait is counted. Its wait has begun once it
 	// is queued (Waiting is extra+1: its start is read before it queues), so a 100 ms wait from then, and the cancel,
-	// make it at least 100 ms whatever the load.
+	// make it at least 100 ms whatever the load. The pool's wait maxima are cleared first, with only the parked and
+	// the waiting requests left (none of them ends a wait before the release), so the maximum read after the cancel
+	// is that request's own, not one from the connections' setup.
+	h2 := tr.hosts["relay.example"].h2
+	h2.mu.Lock()
+	h2.waitCur, h2.waitPrev = 0, 0
+	h2.mu.Unlock()
+	if st := tr.Stats("relay.example"); st.WaitMax != 0 {
+		t.Fatalf("setup: wait maximum %v after it was cleared", st.WaitMax)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://relay.example/quick", strings.NewReader("x"))
@@ -176,6 +185,16 @@ func TestMaxConns(t *testing.T) {
 	if st.Conns != conns || st.Dialed != conns || int(s.conns.Load()) != conns || st.InFlight != streams*conns ||
 		st.RefusedMaxConns != extra+1 || st.RefusedMinStreams != 0 || st.WaitMax < 100*time.Millisecond {
 		t.Errorf("stats at the bound: %+v, %d connections at the server", st, s.conns.Load())
+	}
+	// A queued request whose deadline passes fails with the deadline's error.
+	dctx, dcancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer dcancel()
+	dreq, _ := http.NewRequestWithContext(dctx, http.MethodPost, "https://relay.example/quick", strings.NewReader("x"))
+	if _, err := c.Do(dreq); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("request at the bound past its deadline: %v", err)
+	}
+	if st := tr.Stats("relay.example"); st.RefusedMaxConns != extra+2 {
+		t.Errorf("refused at the bound: %d, want %d", st.RefusedMaxConns, extra+2)
 	}
 	// The waiting requests run as streams become free.
 	close(s.release)

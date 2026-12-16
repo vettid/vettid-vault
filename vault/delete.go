@@ -199,6 +199,10 @@ const (
 	// key's and the old mailboxes, together, so a stalled one leaves the
 	// drain its time.
 	othersDeleteFor = 10 * time.Second
+	// pendingDeleteFor bounds the pending key's mailbox's deletion inside
+	// othersDeleteFor (§12.5 step 2: "the client's retries, for at most
+	// 5 s"), so a slow relay there still leaves each old mailbox its attempt.
+	pendingDeleteFor = 5 * time.Second
 )
 
 // DeleteRetry overrides a deletion's retry schedules (tests); a zero field
@@ -207,13 +211,15 @@ type DeleteRetry struct {
 	First, Cap  time.Duration
 	Mark, Erase time.Duration
 	Others      time.Duration // othersDeleteFor
+	Pending     time.Duration // pendingDeleteFor
 }
 
 func (m *Manager) deleteRetry() DeleteRetry {
-	r := DeleteRetry{First: deleteRetryFirst, Cap: deleteRetryCap, Mark: markDeletingFor, Erase: eraseRetryFor, Others: othersDeleteFor}
+	r := DeleteRetry{First: deleteRetryFirst, Cap: deleteRetryCap, Mark: markDeletingFor, Erase: eraseRetryFor, Others: othersDeleteFor,
+		Pending: pendingDeleteFor}
 	if o := m.opt.DeleteRetry; o != nil {
 		for _, f := range []struct{ to, from *time.Duration }{{&r.First, &o.First}, {&r.Cap, &o.Cap}, {&r.Mark, &o.Mark}, {&r.Erase, &o.Erase},
-			{&r.Others, &o.Others}} {
+			{&r.Others, &o.Others}, {&r.Pending, &o.Pending}} {
 			if *f.from != 0 {
 				*f.to = *f.from
 			}
@@ -434,7 +440,8 @@ func (m *Manager) finishMarked(ctx context.Context) {
 // that is still in its grace (RELAY-PROTOCOL §6.10). After a relay key
 // rotation the vault also deletes the others itself, best effort, within
 // othersDeleteFor in all so the drain's notices keep their time: a pending
-// key's mailbox first, with the client's retries (if its rotate landed
+// key's mailbox first, with the client's retries for at most
+// pendingDeleteFor of that time (if its rotate landed
 // and the second write did not, it is the live successor, which no
 // cascade reaches), then each old one with its own key, one attempt each
 // (against a relay that does not cascade; one past the vault's stop may
@@ -458,15 +465,19 @@ func (m *Manager) deleteMailbox(ctx context.Context) {
 	now := m.now()
 	gone := map[string]bool{m.st.Relay.Mailbox: true}
 	if m.relayRotation() && m.keys != nil {
-		octx, cancel := context.WithTimeout(ctx, m.deleteRetry().Others)
+		bounds := m.deleteRetry()
+		octx, cancel := context.WithTimeout(ctx, bounds.Others)
 		defer cancel()
 		// The pending mailbox (a rotation's successor whose second write
 		// never landed) is asked whatever became of the current one's
 		// deletion: it may be live at the relay, and nothing else ends it.
-		// A mailbox never made answers 204 too.
+		// A mailbox never made answers 204 too. Its retries get at most
+		// pendingDeleteFor of the bound, so each old mailbox keeps its attempt.
 		if m.keys.pendingRelay != nil {
 			if r := m.pendingRelayClient(); r != nil {
-				_ = r.DeleteMailbox(withRetries(octx))
+				pctx, pcancel := context.WithTimeout(octx, bounds.Pending)
+				_ = r.DeleteMailbox(withRetries(pctx))
+				pcancel()
 			}
 		}
 		if curErr != nil {

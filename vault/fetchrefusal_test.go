@@ -49,6 +49,10 @@ func TestOwnerFetchRefusal(t *testing.T) {
 	if body != `{"reason":"no_holder"}` {
 		t.Fatalf("credential_required without a holder carries %q, want no_holder", body)
 	}
+	// The exemption is a recovering device's only: another device asking a type recovery allows is refused too.
+	if c := judgeAs("vault.status"); c != "credential_required" {
+		t.Fatalf("a device not recovering, holder gone, a type recovery allows: %q, want credential_required", c)
+	}
 	// A recovering device is let through by its recovery's list only with a credential.
 	p.Recovering = true
 	if c := judgeAs("vault.status"); c != "" {

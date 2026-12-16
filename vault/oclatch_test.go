@@ -142,3 +142,90 @@ func TestASuccessfulCheckClearsTheLatch(t *testing.T) {
 		t.Fatalf("a restricted request after the check: %q", errCode(r))
 	}
 }
+
+// A record stored before the latch (Gate set by the tick, Reached unset), as
+// a vault already due or held when it is restarted onto this release, is
+// latched by its Gate: a clock stepped back below the deadline at that
+// restart still reads held, and the latch is set from it.
+func TestAStoredCrossingWithoutTheLatchStaysHeld(t *testing.T) {
+	f, clk := latchFixture(t)
+	d := f.ocDeadline()
+	f.m.mu.Lock()
+	f.m.st.OwnerCheck.Gate, f.m.st.OwnerCheck.Reached = OwnerCheckHeld, false
+	f.m.mu.Unlock()
+	clk.set(d.Add(-time.Hour))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q for a stored crossing on a stepped-back clock", st)
+	}
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil) // the start's tick
+	f.m.mu.Lock()
+	gate, reached := f.m.st.OwnerCheck.Gate, f.m.st.OwnerCheck.Reached
+	f.m.mu.Unlock()
+	if gate != OwnerCheckHeld || !reached {
+		t.Fatalf("after the tick: gate %q, latched %v", gate, reached)
+	}
+	if r := f.req(t, f.app, "settings.get", `{}`); errCode(r) != "owner_check_required" {
+		t.Fatalf("a restricted request served (%q)", errCode(r))
+	}
+}
+
+// A reading alone (no batch, no change of Gate) marks the record changed,
+// so the next write stores the latch: after a crash and a reload, a clock
+// stepped back still reads held.
+func TestALatchSetByAReadingIsStored(t *testing.T) {
+	f, clk := latchFixture(t)
+	d := f.ocDeadline()
+	ctx := context.Background()
+	f.m.mu.Lock()
+	if err := f.m.flushIfDirty(ctx); err != nil { // nothing else left to write
+		f.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	f.m.mu.Unlock()
+	clk.set(d.Add(time.Second))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q past the deadline", st)
+	}
+	f.m.mu.Lock()
+	err := f.m.flushIfDirty(ctx)
+	f.m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.m.Crash()
+	m, _, err := f.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.st.OwnerCheck.Reached {
+		t.Fatal("a latch set by a reading was not written")
+	}
+}
+
+// The tick's own reading latches too (housekeeping crosses the deadline,
+// then the clock steps back), and neither a start's init on the existing
+// record nor a settings change clears the latch.
+func TestTheTicksReadingLatchesAndNothingButACheckClearsIt(t *testing.T) {
+	f, clk := latchFixture(t)
+	d := f.ocDeadline()
+	clk.set(d.Add(time.Second))
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, nil)
+	clk.set(d.Add(-time.Hour))
+	f.m.mu.Lock()
+	f.m.ownerCheckInit(clk.now())
+	prev := f.m.st.Settings
+	next := prev
+	next.OwnerCheckSeconds = uint64((12 * time.Hour) / time.Second)
+	f.m.settingsOwnerCheck(prev, next, clk.now())
+	reached := f.m.st.OwnerCheck.Reached
+	f.m.mu.Unlock()
+	if !reached {
+		t.Fatal("the latch was cleared by a start's init or a settings change")
+	}
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q after the tick's crossing and a step back", st)
+	}
+}

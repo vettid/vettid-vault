@@ -65,12 +65,15 @@ type OwnerCheck struct {
 	// next one. 0 in a record from before release L.
 	IdleAfter uint64 `json:"idle_after,omitempty"`
 	// Reached latches the deadline: a reading of the clock at or past it
-	// (ownerCheckStateOn) sets it, and only a successful check (a new
-	// interval, startClock) clears it. While it is set the vault is at
-	// least due whatever the clock reads later, so a wall clock stepped
-	// back below the deadline does not serve restricted owner requests
-	// again (§3.6.3: none after the deadline until a check succeeds). It
-	// is part of the record, so a restart keeps it.
+	// (ownerCheckStateOn) sets it, and only a successful check, or what
+	// §3.6.1 counts as one (a new interval, startClock: a transfer's
+	// approval, a recovery, a new credential), clears it. While it is set,
+	// or Gate is (a crossing the tick acted on, in a record stored before
+	// Reached was), the vault is at least due whatever the clock reads
+	// later, so a wall clock stepped back below the deadline does not
+	// serve restricted owner requests again (§3.6.3: none after the
+	// deadline until a check succeeds). It is part of the record, so a
+	// restart keeps it.
 	Reached bool `json:"reached,omitempty"`
 }
 
@@ -285,10 +288,13 @@ func (m *Manager) refreshOwnerCred() {
 // time.Now: the enclave kernel's CLOCK_REALTIME). The vault neither sets
 // nor checks it: whatever keeps the enclave's time, outside the vault, can
 // step it back or forward, slew it or stop it. A step back is closed by
-// the deadline's latch (OwnerCheck.Reached). A step forward ends the
-// interval early, which only asks for a check sooner. A clock slowed or
-// stopped puts the deadline off, which the vault cannot tell from its own
-// clock.
+// the deadline's latch (OwnerCheck.Reached), not hold_off_until's: until
+// the tick ends a hold-off that has run out (at most a round), a step back
+// below it reads due again where it read held. A step forward ends the
+// interval early (asking for a check sooner, and latched), ends a hold-off
+// early and can bring the idle lock forward: it can deny service, not
+// serve a restricted request. A clock slowed or stopped puts the deadline
+// off, which the vault cannot tell from its own clock.
 func (m *Manager) ownerCheckState() string { return m.ownerCheckStateOn(m.ocTime(m.now())) }
 
 // ownerCheckStateOn is the state at oc, a time already read as the owner
@@ -301,7 +307,7 @@ func (m *Manager) ownerCheckStateOn(oc time.Time) string {
 	}
 	rec := m.st.OwnerCheck
 	if !rec.Reached {
-		if oc.Before(rec.Deadline) {
+		if rec.Gate == "" && oc.Before(rec.Deadline) {
 			return OwnerCheckOK
 		}
 		rec.Reached = true

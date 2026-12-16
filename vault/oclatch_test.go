@@ -591,3 +591,62 @@ func (f *ocFixture) gotSettingsChanged(t *testing.T, v uint64) bool {
 	}
 	return false
 }
+
+// A hold-off that ends before the deadline is latched by a reading past its end, with the deadline still ahead (the
+// state OK then): a check after a clock stepped back below hold_off_until does not carry it into the next interval.
+func TestAnEarlyHoldOffEndIsLatched(t *testing.T) {
+	f, clk := latchFixture(t)
+	d := f.ocDeadline()
+	until := clk.now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if !until.Before(d) {
+		t.Fatalf("setup: hold_off_until %v is not before the deadline %v", until, d)
+	}
+	if r := f.req(t, f.app, TypeOwnerCheck, `{"ok":true,"hold":false,"until":"`+until.Format(time.RFC3339)+`"}`); errCode(r) != "" {
+		t.Fatalf("check with a hold-off: %q", errCode(r))
+	}
+	if !f.ocDeadline().After(until) {
+		t.Fatal("setup: the new deadline is not after hold_off_until")
+	}
+	clk.set(until.Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckOK { // before the deadline: a reading only
+		t.Fatalf("state %q before the deadline", st)
+	}
+	if _, ended := f.holdOff(); !ended {
+		t.Fatal("a reading past hold_off_until, before the deadline, did not latch it")
+	}
+	clk.set(until.Add(-30 * time.Minute)) // stepped back below hold_off_until
+	f.m.mu.Lock()
+	f.m.ownerCheckPassed(nil, true, "", clk.now())
+	f.m.mu.Unlock()
+	if holdOff, _ := f.holdOff(); holdOff {
+		t.Fatal("a plain check after the step back kept the ended hold-off")
+	}
+	clk.set(f.ocDeadline().Add(time.Minute))
+	if st := f.ocState(); st != OwnerCheckHeld {
+		t.Fatalf("state %q past the new deadline, want held", st)
+	}
+}
+
+// On the vault's own clock (no OwnerCheckClock), a check is judged, and its interval starts, by the clock when it
+// finishes, not by the time its batch started: one finishing past hold_off_until in a batch that began before it ends
+// the hold-off, and the new deadline counts from the finish.
+func TestACheckIsJudgedByTheClockWhenItFinishes(t *testing.T) {
+	f := newOCFixture(t)
+	until := time.Now().Add(72 * time.Hour).UTC().Truncate(time.Second)
+	if r := f.req(t, f.app, TypeOwnerCheck, `{"ok":true,"hold":false,"until":"`+until.Format(time.RFC3339)+`"}`); errCode(r) != "" {
+		t.Fatalf("check with a hold-off: %q", errCode(r))
+	}
+	batch := until.Add(-time.Minute) // the batch's start, before the end
+	finish := until.Add(time.Minute) // the clock when the check finishes, past it
+	f.m.mu.Lock()
+	f.m.now = func() time.Time { return finish }
+	f.m.ownerCheckPassed(nil, true, "", batch)
+	holdOff, lastAt := f.m.st.Settings.HoldOff, f.m.st.OwnerCheck.LastAt
+	f.m.mu.Unlock()
+	if holdOff {
+		t.Fatal("a check finishing past hold_off_until kept the hold-off (judged by the batch's start)")
+	}
+	if !lastAt.Equal(finish.Truncate(time.Millisecond)) {
+		t.Fatalf("the new interval starts at %v, want the finish %v", lastAt, finish)
+	}
+}

@@ -318,6 +318,11 @@ func (m *Manager) ownerCheckStateOn(oc time.Time) string {
 		return OwnerCheckOK
 	}
 	rec := m.st.OwnerCheck
+	// hold_off_until is latched by any reading at or past it, the deadline
+	// ahead or not: a hold-off that ends before the deadline is over too,
+	// and a check after a step back must not carry it into the next
+	// interval (ownerCheckPassed).
+	held := m.holdOnAt(rec, oc)
 	if !rec.Reached {
 		if rec.Gate == "" && oc.Before(rec.Deadline) {
 			return OwnerCheckOK
@@ -325,7 +330,7 @@ func (m *Manager) ownerCheckStateOn(oc time.Time) string {
 		rec.Reached = true
 		m.dirty = true
 	}
-	if m.holdOnAt(rec, oc) {
+	if held {
 		return OwnerCheckHeld
 	}
 	return OwnerCheckDue
@@ -412,12 +417,16 @@ func (m *Manager) ownerCheckEnrolled(now time.Time) {
 func (m *Manager) ownerCheckPassed(c *HoldChange, audit bool, by string, now time.Time) OwnerCheckInfo {
 	rec := m.ownerCheckRecord()
 	was := rec.Gate
+	// The check is judged, and its interval starts, by the clock as it reads
+	// now, once: not by now, which may be the start of the batch the check
+	// finished in.
+	live := m.ocTime(m.now())
 	// A hold-off whose end a reading already reached (HoldOffEnded), or the
 	// clock reaches now, is over, as the tick judges it (ownerCheckTick):
 	// the new interval must not take it on, whatever the clock reads later.
 	set := &m.st.Settings
-	expired := set.HoldOff && (rec.HoldOffEnded || set.HoldOffUntil != nil && !m.ocTime(now).Before(*set.HoldOffUntil))
-	m.startClock(rec, now)
+	expired := set.HoldOff && (rec.HoldOffEnded || set.HoldOffUntil != nil && !live.Before(*set.HoldOffUntil))
+	m.startClock(rec, live)
 	// The gate goes with the latch, before anything below records or
 	// notifies: a feed item or a notice judged now (holdDelivers) must not
 	// latch the old deadline again from a Gate left behind.

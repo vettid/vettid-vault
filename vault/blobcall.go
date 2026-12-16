@@ -184,7 +184,7 @@ func (m *Manager) runBlobCall(r *attRunner, deviceID string, req envelope.Inner,
 		code = m.ownerFetchRefusal(p, req.Type)
 	}
 	if code != "" {
-		m.respondError(p, &req, rkey, code, "", now)
+		m.respondErrorBody(p, &req, rkey, code, "", m.refusalBody(code), now)
 	} else {
 		s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: &req}
 		body, herr := call(s, plain)

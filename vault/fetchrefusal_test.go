@@ -37,10 +37,37 @@ func TestOwnerFetchRefusal(t *testing.T) {
 		t.Fatalf("a recovering device's fetch: %q, want forbidden", c)
 	}
 	p.Recovering = false
-	// The credential's holder gone meanwhile: credential_required, before the owner check.
-	f.oc.noCred = true
+	// The credential's holder gone meanwhile (the credential stays): credential_required, before the owner check,
+	// with the no_holder body dispatch gives it.
+	f.oc.noHolder = true
 	if c := judge(); c != "credential_required" {
-		t.Fatalf("a vault without its credential's holder: %q, want credential_required", c)
+		t.Fatalf("a vault whose holder is gone: %q, want credential_required", c)
+	}
+	f.m.mu.Lock()
+	body := string(f.m.refusalBody("credential_required"))
+	f.m.mu.Unlock()
+	if body != `{"reason":"no_holder"}` {
+		t.Fatalf("credential_required without a holder carries %q, want no_holder", body)
+	}
+	// A recovering device is let through by its recovery's list only with a credential.
+	p.Recovering = true
+	if c := judgeAs("vault.status"); c != "" {
+		t.Fatalf("a recovering device's allowed request, holder gone: %q", c)
+	}
+	f.oc.noHolder, f.oc.noCred = false, true
+	if c := judgeAs("vault.status"); c != "credential_required" {
+		t.Fatalf("a recovering device, no credential at all: %q, want credential_required", c)
+	}
+	p.Recovering = false
+	// No credential at all: credential_required with no body (enrollment's).
+	if c := judge(); c != "credential_required" {
+		t.Fatalf("a vault without a credential: %q, want credential_required", c)
+	}
+	f.m.mu.Lock()
+	body = string(f.m.refusalBody("credential_required"))
+	f.m.mu.Unlock()
+	if body != "" {
+		t.Fatalf("credential_required without any credential carries %q, want no body", body)
 	}
 }
 

@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"math/rand/v2"
 	"runtime/debug"
@@ -1202,8 +1203,8 @@ func (m *Manager) inFetchJob(r *attRunner, e *AttEntry) attJob {
 func (m *Manager) ownerFetchRefusal(p *Peer, typ string) string {
 	m.refreshOwnerCred()
 	switch {
-	case !m.credentialReady() && !(p.Recovering && m.credentialExists()):
-		return "credential_required"
+	case !m.credentialReady() && !(p.Recovering && recoveryAllowed[typ] && m.credentialExists()):
+		return "credential_required" // with its body (refusalBody), as dispatch's
 	case p.Recovering:
 		if !recoveryAllowed[typ] {
 			return "forbidden"
@@ -1214,6 +1215,17 @@ func (m *Manager) ownerFetchRefusal(p *Peer, typ string) string {
 		return "owner_check_required"
 	}
 	return ""
+}
+
+// refusalBody is the body a refusal by code carries (§3.5.7, §3.5.9, as
+// dispatch's): credential_required from a vault with a credential but no
+// holder says so ({"reason":"no_holder"}); every other refusal has none.
+// Under m.mu.
+func (m *Manager) refusalBody(code string) json.RawMessage {
+	if code == "credential_required" && m.credentialExists() {
+		return NoHolderBody
+	}
+	return nil
 }
 
 // ownerFetchRefusalNow is ownerFetchRefusal for f's device, taking m.mu; a
@@ -1267,8 +1279,9 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				// mailbox stays there: the vault can delete only its own
 				// mailbox's blobs, and this one is sealed with a key that is
 				// never sent, so it is unreadable and ends with the relay's
-				// blob TTL (counted against the vault's sender share until
-				// then).
+				// blob TTL (counted against the vault's sender share in that
+				// mailbox until then, unless the device purges the blobs it
+				// does not expect).
 				if body != nil {
 					if c := m.ownerFetchRefusal(p, f.req.Type); c != "" {
 						body, code = nil, c
@@ -1277,7 +1290,8 @@ func (m *Manager) ownerFetchJob(r *attRunner, f *attFetch) attJob {
 				req := f.req
 				out := &envelope.Inner{Type: req.Type, Re: req.ID, Status: envelope.StatusOK, Body: body}
 				if code != "" {
-					out = &envelope.Inner{Type: req.Type, Re: req.ID, Status: envelope.StatusError, Error: &envelope.Error{Code: code}}
+					out = &envelope.Inner{Type: req.Type, Re: req.ID, Status: envelope.StatusError, Error: &envelope.Error{Code: code},
+						Body: m.refusalBody(code)}
 				}
 				m.sendResponse(p, &req, volatileKey, out, m.now())
 				m.drainOutbox(r.ctx)

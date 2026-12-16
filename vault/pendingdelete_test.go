@@ -41,15 +41,21 @@ func TestAPendingMailboxThatStallsLeavesTheOldOnesTheirAttempt(t *testing.T) {
 	}
 }
 
-// With the defaults' share (pendingDeleteFor, 5 s) inside a longer bound: the pending deletion ends at about 5 s, and
-// the old mailbox is still asked.
+// With the default bounds (othersDeleteFor 10 s, pendingDeleteFor 5 s): the stalled pending deletion is given at most
+// 5 s (its context's deadline, as the relay saw it), and the old mailbox is still asked within the 10 s.
 func TestAPendingMailboxDeletionEndsWithin5s(t *testing.T) {
-	if pendingDeleteFor != 5*time.Second {
-		t.Fatalf("pendingDeleteFor is %v, want 5 s (§12.5 step 2)", pendingDeleteFor)
+	if pendingDeleteFor != 5*time.Second || othersDeleteFor != 10*time.Second {
+		t.Fatalf("bounds %v and %v, want 5 s within 10 s (§12.5 step 2)", pendingDeleteFor, othersDeleteFor)
 	}
-	fx, old, _, el := pendingStalls(t, 8*time.Second, 0) // 0: the default share
-	if el < 4500*time.Millisecond || el > 7*time.Second {
-		t.Fatalf("the deletion took %v, want about the pending mailbox's 5 s", el)
+	fx, old, pmb, el := pendingStalls(t, 0, 0) // 0: the defaults
+	fx.w.mu.Lock()
+	budget, asked := fx.w.stallBudget[pmb]
+	fx.w.mu.Unlock()
+	if !asked || budget > pendingDeleteFor || budget < pendingDeleteFor-time.Second {
+		t.Fatalf("the pending deletion was given %v (asked %v), want at most %v", budget, asked, pendingDeleteFor)
+	}
+	if el > 15*time.Second {
+		t.Fatalf("the deletion took %v", el)
 	}
 	if got := fx.deletedMailboxes(); !strings.Contains(got, old) {
 		t.Fatalf("the old mailbox was not asked after 5 s: %q", got)

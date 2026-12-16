@@ -105,39 +105,47 @@ func TestARefusalNamesTheAvailableRNGs(t *testing.T) {
 	}
 }
 
-// countingFS serves one file whose reads fail the test past max bytes (or which fails after its data with err).
+// countingFS serves rng_current (data) and, when avail is set, rng_available: reads past max bytes of either fail the
+// test; rng_current fails after its data with err, when set.
 type countingFS struct {
-	t    *testing.T
-	data []byte
-	max  int
-	err  error
+	t     *testing.T
+	data  []byte
+	avail []byte
+	max   int
+	err   error
 }
 
 func (c *countingFS) Open(name string) (fs.File, error) {
-	if name != hwrngPath {
-		return nil, fs.ErrNotExist
+	switch {
+	case name == hwrngPath:
+		return &countingFile{fs: c, name: name, data: c.data, err: c.err}, nil
+	case name == hwrngAvailablePath && c.avail != nil:
+		return &countingFile{fs: c, name: name, data: c.avail}, nil
 	}
-	return &countingFile{fs: c}, nil
+	return nil, fs.ErrNotExist
 }
 
 type countingFile struct {
-	fs  *countingFS
-	off int
+	fs   *countingFS
+	name string
+	data []byte
+	err  error
+	off  int
 }
 
 func (f *countingFile) Stat() (fs.FileInfo, error) { return nil, errors.New("no stat") }
 func (f *countingFile) Close() error               { return nil }
 func (f *countingFile) Read(p []byte) (int, error) {
-	if f.off >= len(f.fs.data) {
-		if f.fs.err != nil {
-			return 0, f.fs.err
+	if f.off >= len(f.data) {
+		if f.err != nil {
+			return 0, f.err
 		}
 		return 0, io.EOF
 	}
-	n := copy(p, f.fs.data[f.off:])
+	n := copy(p, f.data[f.off:])
 	f.off += n
 	if f.fs.max > 0 && f.off > f.fs.max {
-		f.fs.t.Errorf("read %d bytes of rng_current, more than %d", f.off, f.fs.max)
+		f.fs.t.Errorf("read %d bytes of %s, more than %d", f.off, f.name, f.fs.max)
 	}
 	return n, nil
 }
@@ -148,6 +156,15 @@ func TestTheReadIsCapped(t *testing.T) {
 	root := &countingFS{t: t, data: append([]byte("nsm-hwrng\n"), bytes.Repeat([]byte("x"), 1<<20)...), max: hwrngReadMax + 1}
 	if err := checkHWRNG(root, false, &bytes.Buffer{}); err == nil {
 		t.Fatal("an oversized rng_current was accepted")
+	}
+}
+
+// A refusal reads rng_available to the same cap: a huge list is never read whole.
+func TestTheAvailableReadIsCapped(t *testing.T) {
+	big := bytes.Repeat([]byte("x"), 1<<20)
+	root := &countingFS{t: t, data: []byte("smccc_trng\n"), avail: big, max: hwrngReadMax + 1}
+	if err := checkHWRNG(root, false, &bytes.Buffer{}); err == nil || !strings.Contains(err.Error(), "rng_available reads") {
+		t.Fatalf("checkHWRNG = %v, want a refusal naming rng_available", err)
 	}
 }
 

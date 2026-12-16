@@ -458,13 +458,16 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    NSM is its only source (`random.trust_cpu=on`). **Record `rng_current`
    and `rng_available` on a real staging enclave before any release
    carries the check** (the self-test's `kernel.hwrng` line,
-   docs/SMOKE.md, which every release's smoke test records; a non-debug
-   enclave has no shell, and an enclave that refuses names both on its
-   console): the config also enables `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO`
-   and `CN10K`, and one of them at the default quality (1024) would
-   outrank `nsm-hwrng` (1000), so every release enclave would refuse to
-   start. If `rng_current` is not `nsm-hwrng`, the fix is the kernel
-   config, not a looser check.
+   docs/SMOKE.md, which every release's smoke test records; it exists only
+   when the check passed. An enclave that refuses names both in its
+   refusal, but a release enclave's console cannot be read: run the same
+   EIF by hand with `nitro-cli run-enclave --debug-mode` and read
+   `nitro-cli console`; its PCRs read zero, so that run is for the reading
+   only): the config also enables `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO` and
+   `CN10K`, and one of them at the default quality (1024) would outrank
+   `nsm-hwrng` (1000), so every release enclave would refuse to start. If
+   `rng_current` is not `nsm-hwrng`, the fix is the kernel config, not a
+   looser check.
 4. vsock, TLS egress, KMS with attestation, S3 checks; the capacity run
    with no stall (the vsock patch rebased onto 6.6.158).
 5. **New check** `kernel.lockdown` (required with `kernel_hardened`): the

@@ -44,15 +44,16 @@ type rotWorld struct {
 	blobs       map[string]map[string][]byte
 	blobDeletes []string
 	revokes     []string
-	claimDels   []string         // "mailbox:claim|code:id" per claim deletion (relayrot_claims_test.go)
-	claimErr    map[string]error // a mailbox's answer to claim deletions (nil: deleted)
-	blobErr     error            // every blob upload's answer (nil: stored; relays6_test.go)
-	blobDelErr  map[string]error // a mailbox's answer to blob deletions (nil: deleted)
-	onBlob      func()           // runs during each blob upload, outside the lock (relays9b_test.go)
-	blobTo      []string         // each blob upload's mailbox (relays9b_test.go)
-	deleteErr   map[string]error // a mailbox's answer to its deletion (nil: deleted, then in deleted)
-	deletedOnce []string         // the mailboxes asked to be deleted with one attempt (no withRetries)
-	deleteStall map[string]bool  // mailboxes whose deletion never answers (until its context ends)
+	claimDels   []string                 // "mailbox:claim|code:id" per claim deletion (relayrot_claims_test.go)
+	claimErr    map[string]error         // a mailbox's answer to claim deletions (nil: deleted)
+	blobErr     error                    // every blob upload's answer (nil: stored; relays6_test.go)
+	blobDelErr  map[string]error         // a mailbox's answer to blob deletions (nil: deleted)
+	onBlob      func()                   // runs during each blob upload, outside the lock (relays9b_test.go)
+	blobTo      []string                 // each blob upload's mailbox (relays9b_test.go)
+	deleteErr   map[string]error         // a mailbox's answer to its deletion (nil: deleted, then in deleted)
+	deletedOnce []string                 // the mailboxes asked to be deleted with one attempt (no withRetries)
+	deleteStall map[string]bool          // mailboxes whose deletion never answers (until its context ends)
+	stallBudget map[string]time.Duration // a stalled deletion's time left on its context when it was asked
 	wsAsked     map[string]bool
 	depositErr  map[string]error     // a recipient mailbox's answer to every deposit (nil: deposited)
 	blobInfo    map[string]BlobEntry // "mailbox/id": sender, created_at
@@ -286,6 +287,12 @@ func (r *rotRelay) DeleteMailbox(ctx context.Context) error {
 		r.w.deletedOnce = append(r.w.deletedOnce, mailboxOf(r.key))
 	}
 	if r.w.deleteStall[mailboxOf(r.key)] {
+		if d, ok := ctx.Deadline(); ok {
+			if r.w.stallBudget == nil {
+				r.w.stallBudget = map[string]time.Duration{}
+			}
+			r.w.stallBudget[mailboxOf(r.key)] = time.Until(d)
+		}
 		r.w.mu.Unlock()
 		<-ctx.Done() // a relay that never answers
 		r.w.mu.Lock()

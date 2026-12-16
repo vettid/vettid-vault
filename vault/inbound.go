@@ -340,10 +340,12 @@ func collectWait(refused int, err error) time.Duration {
 // at a fixed interval, or every vault of a host would ask again in the
 // same instant after a relay error.
 const (
-	firstPollSpread = time.Second
-	retryBase       = time.Second
-	retryMax        = 15 * time.Second
+	retryBase = time.Second
+	retryMax  = 15 * time.Second
 )
+
+// firstPollSpread spreads Run's first poll (a var so that a test can widen it).
+var firstPollSpread = time.Second
 
 // retryWait is the wait before the next poll after a failed one: about a
 // second after a transient relay error, as before. refused counts the
@@ -601,9 +603,14 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 	// decides it (one reading of that clock), and the wait goes on to the
 	// bound again while it answers "not yet" (a clock that lost its
 	// monotonic reading may read before the bound when a part ends), so the
-	// hold does not run on to the next wait; never past d, each pass at
-	// least heldPollFloor so that a clock stuck just before the bound is not
-	// polled hard.
+	// hold does not run on to the next wait; never past d. Each pass sleeps
+	// the time left to the bound, at least heldPollFloor while the clock
+	// still reads before it, so that a clock stuck just before the bound is
+	// not polled hard. A clock that reads at or past the bound by then (it
+	// moved on since the release's reading) is looked at again at once, so
+	// the release is not a floor late; once only, so that a clock that
+	// alternates is not polled hard either.
+	again := false
 	for {
 		early, err := m.releaseHeldAtBound(ctx)
 		if err != nil {
@@ -616,6 +623,10 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 		m.mu.Lock()
 		until := m.openedAt.Add(HeldAnswerHoldBound).Sub(m.now())
 		m.mu.Unlock()
+		if until <= 0 && !again {
+			again = true
+			continue // past the bound already: released at once, not a floor later
+		}
 		if !sleepUnless(ctx, wake, min(max(until, heldPollFloor), left)) {
 			return false, nil
 		}
@@ -623,8 +634,9 @@ func (m *Manager) waitWithoutBatch(ctx context.Context, wake <-chan struct{}, d 
 	return sleepUnless(ctx, wake, max(d-time.Since(start), 0)), nil
 }
 
-// heldPollFloor is the shortest pass of waitWithoutBatch's first part.
-const heldPollFloor = 10 * time.Millisecond
+// heldPollFloor is the shortest pass of waitWithoutBatch's first part while
+// the vault's clock reads before the bound (a var so that a test can widen it).
+var heldPollFloor = 10 * time.Millisecond
 
 // releaseHeldAtBound ends the unlock's hold of the held neutral answers
 // at its bound while no batch is being processed (waitWithoutBatch): the

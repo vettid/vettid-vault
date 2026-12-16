@@ -15,8 +15,10 @@ import (
 // dropped without an answer; its RK7 record sits under the message's own
 // epoch and closes K's pass under it.
 //
-// Not a row: AcceptRekey's own error return (rekey_rejected), which is
-// not reached after a passed precheck (see its comment in handleRekeyInit).
+// Not rows: AcceptRekey's own error return (rekey_rejected), which is
+// not reached after a passed precheck (see its comment in handleRekeyInit),
+// and the answer's Export error, which a Responder Respond has just
+// returned never gives (it fails only once the Responder is done).
 func TestRK7OtherRekeyInitDropsClose(t *testing.T) {
 	rows := []struct {
 		name, audit string

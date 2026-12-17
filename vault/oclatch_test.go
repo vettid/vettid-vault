@@ -595,7 +595,27 @@ func (f *ocFixture) gotSettingsChanged(t *testing.T, v uint64) bool {
 // A hold-off that ends before the deadline is latched by a reading past its end, with the deadline still ahead (the
 // state OK then): a check after a clock stepped back below hold_off_until does not carry it into the next interval.
 func TestAnEarlyHoldOffEndIsLatched(t *testing.T) {
-	f, clk := latchFixture(t)
+	t.Run("OwnerCheckClock", func(t *testing.T) {
+		f, clk := latchFixture(t)
+		earlyHoldOffEnd(t, f, clk)
+	})
+	// The production path: no OwnerCheckClock, the vault's own clock (Manager.now) moved instead.
+	t.Run("vault clock", func(t *testing.T) {
+		f := newOCFixture(t)
+		clk := &ocClock{t: time.Now()}
+		f.m.mu.Lock()
+		if f.m.opt.OwnerCheckClock != nil {
+			f.m.mu.Unlock()
+			t.Fatal("setup: the fixture set an OwnerCheckClock")
+		}
+		f.m.now = clk.now
+		f.m.mu.Unlock()
+		earlyHoldOffEnd(t, f, clk)
+	})
+}
+
+func earlyHoldOffEnd(t *testing.T, f *ocFixture, clk *ocClock) {
+	t.Helper()
 	d := f.ocDeadline()
 	until := clk.now().Add(2 * time.Hour).UTC().Truncate(time.Second)
 	if !until.Before(d) {

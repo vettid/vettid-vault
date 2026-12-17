@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -121,9 +122,9 @@ type countingCollector struct {
 	n atomic.Int32
 }
 
-func (c *countingCollector) Next(context.Context) ([]Message, error) {
+func (c *countingCollector) Next(ctx context.Context) ([]Message, error) {
 	c.n.Add(1)
-	return nil, nil
+	return nil, ctx.Err() // a Run left spinning on it ends with the test's context
 }
 
 // R1: Run's first poll is spread (not set by PollWait, as in production); a lock during the spread ends it at once:
@@ -131,7 +132,8 @@ func (c *countingCollector) Next(context.Context) ([]Message, error) {
 func TestALockDuringRunsFirstPollSpreadEndsIt(t *testing.T) {
 	delay := firstPollDelay
 	reached := make(chan struct{})
-	firstPollDelay = func() time.Duration { close(reached); return time.Hour }
+	var once sync.Once
+	firstPollDelay = func() time.Duration { once.Do(func() { close(reached) }); return time.Hour }
 	t.Cleanup(func() { firstPollDelay = delay })
 	d := newDevFixture(t)
 	c := &countingCollector{}

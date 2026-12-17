@@ -141,6 +141,7 @@ func TestRelayS1DeviceUpdateOnTheCurrentKeyRunsS2(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.drain()
+	fx.quiet() // only the test's own drains: the runner's would deposit before depositedIDs hooks them
 	fx.oldKeyStanding("dev1")
 	var upd string
 	fx.do(func(m *Manager) {

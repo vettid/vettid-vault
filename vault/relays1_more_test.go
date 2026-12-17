@@ -735,6 +735,7 @@ func TestRelayS1DemotedDeviceGetsItsUpdateAfterTheRekey(t *testing.T) {
 		t.Fatal(err)
 	}
 	fx.drain()
+	fx.quiet() // only the test's own drains: the runner's would deposit before depositedIDs hooks them
 	fx.do(func(m *Manager) {
 		if !m.inS1("dev1") || !m.st.Relay.Recipients["dev1"].UpdateDue {
 			t.Fatal("setup: the demoted device is not in S1 with its update owed")

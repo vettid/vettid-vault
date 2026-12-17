@@ -170,6 +170,8 @@ func (s *Supervisor) selftestProcess(r *selftest.Report) {
 	err = modulesAbsent()
 	r.Add("kernel.modules_absent", err == nil, hard, "no module support: "+orYes(err))
 	r.Add("kernel.kaslr", true, false, kaslrStatus())
+	hw, hwOK := hwrngStatus()
+	r.Add("kernel.hwrng", hwOK, false, hw)
 	d, err := supervisorDumpable()
 	r.Add("supervisor.not_dumpable", err == nil && d == 0, true, fmt.Sprintf("dumpable=%d", d))
 	for _, n := range s.hardenNotes {

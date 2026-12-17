@@ -102,6 +102,7 @@ func TestTimeScaleOwnerCheckTransition(t *testing.T) {
 	f := newOCFixture(t)
 	t0 := time.Now().UTC().Truncate(time.Millisecond)
 	f.m.mu.Lock()
+	f.m.now = func() time.Time { return t0 } // a check is judged by the vault's clock when it finishes
 	f.m.ownerCheckPassed(nil, false, "", t0)
 	f.m.mu.Unlock()
 	old := f.m.st.OwnerCheck.Deadline
@@ -119,6 +120,7 @@ func TestTimeScaleOwnerCheckTransition(t *testing.T) {
 	}
 	t1 := t0.Add(3 * time.Hour)
 	f.m.mu.Lock()
+	f.m.now = func() time.Time { return t1 }
 	f.m.ownerCheckPassed(nil, false, "", t1)
 	f.m.mu.Unlock()
 	if !f.m.st.OwnerCheck.Deadline.Equal(t1.Add(time.Hour)) {

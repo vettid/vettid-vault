@@ -53,6 +53,25 @@ func TestValidateQueuePolicy(t *testing.T) {
 	}
 }
 
+// SQS's policy quota is 8,192 bytes: a policy of exactly that many is accepted, one byte more is refused.
+func TestAQueuePolicyAtSQSsLimit(t *testing.T) {
+	if MaxQueuePolicy != 8192 {
+		t.Fatalf("MaxQueuePolicy %d, want SQS's 8,192 bytes", MaxQueuePolicy)
+	}
+	sized := func(n int) string {
+		head, tail := `{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":{"AWS":"arn:aws:iam::111122223333:root"},"Action":"sqs:*","Sid":"`, `"}]}`
+		return head + strings.Repeat("a", n-len(head)-len(tail)) + tail
+	}
+	if p := sized(MaxQueuePolicy); len(p) != MaxQueuePolicy {
+		t.Fatalf("setup: %d bytes", len(p))
+	} else if err := ValidateQueuePolicy(p); err != nil {
+		t.Fatalf("a policy of exactly %d bytes: %v", MaxQueuePolicy, err)
+	}
+	if err := ValidateQueuePolicy(sized(MaxQueuePolicy + 1)); !errors.Is(err, ErrQueuePolicy) {
+		t.Fatalf("a policy of %d bytes: %v, want refused", MaxQueuePolicy+1, err)
+	}
+}
+
 type fakeSSM struct {
 	val *string
 	err error

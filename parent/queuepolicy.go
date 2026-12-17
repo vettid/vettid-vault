@@ -11,15 +11,16 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 )
 
-// MaxQueuePolicy is SQS's limit on the Policy attribute.
-const MaxQueuePolicy = 20480
+// MaxQueuePolicy is SQS's limit on the Policy attribute: 8,192 bytes (the
+// Amazon SQS developer guide's policy quotas).
+const MaxQueuePolicy = 8192
 
 // ErrQueuePolicy is a missing or unacceptable control-queue policy.
 var ErrQueuePolicy = errors.New("parent: invalid control-queue policy")
 
 // ValidateQueuePolicy checks the control-queue policy vettid.org
 // publishes (SSM /vettid-org/<stage>/vault/control-queue-policy): a JSON
-// object of at most 20480 bytes with a Version and a non-empty Statement
+// object of at most MaxQueuePolicy (8,192) bytes with a Version and a non-empty Statement
 // array of objects, none of which names an anonymous principal ("*" or
 // {"AWS": "*"}). It does not judge the statements otherwise; the policy
 // is vettid.org's.

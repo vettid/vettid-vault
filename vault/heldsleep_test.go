@@ -102,6 +102,8 @@ func TestALaggingClocksReleaseLandsWhenItPassesTheBound(t *testing.T) {
 		defer close(done)
 		_, _ = d.m.waitWithoutBatch(t.Context(), nil, 3*time.Second)
 	}, 2*time.Second)
+	// The wait (ended by t.Context) is over before the test ends: a later test may write heldPollFloor.
+	t.Cleanup(func() { <-done })
 	if !ok {
 		t.Fatal("not released before the wait's end")
 	}
@@ -111,7 +113,6 @@ func TestALaggingClocksReleaseLandsWhenItPassesTheBound(t *testing.T) {
 	if at > 3*part+20*heldPollFloor {
 		t.Fatalf("released after %v, long after the clock read past the bound (%v)", at, 3*part)
 	}
-	<-done
 }
 
 // countingCollector counts its collects.
@@ -145,6 +146,8 @@ func TestALockDuringRunsFirstPollSpreadEndsIt(t *testing.T) {
 	t.Cleanup(func() { <-ended })
 	select {
 	case <-reached:
+	case err := <-done:
+		t.Fatalf("Run ended before its first-poll spread: %v", err)
 	case <-time.After(heldWakeDeadline):
 		t.Fatal("Run did not reach its first-poll spread")
 	}

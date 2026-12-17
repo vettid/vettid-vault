@@ -355,7 +355,7 @@ const (
 )
 
 // firstPollDelay is Run's first poll's delay, spread over a second (a var so
-// that a test can fix it, and see the wait begin).
+// that a test can fix it, and see when Run draws it).
 var firstPollDelay = func() time.Duration { return rand.N(time.Second) }
 
 // retryWait is the wait before the next poll after a failed one: about a

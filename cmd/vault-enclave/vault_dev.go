@@ -41,6 +41,7 @@ func platform() (supervisor.Config, error) {
 	if flag.NArg() != 0 {
 		return supervisor.Config{}, fmt.Errorf("unexpected arguments %q", flag.Args())
 	}
+	_ = checkHWRNG(nil, true, os.Stderr) // no NSM: logs that the hardware RNG is not checked
 	if *timeScale == 0 || *timeScale > 86400 {
 		return supervisor.Config{}, fmt.Errorf("-dev-time-scale must be 1 to 86400")
 	}

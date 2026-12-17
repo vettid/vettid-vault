@@ -375,10 +375,11 @@ func retryWait(refused int) time.Duration {
 }
 
 // busyRetryAfter is the retry_after of a relay's 429 or 5xx (0 for any
-// other answer or error).
+// other answer or error), by the HTTP status (relayclient never takes it
+// from the error body).
 func busyRetryAfter(err error) int {
 	var e *relayclient.Error
-	if errors.As(err, &e) && (e.Status == http.StatusTooManyRequests || e.Status >= 500) {
+	if errors.As(err, &e) && (e.Status == http.StatusTooManyRequests || e.Status >= 500 && e.Status <= 599) {
 		return e.RetryAfter
 	}
 	return 0

@@ -122,7 +122,7 @@ func TestARegistrationRefusalIsJudgedByTheHTTPStatus(t *testing.T) {
 		calls  int32
 		wait   time.Duration
 	}{
-		{"403 saying 429", 403, `{"status":429,"code":"rate_limited","message":"x","retry_after":60}`, 1, 0},
+		{"403 saying 429", 403, `{"status":429,"code":"rate_limited","message":"x","retry_after":1}`, 1, 0}, // 1 s: a wrong retry would sleep it, not give up
 		{"429 saying 403", 429, `{"status":403,"code":"forbidden","message":"x","retry_after":3000}`, 1, 3000 * time.Second},
 	} {
 		t.Run(c.name, func(t *testing.T) {

@@ -29,17 +29,23 @@ func TestRK7OtherRekeyInitDropsClose(t *testing.T) {
 		arm func(f *r29Fx) func()
 	}{
 		{name: "a crossing rekey with the higher th1", init: func(f *r29Fx) Message {
-			f.rekey(0) // side 0's own rekey, its hs.init not delivered
-			ours, ok := f.ownRekeyTh1()
-			if !ok {
-				f.t.Fatal("setup: side 0 has no open rekey")
-			}
-			for range 64 {
-				theirs := f.rk7Init(f.clk)
-				msg := f.rkTake(kHSInit, "rk-0900")
-				if handshake.SimultaneousRekeyWinner(ours, theirs) {
-					return msg
+			// Side 0's own rekey, its hs.init not delivered, and side 1's with a higher th1. Each of side 1's tries
+			// is higher with probability 1 − ours, so a side 0 that drew a high th1 starts its rekey again rather
+			// than wait on side 1: the setup then fails with probability about (1/9)^16, not 1/65.
+			for range 16 {
+				f.rekey(0)
+				ours, ok := f.ownRekeyTh1()
+				if !ok {
+					f.t.Fatal("setup: side 0 has no open rekey")
 				}
+				for range 8 {
+					theirs := f.rk7Init(f.clk)
+					msg := f.rkTake(kHSInit, "rk-0900")
+					if handshake.SimultaneousRekeyWinner(ours, theirs) {
+						return msg
+					}
+				}
+				f.abandonOwnRekey()
 			}
 			f.t.Fatal("setup: no rekey hs.init from side 1 with a th1 higher than side 0's")
 			return Message{}
@@ -105,6 +111,21 @@ func TestRK7OtherRekeyInitDropsClose(t *testing.T) {
 				t.Fatal("the dropped rekey hs.init from K' did not close K's pass under its epoch")
 			}
 		})
+	}
+}
+
+// abandonOwnRekey abandons side 0's open rekey toward side 1 (its hs.init not sent), so that another can start.
+func (f *r29Fx) abandonOwnRekey() {
+	f.t.Helper()
+	f.do(0, func(m *Manager, p *Peer) {
+		for _, id := range sortedKeys(m.st.Outgoing) {
+			if og := m.st.Outgoing[id]; og.New == nil && og.PeerID == p.ID && og.Purpose == handshake.PurposeRekey {
+				m.abandonOutgoing(id, f.clk)
+			}
+		}
+	})
+	if _, ok := f.ownRekeyTh1(); ok {
+		f.t.Fatal("setup: side 0's rekey was not abandoned")
 	}
 }
 

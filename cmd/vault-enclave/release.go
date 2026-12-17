@@ -39,6 +39,14 @@ func platform() (supervisor.Config, error) {
 	if recovery.TestCost || paircode.TestCost {
 		return supervisor.Config{}, errTestCost
 	}
+	// First, after the test-cost guard: before the NSM is opened and before
+	// any key is made (the ETKs are the supervisor's, after this). A
+	// selection check (checkHWRNG): the kernel's selected hardware RNG,
+	// one source of the CSPRNG every key is drawn from (getrandom), must be
+	// the NSM's.
+	if err := checkHWRNG(os.DirFS("/"), false, os.Stderr); err != nil {
+		return supervisor.Config{}, err
+	}
 	kernelRelease, kernelHardened := toolchain.Kernel()
 	dev, err := nsm.Open()
 	if err != nil {

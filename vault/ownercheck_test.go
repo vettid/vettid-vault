@@ -20,10 +20,12 @@ import (
 // that passes or fails as its body says, and test types.
 type ocFeature struct {
 	recSink
-	noCred  bool
-	alarm   string
-	started int
-	ended   int
+	noCred bool
+	// noHolder: a credential exists but no live holder (§3.5.9): not ready.
+	noHolder bool
+	alarm    string
+	started  int
+	ended    int
 }
 
 func (f *ocFeature) Name() string { return "oc" }
@@ -35,7 +37,7 @@ func (f *ocFeature) Types() []TypeSpec {
 		{Type: "test.stepup", Request: true, From: []string{KindApp, KindDesktop}, DesktopApproval: true},
 	}
 }
-func (f *ocFeature) CredentialReady() bool     { return !f.noCred }
+func (f *ocFeature) CredentialReady() bool     { return !f.noCred && !f.noHolder }
 func (f *ocFeature) CredentialExists() bool    { return !f.noCred }
 func (f *ocFeature) AlarmState() string        { return f.alarm }
 func (f *ocFeature) OwnerHoldStarted(*Session) { f.started++ }

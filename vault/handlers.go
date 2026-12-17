@@ -565,12 +565,15 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 }
 
 // Collected reports whether the batch this session's Tick or BatchEnd
-// belongs to followed a collect that returned (an empty poll counts). It
-// is false for a round the vault runs while its collects fail (Run's
-// housekeeping rounds, the idle collector's), and for a batch of messages
-// an earlier poll brought (a collector's held ones, a hand-off): no poll
-// returned, so work that judges a device's silence by how recently the
-// vault collected (call liveness) must not count it.
+// belongs to followed a collect of the current mailbox that returned (an
+// empty poll counts), where devices' keep-alives arrive. It is false for a
+// round the vault runs while its collects fail (Run's housekeeping rounds,
+// the idle collector's), for a batch of messages an earlier poll brought (a
+// collector's held ones, a hand-off), and for one that only an old
+// mailbox's poll returned during a relay-key rotation (also while the
+// current mailbox is not collected at all, RK14 step 1): no poll of the
+// current mailbox returned, so work that judges a device's silence by how
+// recently the vault collected (call liveness) must not count it.
 func (s *Session) Collected() bool { return !s.round }
 
 // PeerInfo is a read-only view of a principal.

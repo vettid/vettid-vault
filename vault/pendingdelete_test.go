@@ -147,7 +147,14 @@ func TestTheOtherMailboxesDeletionsKeepStep2sContext(t *testing.T) {
 					}
 				}
 			}()
-			if el := run(fx, ctx); el > 2*time.Second {
+			el := run(fx, ctx)
+			fx.w.mu.Lock()
+			_, asked := fx.w.stallBudget[stalled]
+			fx.w.mu.Unlock()
+			if !asked {
+				t.Fatal("setup: the stalled deletion was never asked")
+			}
+			if el > 2*time.Second {
 				t.Fatalf("the deletions took %v after step 2's cancel, with Others %v", el, others)
 			}
 		})

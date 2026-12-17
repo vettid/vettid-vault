@@ -703,8 +703,11 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// arrive; not messages a collector held from an earlier poll, nor only
 	// an old mailbox's poll during a relay-key rotation (a round that let
 	// them go before the current mailbox's long poll), nor a dropped
-	// collector's (handOff), nor a round.
-	m.unpolled = !collectReturned(c) || !collectsCurrent(c) || m.inHandOff
+	// collector's (handOff), nor a round; nor a poll of a mailbox that a
+	// rotation's second write made old while it ran (the collector's
+	// mailbox, a lone one's or the main part's, is no longer current).
+	m.unpolled = !collectReturned(c) || !collectsCurrent(c) || m.inHandOff ||
+		m.polledMailbox() != m.st.Relay.Mailbox
 	defer func() { m.notBatch, m.unpolled = false, false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)

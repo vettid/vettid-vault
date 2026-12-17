@@ -926,7 +926,7 @@ a constant in the code that no test asserts.
 | § | Requirement | Test(s) |
 |---|---|---|
 | 12.2 | Vaults on one host MUST NOT poll in step: each long-poll asks for a random whole number of seconds from 20 to 25 | `vault.TestPollWaitSpread` (every value from 20 to 25 occurs, none outside; a collector with its own wait does not vary it). That the release's collector is built with the spread (`vault/relay.go`, `ClientRelay.Collector`) is not asserted by a test |
-| 12.2 | The first poll after an unlock is sent after a random 0 to 1 s | **not covered by a test** (`vault.Manager.Run`, `firstPollSpread`; tests set `PollWait` and poll at once) |
+| 12.2 | The first poll after an unlock is sent after a random 0 to 1 s | `vault.TestALockDuringRunsFirstPollSpreadEndsIt` (a lock during the delay ends it; nothing is collected). The 0 to 1 s range itself (`vault.firstPollDelay`) is not asserted by a test |
 | 12.2 | After a failed poll the next is sent after a random 0.5 to 1.5 s | `vault.TestRetryWait` (0 and 1 refusals: 0.5 to 1.5 s, at least 100 different waits in 200) |
 | 12.2 | While the relay refuses the poll, the wait doubles from 1 s to 15 s, each spread by half either way (at most about 22 s) | `vault.TestRetryWait` (2, 4, 6 and 1,000 refusals in a row) |
 | 12.2 | Only `mailbox_unknown` and `timestamp_stale` count as a refusal; a poll that succeeds, or fails for any other reason, starts the wait again at 1 s | **not covered by a test** (the counting in `vault.Manager.Run`; `TestRetryWait` tests the wait for a given count only) |

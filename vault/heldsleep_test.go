@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -45,11 +46,12 @@ func TestAClockPastTheBoundBySleepTimeReleasesAtOnce(t *testing.T) {
 		defer close(done)
 		_, _ = d.m.waitWithoutBatch(t.Context(), nil, time.Second)
 	}, 500*time.Millisecond)
+	// The wait (ended by t.Context) is over before the floor is restored (Cleanups run last first).
+	t.Cleanup(func() { <-done })
 	if !ok {
 		t.Fatal("not released within 500 ms: the sleep was not sized to a clock already past the bound")
 	}
 	t.Logf("released after %v", at)
-	<-done
 }
 
 // The common case: the vault's clock (real time here) reads the bound a few milliseconds ahead when the wait
@@ -70,13 +72,14 @@ func TestABoundAFewMillisecondsAheadReleasesAtIt(t *testing.T) {
 		defer close(done)
 		_, _ = d.m.waitWithoutBatch(t.Context(), nil, time.Second)
 	}, 500*time.Millisecond)
+	// The wait (ended by t.Context) is over before the floor is restored (Cleanups run last first).
+	t.Cleanup(func() { <-done })
 	if !ok {
 		t.Fatal("not released within 500 ms of a bound 3 ms ahead: the first sleep was floored")
 	}
 	if at < 3*time.Millisecond {
 		t.Fatalf("released after %v, before the bound", at)
 	}
-	<-done
 }
 
 // A clock that lags (it reads before the bound for three parts) releases when it first reads past the bound, within
@@ -100,6 +103,8 @@ func TestALaggingClocksReleaseLandsWhenItPassesTheBound(t *testing.T) {
 		defer close(done)
 		_, _ = d.m.waitWithoutBatch(t.Context(), nil, 3*time.Second)
 	}, 2*time.Second)
+	// The wait (ended by t.Context) is over before the test ends: a later test may write heldPollFloor.
+	t.Cleanup(func() { <-done })
 	if !ok {
 		t.Fatal("not released before the wait's end")
 	}
@@ -109,7 +114,6 @@ func TestALaggingClocksReleaseLandsWhenItPassesTheBound(t *testing.T) {
 	if at > 3*part+20*heldPollFloor {
 		t.Fatalf("released after %v, long after the clock read past the bound (%v)", at, 3*part)
 	}
-	<-done
 }
 
 // countingCollector counts its collects.
@@ -118,17 +122,19 @@ type countingCollector struct {
 	n atomic.Int32
 }
 
-func (c *countingCollector) Next(context.Context) ([]Message, error) {
+func (c *countingCollector) Next(ctx context.Context) ([]Message, error) {
 	c.n.Add(1)
-	return nil, nil
+	return nil, ctx.Err() // a Run left spinning on it ends with the test's context
 }
 
 // R1: Run's first poll is spread (not set by PollWait, as in production); a lock during the spread ends it at once:
-// Run returns and nothing is collected.
+// Run returns and nothing is collected. The delay is fixed at an hour, and the lock comes once Run has drawn it.
 func TestALockDuringRunsFirstPollSpreadEndsIt(t *testing.T) {
-	spread := firstPollSpread
-	firstPollSpread = time.Hour
-	t.Cleanup(func() { firstPollSpread = spread })
+	delay := firstPollDelay
+	reached := make(chan struct{})
+	var once sync.Once
+	firstPollDelay = func() time.Duration { once.Do(func() { close(reached) }); return time.Hour }
+	t.Cleanup(func() { firstPollDelay = delay })
 	d := newDevFixture(t)
 	c := &countingCollector{}
 	d.m.mu.Lock()
@@ -136,8 +142,17 @@ func TestALockDuringRunsFirstPollSpreadEndsIt(t *testing.T) {
 	d.m.collector = c
 	d.m.mu.Unlock()
 	done := make(chan error, 1)
-	go func() { done <- d.m.Run(t.Context()) }()
-	time.Sleep(50 * time.Millisecond) // in the spread
+	ended := make(chan struct{})
+	go func() { done <- d.m.Run(t.Context()); close(ended) }()
+	// Run (ended by t.Context) is over before the delay is restored (Cleanups run last first).
+	t.Cleanup(func() { <-ended })
+	select {
+	case <-reached:
+	case err := <-done:
+		t.Fatalf("Run ended before its first-poll spread: %v", err)
+	case <-time.After(heldWakeDeadline):
+		t.Fatal("Run did not reach its first-poll spread")
+	}
 	if err := d.m.Lock(context.Background()); err != nil {
 		t.Fatal(err)
 	}

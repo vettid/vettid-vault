@@ -138,7 +138,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	m.mu.Unlock()
 	// Vaults that start together do not send their first poll together
 	// (tests set PollWait and poll at once); a lock ends the spread too.
-	if m.opt.PollWait == 0 && !locked && !sleepUnless(ctx, wake, rand.N(firstPollSpread)) {
+	if m.opt.PollWait == 0 && !locked && !sleepUnless(ctx, wake, firstPollDelay()) {
 		return ctx.Err()
 	}
 	// §3.6.8 (0.29.0, release L): the idle lock does not wait for the
@@ -354,8 +354,9 @@ const (
 	retryMax  = 15 * time.Second
 )
 
-// firstPollSpread spreads Run's first poll (a var so that a test can widen it).
-var firstPollSpread = time.Second
+// firstPollDelay is Run's first poll's delay, spread over a second (a var so
+// that a test can fix it, and see when Run draws it).
+var firstPollDelay = func() time.Duration { return rand.N(time.Second) }
 
 // retryWait is the wait before the next poll after a failed one: about a
 // second after a transient relay error, as before. refused counts the

@@ -209,3 +209,38 @@ func TestASilentDeviceEndsOnceTheHoldClears(t *testing.T) {
 		t.Fatalf("a silent device's call ended %v after its last keep-alive's deposit, want about %v", d, 2*liveSilence)
 	}
 }
+
+// Only a held message of the current mailbox makes a batch not Collected:
+// one of an old mailbox, held for its order, carries no keep-alive (they
+// arrive in the current one), and the batch that polled the current
+// mailbox counts.
+func TestOnlyAHeldMessageOfTheCurrentMailboxIsNotCollected(t *testing.T) {
+	for _, held := range []string{"old", "current"} {
+		t.Run(held, func(t *testing.T) {
+			fx, old, cur := rotated(t)
+			cs := &collectedSeen{}
+			fx.do(func(m *Manager) { m.addFeature(cs) })
+			fx.step()
+			fx.step()
+			from := len(cs.seen())
+			mb := old
+			if held == "current" {
+				mb = cur
+			}
+			fx.w.put(mb, "01KB00000000000000000000A", fx.clk, []byte("x"))
+			if n := fx.step(); n != 0 {
+				t.Fatalf("setup: %d processed, want the message held", n)
+			}
+			fx.do(func(m *Manager) {
+				if !holdsMailbox(m.collector, mb) {
+					t.Fatalf("setup: the %s mailbox's message is not held", held)
+				}
+			})
+			got := cs.seen()[from:]
+			want := held == "old"
+			if len(got) != 2 || got[0] != want || got[1] != want {
+				t.Fatalf("a held message of the %s mailbox: Tick and BatchEnd saw %v, want [%v %v]", held, got, want, want)
+			}
+		})
+	}
+}

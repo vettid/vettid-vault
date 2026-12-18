@@ -99,3 +99,70 @@ func TestIdleClockStartsAgainAtAnOpening(t *testing.T) {
 		t.Fatalf("the idle clock at the new opening is %v, want its own reading %v", got, start)
 	}
 }
+
+// A check passed after a step back gives the whole interval and idle time
+// again, counted from the stepped clock it is set on, and vault.status's
+// idle_lock_at is the time kept: the vault does not lock right after it.
+func TestACheckAfterAStepBackGivesTheWholeTime(t *testing.T) {
+	f, mono := monoIdleFixture(t)
+	f.clk = f.clk.Add(-9 * 24 * time.Hour)
+	if f.poke(t) {
+		t.Fatal("locked by the step back")
+	}
+	f.req(t, f.app, TypeOwnerCheck, `{"ok":true}`)
+	whole := 24*time.Hour + DefaultIdleLockAfter
+	at := idleLockAtOf(t, f.req(t, f.app, "vault.status", `{}`).Body)
+	if want := f.clk.Add(whole); !at.Equal(want) {
+		t.Fatalf("idle_lock_at %v, want the check's time + interval + idle time %v", at, want)
+	}
+	*mono += time.Minute
+	f.clk = f.clk.Add(time.Minute)
+	if f.poke(t) {
+		t.Fatal("locked a minute after a check passed")
+	}
+	*mono += whole - 2*time.Minute
+	f.clk = f.clk.Add(whole - 2*time.Minute)
+	if f.poke(t) {
+		t.Fatal("locked before the time shown")
+	}
+	*mono += 2 * time.Minute
+	f.clk = f.clk.Add(2 * time.Minute)
+	if !f.poke(t) {
+		t.Fatal("not locked at the time shown")
+	}
+}
+
+// A check passed after a step forward that is then corrected also keeps
+// the whole time: counted from the check, on the monotonic clock.
+func TestACheckAfterAStepForwardKeepsTheWholeTime(t *testing.T) {
+	f, mono := monoIdleFixture(t)
+	start := f.clk
+	f.clk = start.Add(3 * 24 * time.Hour) // forward, then a check
+	f.req(t, f.app, TypeOwnerCheck, `{"ok":true}`)
+	f.clk = start // corrected
+	whole := 24*time.Hour + DefaultIdleLockAfter
+	*mono += whole - time.Minute
+	if f.poke(t) {
+		t.Fatal("locked before the whole time since the check")
+	}
+	*mono += 2 * time.Minute
+	if !f.poke(t) {
+		t.Fatal("not locked the whole time after the check")
+	}
+}
+
+// Run's own idle timer (idleWatchOnce) judges the same clock: after a
+// step back, it still locks at the idle time.
+func TestIdleWatchNotDeferredByAClockSteppedBack(t *testing.T) {
+	f, mono := monoIdleFixture(t)
+	due := f.deadline().Add(DefaultIdleLockAfter).Sub(f.clk)
+	f.clk = f.clk.Add(-30 * 24 * time.Hour)
+	*mono = due - time.Minute
+	if f.m.idleWatchOnce() {
+		t.Fatal("the timer locked before the idle time")
+	}
+	*mono = due + time.Minute
+	if !f.m.idleWatchOnce() || !f.m.Locked() {
+		t.Fatal("the timer did not lock at the idle time after a step back")
+	}
+}

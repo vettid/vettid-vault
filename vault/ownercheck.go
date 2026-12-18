@@ -305,11 +305,13 @@ func (m *Manager) refreshOwnerCred() {
 //     bound that.
 //   - A clock slowed or stopped puts the deadline off, which the vault
 //     cannot tell from its own clock.
-//   - The idle lock (§3.6.8) reads it held from going back within an
-//     opening and advancing at least as the monotonic clock does (idleNow):
-//     a step back, a slowed or a stopped clock does not defer it. Across a
-//     restart the monotonic clock starts again, so a step back made while
-//     the vault was not running is not seen.
+//   - The idle lock (§3.6.8) reads it held from going back and advancing
+//     at least as CLOCK_MONOTONIC does, which a step does not move
+//     (idleNow), from the opening or the last new interval: a step back or
+//     a stopped clock does not defer it, and a step forward counts until
+//     the next successful check. Across a restart the monotonic clock
+//     starts again, so a step back made while the vault was not running
+//     is not seen.
 func (m *Manager) ownerCheckState() string { return m.ownerCheckStateOn(m.ocTime(m.now())) }
 
 // ownerCheckStateOn is the state at oc, a time already read as the owner
@@ -395,6 +397,10 @@ func (m *Manager) ocTime(now time.Time) time.Time {
 func (m *Manager) startClock(rec *OwnerCheck, now time.Time) {
 	now = m.ocTime(now).UTC().Truncate(time.Millisecond)
 	rec.LastAt, rec.Deadline, rec.Failures = now, now.Add(m.opt.scale(m.st.Settings.OwnerCheckInterval())), 0
+	// The idle lock's clock goes on from the clock this deadline is set
+	// on (idleNow): after a step either way, a check gives the whole
+	// interval and idle time again, and the time shown is the time kept.
+	m.idleLast, m.idleLastMon = now, m.idleMono()
 	rec.Reached, rec.HoldOffEnded = false, false // a new interval: the latches are the old ones
 	// §3.6.8: the idle lock's setting as of this check.
 	rec.IdleAfter = uint64(m.st.Settings.IdleLockAfter() / time.Second)

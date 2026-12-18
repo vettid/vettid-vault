@@ -14,8 +14,8 @@ import (
 //   - When: the time is later than owner_check.deadline +
 //     idle_lock.after_seconds, compared at every request and every collect
 //     cycle (ownerCheckTick), as the hold is. The time is the owner
-//     check's clock held from going back within an opening (idleNow): a
-//     wall clock stepped back, slowed or stopped does not defer it.
+//     check's clock held from going back (idleNow): a wall clock stepped
+//     back or stopped does not defer it.
 //   - The setting: 3,600–2,592,000 s, default 604,800, no "never"; the app
 //     only; a shorter value applies at once (and may lock at once), a
 //     longer one from the next successful check (OwnerCheck.IdleAfter is
@@ -172,14 +172,17 @@ func (m *Manager) idleWatchOnce() bool {
 
 // idleNow is the time the idle lock judges (§3.6.8): the owner check's
 // clock (ocTime), but never earlier than the idle lock's last time plus
-// the monotonic time since it was read. Within an opening it never goes
-// back, so a wall clock stepped back does not defer the idle lock, and it
-// advances at least as the monotonic clock does, so a wall clock slowed
-// or stopped does not either. A step forward still counts (the idle lock
-// may come early, as before), and is kept. A restart begins an opening
-// with its own clock: the stored deadline and setting are unchanged, and a
-// step back across a restart is not seen (the monotonic clock starts
-// again with the process).
+// the monotonic time since it was read (Go's reading of CLOCK_MONOTONIC,
+// which a step of the wall clock does not move). So a wall clock stepped
+// back or stopped does not defer the idle lock. A step forward counts and
+// is kept until the next new interval: startClock (a successful check,
+// and what §3.6.1 counts as one) takes the clock up again from the time
+// the new deadline is set on, so a check always gives the whole interval
+// and idle time, and idle_lock_at stays the time kept. Each opening
+// starts its own clock; the stored deadline and setting are unchanged,
+// so a restart counts from the unlock, and a step back made while the
+// vault was not running is not seen (the monotonic clock starts again
+// with the process).
 func (m *Manager) idleNow(now time.Time) time.Time {
 	t, mono := m.ocTime(now), m.idleMono()
 	if !m.idleLast.IsZero() {

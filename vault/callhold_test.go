@@ -406,3 +406,22 @@ func TestAdoptKeepsTheEarliestCollect(t *testing.T) {
 		t.Fatalf("horizon %v, want the earliest collect %v", h, t0)
 	}
 }
+
+// A mailbox that left the set (its stop, mailbox_unknown, one lent by
+// adopt, never collected) does not bound the horizon; each one still
+// collected does, by its latest collect that returned fewer than max.
+func TestHorizonCountsTheMailboxesStillCollected(t *testing.T) {
+	t0 := time.Now().UTC()
+	c := &multiCollector{parts: []*collectPart{
+		{mailbox: "cur", main: true, to: t0.Add(-collectedToWindow)},
+		{mailbox: "old", to: t0.Add(-time.Minute - collectedToWindow)},
+		{mailbox: "lent", gone: true},
+	}, from: map[string]*collectPart{}, now: func() time.Time { return t0 }}
+	if h := c.horizon(); !h.Equal(t0.Add(-time.Minute)) {
+		t.Fatalf("horizon %v, want the old mailbox's latest collect %v", h, t0.Add(-time.Minute))
+	}
+	c.parts[1].gone = true
+	if h := c.horizon(); !h.Equal(t0) {
+		t.Fatalf("with only the current mailbox collected: horizon %v, want its latest collect %v", h, t0)
+	}
+}

@@ -93,6 +93,11 @@ type Options struct {
 	// (§3.6; tests move it past a deadline while messages keep the real
 	// time). Nil: Now.
 	OwnerCheckClock func() time.Time
+	// IdleMonotonic, if set, is the monotonic clock the idle lock's time
+	// advances on at least (§3.6.8, idleNow): the time since some fixed
+	// point. Nil: Go's monotonic reading since the Manager was made. For
+	// tests.
+	IdleMonotonic func() time.Duration
 	// IdleWatchEvery is how often Run's own timer looks at the idle lock
 	// beside the collect loop (§3.6.8; 0: IdleWatchDefault). For tests.
 	IdleWatchEvery time.Duration
@@ -576,8 +581,13 @@ type Manager struct {
 	// idleOpened once it was taken; idleGrace is one hour from an unlock
 	// that came when the idle lock's time had already passed (zero
 	// otherwise). Memory only: every opening has its own.
-	idleOpened  bool
-	idleGrace   time.Time
+	idleOpened bool
+	idleGrace  time.Time
+	// The idle lock's clock at this opening (idleNow): its last time and
+	// the monotonic reading taken with it. Memory only.
+	idleLast    time.Time
+	idleLastMon time.Duration
+	monoBase    time.Time // a reading with Go's monotonic clock, at New
 	started     bool
 	hadFailures bool // the stored header holds a failure count this unlock resets
 	holdsDEK    bool // counted in unlocked
@@ -943,7 +953,8 @@ func (m *Manager) UnlockID() string { return m.unlockID }
 
 func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 	m := &Manager{
-		opt: o, now: o.Now, st: st, hdr: hdr, dek: dek,
+		monoBase: time.Now(),
+		opt:      o, now: o.Now, st: st, hdr: hdr, dek: dek,
 		sessions: map[string]*handshake.Keyring{}, reqEpochs: map[string]*handshake.Epoch{},
 		awaiting: map[string]*handshake.Responder{}, outgoing: map[string]*handshake.Initiator{},
 		ephemeralSeen: map[string]time.Time{}, rates: map[string]*rateWindow{}, requests: map[string]string{}, requestTypes: map[string]string{},

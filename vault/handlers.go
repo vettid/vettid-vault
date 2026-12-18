@@ -573,7 +573,11 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 // mailbox's poll returned during a relay-key rotation (also while the
 // current mailbox is not collected at all, RK14 step 1): no poll of the
 // current mailbox returned, so work that judges a device's silence by how
-// recently the vault collected (call liveness) must not count it.
+// recently the vault collected (call liveness) must not count it. It is
+// false too while a rotation's collector holds back a message of the
+// current mailbox for its order (§3.4.1 "Order of processing": at least
+// the 90 s freshness window, up to an hour behind an old mailbox's
+// retry_after): a keep-alive among them was collected but not handled.
 func (s *Session) Collected() bool { return !s.round }
 
 // PeerInfo is a read-only view of a principal.

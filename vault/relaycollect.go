@@ -689,6 +689,19 @@ func (c *multiCollector) holds() bool {
 	return len(c.held) > 0
 }
 
+// holdsFrom reports whether a message collected from mailbox is held here
+// (an adopted one included), collected and not yet given to a batch.
+func (c *multiCollector) holdsFrom(mailbox string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, h := range c.held {
+		if h.part != nil && h.part.mailbox == mailbox {
+			return true
+		}
+	}
+	return false
+}
+
 // holdsID reports whether message id is held here.
 func (c *multiCollector) holdsID(id string) bool {
 	c.mu.Lock()

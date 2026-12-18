@@ -29,7 +29,8 @@ const (
 // gap in collecting it starts the watched calls' count again. A round in
 // which no collect of the current mailbox returned (Session.Collected false:
 // the relay refuses collects, or only an old mailbox was polled during a
-// relay-key rotation) is no collecting: it neither ends a gap nor judges one, so a
+// relay-key rotation, or the rotation's collector holds back a keep-alive
+// of the current mailbox for its order) is no collecting: it neither ends a gap nor judges one, so a
 // gap of refused collects is seen at the next collect that returns.
 func (f *Feature) Tick(s *vault.Session) {
 	f.mu.Lock()

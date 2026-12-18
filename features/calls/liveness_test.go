@@ -449,3 +449,43 @@ func TestRefusedCollectRoundsDoNotEndLiveCalls(t *testing.T) {
 		t.Fatal("not ended 90 s after the collects' return")
 	}
 }
+
+// A relay-key rotation's collector holds the current mailbox's messages
+// back for their order (at least 90 s, up to an hour behind an old
+// mailbox's retry_after). Its batches meanwhile are not Collected, though
+// it collects and held keep-alives are handled in them, late: an hour of
+// such batches ends no watched call. Once nothing is held, the first
+// Collected batch starts the count again (the gap), and a device silent
+// from then on ends failed 90 s later.
+func TestHeldKeepalivesDoNotEndLiveCalls(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	collect(b, answered, answered.Add(20*time.Second))
+	holdFrom := answered.Add(20 * time.Second)
+	holdTo := holdFrom.Add(time.Hour)
+	for at := holdFrom.Add(5 * time.Second); !at.After(holdTo); at = at.Add(5 * time.Second) {
+		sess := vault.NewRoundSession(context.Background(), b.h, at)
+		b.f.Tick(sess)
+		if at.Sub(holdFrom) > 90*time.Second && at.Sub(holdFrom)%(30*time.Second) == 0 {
+			// a keep-alive deposited 90 s ago, given now
+			featuretest.Call(b.f, b.h, at, "app", "call.keepalive", `{"call_id":"`+id+`"}`)
+		}
+		b.f.BatchEnd(sess)
+	}
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("batches holding the current mailbox's keep-alives ended a live call")
+	}
+	back := holdTo.Add(5 * time.Second) // nothing held: Collected again
+	tickAt(b, back)
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("the first batch after the hold ended the call (the gap was not seen)")
+	}
+	collect(b, back, back.Add(90*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("ended within 90 s of the hold's end")
+	}
+	tickAt(b, back.Add(91*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("a device silent after the hold did not end failed 90 s after it")
+	}
+}

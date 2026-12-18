@@ -706,8 +706,14 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// collector's (handOff), nor a round; nor a poll of a mailbox that a
 	// rotation's second write made old while it ran (the collector's
 	// mailbox, a lone one's or the main part's, is no longer current).
+	// Nor while the collector holds back a message of the current mailbox
+	// for its order (a relay-key rotation's freshness window, an old
+	// mailbox's retry_after): a keep-alive among them has been collected
+	// but not handled, so the silence it ends is not judged. Only for the
+	// batch: once nothing of the current mailbox is held, the next one
+	// counts again, and its Tick sees the hold as a gap in collecting.
 	m.unpolled = !collectReturned(c) || !collectsCurrent(c) || m.inHandOff ||
-		m.polledMailbox() != m.st.Relay.Mailbox
+		m.polledMailbox() != m.st.Relay.Mailbox || holdsMailbox(c, m.st.Relay.Mailbox)
 	defer func() { m.notBatch, m.unpolled = false, false }()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)

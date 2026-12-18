@@ -10,14 +10,15 @@ import (
 
 // The vault's relay status checks take a 4xx as 400–499 and a 5xx as
 // 500–599. A status of 600 or above, which no relay sends, is neither,
-// nor is a success status relayclient returned as an error (a Register
-// answered with neither 200 nor 201).
+// nor is a status relayclient returned as an error for a Register answered
+// with neither 200 nor 201 (a success status, or 0 for a status line of 000).
 
 func TestStatusClasses(t *testing.T) {
 	for _, c := range []struct {
 		st             int
 		client, server bool
 	}{
+		{0, false, false},
 		{202, false, false},
 		{399, false, false},
 		{400, true, false},
@@ -75,6 +76,7 @@ func TestTransientStatusRange(t *testing.T) {
 func TestCarriedOutStatusRange(t *testing.T) {
 	cases := []statusCase{
 		{errors.New("connection reset"), true},
+		{relayErr(0, "http_0"), true},
 		{relayErr(202, "http_202"), true},
 		{relayErr(399, "http_399"), true},
 		{relayErr(400, "bad_request"), false},
@@ -97,6 +99,7 @@ func TestCarriedOutStatusRange(t *testing.T) {
 func TestDefiniteRefusalStatusRange(t *testing.T) {
 	checkStatuses(t, "definiteRefusal", definiteRefusal, []statusCase{
 		{errors.New("connection reset"), false},
+		{relayErr(0, "http_0"), false},
 		{relayErr(202, "http_202"), false},
 		{relayErr(399, "x"), false},
 		{relayErr(400, "bad_request"), true},

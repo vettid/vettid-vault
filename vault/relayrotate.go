@@ -731,9 +731,9 @@ func relaysOwnRefusal(err error) bool {
 // (transport) or a 5xx. Any 4xx is the relay's (or a proxy's) refusal: not
 // carried out. Any other status is no refusal, so it may have been carried
 // out too: the range is kept wide on purpose. That is a status of 600 or
-// above, which no relay sends, and a Register's success status other than
-// 200 or 201 (relayclient returns it as an error), which may be a 201
-// misread.
+// above, which no relay sends, and a Register's status other than 200 or
+// 201 (relayclient returns it as an error: a success status, or 0 for a
+// status line of 000), which may be a 201 misread.
 func mayHaveBeenCarriedOut(err error) bool {
 	st, ok := statusOf(err)
 	return !ok || !clientStatus(st)

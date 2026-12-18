@@ -1274,8 +1274,9 @@ func statusOf(err error) (int, bool) {
 
 // clientStatus reports an HTTP 4xx (400–499): the relay's (or a proxy's)
 // refusal. A status of 600 or above is no HTTP status class and no relay
-// sends one, nor is a success status relayclient did not take (a Register
-// answered with neither 200 nor 201): neither is a 4xx or a 5xx.
+// sends one, nor is a status relayclient returned as an error for a
+// Register answered with neither 200 nor 201 (a success status, or 0 for
+// a status line of 000): neither is a 4xx or a 5xx.
 func clientStatus(st int) bool { return st >= 400 && st <= 499 }
 
 // serverStatus reports an HTTP 5xx (500–599).

@@ -436,6 +436,9 @@ func TestANewCollectorStartsFromTheLatestShortCollects(t *testing.T) {
 	fx.step()
 	t0 := fx.clk.Add(-time.Minute)
 	fx.do(func(m *Manager) {
+		if m.shortSeen[old].IsZero() || m.shortSeen[cur].IsZero() {
+			t.Fatalf("the batches kept no latest short collect: %v", m.shortSeen)
+		}
 		m.shortSeen = map[string]time.Time{old: t0, cur: t0.Add(30 * time.Second)}
 		mc, ok := m.rotationCollector(context.Background(), nil).(*multiCollector)
 		if !ok {

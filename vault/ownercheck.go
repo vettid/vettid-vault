@@ -401,6 +401,9 @@ func (m *Manager) startClock(rec *OwnerCheck, now time.Time) {
 	// on (idleNow): after a step either way, a check gives the whole
 	// interval and idle time again, and the time shown is the time kept.
 	m.idleLast, m.idleLastMon = now, m.idleMono()
+	// And the hour after an overdue unlock (§3.6.8) is over: the new
+	// deadline decides, even if that unlock read a clock since corrected.
+	m.idleGrace = time.Time{}
 	rec.Reached, rec.HoldOffEnded = false, false // a new interval: the latches are the old ones
 	// §3.6.8: the idle lock's setting as of this check.
 	rec.IdleAfter = uint64(m.st.Settings.IdleLockAfter() / time.Second)

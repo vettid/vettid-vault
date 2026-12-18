@@ -109,6 +109,11 @@ func TestACheckAfterAStepBackGivesTheWholeTime(t *testing.T) {
 	if f.poke(t) {
 		t.Fatal("locked by the step back")
 	}
+	// Time passes on the monotonic clock before the check: the clock the
+	// check takes up again is read with its monotonic reading, not only its
+	// wall time.
+	*mono += 3 * 24 * time.Hour
+	f.clk = f.clk.Add(3 * 24 * time.Hour)
 	f.req(t, f.app, TypeOwnerCheck, `{"ok":true}`)
 	whole := 24*time.Hour + DefaultIdleLockAfter
 	at := idleLockAtOf(t, f.req(t, f.app, "vault.status", `{}`).Body)
@@ -164,5 +169,69 @@ func TestIdleWatchNotDeferredByAClockSteppedBack(t *testing.T) {
 	*mono = due + time.Minute
 	if !f.m.idleWatchOnce() || !f.m.Locked() {
 		t.Fatal("the timer did not lock at the idle time after a step back")
+	}
+}
+
+// In production the clock's readings come from time.Now(), with Go's
+// monotonic reading in them: the idle clock keeps and returns the wall
+// reading alone, so its comparisons are of wall times (a monotonic
+// reading would make Before and Add ignore a step of the wall clock).
+func TestIdleClockKeepsWallReadings(t *testing.T) {
+	f := newIdleFixture(t)
+	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	f.m.opt.OwnerCheckClock = nil // ocTime: the time passed, here time.Now()
+	f.m.idleLast = time.Time{}
+	for i := range 3 {
+		got := f.m.idleNow(time.Now())
+		if got != got.Round(0) || f.m.idleLast != f.m.idleLast.Round(0) {
+			t.Fatalf("look %d: the idle clock holds a monotonic reading (%v, kept %v)", i+1, got, f.m.idleLast)
+		}
+	}
+}
+
+// On the real monotonic clock (Options.IdleMonotonic nil: the reading
+// since the Manager was made), a wall clock that stopped does not stop
+// the idle clock.
+func TestIdleClockRunsOnTheRealMonotonicClock(t *testing.T) {
+	f := newIdleFixture(t)
+	stopped := f.clk
+	f.m.mu.Lock()
+	f.m.opt.IdleMonotonic = nil
+	f.m.idleLast = time.Time{}
+	f.m.idleNow(stopped)
+	f.m.mu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	f.m.mu.Lock()
+	got := f.m.idleNow(stopped)
+	f.m.mu.Unlock()
+	if got.Sub(stopped) < 50*time.Millisecond {
+		t.Fatalf("the idle clock moved %v in 60 ms with the wall clock stopped", got.Sub(stopped))
+	}
+}
+
+// A check passed after an unlock that came past the idle time ends the
+// hour that unlock gave (§3.6.8 "After an unlock"): the new deadline
+// decides, even when that unlock read a clock that was then corrected.
+func TestACheckEndsTheUnlocksHour(t *testing.T) {
+	f, mono := monoIdleFixture(t)
+	start := f.clk
+	// An opening on a clock far ahead, past the idle time: an hour from it.
+	f.clk = f.deadline().Add(DefaultIdleLockAfter + 30*24*time.Hour)
+	f.m.mu.Lock()
+	f.m.idleOpened, f.m.idleGrace = false, time.Time{}
+	f.m.idleLockAt(f.clk)
+	f.m.mu.Unlock()
+	// The clock is corrected, and the check passes at once.
+	f.clk = start
+	f.req(t, f.app, TypeOwnerCheck, `{"ok":true}`)
+	whole := 24*time.Hour + DefaultIdleLockAfter
+	if at := idleLockAtOf(t, f.req(t, f.app, "vault.status", `{}`).Body); !at.Equal(f.clk.Add(whole)) {
+		t.Fatalf("idle_lock_at %v after the check, want the check + interval + idle time %v (not the old unlock's hour)", at, f.clk.Add(whole))
+	}
+	*mono += whole + time.Minute
+	f.clk = f.clk.Add(whole + time.Minute)
+	if !f.poke(t) {
+		t.Fatal("not locked at the new deadline's idle time")
 	}
 }

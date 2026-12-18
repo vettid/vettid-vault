@@ -184,7 +184,10 @@ func (m *Manager) idleWatchOnce() bool {
 // vault was not running is not seen (the monotonic clock starts again
 // with the process).
 func (m *Manager) idleNow(now time.Time) time.Time {
-	t, mono := m.ocTime(now), m.idleMono()
+	// The wall reading alone (Round(0)): a time.Now() reading also carries
+	// Go's monotonic one, and Before and Add would then compare and carry
+	// that, not the wall clock this compares.
+	t, mono := m.ocTime(now).Round(0), m.idleMono()
 	if !m.idleLast.IsZero() {
 		if floor := m.idleLast.Add(mono - m.idleLastMon); t.Before(floor) {
 			t = floor

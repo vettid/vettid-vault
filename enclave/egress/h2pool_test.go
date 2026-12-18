@@ -640,7 +640,10 @@ func TestUnprocessedIsResent(t *testing.T) {
 	last.goAway(0, 0)
 	eventually(t, "the GOAWAY", func() bool { return cc.Available() == 0 })
 	req0, _ := http.NewRequest(http.MethodGet, "https://relay.example/x", nil)
-	if _, err := cc.RoundTrip(req0); err == nil || err.Error() != "http2: client conn not usable" || !unprocessed(err) {
+	// Go 1.26 says the connection is not usable; Go 1.27, for a
+	// connection's first request, that it could not be established.
+	_, err = cc.RoundTrip(req0)
+	if known := err != nil && (err.Error() == "http2: client conn not usable" || err.Error() == "http2: client conn could not be established"); !known || !unprocessed(err) {
 		t.Errorf("request on a connection that stopped taking requests: %v", err)
 	}
 	// A body that cannot be sent again is not.
@@ -812,5 +815,28 @@ func TestOneStream(t *testing.T) {
 	wg.Wait()
 	if st := tr.Stats("relay.example"); s.accepted.Load() != 1 || st.Streams != 1 {
 		t.Errorf("%d connections for a host with one stream; stats %+v", s.accepted.Load(), st)
+	}
+}
+
+// TestUnprocessedTexts: the texts of a request the host did not process,
+// in Go 1.26 and 1.27, and some that are not.
+func TestUnprocessedTexts(t *testing.T) {
+	for _, c := range []struct {
+		text string
+		want bool
+	}{
+		{"http2: client conn not usable", true},
+		{"http2: client conn could not be established", true},
+		{"http2: Transport received Server's graceful shutdown GOAWAY", true},
+		{"stream error: stream ID 5; REFUSED_STREAM", true},
+		{"stream error: stream ID 5; REFUSED_STREAM; received from peer", true},
+		{"http2: client conn is closed", false},
+		{"stream error: stream ID 5; CANCEL", false},
+		{"http2: client conn could not be established: extra", false},
+		{"EOF", false},
+	} {
+		if got := unprocessed(errors.New(c.text)); got != c.want {
+			t.Errorf("unprocessed(%q) = %v, want %v", c.text, got, c.want)
+		}
 	}
 }

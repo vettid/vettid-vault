@@ -303,3 +303,30 @@ func TestHandledThroughIsTheEarliestHeldCollect(t *testing.T) {
 		t.Fatalf("all given: HandledThrough %v, want the batch's time %v", thr, now)
 	}
 }
+
+// A held message's collect counts from its start, not its return: a long
+// poll that brings a keep-alive deposited while it waited does not count
+// its wait as silence.
+func TestHandledThroughCountsFromTheCollectsStart(t *testing.T) {
+	fx, _, cur := rotated(t)
+	ts := &throughSeen{}
+	fx.do(func(m *Manager) { m.addFeature(ts) })
+	fx.step()
+	fx.step()
+	start := fx.clk
+	fx.w.mu.Lock()
+	fx.w.onCollect = func(mb string) {
+		if mb == cur {
+			fx.setClk(start.Add(20 * time.Second)) // the long poll's wait
+			fx.w.put(cur, "01KC00000000000000000000A", fx.clk, []byte("x"))
+		}
+	}
+	fx.w.mu.Unlock()
+	fx.step()
+	fx.w.mu.Lock()
+	fx.w.onCollect = nil
+	fx.w.mu.Unlock()
+	if now, thr := ts.last(); !thr.Equal(start) || !now.After(start) {
+		t.Fatalf("HandledThrough %v (batch at %v), want the long poll's start %v", thr, now, start)
+	}
+}

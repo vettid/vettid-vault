@@ -640,8 +640,9 @@ func TestUnprocessedIsResent(t *testing.T) {
 	last.goAway(0, 0)
 	eventually(t, "the GOAWAY", func() bool { return cc.Available() == 0 })
 	req0, _ := http.NewRequest(http.MethodGet, "https://relay.example/x", nil)
-	// Go 1.26 says the connection is not usable; Go 1.27, for a
-	// connection's first request, that it could not be established.
+	// Go 1.26 says the connection is not usable; Go 1.27, whose GOAWAY
+	// on a connection with no active streams closes it, may say that it
+	// could not be established (this connection's first request).
 	_, err = cc.RoundTrip(req0)
 	if known := err != nil && (err.Error() == "http2: client conn not usable" || err.Error() == "http2: client conn could not be established"); !known || !unprocessed(err) {
 		t.Errorf("request on a connection that stopped taking requests: %v", err)
@@ -831,6 +832,7 @@ func TestUnprocessedTexts(t *testing.T) {
 		{"stream error: stream ID 5; REFUSED_STREAM", true},
 		{"stream error: stream ID 5; REFUSED_STREAM; received from peer", true},
 		{"http2: client conn is closed", false},
+		{"http2: Transport received GOAWAY from server ErrCode:PROTOCOL_ERROR", false},
 		{"stream error: stream ID 5; CANCEL", false},
 		{"http2: client conn could not be established: extra", false},
 		{"EOF", false},

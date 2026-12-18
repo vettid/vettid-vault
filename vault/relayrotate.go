@@ -704,7 +704,7 @@ const (
 // is handled before (it leads to the registration).
 func definiteRefusal(err error) bool {
 	st, ok := statusOf(err)
-	if !ok || st < 400 || st >= 500 {
+	if !ok || !clientStatus(st) {
 		return false
 	}
 	switch RelayCode(err) {
@@ -729,10 +729,14 @@ func relaysOwnRefusal(err error) bool {
 // mayHaveBeenCarriedOut reports whether a request that failed with err may
 // still have been carried out by the relay: an error with no answer from it
 // (transport) or a 5xx. Any 4xx is the relay's (or a proxy's) refusal: not
-// carried out.
+// carried out. Any other status is no refusal, so it may have been carried
+// out too: the range is kept wide on purpose. That is a status of 600 or
+// above, which no relay sends, and a Register's success status other than
+// 200 or 201 (relayclient returns it as an error), which may be a 201
+// misread.
 func mayHaveBeenCarriedOut(err error) bool {
 	st, ok := statusOf(err)
-	return !ok || st >= 500
+	return !ok || !clientStatus(st)
 }
 
 // retryAfterOf is a 429 rate_limited answer's retry_after (a 5xx's, which

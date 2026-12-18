@@ -231,7 +231,9 @@ func retryAfter(err error) time.Duration {
 // mayHaveStored reports whether a deposit answered err may have been
 // stored by the relay (0.88.7 §8.3): accepted, no answer (a transport
 // error, a lost answer) or any 5xx, coded or not (the relay may have
-// committed it before failing). A 4xx, 429 included, is a refusal. An
+// committed it before failing). A 4xx, 429 included, is a refusal. Any
+// other status (600 or above, which no relay sends) is no refusal either,
+// so it may have been stored too: the range is kept wide on purpose. An
 // outbox deposit is one attempt (ClientRelay.Deposit), so the answer is that
 // attempt's.
 func mayHaveStored(err error) bool {
@@ -239,7 +241,7 @@ func mayHaveStored(err error) bool {
 		return true
 	}
 	st, ok := statusOf(err)
-	return !ok || st >= 500
+	return !ok || !clientStatus(st)
 }
 
 // relayClockStaleAfter is the timestamp_stale refusal of one entry at
@@ -1097,14 +1099,14 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		// backoff, another 4xx ends it.
 		// (fdcc746 ended every one, dropping e.g. an att.deliver: the
 		// e2e TestAttachmentMaliciousPeer failure on CI.)
-		if st, ok := statusOf(err); ok && st < 500 && st != 429 {
+		if st, ok := statusOf(err); ok && clientStatus(st) && st != 429 {
 			m.refused(p, e, now)
 		}
 	case CodeTokenInvalid:
 		if m.reconnectRefused(e, CodeTokenInvalid, now) {
 			return err
 		}
-		if st, ok := statusOf(err); ok && st < 500 && st != 429 {
+		if st, ok := statusOf(err); ok && clientStatus(st) && st != 429 {
 			m.refused(p, e, now)
 		}
 	case CodeTokenUsed:
@@ -1126,7 +1128,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		}
 		return err
 	default:
-		if st, ok := statusOf(err); ok && st < 500 && st != 429 {
+		if st, ok := statusOf(err); ok && clientStatus(st) && st != 429 {
 			m.refused(p, e, now)
 		}
 	}
@@ -1269,6 +1271,15 @@ func statusOf(err error) (int, bool) {
 	}
 	return 0, false
 }
+
+// clientStatus reports an HTTP 4xx (400–499): the relay's (or a proxy's)
+// refusal. A status of 600 or above is no HTTP status class and no relay
+// sends one, nor is a success status relayclient did not take (a Register
+// answered with neither 200 nor 201): neither is a 4xx or a 5xx.
+func clientStatus(st int) bool { return st >= 400 && st <= 499 }
+
+// serverStatus reports an HTTP 5xx (500–599).
+func serverStatus(st int) bool { return st >= 500 && st <= 599 }
 
 // batchEndFeatures runs the clock work that follows a batch's messages
 // (BatchEndObserver).

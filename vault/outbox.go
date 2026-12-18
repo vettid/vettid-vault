@@ -232,8 +232,9 @@ func retryAfter(err error) time.Duration {
 // stored by the relay (0.88.7 §8.3): accepted, no answer (a transport
 // error, a lost answer) or any 5xx, coded or not (the relay may have
 // committed it before failing). A 4xx, 429 included, is a refusal. Any
-// other status (600 or above, which no relay sends) is no refusal either,
-// so it may have been stored too: the range is kept wide on purpose. An
+// status outside 400–499 (600 or above, which no relay sends, or one under
+// 400) is no refusal either, so it may have been stored too: the range is
+// kept wide on purpose. An
 // outbox deposit is one attempt (ClientRelay.Deposit), so the answer is that
 // attempt's.
 func mayHaveStored(err error) bool {

@@ -59,6 +59,7 @@ func TestTransientStatusRange(t *testing.T) {
 	checkStatuses(t, "transient", transient, []statusCase{
 		{nil, false},
 		{errors.New("connection reset"), true},
+		{relayErr(0, "http_0"), false},
 		{relayErr(202, "http_202"), false},
 		{relayErr(429, "rate_limited"), true},
 		{relayErr(429, CodeQuotaExceeded), false},
@@ -120,6 +121,7 @@ func TestRotationRefusedStatusRange(t *testing.T) {
 		st   int
 		want bool
 	}{
+		{0, false},
 		{202, false},
 		{399, false},
 		{400, true},
@@ -155,6 +157,7 @@ func TestOutboxRefusedStatusRange(t *testing.T) {
 			st   int
 			told bool
 		}{
+			{0, false},
 			{202, false},
 			{399, false},
 			{400, true},

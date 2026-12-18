@@ -81,6 +81,7 @@ func TestPollBackoffHonoursRetryAfter(t *testing.T) {
 		collect(600, 3600),
 		collect(999, 3600),
 		collect(202, 3600),
+		collect(0, 3600),
 		errors.Join(&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}, collect(404, 0)),
 		&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600},
 		errors.New("persist"),

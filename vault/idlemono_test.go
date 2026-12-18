@@ -88,8 +88,7 @@ func TestIdleClockStartsAgainAtAnOpening(t *testing.T) {
 	f.m.mu.Lock()
 	f.m.idleOpened, f.m.idleGrace = false, time.Time{} // a new opening (a new Manager)
 	f.m.mu.Unlock()
-	f.clk = start
-	*mono = 0
+	f.clk = start // a wall clock that reads earlier than the last opening's
 	if f.poke(t) {
 		t.Fatal("locked at a new opening")
 	}

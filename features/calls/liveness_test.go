@@ -512,3 +512,32 @@ func TestASilentDeviceEndsWhileOthersAreHeld(t *testing.T) {
 		t.Fatalf("ended %v after the answer, want just past 180 s (90 s of silence by the earliest held collect)", d)
 	}
 }
+
+// A call active at the unlock counts from the first batch that looks at it,
+// by its time, even when messages are held then: the hold's start is no
+// time the vault saw the call. It is judged by the earliest held collect
+// after that.
+func TestKeepaliveCountsFromTheUnlockDuringAHold(t *testing.T) {
+	b, id := watchedCall(t, true)
+	state, err := b.f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := New(Options{})
+	if err := f2.Load(state); err != nil {
+		t.Fatal(err)
+	}
+	b.f = f2
+	unlock := t0.Add(time.Hour)
+	heldAt(b, unlock, unlock.Add(-80*time.Second)) // a hold that began before the unlock's first look
+	for at := unlock.Add(5 * time.Second); !at.After(unlock.Add(90 * time.Second)); at = at.Add(5 * time.Second) {
+		heldAt(b, at, at) // nothing held from before: judged at its time
+	}
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("ended within 90 s of the unlock's first look")
+	}
+	tickAt(b, unlock.Add(91*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("not ended 90 s after the unlock's first look")
+	}
+}

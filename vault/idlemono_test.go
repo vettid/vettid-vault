@@ -235,3 +235,20 @@ func TestACheckEndsTheUnlocksHour(t *testing.T) {
 		t.Fatal("not locked at the new deadline's idle time")
 	}
 }
+
+// A new interval takes the idle clock up again with both its readings:
+// the time its deadline is set on and the monotonic reading now, so time
+// that passed before it is not counted again.
+func TestANewIntervalTakesBothReadings(t *testing.T) {
+	f, mono := monoIdleFixture(t)
+	*mono = 5 * 24 * time.Hour // since the last look
+	f.m.mu.Lock()
+	defer f.m.mu.Unlock()
+	f.m.startClock(f.m.st.OwnerCheck, f.clk)
+	if f.m.idleLastMon != *mono {
+		t.Fatalf("the idle clock's monotonic reading at the new interval is %v, want the current %v", f.m.idleLastMon, *mono)
+	}
+	if got := f.m.idleNow(f.clk); !got.Equal(f.clk.UTC().Truncate(time.Millisecond)) {
+		t.Fatalf("the idle clock right after the new interval reads %v, want its deadline's clock %v", got, f.clk)
+	}
+}

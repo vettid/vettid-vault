@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"github.com/vettid/vettid-relay/relayclient"
 )
 
 // The vault's relay status checks take a 4xx as 400–499 and a 5xx as
@@ -137,5 +139,44 @@ func TestRotationRefusedStatusRange(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// The outbox's refused paths (a quota_exceeded deposit for the mailbox's
+// quota, token_invalid, any other code) end a member deposit, told, for a
+// 4xx other than 429 only: a 5xx or a status of 600 or above leaves it to
+// be retried.
+func TestOutboxRefusedStatusRange(t *testing.T) {
+	for _, code := range []string{"x", CodeTokenInvalid, CodeQuotaExceeded} {
+		for _, c := range []struct {
+			st   int
+			told bool
+		}{
+			{400, true},
+			{499, true},
+			{500, false},
+			{599, false},
+			{600, false},
+			{999, false},
+		} {
+			f := newR29Fx(t)
+			f.longTokens()
+			r := f.d[0].relay
+			r.mu.Lock()
+			re := &relayclient.Error{Status: c.st, Code: code}
+			if code == CodeQuotaExceeded {
+				re.Quota = relayclient.QuotaMailbox // not the token's: no refresh
+			}
+			r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: re}
+			r.mu.Unlock()
+			var e *OutboxEntry
+			f.do(0, func(m *Manager, p *Peer) {
+				m.sendTo(p, "test.note", []byte(`{"n":"status"}`), f.clk)
+				e = m.st.Outbox[len(m.st.Outbox)-1]
+			})
+			if told := f.auditedRef(0, "undelivered_refused", e.InnerID); told != c.told || e.Done != c.told {
+				t.Errorf("%s %d: done %v, told %v, want %v", code, c.st, e.Done, told, c.told)
+			}
+		}
 	}
 }

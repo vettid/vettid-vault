@@ -57,14 +57,18 @@ func collectsCurrent(c Collector) bool {
 	return true
 }
 
-// holdsMailbox reports whether c holds back a message collected from
-// mailbox for its order (§3.4.1 "Order of processing": a collector of
-// several mailboxes during a relay-key rotation, until every mailbox in
-// the set is collected past it); never a lone collector, which holds
-// nothing.
-func holdsMailbox(c Collector, mailbox string) bool {
-	mc, ok := c.(*multiCollector)
-	return ok && mc.holdsFrom(mailbox)
+// heldSince is, when c holds back messages for their order (§3.4.1 "Order
+// of processing": a collector of several mailboxes during a relay-key
+// rotation, until every mailbox in the set is collected past them), the
+// start of the earliest collect that brought one; zero when it holds
+// none (a lone collector never does).
+func heldSince(c Collector) time.Time {
+	if mc, ok := c.(*multiCollector); ok {
+		if t, held := mc.heldSince(); held {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // drainingCollect reports whether msgs from c ends the first drain: a

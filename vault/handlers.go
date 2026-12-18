@@ -251,6 +251,9 @@ type Session struct {
 	// housekeeping round, the idle collector's, one whose every collect
 	// failed, held messages released without a poll, a hand-off).
 	round bool
+	// heldSince: the start of the earliest collect whose message the
+	// batch's collector still holds back (zero: none; HandledThrough).
+	heldSince time.Time
 }
 
 // Approval is what an agent request's referral is held with besides the
@@ -564,6 +567,13 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 	return &Session{host: h, ctx: ctx, now: now, round: true}
 }
 
+// NewHeldSession returns the session of a batch on h whose collector still
+// holds back a message brought by a collect that started at heldSince
+// (HandledThrough): for feature tests.
+func NewHeldSession(ctx context.Context, h Host, now, heldSince time.Time) *Session {
+	return &Session{host: h, ctx: ctx, now: now, heldSince: heldSince}
+}
+
 // Collected reports whether the batch this session's Tick or BatchEnd
 // belongs to followed a collect of the current mailbox that returned (an
 // empty poll counts), where devices' keep-alives arrive. It is false for a
@@ -573,12 +583,25 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 // mailbox's poll returned during a relay-key rotation (also while the
 // current mailbox is not collected at all, RK14 step 1): no poll of the
 // current mailbox returned, so work that judges a device's silence by how
-// recently the vault collected (call liveness) must not count it. It is
-// false too while a rotation's collector holds back a message of the
-// current mailbox for its order (§3.4.1 "Order of processing": at least
-// the 90 s freshness window, up to an hour behind an old mailbox's
-// retry_after): a keep-alive among them was collected but not handled.
+// recently the vault collected (call liveness) must not count it.
 func (s *Session) Collected() bool { return !s.round }
+
+// HandledThrough is the time by which every message the vault has
+// collected has been handled: the session's time, or earlier while a
+// relay-key rotation's collector holds messages back for their order
+// (§3.4.1 "Order of processing": the 90 s freshness window, an old
+// mailbox's retry_after, an old mailbox whose collects fail), the start of
+// the earliest collect that brought one still held, of any mailbox. A
+// keep-alive the relay had by then has been handled, so work that judges a
+// device's silence (call liveness) judges it at this time: a held
+// keep-alive does not count as silence, and other held traffic does not
+// put the judgement off.
+func (s *Session) HandledThrough() time.Time {
+	if !s.heldSince.IsZero() && s.heldSince.Before(s.now) {
+		return s.heldSince
+	}
+	return s.now
+}
 
 // PeerInfo is a read-only view of a principal.
 type PeerInfo struct {

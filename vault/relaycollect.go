@@ -359,6 +359,10 @@ type heldMsg struct {
 	part *collectPart
 	// handed: held by a dropped collector, then adopted here (handOff)
 	handed bool
+	// got is the start, by the vault's clock, of the collect that brought
+	// it (kept when adopted): every message collected by an earlier start
+	// has been given to a batch (heldSince).
+	got time.Time
 }
 
 // multiCollector collects the current mailbox (long-poll) and old ones
@@ -567,7 +571,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			if c.isHeld(msg.MsgID) {
 				continue // a redelivery of a message still held here
 			}
-			c.held = append(c.held, heldMsg{msg: msg, at: heldAt(msg, start), part: p})
+			c.held = append(c.held, heldMsg{msg: msg, at: heldAt(msg, start), part: p, got: start})
 		}
 		var drainedHeld map[string]bool
 		if len(msgs) < MaxBatch && !p.stream && c.drained != nil {
@@ -689,17 +693,18 @@ func (c *multiCollector) holds() bool {
 	return len(c.held) > 0
 }
 
-// holdsFrom reports whether a message collected from mailbox is held here
-// (an adopted one included), collected and not yet given to a batch.
-func (c *multiCollector) holdsFrom(mailbox string) bool {
+// heldSince is the earliest start, by the vault's clock, of a collect that
+// brought a message still held here (from any mailbox, an adopted one
+// included); ok is false when nothing is held.
+func (c *multiCollector) heldSince() (since time.Time, ok bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, h := range c.held {
-		if h.part != nil && h.part.mailbox == mailbox {
-			return true
+		if !ok || h.got.Before(since) {
+			since, ok = h.got, true
 		}
 	}
-	return false
+	return since, ok
 }
 
 // holdsID reports whether message id is held here.

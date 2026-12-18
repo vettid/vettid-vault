@@ -16,16 +16,16 @@ import (
 )
 
 // A keep-alive that a relay-key rotation's collector holds back for its
-// order (§3.4.1 "Order of processing") has been collected but not handled:
-// while one of the current mailbox is held, no batch is Collected, so call
-// liveness (features/calls, VAULT-MESSAGING §10.10) does not judge the
-// device's silence by it.
+// order (§3.4.1 "Order of processing") has reached the vault but not been
+// handled: call liveness (features/calls, VAULT-MESSAGING §10.10) judges
+// the device's silence at Session.HandledThrough, the start of the
+// earliest collect whose message is still held.
 
 // liveFeature judges a device's keep-alives as the calls feature does
-// (features/calls/liveness.go): test.ka is a keep-alive; Tick, in a
-// Collected batch, starts the count again after a gap of more than
-// liveGap; BatchEnd, in a Collected batch, ends the call (failedAt) past
-// liveSilence of silence.
+// (features/calls/liveness.go): test.ka is a keep-alive, counted when
+// handled; Tick, in a Collected batch, starts the count again after a gap
+// of more than liveGap; BatchEnd, in a Collected batch, ends the call
+// (failedAt) past liveSilence of silence by HandledThrough.
 type liveFeature struct {
 	recSink
 	mu       sync.Mutex
@@ -47,7 +47,7 @@ func (f *liveFeature) Types() []TypeSpec {
 func (f *liveFeature) Handle(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.alive = s.Now()
+	f.alive = s.HandledAt()
 	f.handled++
 	return nil, nil
 }
@@ -69,8 +69,8 @@ func (f *liveFeature) BatchEnd(s *Session) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if now := s.Now(); f.failedAt.IsZero() && now.Sub(f.alive) > liveSilence {
-		f.failedAt = now
+	if f.failedAt.IsZero() && s.HandledThrough().Sub(f.alive) > liveSilence {
+		f.failedAt = s.Now()
 	}
 }
 
@@ -103,7 +103,10 @@ func newLiveFx(t *testing.T) *liveFx {
 
 // keepalive deposits a keep-alive from the app in the current mailbox, at
 // the vault's clock.
-func (fx *liveFx) keepalive() {
+func (fx *liveFx) keepalive() { fx.keepaliveIn(fx.cur) }
+
+// keepaliveIn deposits a keep-alive from the app in mailbox mb.
+func (fx *liveFx) keepaliveIn(mb string) {
 	fx.t.Helper()
 	fx.n++
 	at := fx.clk
@@ -118,21 +121,29 @@ func (fx *liveFx) keepalive() {
 		fx.t.Fatal(err)
 	}
 	fx.w.mu.Lock()
-	fx.w.queue[fx.cur] = append(fx.w.queue[fx.cur], Message{MsgID: fmt.Sprintf("01KA%08d", fx.n), Sender: sender,
+	fx.w.queue[mb] = append(fx.w.queue[mb], Message{MsgID: fmt.Sprintf("01KA%08d", fx.n), Sender: sender,
 		DepositedAt: at.UTC().Format(time.RFC3339Nano), Payload: raw})
 	fx.w.mu.Unlock()
 }
 
 // run moves the clock by step for d, a step each time, with a keep-alive
-// every 30 s while ka.
-func (fx *liveFx) run(d, step time.Duration, ka bool) {
+// every 30 s while ka, and another peer's message in the current mailbox
+// every traffic (0: none).
+func (fx *liveFx) run(d, step time.Duration, ka bool) { fx.runWith(d, step, ka, 0) }
+
+func (fx *liveFx) runWith(d, step time.Duration, ka bool, traffic time.Duration) {
 	fx.t.Helper()
 	end := fx.clk.Add(d)
-	next := fx.clk
+	next, nextT := fx.clk, fx.clk
 	for fx.clk.Before(end) {
 		if ka && !fx.clk.Before(next) {
 			fx.keepalive()
 			next = fx.clk.Add(30 * time.Second)
+		}
+		if traffic > 0 && !fx.clk.Before(nextT) {
+			fx.n++
+			fx.w.put(fx.cur, fmt.Sprintf("01KT%08d", fx.n), fx.clk, []byte("x"))
+			nextT = fx.clk.Add(traffic)
 		}
 		fx.step()
 		fx.setClk(fx.clk.Add(step))
@@ -187,60 +198,108 @@ func TestAnHourLongHoldDoesNotEndALiveCall(t *testing.T) {
 	}
 }
 
-// A device that is really silent still ends its call: once nothing of the
-// current mailbox is held, the batches count again, the gap starts the
-// count, and 90 s of silence after it ends the call.
-func TestASilentDeviceEndsOnceTheHoldClears(t *testing.T) {
+// At a rotation's onset a device that has not followed the address update
+// yet deposits its keep-alives in the old mailbox, held as the current
+// one's are: none of them counts as silence either.
+func TestAKeepaliveHeldInTheOldMailboxDoesNotEndALiveCall(t *testing.T) {
 	fx := newLiveFx(t)
-	fx.run(3*time.Minute, 5*time.Second, true)
-	if failedAt, _ := fx.live.state(); !failedAt.IsZero() {
-		t.Fatalf("setup: ended at %v while the device was live", failedAt)
+	fx.run(25*time.Second, 5*time.Second, false)
+	end := fx.clk.Add(10 * time.Minute)
+	next := fx.clk
+	for fx.clk.Before(end) {
+		if !fx.clk.Before(next) {
+			fx.keepaliveIn(fx.old)
+			next = fx.clk.Add(30 * time.Second)
+		}
+		fx.step()
+		fx.setClk(fx.clk.Add(5 * time.Second))
 	}
-	silent := fx.clk
-	fx.run(10*time.Minute, 5*time.Second, false)
-	failedAt, _ := fx.live.state()
-	if failedAt.IsZero() {
-		t.Fatal("a silent device's call never ended")
+	failedAt, handled := fx.live.state()
+	if !failedAt.IsZero() {
+		t.Fatalf("a live device's call ended at %v, its keep-alives held in the old mailbox", failedAt)
 	}
-	// The last keep-alive is held about 90 s, then 90 s of silence: the
-	// call ends within a step or two of 180 s after the device fell silent,
-	// and not before 90 s of silence after its last keep-alive's handling.
-	if d := failedAt.Sub(silent); d < 2*liveSilence-30*time.Second || d > 2*liveSilence+30*time.Second {
-		t.Fatalf("a silent device's call ended %v after its last keep-alive's deposit, want about %v", d, 2*liveSilence)
+	if handled < 15 {
+		t.Fatalf("%d keep-alives handled in 10 minutes, want the held ones given (setup)", handled)
 	}
 }
 
-// Only a held message of the current mailbox makes a batch not Collected:
-// one of an old mailbox, held for its order, carries no keep-alive (they
-// arrive in the current one), and the batch that polled the current
-// mailbox counts.
-func TestOnlyAHeldMessageOfTheCurrentMailboxIsNotCollected(t *testing.T) {
-	for _, held := range []string{"old", "current"} {
-		t.Run(held, func(t *testing.T) {
-			fx, old, cur := rotated(t)
-			cs := &collectedSeen{}
-			fx.do(func(m *Manager) { m.addFeature(cs) })
-			fx.step()
-			fx.step()
-			from := len(cs.seen())
-			mb := old
-			if held == "current" {
-				mb = cur
+// A device that is really silent still ends its call during a rotation,
+// with the current mailbox quiet and with another peer's message every
+// minute (each held in its turn): the silence runs to the earliest held
+// collect, so other traffic does not put it off. Its last keep-alive is
+// handled about 90 s after its deposit; the call ends 90 s of silence
+// later, plus at most one hold.
+func TestASilentDeviceEndsDuringARotation(t *testing.T) {
+	for _, traffic := range []time.Duration{0, time.Minute} {
+		t.Run(fmt.Sprint(traffic), func(t *testing.T) {
+			fx := newLiveFx(t)
+			fx.runWith(3*time.Minute, 5*time.Second, true, traffic)
+			if failedAt, _ := fx.live.state(); !failedAt.IsZero() {
+				t.Fatalf("setup: ended at %v while the device was live", failedAt)
 			}
-			fx.w.put(mb, "01KB00000000000000000000A", fx.clk, []byte("x"))
-			if n := fx.step(); n != 0 {
-				t.Fatalf("setup: %d processed, want the message held", n)
+			last := fx.clk.Add(-30 * time.Second) // at most this long ago
+			fx.runWith(10*time.Minute, 5*time.Second, false, traffic)
+			failedAt, _ := fx.live.state()
+			if failedAt.IsZero() {
+				t.Fatal("a silent device's call never ended")
 			}
-			fx.do(func(m *Manager) {
-				if !holdsMailbox(m.collector, mb) {
-					t.Fatalf("setup: the %s mailbox's message is not held", held)
-				}
-			})
-			got := cs.seen()[from:]
-			want := held == "old"
-			if len(got) != 2 || got[0] != want || got[1] != want {
-				t.Fatalf("a held message of the %s mailbox: Tick and BatchEnd saw %v, want [%v %v]", held, got, want, want)
+			lo, hi := last.Add(2*liveSilence), last.Add(30*time.Second+3*liveSilence+30*time.Second)
+			if failedAt.Before(lo) || failedAt.After(hi) {
+				t.Fatalf("a silent device's call ended %v after its last keep-alive's deposit (at most 30 s before %v), want %v to %v",
+					failedAt.Sub(last), last.Add(30*time.Second), lo.Sub(last), hi.Sub(last))
 			}
 		})
+	}
+}
+
+// throughSeen records each BatchEnd's time and HandledThrough.
+type throughSeen struct {
+	recSink
+	mu       sync.Mutex
+	now, thr []time.Time
+}
+
+func (f *throughSeen) Name() string { return "through-seen" }
+func (f *throughSeen) BatchEnd(s *Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.now, f.thr = append(f.now, s.Now()), append(f.thr, s.HandledThrough())
+}
+func (f *throughSeen) last() (now, thr time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.now[len(f.now)-1], f.thr[len(f.thr)-1]
+}
+
+// HandledThrough is the batch's time while nothing is held, and while
+// messages are held for their order the start of the earliest collect that
+// brought one, of any mailbox; once they are given, the time again.
+func TestHandledThroughIsTheEarliestHeldCollect(t *testing.T) {
+	fx, old, cur := rotated(t)
+	ts := &throughSeen{}
+	fx.do(func(m *Manager) { m.addFeature(ts) })
+	fx.step()
+	fx.step()
+	if now, thr := ts.last(); !thr.Equal(now) {
+		t.Fatalf("nothing held: HandledThrough %v, want the batch's time %v", thr, now)
+	}
+	first := fx.clk
+	fx.w.put(old, "01KB00000000000000000000A", first, []byte("x"))
+	fx.step()
+	if _, thr := ts.last(); !thr.Equal(first) {
+		t.Fatalf("an old mailbox's message held: HandledThrough %v, want its collect's start %v", thr, first)
+	}
+	fx.setClk(first.Add(20 * time.Second))
+	fx.w.put(cur, "01KB00000000000000000000B", fx.clk, []byte("x"))
+	fx.step()
+	if now, thr := ts.last(); !thr.Equal(first) || !now.After(first) {
+		t.Fatalf("a later collect's message held too: HandledThrough %v, want the earliest collect's start %v", thr, first)
+	}
+	fx.setClk(first.Add(5 * time.Minute))
+	for i := 0; i < 4; i++ {
+		fx.step()
+	}
+	if now, thr := ts.last(); !thr.Equal(now) {
+		t.Fatalf("all given: HandledThrough %v, want the batch's time %v", thr, now)
 	}
 }

@@ -450,42 +450,65 @@ func TestRefusedCollectRoundsDoNotEndLiveCalls(t *testing.T) {
 	}
 }
 
-// A relay-key rotation's collector holds the current mailbox's messages
-// back for their order (at least 90 s, up to an hour behind an old
-// mailbox's retry_after). Its batches meanwhile are not Collected, though
-// it collects and held keep-alives are handled in them, late: an hour of
-// such batches ends no watched call. Once nothing is held, the first
-// Collected batch starts the count again (the gap), and a device silent
-// from then on ends failed 90 s later.
+// heldAt runs one empty batch at now whose collector still holds a message
+// brought by a collect that started at since (Session.HandledThrough).
+func heldAt(s *side, now, since time.Time) {
+	sess := vault.NewHeldSession(context.Background(), s.h, now, since)
+	s.f.Tick(sess)
+	s.f.BatchEnd(sess)
+}
+
+// A relay-key rotation's collector holds messages back for their order (at
+// least 90 s, an hour behind an old mailbox's retry_after). Its batches are
+// Collected, and the silence is judged at the start of the earliest collect
+// still held: an hour's hold, the device's keep-alives among the held
+// messages, ends no watched call; once they are handled the count goes on
+// from them.
 func TestHeldKeepalivesDoNotEndLiveCalls(t *testing.T) {
 	b, id := watchedCall(t, true)
 	answered := t0.Add(time.Second)
 	collect(b, answered, answered.Add(20*time.Second))
-	holdFrom := answered.Add(20 * time.Second)
+	holdFrom := answered.Add(25 * time.Second) // the first collect that is held
 	holdTo := holdFrom.Add(time.Hour)
-	for at := holdFrom.Add(5 * time.Second); !at.After(holdTo); at = at.Add(5 * time.Second) {
-		sess := vault.NewRoundSession(context.Background(), b.h, at)
-		b.f.Tick(sess)
-		if at.Sub(holdFrom) > 90*time.Second && at.Sub(holdFrom)%(30*time.Second) == 0 {
-			// a keep-alive deposited 90 s ago, given now
-			featuretest.Call(b.f, b.h, at, "app", "call.keepalive", `{"call_id":"`+id+`"}`)
-		}
-		b.f.BatchEnd(sess)
+	for at := holdFrom; !at.After(holdTo); at = at.Add(5 * time.Second) {
+		heldAt(b, at, holdFrom)
 	}
 	if c, _ := b.f.Get(id); c.State != StateActive {
-		t.Fatal("batches holding the current mailbox's keep-alives ended a live call")
+		t.Fatal("an hour's hold of the device's keep-alives ended a live call")
 	}
-	back := holdTo.Add(5 * time.Second) // nothing held: Collected again
-	tickAt(b, back)
+	given := holdTo.Add(5 * time.Second) // the hold's end: its keep-alives handled
+	sess := vault.NewSession(context.Background(), b.h, vault.PeerInfo{}, given, nil)
+	b.f.Tick(sess)
+	featuretest.Call(b.f, b.h, given, "app", "call.keepalive", `{"call_id":"`+id+`"}`)
+	b.f.BatchEnd(sess)
+	collect(b, given, given.Add(90*time.Second))
 	if c, _ := b.f.Get(id); c.State != StateActive {
-		t.Fatal("the first batch after the hold ended the call (the gap was not seen)")
+		t.Fatal("ended within 90 s of the held keep-alives' handling")
 	}
-	collect(b, back, back.Add(90*time.Second))
-	if c, _ := b.f.Get(id); c.State != StateActive {
-		t.Fatal("ended within 90 s of the hold's end")
-	}
-	tickAt(b, back.Add(91*time.Second))
+	tickAt(b, given.Add(91*time.Second))
 	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
-		t.Fatal("a device silent after the hold did not end failed 90 s after it")
+		t.Fatal("not ended 90 s after the last keep-alive")
+	}
+}
+
+// Another peer's messages held one after the other (each about 90 s) do not
+// put off a silent device's end: the silence is judged at the earliest
+// held collect, 90 s behind, so the call ends about 90 s later than with
+// nothing held, not never.
+func TestASilentDeviceEndsWhileOthersAreHeld(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	var ended time.Time
+	for at := answered.Add(5 * time.Second); at.Before(answered.Add(10 * time.Minute)); at = at.Add(5 * time.Second) {
+		heldAt(b, at, at.Add(-90*time.Second))
+		if c, _ := b.f.Get(id); c.State == StateEnded && ended.IsZero() {
+			ended = at
+		}
+	}
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("a silent device's call never ended while others' messages were held")
+	}
+	if d := ended.Sub(answered); d <= 180*time.Second || d > 190*time.Second {
+		t.Fatalf("ended %v after the answer, want just past 180 s (90 s of silence by the earliest held collect)", d)
 	}
 }

@@ -29,8 +29,7 @@ const (
 // gap in collecting it starts the watched calls' count again. A round in
 // which no collect of the current mailbox returned (Session.Collected false:
 // the relay refuses collects, or only an old mailbox was polled during a
-// relay-key rotation, or the rotation's collector holds back a keep-alive
-// of the current mailbox for its order) is no collecting: it neither ends a gap nor judges one, so a
+// relay-key rotation) is no collecting: it neither ends a gap nor judges one, so a
 // gap of refused collects is seen at the next collect that returns.
 func (f *Feature) Tick(s *vault.Session) {
 	f.mu.Lock()
@@ -62,17 +61,22 @@ func (f *Feature) Tick(s *vault.Session) {
 // silent more than 90 s ends failed; the peer vault and the owner devices
 // are told. Not in a round in which no collect of the current mailbox
 // returned: the device's keep-alives could not have arrived (the gap is
-// judged at the next collect that returns, Tick).
+// judged at the next collect that returns, Tick). The silence is judged at
+// Session.HandledThrough: while a relay-key rotation's collector holds
+// messages back for their order, a keep-alive among them has reached the
+// vault but not been handled, so the silence runs only to the start of the
+// earliest collect still held (a held keep-alive is no silence, and a dead
+// device still ends about one hold after its 90 s).
 func (f *Feature) BatchEnd(s *vault.Session) {
 	if !s.Collected() {
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	now := s.Now()
+	now, through := s.Now(), s.HandledThrough()
 	for _, id := range f.sorted() {
 		c := f.calls[id]
-		if c.State == StateActive && c.Watched && now.Sub(f.lastAlive(c, now)) > KeepaliveSilence {
+		if c.State == StateActive && c.Watched && through.Sub(f.lastAlive(c, now)) > KeepaliveSilence {
 			f.finish(s, c, "failed")
 			_ = s.SendToConnection(c.Conn, "call.end", endJSON(c.ID, "failed"))
 			endToDevices(s, c, "failed", "")

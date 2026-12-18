@@ -535,6 +535,10 @@ type Manager struct {
 	// unpolled: the batch being processed followed no collect that
 	// returned (Session.Collected).
 	unpolled bool
+	// heldSince: the start of the earliest collect that brought a message
+	// the batch's collector still holds back for its order (zero: none;
+	// Session.HandledThrough).
+	heldSince time.Time
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector

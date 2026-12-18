@@ -2168,7 +2168,7 @@ func (e *collectError) Unwrap() error { return e.err }
 
 // PollBackoff is the wait after n consecutive failed polls (n from 1),
 // err the last poll's error: the backoff, or the retry_after of the
-// poll's collect when the relay refused it with a 429 or 5xx (500–599; at most
+// poll's collect when the relay refused it with a 429 or a 500–599 (at most
 // maxRetryAfter), when that is longer. An outbox deposit's refusal in the
 // same poll does not set it: it concerns another mailbox. The relay
 // client waits out only a short retry_after itself and returns a longer
@@ -2178,18 +2178,16 @@ func PollBackoff(n int, err error) time.Duration {
 	if !errors.As(err, &ce) {
 		return outboxBackoff(n)
 	}
-	var re *relayclient.Error
-	if !errors.As(ce.err, &re) || re.Status != http.StatusTooManyRequests && (re.Status < 500 || re.Status > 599) {
-		return outboxBackoff(n)
-	}
-	return max(outboxBackoff(n), retryAfter(re))
+	return max(outboxBackoff(n), retryAfter(ce.err))
 }
 
 // retryAfter is a relay error's retry_after, at most maxRetryAfter
-// seconds (0 without one).
+// seconds: 0 without one, and for a status other than 429 or 500–599
+// (a retry_after means a wait only on those, RELAY-PROTOCOL §7.2).
 func retryAfter(err error) time.Duration {
 	var re *relayclient.Error
-	if !errors.As(err, &re) || re.RetryAfter <= 0 {
+	if !errors.As(err, &re) || re.RetryAfter <= 0 ||
+		re.Status != http.StatusTooManyRequests && (re.Status < 500 || re.Status > 599) {
 		return 0
 	}
 	return time.Duration(min(re.RetryAfter, maxRetryAfter)) * time.Second

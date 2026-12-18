@@ -807,8 +807,9 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 		case rerr == nil:
 			m.limits, created = normalLimits(lim), c
 		case mayHaveBeenCarriedOut(rerr):
-			// No answer (a cut call, which carries no status, a transport
-			// failure, a 5xx): the
+			// No answer that refuses it (a cut call, which carries no
+			// status, a transport failure, a 5xx, a status of 600 or above,
+			// a success status other than 200 or 201: mayHaveBeenCarriedOut): the
 			// registration may have been a 201 whose answer was lost (the
 			// successor gone again, made afresh), so it is taken as one and
 			// the key waits freshMailboxWait. The error is reported with the

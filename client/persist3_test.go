@@ -85,6 +85,15 @@ func TestRetryAfterClamp(t *testing.T) {
 			t.Errorf("retry_after %d: %v, want %v", c.ra, got, c.want)
 		}
 	}
+	// Only a 429 or a 500–599 asks for a wait.
+	for _, c := range []struct {
+		st   int
+		want time.Duration
+	}{{202, 0}, {403, 0}, {428, 0}, {429, time.Minute}, {430, 0}, {499, 0}, {500, time.Minute}, {599, time.Minute}, {600, 0}, {999, 0}} {
+		if got := retryAfter(&relayclient.Error{Status: c.st, RetryAfter: 60}); got != c.want {
+			t.Errorf("status %d: %v, want %v", c.st, got, c.want)
+		}
+	}
 }
 
 // While Persist keeps failing, a waiting call ends with its context and

@@ -152,6 +152,8 @@ func TestOutboxRefusedStatusRange(t *testing.T) {
 			st   int
 			told bool
 		}{
+			{202, false},
+			{399, false},
 			{400, true},
 			{499, true},
 			{500, false},

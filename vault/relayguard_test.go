@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -497,8 +498,9 @@ func TestCrashDuringALongPoll(t *testing.T) {
 // no further request is signed and sent. The 503 asks for a 30 s wait, so
 // the backoff is still running when Close comes however slow the test
 // runs, and a backoff that went on would keep Register past recvErr's
-// 10 s. Close comes once the client has the 503 (the transport has
-// returned it), so it cuts the backoff, not the request.
+// 10 s. Close comes once the client has the 503 (it has
+// read and closed its body, just before its backoff), so it cuts the
+// backoff, not the request.
 func TestRelayCloseDuringRetryBackoff(t *testing.T) {
 	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -511,9 +513,8 @@ func TestRelayCloseDuringRetryBackoff(t *testing.T) {
 	answered := make(chan struct{}, 1)
 	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		resp, err := srv.Client().Transport.RoundTrip(req)
-		select {
-		case answered <- struct{}{}:
-		default:
+		if err == nil {
+			resp.Body = &closeSignal{ReadCloser: resp.Body, closed: answered}
 		}
 		return resp, err
 	})}
@@ -541,6 +542,21 @@ func TestRelayCloseDuringRetryBackoff(t *testing.T) {
 	if n := requests.Load(); n != 1 {
 		t.Fatalf("%d requests: the retry was sent after Close", n)
 	}
+}
+
+// closeSignal is a response body that signals, once, when it is closed.
+type closeSignal struct {
+	io.ReadCloser
+	closed chan<- struct{}
+}
+
+func (b *closeSignal) Close() error {
+	err := b.ReadCloser.Close()
+	select {
+	case b.closed <- struct{}{}:
+	default:
+	}
+	return err
 }
 
 // roundTripFunc is an http.RoundTripper made of a function.

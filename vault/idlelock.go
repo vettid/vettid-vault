@@ -13,7 +13,9 @@ import (
 //
 //   - When: the time is later than owner_check.deadline +
 //     idle_lock.after_seconds, compared at every request and every collect
-//     cycle (ownerCheckTick), as the hold is.
+//     cycle (ownerCheckTick), as the hold is. The time is the owner
+//     check's clock held from going back within an opening (idleNow): a
+//     wall clock stepped back, slowed or stopped does not defer it.
 //   - The setting: 3,600–2,592,000 s, default 604,800, no "never"; the app
 //     only; a shorter value applies at once (and may lock at once), a
 //     longer one from the next successful check (OwnerCheck.IdleAfter is
@@ -89,8 +91,10 @@ func (m *Manager) idleLockAt(now time.Time) (time.Time, bool) {
 	if !m.idleOpened {
 		// The first look after this opening: an unlock already past the
 		// time gets one hour from the unlock (§3.6.8 "After an unlock").
+		// The idle lock's clock starts again from it.
 		m.idleOpened = true
-		if t := m.ocTime(now); !t.Before(at) {
+		m.idleLast = time.Time{}
+		if t := m.idleNow(now); !t.Before(at) {
 			m.idleGrace = t.Add(m.opt.scale(IdleLockAfterUnlock))
 		}
 	}
@@ -105,7 +109,7 @@ func (m *Manager) idleLockAt(now time.Time) (time.Time, bool) {
 // ownerCheckTick.
 func (m *Manager) idleLockTick(now time.Time) {
 	at, ok := m.idleLockAt(now)
-	t := m.ocTime(now)
+	t := m.idleNow(now)
 	if !ok || m.lockPending || t.Before(at) {
 		return
 	}
@@ -164,6 +168,35 @@ func (m *Manager) idleWatchOnce() bool {
 		m.collector = nil
 	}
 	return true
+}
+
+// idleNow is the time the idle lock judges (§3.6.8): the owner check's
+// clock (ocTime), but never earlier than the idle lock's last time plus
+// the monotonic time since it was read. Within an opening it never goes
+// back, so a wall clock stepped back does not defer the idle lock, and it
+// advances at least as the monotonic clock does, so a wall clock slowed
+// or stopped does not either. A step forward still counts (the idle lock
+// may come early, as before), and is kept. A restart begins an opening
+// with its own clock: the stored deadline and setting are unchanged, and a
+// step back across a restart is not seen (the monotonic clock starts
+// again with the process).
+func (m *Manager) idleNow(now time.Time) time.Time {
+	t, mono := m.ocTime(now), m.idleMono()
+	if !m.idleLast.IsZero() {
+		if floor := m.idleLast.Add(mono - m.idleLastMon); t.Before(floor) {
+			t = floor
+		}
+	}
+	m.idleLast, m.idleLastMon = t, mono
+	return t
+}
+
+// idleMono is the monotonic clock of idleNow (Options.IdleMonotonic).
+func (m *Manager) idleMono() time.Duration {
+	if f := m.opt.IdleMonotonic; f != nil {
+		return f()
+	}
+	return time.Since(m.monoBase)
 }
 
 func (m *Manager) callInProgress(now time.Time) bool {

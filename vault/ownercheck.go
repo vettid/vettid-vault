@@ -305,8 +305,11 @@ func (m *Manager) refreshOwnerCred() {
 //     bound that.
 //   - A clock slowed or stopped puts the deadline off, which the vault
 //     cannot tell from its own clock.
-//   - The idle lock (§3.6.8) reads the clock as it is: a step back defers
-//     it.
+//   - The idle lock (§3.6.8) reads it held from going back within an
+//     opening and advancing at least as the monotonic clock does (idleNow):
+//     a step back, a slowed or a stopped clock does not defer it. Across a
+//     restart the monotonic clock starts again, so a step back made while
+//     the vault was not running is not seen.
 func (m *Manager) ownerCheckState() string { return m.ownerCheckStateOn(m.ocTime(m.now())) }
 
 // ownerCheckStateOn is the state at oc, a time already read as the owner

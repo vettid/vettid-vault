@@ -525,6 +525,13 @@ func TestRelayCloseDuringRetryBackoff(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Register did not reach the relay")
 	}
+	// The 503's 30 s wait: Register is still in the backoff, whatever the
+	// time this takes (a single attempt would have returned the 503).
+	select {
+	case err := <-errc:
+		t.Fatalf("Register returned %v before Close, not waiting out the 503", err)
+	case <-time.After(200 * time.Millisecond):
+	}
 	r.Close()
 	if err := recvErr(t, errc); !errors.Is(err, ErrRelayClosed) {
 		t.Fatalf("Register returned %v, want ErrRelayClosed", err)

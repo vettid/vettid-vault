@@ -225,10 +225,16 @@ func (p *h2Pool) RoundTrip(r *http.Request) (*http.Response, error) {
 // connection stopped taking requests before this one was sent, the host's
 // GOAWAY named it as not processed, or the host refused the stream. The
 // library does not export these errors; TestUnprocessedIsResent holds
-// their texts to it.
+// their texts to it. A closed connection's first request gets "client
+// conn could not be established" (awaitOpenSlotForStreamLocked: no stream
+// was ever opened on it, so none of the request was written), in Go 1.26
+// and 1.27 alike; from Go 1.27 a GOAWAY on a connection with no active
+// streams closes it, so that text replaces "client conn not usable" for a
+// first request after such a GOAWAY.
 func unprocessed(err error) bool {
 	s := err.Error()
-	return s == "http2: client conn not usable" || s == "http2: Transport received Server's graceful shutdown GOAWAY" ||
+	return s == "http2: client conn not usable" || s == "http2: client conn could not be established" ||
+		s == "http2: Transport received Server's graceful shutdown GOAWAY" ||
 		strings.HasPrefix(s, "stream error: stream ID ") && strings.Contains(s, "; REFUSED_STREAM")
 }
 

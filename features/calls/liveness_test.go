@@ -541,3 +541,26 @@ func TestKeepaliveCountsFromTheUnlockDuringAHold(t *testing.T) {
 		t.Fatal("not ended 90 s after the unlock's first look")
 	}
 }
+
+// An offer held back for its order during a relay-key rotation is handled
+// after its exp (judged at its collect, VAULT-MESSAGING §3.4.1): it arrives
+// dead, as one dropped at its exp. It does not ring, records no call and no
+// missed call, and does not take part in glare with the member's own live
+// call to that connection.
+func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {
+	b := newSide("cA")
+	sk, _ := callwire.NewOfferKey()
+	id := "01JB2Z6V9K3M4N5P6Q7R8S9T0B"
+	sent := len(b.h.Sent)
+	featuretest.CallExp(b.f, b.h, t0, t0, "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
+	if _, ok := b.f.Get(id); ok {
+		t.Fatal("a dead offer was recorded as a call")
+	}
+	for _, m := range b.h.Sent[sent:] {
+		t.Fatalf("a dead offer sent %s to %s", m.Type, m.To)
+	}
+	tickAt(b, t0.Add(OfferTTL+time.Minute))
+	if n := missedCount(b); n != 0 {
+		t.Fatalf("%d missed calls from a dead offer", n)
+	}
+}

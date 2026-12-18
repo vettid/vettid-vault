@@ -425,3 +425,67 @@ func TestHorizonCountsTheMailboxesStillCollected(t *testing.T) {
 		t.Fatalf("with only the current mailbox collected: horizon %v, want its latest collect %v", h, t0)
 	}
 }
+
+// A new collector of several mailboxes takes each mailbox's latest short
+// collect under the one before (Manager.shortSeen) as its horizon's bound
+// until its own collect passes it: one whose first collect of an old
+// mailbox waits or fails judges silence up to that time, not none at all.
+func TestANewCollectorStartsFromTheLatestShortCollects(t *testing.T) {
+	fx, old, cur := rotated(t)
+	fx.step()
+	fx.step()
+	t0 := fx.clk.Add(-time.Minute)
+	fx.do(func(m *Manager) {
+		m.shortSeen = map[string]time.Time{old: t0, cur: t0.Add(30 * time.Second)}
+		mc, ok := m.rotationCollector(context.Background(), nil).(*multiCollector)
+		if !ok {
+			t.Fatal("setup: no collector of several mailboxes")
+		}
+		defer mc.Close()
+		if h := mc.horizon(); !h.Equal(t0) {
+			t.Fatalf("a new collector's horizon %v, want the old mailbox's latest short collect %v", h, t0)
+		}
+	})
+}
+
+// A held message's exp is judged at the start of the collect that brought
+// it, not its return: a long poll that brings a keep-alive deposited while
+// it waited, whose exp passes before the poll returns, is handled.
+func TestAHeldMessagesExpCountsFromTheCollectsStart(t *testing.T) {
+	fx := newLiveFx(t)
+	start := fx.clk
+	fx.w.mu.Lock()
+	fx.w.onCollect = func(mb string) {
+		if mb == fx.cur {
+			fx.keepaliveExp(fx.cur, start.Add(10*time.Second))
+			fx.setClk(start.Add(20 * time.Second)) // the long poll's wait
+			fx.w.mu.Lock()
+			fx.w.onCollect = nil
+			fx.w.mu.Unlock()
+		}
+	}
+	fx.w.mu.Unlock()
+	fx.run(3*time.Minute, 5*time.Second, false)
+	if _, handled := fx.live.state(); handled != 1 {
+		t.Fatalf("%d handled: a keep-alive whose exp passed during the long poll that brought it was dropped", handled)
+	}
+}
+
+// A keep-alive whose exp passed before its mailbox was collected (an old
+// mailbox under a relay's wait) is dropped, though it was valid at its
+// deposit: exp is judged at the vault's collect, never at deposited_at.
+func TestAMessageExpiredBeforeItsCollectIsDropped(t *testing.T) {
+	fx := newLiveFx(t)
+	fx.w.mu.Lock()
+	fx.w.collectErr[fx.old] = &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 60}
+	fx.w.mu.Unlock()
+	fx.run(10*time.Second, 5*time.Second, false) // the 429: its wait starts
+	fx.w.mu.Lock()
+	delete(fx.w.collectErr, fx.old)
+	fx.w.mu.Unlock()
+	fx.keepaliveIn(fx.old) // exp in 30 s, the old mailbox collected after the wait
+	fx.run(5*time.Minute, 5*time.Second, false)
+	if _, handled := fx.live.state(); handled != 0 {
+		t.Fatalf("%d handled: a keep-alive whose exp passed before its collect was taken", handled)
+	}
+}

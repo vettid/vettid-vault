@@ -13,7 +13,8 @@ const (
 	// KeepaliveEvery is how often a watched call's device sends
 	// call.keepalive; KeepaliveSilence the silence after which the vault
 	// ends the call (judged at the end of each batch, so at the first
-	// collect after the 90 s, at least every 25 s, §12.2).
+	// collect after the 90 s, at least every 25 s, §12.2; later during a
+	// relay-key rotation's hold, BatchEnd).
 	KeepaliveEvery   = 30 * time.Second
 	KeepaliveSilence = 90 * time.Second
 	// CollectGap: a longer time between two collects that returned is time the
@@ -65,8 +66,11 @@ func (f *Feature) Tick(s *vault.Session) {
 // Session.HandledThrough: while a relay-key rotation's collector holds
 // messages back for their order, a keep-alive among them has reached the
 // vault but not been handled, so the silence runs only to the start of the
-// earliest collect still held (a held keep-alive is no silence, and a dead
-// device still ends about one hold after its 90 s).
+// earliest collect still held, and no later than each mailbox's latest
+// collect (a keep-alive in an old mailbox whose relay asked to wait, or
+// whose collects fail, is no silence either). A dead device still ends
+// about one hold after its 90 s while every mailbox is collected; while
+// one is not, its call is judged once that mailbox is collected again.
 func (f *Feature) BatchEnd(s *vault.Session) {
 	if !s.Collected() {
 		return

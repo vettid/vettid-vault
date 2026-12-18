@@ -713,6 +713,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// mailbox's retry_after or failing collects), a keep-alive among them,
 	// or still in a mailbox not collected again, has not been handled.
 	m.horizon = collectHorizon(c)
+	if mc, ok := c.(*multiCollector); ok {
+		m.shortSeen = mc.shortSeen() // for the next collector of several, should this one be dropped
+	}
 	got := collectStarts(c)
 	defer func() {
 		m.notBatch, m.unpolled, m.horizon, m.msgGot = false, false, time.Time{}, time.Time{}

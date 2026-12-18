@@ -344,6 +344,12 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 	c := &Challenge{ID: wc.RequestID, Nonce: wc.Nonce, Context: wc.Context, Purpose: wc.Purpose, MatchCode: wc.MatchCode}
 	conn := s.From().ID
 	now := s.Now()
+	if !in.Exp.IsZero() && !now.Before(in.Exp) {
+		// Held back for its order during a relay-key rotation (§3.4.1), its
+		// exp judged at its collect, it is handled after its exp: it arrives
+		// dead, as one dropped at its exp (no ask, no bucket, no notice).
+		return nil
+	}
 	// §10.4 "Approval documents" (0.89.0): document and document_required count only on an approval challenge from
 	// a service connection, and are ignored on any other. A document that fails the checks drops the challenge,
 	// audited, before anything else: no answer, no bucket, no place.

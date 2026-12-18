@@ -594,8 +594,9 @@ func (s *Session) Collected() bool { return !s.round }
 // mailbox's retry_after or failing collects): the start of the earliest
 // collect that brought one still held, of any mailbox, and of each
 // mailbox's latest collect that returned fewer than max. Every message
-// collected before it has been handled by the batch's end (a held message's
-// exp is judged at its collect's start), so work that judges a device's
+// collected before it has been given to a batch by the batch's end (one
+// not acked comes again; a held message's exp is judged at its collect's
+// start), so work that judges a device's
 // silence (call liveness) judges it at this time: a held keep-alive, or
 // one waiting in an old mailbox not collected again, does not count as
 // silence, and other held traffic does not put the judgement off.

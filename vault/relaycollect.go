@@ -335,6 +335,10 @@ type collectPart struct {
 	mailbox string
 	c       Collector
 	main    bool
+	// seen: the start of its mailbox's latest collect that returned fewer
+	// than max under an earlier collector (Manager.shortSeen), which bounds
+	// the horizon until this collector's own (to) passes it.
+	seen time.Time
 	// stream: a WebSocket session, whose batches end on a time window, not
 	// at the relay's max, so they never tell that the backlog is empty:
 	// its collected-to never moves.
@@ -379,8 +383,8 @@ type multiCollector struct {
 	// the collect that brought it (releasedGot).
 	lastGot map[string]time.Time
 	from    map[string]*collectPart
-	now   func() time.Time
-	idle  time.Duration // the wait of a round with no long-poll
+	now     func() time.Time
+	idle    time.Duration // the wait of a round with no long-poll
 	// vault, if set, waits it (idleWait: the held neutral answers' bound
 	// within it); nil: a plain sleep.
 	vault *Manager
@@ -704,8 +708,10 @@ func (c *multiCollector) holds() bool {
 // its latest collect that returned fewer than max (collected-to plus the
 // freshness window; zero collected-to: none yet). A mailbox whose relay
 // asked to wait, or whose collects fail, holds it back until it is
-// collected again (VAULT-MESSAGING §10.10: a keep-alive deposited there
-// by a device that has not followed the address update).
+// collected again (a keep-alive deposited there by a device that has not
+// followed the address update; owner decision, GC #30426). A mailbox with
+// no such collect yet (zero collected-to, nothing seen) holds it at the
+// zero time: no silence is judged until it has one.
 func (c *multiCollector) horizon() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -721,10 +727,39 @@ func (c *multiCollector) horizon() time.Time {
 	}
 	for _, p := range c.parts {
 		if !p.gone {
-			take(p.to.Add(collectedToWindow))
+			b := p.to.Add(collectedToWindow) // zero collected-to: none yet, judging nothing
+			if p.seen.After(b) {
+				b = p.seen
+			}
+			take(b)
 		}
 	}
 	return at
+}
+
+// shortSeen is, for each mailbox still collected, the start of its latest
+// collect that returned fewer than max, as far as this collector knows (its
+// own, or the one it was given, seen); zero for one with none.
+func (c *multiCollector) shortSeen() map[string]time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]time.Time{}
+	for _, p := range c.parts {
+		if p.gone {
+			continue
+		}
+		var b time.Time
+		if !p.to.IsZero() {
+			b = p.to.Add(collectedToWindow)
+		}
+		if p.seen.After(b) {
+			b = p.seen
+		}
+		if !b.IsZero() {
+			out[p.mailbox] = b
+		}
+	}
+	return out
 }
 
 // releasedGot is, for each message of the latest batch released (release,
@@ -1100,6 +1135,13 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 			continue
 		}
 		parts = append(parts, &collectPart{mailbox: o.Mailbox, c: c})
+	}
+	// Each mailbox's latest short collect under an earlier collector bounds
+	// this one's horizon until its own collect passes it: a new collector
+	// whose first collect of a mailbox waits or fails judges silence up to
+	// that time, not none at all.
+	for _, p := range parts {
+		p.seen = m.shortSeen[p.mailbox]
 	}
 	switch {
 	case len(parts) == 0:

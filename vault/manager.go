@@ -338,6 +338,10 @@ type Manager struct {
 	// current when it was made (collectorMailbox), whatever is current by
 	// the time its poll is handled (0.100.4 §8.3: the notice's mailbox).
 	msgPolled string
+	// msgGot is the start of the collect that brought the message being
+	// handled, when a collector of several mailboxes held it back for its
+	// order (zero otherwise): its exp is judged then (§3.4.1).
+	msgGot time.Time
 	// msgSender is the collect sender of the message being dispatched
 	// (rule U's end checks, §3.4.1).
 	msgSender ed25519.PublicKey
@@ -535,10 +539,10 @@ type Manager struct {
 	// unpolled: the batch being processed followed no collect that
 	// returned (Session.Collected).
 	unpolled bool
-	// heldSince: the start of the earliest collect that brought a message
-	// the batch's collector still holds back for its order (zero: none;
-	// Session.HandledThrough).
-	heldSince time.Time
+	// horizon: the time by which everything the vault had in the batch's
+	// collector's mailboxes has been given to a batch (zero: the batch's
+	// time; collectHorizon, Session.HandledThrough).
+	horizon time.Time
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector

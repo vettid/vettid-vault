@@ -42,7 +42,7 @@ const (
 
 func (f *liveFeature) Name() string { return "live" }
 func (f *liveFeature) Types() []TypeSpec {
-	return []TypeSpec{{Type: "test.ka", From: []string{KindApp}}}
+	return []TypeSpec{{Type: "test.ka", Ephemeral: true, From: []string{KindApp}}}
 }
 func (f *liveFeature) Handle(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	f.mu.Lock()
@@ -105,8 +105,12 @@ func newLiveFx(t *testing.T) *liveFx {
 // the vault's clock.
 func (fx *liveFx) keepalive() { fx.keepaliveIn(fx.cur) }
 
-// keepaliveIn deposits a keep-alive from the app in mailbox mb.
-func (fx *liveFx) keepaliveIn(mb string) {
+// keepaliveIn deposits a keep-alive from the app in mailbox mb: ephemeral,
+// with call.keepalive's exp (30 s, §10.10).
+func (fx *liveFx) keepaliveIn(mb string) { fx.keepaliveExp(mb, fx.clk.Add(30*time.Second)) }
+
+// keepaliveExp deposits a keep-alive from the app in mailbox mb with exp.
+func (fx *liveFx) keepaliveExp(mb string, exp time.Time) {
 	fx.t.Helper()
 	fx.n++
 	at := fx.clk
@@ -116,7 +120,7 @@ func (fx *liveFx) keepaliveIn(mb string) {
 	fx.do(func(m *Manager) {
 		sender = relayauth.EncodeKey(m.st.Devices["dev1"].Relay.PK)
 	})
-	raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: "test.ka", TS: at, Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+	raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: "test.ka", TS: at, Exp: exp, Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
 	if err != nil {
 		fx.t.Fatal(err)
 	}
@@ -170,8 +174,8 @@ func TestARotationsHoldDoesNotEndALiveCall(t *testing.T) {
 
 // An old mailbox whose relay asked to wait an hour holds every message of
 // the current mailbox for that hour: no live call ends for it, nor at the
-// release, when the held keep-alives are handled and the count starts
-// again (the gap in collecting).
+// release, when the held keep-alives are handled (each judged by its exp
+// at its collect's start) and the count goes on from them.
 func TestAnHourLongHoldDoesNotEndALiveCall(t *testing.T) {
 	fx := newLiveFx(t)
 	fx.w.mu.Lock()
@@ -328,5 +332,77 @@ func TestHandledThroughCountsFromTheCollectsStart(t *testing.T) {
 	fx.w.mu.Unlock()
 	if now, thr := ts.last(); !thr.Equal(start) || !now.After(start) {
 		t.Fatalf("HandledThrough %v (batch at %v), want the long poll's start %v", thr, now, start)
+	}
+}
+
+// A device that has not followed the address update deposits its
+// keep-alives in the old mailbox, whose relay then asks to wait an hour:
+// they are not collected, and the current mailbox is quiet (nothing held).
+// The old mailbox's latest collect bounds HandledThrough, so its silence is
+// not judged past it until the old mailbox is collected again, and then the
+// keep-alives count.
+func TestKeepalivesInAWaitedOldMailboxDoNotEndALiveCall(t *testing.T) {
+	fx := newLiveFx(t)
+	fx.w.mu.Lock()
+	fx.w.collectErr[fx.old] = &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}
+	fx.w.mu.Unlock()
+	end := fx.clk.Add(10 * time.Minute)
+	next := fx.clk
+	for fx.clk.Before(end) {
+		if !fx.clk.Before(next) {
+			fx.keepaliveIn(fx.old)
+			next = fx.clk.Add(30 * time.Second)
+		}
+		fx.step()
+		fx.setClk(fx.clk.Add(5 * time.Second))
+	}
+	if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled != 0 {
+		t.Fatalf("during the old mailbox's wait: ended at %v, %d handled (want neither)", failedAt, handled)
+	}
+}
+
+// A held message's exp is judged at the start of the collect that brought
+// it: one still valid then is handled though its exp has passed by the
+// batch that gives it; one already expired then is dropped.
+func TestAHeldMessagesExpIsJudgedAtItsCollect(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(fmt.Sprint(valid), func(t *testing.T) {
+			fx := newLiveFx(t)
+			exp := fx.clk.Add(30 * time.Second)
+			if !valid {
+				exp = fx.clk.Add(-time.Second)
+			}
+			fx.keepaliveExp(fx.cur, exp)
+			fx.run(3*time.Minute, 5*time.Second, false)
+			_, handled := fx.live.state()
+			if want := map[bool]int{true: 1, false: 0}[valid]; handled != want {
+				t.Fatalf("exp %v after its collect: %d handled, want %d", exp.Sub(fx.clk.Add(-3*time.Minute)), handled, want)
+			}
+		})
+	}
+}
+
+// adopt keeps a held message's collect start, and of two copies (one held
+// here already, a redelivery) the earlier.
+func TestAdoptKeepsTheEarliestCollect(t *testing.T) {
+	t0 := time.Now().UTC()
+	mk := func() *multiCollector {
+		return &multiCollector{parts: []*collectPart{{mailbox: "cur", main: true, to: t0.Add(time.Hour)}},
+			from: map[string]*collectPart{}, now: func() time.Time { return t0 }}
+	}
+	live, dropped := mk(), mk()
+	dp, lp := dropped.parts[0], live.parts[0]
+	dropped.held = []heldMsg{{msg: Message{MsgID: "A"}, part: dp, got: t0}, {msg: Message{MsgID: "B"}, part: dp, got: t0.Add(time.Second)}}
+	live.held = []heldMsg{{msg: Message{MsgID: "A"}, part: lp, got: t0.Add(time.Minute)}}
+	live.adopt(dropped)
+	got := map[string]time.Time{}
+	for _, h := range live.held {
+		got[h.msg.MsgID] = h.got
+	}
+	if !got["A"].Equal(t0) || !got["B"].Equal(t0.Add(time.Second)) || len(got) != 2 {
+		t.Fatalf("held after adopt: %v, want A at %v and B a second later", got, t0)
+	}
+	if h := live.horizon(); !h.Equal(t0) {
+		t.Fatalf("horizon %v, want the earliest collect %v", h, t0)
 	}
 }

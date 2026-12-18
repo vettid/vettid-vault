@@ -710,16 +710,20 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		m.polledMailbox() != m.st.Relay.Mailbox
 	// Session.HandledThrough: while the collector holds messages back for
 	// their order (a relay-key rotation's freshness window, an old
-	// mailbox's retry_after), a keep-alive among them has been collected
-	// but not handled; everything an earlier collect brought has been.
-	m.heldSince = heldSince(c)
-	defer func() { m.notBatch, m.unpolled, m.heldSince = false, false, time.Time{} }()
+	// mailbox's retry_after or failing collects), a keep-alive among them,
+	// or still in a mailbox not collected again, has not been handled.
+	m.horizon = collectHorizon(c)
+	got := collectStarts(c)
+	defer func() {
+		m.notBatch, m.unpolled, m.horizon, m.msgGot = false, false, time.Time{}, time.Time{}
+	}()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)
 	var durable, ephemeral []string
 	processed := make([]bool, len(msgs))
 	for i, msg := range msgs {
+		m.msgGot = got[msg.MsgID]
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
 		m.msgPolled = collectMailbox(c, msg.MsgID, m.polledMailbox())
 		// The mailbox it was collected from: the one polled (collectedFrom),
@@ -1145,7 +1149,14 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	te := m.registry[in.Type]
 	eph := te != nil && te.spec.Ephemeral
-	if err := in.CheckTime(now, !eph); err != nil {
+	// A message held back for its order (§3.4.1, a relay-key rotation's
+	// collector) has its exp judged at the start of the collect that
+	// brought it: the vault had it then (owner decision, GC #30426).
+	expAt := now
+	if !m.msgGot.IsZero() && m.msgGot.Before(now) {
+		expAt = m.msgGot
+	}
+	if err := in.CheckTimeExpAt(now, expAt, !eph); err != nil {
 		m.auditRef(now, "stale_or_future", p.ID, in.ID) // 0.88.7: ref = its inner id
 		return ackAfterFlush
 	}

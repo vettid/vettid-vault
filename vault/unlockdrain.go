@@ -57,18 +57,26 @@ func collectsCurrent(c Collector) bool {
 	return true
 }
 
-// heldSince is, when c holds back messages for their order (§3.4.1 "Order
-// of processing": a collector of several mailboxes during a relay-key
-// rotation, until every mailbox in the set is collected past them), the
-// start of the earliest collect that brought one; zero when it holds
-// none (a lone collector never does).
-func heldSince(c Collector) time.Time {
+// collectHorizon is, for a collector of several mailboxes during a
+// relay-key rotation (which holds messages back for their order, §3.4.1),
+// the time by which everything the vault had in its mailboxes has been
+// given to a batch (multiCollector.horizon); zero for a lone collector,
+// which holds nothing: the batch's time.
+func collectHorizon(c Collector) time.Time {
 	if mc, ok := c.(*multiCollector); ok {
-		if t, held := mc.heldSince(); held {
-			return t
-		}
+		return mc.horizon()
 	}
 	return time.Time{}
+}
+
+// collectStarts is, for the messages a collector of several mailboxes
+// released for the batch, the start of the collect that brought each
+// (nil for a lone collector, whose messages are handled as collected).
+func collectStarts(c Collector) map[string]time.Time {
+	if mc, ok := c.(*multiCollector); ok {
+		return mc.releasedGot()
+	}
+	return nil
 }
 
 // drainingCollect reports whether msgs from c ends the first drain: a

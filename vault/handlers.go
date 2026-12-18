@@ -251,9 +251,9 @@ type Session struct {
 	// housekeeping round, the idle collector's, one whose every collect
 	// failed, held messages released without a poll, a hand-off).
 	round bool
-	// heldSince: the start of the earliest collect whose message the
-	// batch's collector still holds back (zero: none; HandledThrough).
-	heldSince time.Time
+	// horizon: the time by which everything the vault had in the batch's
+	// collector's mailboxes has been handled (zero: now; HandledThrough).
+	horizon time.Time
 }
 
 // Approval is what an agent request's referral is held with besides the
@@ -568,10 +568,11 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 }
 
 // NewHeldSession returns the session of a batch on h whose collector still
-// holds back a message brought by a collect that started at heldSince
-// (HandledThrough): for feature tests.
-func NewHeldSession(ctx context.Context, h Host, now, heldSince time.Time) *Session {
-	return &Session{host: h, ctx: ctx, now: now, heldSince: heldSince}
+// holds back a message brought by a collect that started at horizon, or
+// whose mailbox was last collected then (HandledThrough): for feature
+// tests.
+func NewHeldSession(ctx context.Context, h Host, now, horizon time.Time) *Session {
+	return &Session{host: h, ctx: ctx, now: now, horizon: horizon}
 }
 
 // Collected reports whether the batch this session's Tick or BatchEnd
@@ -586,19 +587,21 @@ func NewHeldSession(ctx context.Context, h Host, now, heldSince time.Time) *Sess
 // recently the vault collected (call liveness) must not count it.
 func (s *Session) Collected() bool { return !s.round }
 
-// HandledThrough is the time by which every message the vault has
-// collected has been handled: the session's time, or earlier while a
-// relay-key rotation's collector holds messages back for their order
+// HandledThrough is the time by which every message the vault had in its
+// mailboxes has been handled: the session's time, or earlier during a
+// relay-key rotation, whose collector holds messages back for their order
 // (§3.4.1 "Order of processing": the 90 s freshness window, an old
-// mailbox's retry_after, an old mailbox whose collects fail), the start of
-// the earliest collect that brought one still held, of any mailbox. A
-// keep-alive the relay had by then has been handled, so work that judges a
-// device's silence (call liveness) judges it at this time: a held
-// keep-alive does not count as silence, and other held traffic does not
-// put the judgement off.
+// mailbox's retry_after or failing collects): the start of the earliest
+// collect that brought one still held, of any mailbox, and of each
+// mailbox's latest collect that returned fewer than max. Every message
+// collected before it has been handled by the batch's end (a held message's
+// exp is judged at its collect's start), so work that judges a device's
+// silence (call liveness) judges it at this time: a held keep-alive, or
+// one waiting in an old mailbox not collected again, does not count as
+// silence, and other held traffic does not put the judgement off.
 func (s *Session) HandledThrough() time.Time {
-	if !s.heldSince.IsZero() && s.heldSince.Before(s.now) {
-		return s.heldSince
+	if !s.horizon.IsZero() && s.horizon.Before(s.now) {
+		return s.horizon
 	}
 	return s.now
 }

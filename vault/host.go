@@ -297,7 +297,7 @@ func (h managerHost) SetSettings(s Settings) {
 
 // session returns a session for vault-internal activity (no sender).
 func (m *Manager) session(now time.Time) *Session {
-	return &Session{m: m, host: managerHost{m}, now: now, round: m.unpolled, heldSince: m.heldSince}
+	return &Session{m: m, host: managerHost{m}, now: now, round: m.unpolled, horizon: m.horizon}
 }
 
 // record passes an activity to every ActivitySink feature (§10.9).

@@ -360,8 +360,9 @@ type heldMsg struct {
 	// handed: held by a dropped collector, then adopted here (handOff)
 	handed bool
 	// got is the start, by the vault's clock, of the collect that brought
-	// it (kept when adopted): every message collected by an earlier start
-	// has been given to a batch (heldSince).
+	// it (kept when adopted, the earliest of two copies): every message
+	// collected by an earlier start has been given to a batch (horizon), and
+	// its exp is judged at it (§3.4.1, releasedGot).
 	got time.Time
 }
 
@@ -374,7 +375,10 @@ type multiCollector struct {
 	mu    sync.Mutex
 	parts []*collectPart
 	held  []heldMsg
-	from  map[string]*collectPart
+	// lastGot: each message of the latest batch released, the start of
+	// the collect that brought it (releasedGot).
+	lastGot map[string]time.Time
+	from    map[string]*collectPart
 	now   func() time.Time
 	idle  time.Duration // the wait of a round with no long-poll
 	// vault, if set, waits it (idleWait: the held neutral answers' bound
@@ -693,18 +697,43 @@ func (c *multiCollector) holds() bool {
 	return len(c.held) > 0
 }
 
-// heldSince is the earliest start, by the vault's clock, of a collect that
-// brought a message still held here (from any mailbox, an adopted one
-// included); ok is false when nothing is held.
-func (c *multiCollector) heldSince() (since time.Time, ok bool) {
+// horizon is the time by which everything the vault had in the set's
+// mailboxes has been given to a batch, by the vault's clock: the earliest
+// start of a collect that brought a message still held here (from any
+// mailbox, an adopted one included), and of each mailbox still collected
+// its latest collect that returned fewer than max (collected-to plus the
+// freshness window; zero collected-to: none yet). A mailbox whose relay
+// asked to wait, or whose collects fail, holds it back until it is
+// collected again (VAULT-MESSAGING §10.10: a keep-alive deposited there
+// by a device that has not followed the address update).
+func (c *multiCollector) horizon() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, h := range c.held {
-		if !ok || h.got.Before(since) {
-			since, ok = h.got, true
+	var at time.Time
+	first := true
+	take := func(t time.Time) {
+		if first || t.Before(at) {
+			at, first = t, false
 		}
 	}
-	return since, ok
+	for _, h := range c.held {
+		take(h.got)
+	}
+	for _, p := range c.parts {
+		if !p.gone {
+			take(p.to.Add(collectedToWindow))
+		}
+	}
+	return at
+}
+
+// releasedGot is, for each message of the latest batch released (release,
+// releaseAll), the start of the collect that brought it (§3.4.1: a held
+// message's exp is judged at that time).
+func (c *multiCollector) releasedGot() map[string]time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastGot
 }
 
 // holdsID reports whether message id is held here.
@@ -785,8 +814,10 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 	}
 	for _, h := range take {
 		c.from[h.msg.MsgID] = h.part
-		if !c.isHeld(h.msg.MsgID) {
+		if i := c.heldIndex(h.msg.MsgID); i < 0 {
 			c.held = append(c.held, h)
+		} else if h.got.Before(c.held[i].got) {
+			c.held[i].got = h.got // a redelivery collected here first: the earlier collect counts
 		}
 	}
 	c.mu.Unlock()
@@ -869,13 +900,17 @@ func depositedAfter(msg Message, t time.Time) bool {
 // isHeld reports whether id is held here, collected and not yet released
 // (a message released and left unacked is handed back by the relay and
 // held again). With c.mu held.
-func (c *multiCollector) isHeld(id string) bool {
-	for _, h := range c.held {
+func (c *multiCollector) isHeld(id string) bool { return c.heldIndex(id) >= 0 }
+
+// heldIndex is the index of message id in held (-1: not held). With c.mu
+// held.
+func (c *multiCollector) heldIndex(id string) int {
+	for i, h := range c.held {
 		if h.msg.MsgID == id {
-			return true
+			return i
 		}
 	}
-	return false
+	return -1
 }
 
 func (c *multiCollector) hasMain() bool {
@@ -950,8 +985,10 @@ func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) [
 		n++
 	}
 	out := make([]Message, n)
+	c.lastGot = make(map[string]time.Time, n)
 	for i := range n {
 		out[i] = c.held[i].msg
+		c.lastGot[c.held[i].msg.MsgID] = c.held[i].got
 	}
 	c.held = append(c.held[:0], c.held[n:]...)
 	return out

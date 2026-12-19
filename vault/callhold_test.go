@@ -755,3 +755,44 @@ func TestEphemeralKeep(t *testing.T) {
 		}
 	}
 }
+
+// cannedCollector answers each collect with the next of its batches.
+type cannedCollector struct{ batches [][]Message }
+
+func (c *cannedCollector) Next(context.Context) ([]Message, error) {
+	if len(c.batches) == 0 {
+		return nil, nil
+	}
+	b := c.batches[0]
+	c.batches = c.batches[1:]
+	return b, nil
+}
+func (c *cannedCollector) Ack(context.Context, string) error { return nil }
+func (c *cannedCollector) Close() error                      { return nil }
+
+// A mailbox's gap ends at its first collect that returns fewer than max:
+// a full one (a backlog drained max at a time) leaves it open.
+func TestAGapEndsAtTheFirstShortCollect(t *testing.T) {
+	now := time.Now().UTC()
+	full := make([]Message, MaxBatch)
+	for i := range full {
+		full[i] = Message{MsgID: fmt.Sprintf("01KF%08d", i), DepositedAt: now.Add(-time.Hour).Format(time.RFC3339Nano)}
+	}
+	old := &collectPart{mailbox: "old", c: &cannedCollector{batches: [][]Message{full, {{MsgID: "01KG00000001", DepositedAt: now.Format(time.RFC3339Nano)}}}},
+		okAt: now.Add(-5 * time.Minute)}
+	main := &collectPart{mailbox: "cur", c: &cannedCollector{}, main: true, okAt: now}
+	c := &multiCollector{parts: []*collectPart{old, main}, from: map[string]*collectPart{}, now: func() time.Time { return now },
+		stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	if _, err := c.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if g := c.takeGap(); g != 0 {
+		t.Fatalf("a full collect ended a gap of %v", g)
+	}
+	if _, err := c.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if g := c.takeGap(); g != 5*time.Minute {
+		t.Fatalf("the first short collect ended a gap of %v, want 5m", g)
+	}
+}

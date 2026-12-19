@@ -60,13 +60,13 @@ debugging; they do not go into the EIF.
 
 ## 2. Source
 
-- **The kernel.org tarball** `linux-6.6.161.tar.xz`, not a git mirror:
+- **The kernel.org tarball** `linux-6.6.165.tar.xz`, not a git mirror:
   `kernel_url` and `kernel_sha256` in the lock. The SHA-256 is also in
   kernel.org's `sha256sums.asc`, signed by the kernel.org checksum
   autosigner (`B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1`), checked when the
   value was written.
 - **The developer's signature.** kernel.org signs the *uncompressed* tar
-  (`linux-6.6.161.tar.sign`; <https://www.kernel.org/signature.html>:
+  (`linux-6.6.165.tar.sign`; <https://www.kernel.org/signature.html>:
   "the signature is made against the uncompressed version of the
   archive"). `build.sh` runs `xz -dc | gpgv` against
   `keys/kernel-org-signers.asc` and requires the `VALIDSIG` primary
@@ -74,7 +74,7 @@ debugging; they do not go into the EIF.
   exactly the fingerprints the lock names.
 - **The signing keys** pinned: the two stable release signers, Greg
   Kroah-Hartman `647F28654894E3BD457199BE38DBBDC86092693E` (he signed
-  6.6.158, 6.6.159 and 6.6.161) and Sasha Levin `E27E5D8A3403A2EF66873BBCDEA66FF797772CDC`.
+  6.6.158, 6.6.159, 6.6.161 and 6.6.165) and Sasha Levin `E27E5D8A3403A2EF66873BBCDEA66FF797772CDC`.
   Each key was taken from kernel.org's Web Key Directory
   (`gpg --locate-keys gregkh@kernel.org sashal@kernel.org`, the route
   kernel.org's page recommends) and from the kernel.org `pgpkeys.git`
@@ -88,9 +88,12 @@ debugging; they do not go into the EIF.
   - `patches/0001-vsock-virtio-Remove-queued_replies-pushback-logic.patch`:
     the parent/enclave virtio-vsock deadlock fix (Alexander Graf,
     2024-11-15). Not upstream: `queued_replies` is still in
-    `net/vmw_vsock/virtio_transport.c` in v6.6.161 (checked 2026-11-01;
-    6.6.160 and 6.6.161 do not touch the file) and in mainline (checked
-    2026-10-19). AWS's copy no longer applies to 6.6.158 (the rx
+    `net/vmw_vsock/virtio_transport.c` in v6.6.165 (checked 2026-12-19;
+    6.6.162 to 6.6.165 change the file elsewhere: the rx path's
+    `virtio_vsock_skb_put` only with a payload, the virtqueues cleared
+    after a failed restore and not deleted twice, the send queue purged
+    earlier; none overlaps the patch, which applies with offsets) and in
+    mainline (checked 2026-10-19). AWS's copy no longer applies to 6.6.158 (the rx
     work's context changed: `out_nofill`), so this is the same removal
     rebased, plus dropping the label it leaves unused.
 
@@ -194,8 +197,14 @@ hardware run measures).
 (`SGETMASK_SYSCALL`, `KCMP`). The `config` CI job lists every difference
 against AWS's config.
 
+**Hardware RNGs**: `HW_RANDOM_VIRTIO=n`, `HW_RANDOM_ARM_SMCCC_TRNG=n`.
+On m7g neither binds to anything (staging release 38's kernel, measured
+in debug mode: `rng_available` is `nsm-hwrng` alone), so they are unused
+code (owner decision, GC #30556). `HW_RANDOM_CN10K` (Marvell's) is still
+on as AWS has it; it binds to nothing on Graviton either.
+
 Kept as AWS has them: `SECCOMP_FILTER`, `VSOCKETS`,
-`VIRTIO_VSOCKETS`, `VIRTIO_MMIO`, `HW_RANDOM_VIRTIO`, `ACPI`, `NET`, `INET`
+`VIRTIO_VSOCKETS`, `VIRTIO_MMIO`, `ACPI`, `NET`, `INET`
 (not used by a release enclave, but not proven unneeded),
 `STACKPROTECTOR_STRONG`, `INIT_STACK_ALL_ZERO`, PAC/BTI/MTE, `KEXEC=n`,
 `IKCONFIG=n`.
@@ -207,8 +216,20 @@ reproducibility unless the seed is published, which defeats it).
 
 **Command line**: AWS's, minus `nomodules` (which never did anything: the
 kernel's parameter is `nomodule`; and with `MODULES=n` there is nothing
-to switch off):
-`reboot=k panic=30 pci=off console=ttyS0 random.trust_cpu=on root=/dev/ram0`.
+to switch off), and with `random.trust_cpu=off` in place of AWS's
+`random.trust_cpu=on` (owner decisions, GC #30556 and #30787):
+`reboot=k panic=30 pci=off console=ttyS0 random.trust_cpu=off root=/dev/ram0`.
+In 6.6 `trust_cpu` defaults to true (`drivers/char/random.c`; the
+Kconfig option that set the default is gone), so AWS's `=on` only
+restated it, and only `=off` stops the kernel from counting the CPU's
+seed (`arch_get_random_seed_longs`: the SMCCC TRNG call where firmware
+offers one, else RNDRRS; on m7g RNDRRS) as enough to start the CSPRNG. It
+is still mixed in, uncredited. On m7g this changes nothing at boot: the
+CSPRNG is already ready from the seed the hypervisor passes in the device
+tree (`rng-seed`, credited in setup_arch), before `random_init_early`,
+the only step `trust_cpu` acts in. Without that seed the CSPRNG waits for
+the NSM's hardware RNG, which the vault's start already waits for. Each
+kernel release's hardware run records which (§8, step 3).
 
 ### nsm.ko
 
@@ -455,7 +476,14 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    development build is not checked and logs so). It is a selection check:
    it names the provider selected at that instant, and shows neither that
    the NSM's bytes reached the CSPRNG before the first key nor that the
-   NSM is its only source (`random.trust_cpu=on`). **Record `rng_current`
+   NSM is its only source (the hypervisor's boot seed is one too). Record
+   too, from the debug-mode console, whether `random: crng init done`
+   comes before the `Kernel command line:` line (printed after setup_arch
+   and before `random_init_early`): before it, the boot seed readied the
+   CSPRNG; after it, the CSPRNG waited for the NSM (`random.trust_cpu=off`,
+   §4, "Command line"), and the time to first hello shows the cost. The
+   timestamps do not tell them apart (they read 0 until `time_init`).
+   **Record `rng_current`
    and `rng_available` on a real staging enclave before any release
    carries the check** (the self-test's `kernel.hwrng` line,
    docs/SMOKE.md, which every release's smoke test records; it exists only
@@ -463,9 +491,10 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    refusal, but a release enclave's console cannot be read: run the same
    EIF by hand with `nitro-cli run-enclave --debug-mode` and read
    `nitro-cli console`; its PCRs read zero, so that run is for the reading
-   only): the config also enables `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO` and
-   `CN10K`, and one of them at the default quality (1024) would outrank
-   `nsm-hwrng` (1000), so every release enclave would refuse to start. If
+   only): the config enabled `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO` and
+   `CN10K` (the first two now off, §4), and one of them at the default
+   quality (1024) would outrank `nsm-hwrng` (1000), so every release
+   enclave would refuse to start. If
    `rng_current` is not `nsm-hwrng`, the fix is the kernel config, not a
    looser check.
 4. vsock, TLS egress, KMS with attestation, S3 checks; the capacity run

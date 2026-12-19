@@ -539,6 +539,11 @@ func TestANewCollectorStartsFromTheLatestShortCollects(t *testing.T) {
 		if h := mc.horizon(); !h.Equal(t0) {
 			t.Fatalf("a new collector's horizon %v, want the old mailbox's latest short collect %v", h, t0)
 		}
+		for _, p := range mc.parts {
+			if !p.okAt.Equal(t0) {
+				t.Fatalf("part %s: gap start %v, want the one seen before %v", p.mailbox, p.okAt, t0)
+			}
+		}
 	})
 }
 
@@ -617,6 +622,136 @@ func TestACollectorOfSeveralCollectsOnce(t *testing.T) {
 		mu.Unlock()
 		if once && n != 1 || !once && n < 2 {
 			t.Fatalf("collect once %v: %d requests", once, n)
+		}
+	}
+}
+
+// A copy collected before its exp and held under EphemeralDedupe (so not
+// refused as held too long) is still caught when the first copy was
+// handled more than EphemeralDedupe before it: the first copy's mark is
+// kept until EphemeralDedupe past its exp (ephemeralKeep).
+func TestAHeldCopyWithinTheDedupeIsNotHandledAgain(t *testing.T) {
+	fx := newLiveFx(t)
+	t0 := fx.clk
+	raw := fx.keepaliveExp(fx.cur, t0.Add(4*time.Minute))
+	fx.run(3*time.Minute+50*time.Second, 5*time.Second, false) // the first copy handled about 90 s in
+	if _, handled := fx.live.state(); handled != 1 {
+		t.Fatalf("setup: the first copy: %d handled", handled)
+	}
+	fx.wait(&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 570})
+	fx.depositCopy(fx.cur, raw) // collected before its exp, held behind the wait
+	fx.run(10*time.Second, 5*time.Second, false)
+	fx.wait(nil)
+	fx.run(8*time.Minute, 20*time.Second, false)
+	fx.do(func(m *Manager) { m.prune() }) // a state write's prune, past the first copy's handling plus EphemeralDedupe
+	fx.run(5*time.Minute, 5*time.Second, false)
+	if _, handled := fx.live.state(); handled != 1 {
+		t.Fatalf("a held copy within the dedupe was handled again: %d handled", handled)
+	}
+}
+
+// A device that has not followed the address update keeps depositing in
+// the old mailbox through a 2-hour outage of its relay. Once it answers, a
+// backlog drains max at a time every 25 s: the gap ends only at the old
+// mailbox's first collect that returns fewer than max, where its recent
+// keep-alives are, so the live call does not end meanwhile.
+func TestABacklogDrainDoesNotEndALiveCall(t *testing.T) {
+	fx := newLiveFx(t)
+	fx.wait(&relayclient.Error{Status: 503, Code: "unavailable"})
+	next := fx.clk
+	ka := func(d, step time.Duration) {
+		for end := fx.clk.Add(d); fx.clk.Before(end); fx.setClk(fx.clk.Add(step)) {
+			if !fx.clk.Before(next) {
+				fx.keepaliveIn(fx.old)
+				next = fx.clk.Add(30 * time.Second)
+			}
+			fx.step()
+		}
+	}
+	ka(2*time.Hour, time.Minute)
+	fx.wait(nil)
+	ka(15*time.Minute, 25*time.Second)
+	if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled == 0 {
+		t.Fatalf("ended at %v, %d handled: a backlog's drain ended a live call", failedAt, handled)
+	}
+}
+
+// A collector built with no earlier collect of a mailbox known (an unlock,
+// a restart mid-rotation) whose old mailbox fails from its first poll: the
+// part counts its gap from its creation, so the first collect that returns
+// ends one, and the live call does not end.
+func TestAMailboxNeverCollectedCountsItsGapFromTheCollector(t *testing.T) {
+	fx := newLiveFx(t)
+	fx.wait(&relayclient.Error{Status: 503, Code: "unavailable"})
+	fx.do(func(m *Manager) {
+		m.shortSeen = nil // as after a restart
+		m.dropCollector()
+	})
+	next := fx.clk
+	for end := fx.clk.Add(4 * time.Minute); fx.clk.Before(end); fx.setClk(fx.clk.Add(5 * time.Second)) {
+		if !fx.clk.Before(next) {
+			fx.keepaliveIn(fx.old)
+			next = fx.clk.Add(30 * time.Second)
+		}
+		fx.step()
+		if fx.clk.Sub(end) > -3*time.Minute {
+			fx.do(func(m *Manager) {
+				if mc, ok := m.collector.(*multiCollector); ok {
+					for _, p := range mc.parts {
+						if p.okAt.IsZero() {
+							t.Fatalf("part %s has no gap start", p.mailbox)
+						}
+					}
+				}
+			})
+		}
+	}
+	fx.wait(nil)
+	for end := fx.clk.Add(5 * time.Minute); fx.clk.Before(end); fx.setClk(fx.clk.Add(5 * time.Second)) {
+		if !fx.clk.Before(next) {
+			fx.keepaliveIn(fx.old)
+			next = fx.clk.Add(30 * time.Second)
+		}
+		fx.step()
+	}
+	if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled == 0 {
+		t.Fatalf("ended at %v, %d handled: a mailbox never collected ended a live call", failedAt, handled)
+	}
+}
+
+// rotationCollector's parts collect once each (collectOnce wired in).
+func TestRotationCollectorPartsCollectOnce(t *testing.T) {
+	fx, _, _ := rotated(t)
+	r := NewClientRelay("http://127.0.0.1:1", ed25519.NewKeyFromSeed(bytes.Repeat([]byte{14}, 32)), http.DefaultClient, nil)
+	defer r.Close()
+	pc := r.NewPollCollector(0).(*pollCollector)
+	fx.do(func(m *Manager) {
+		mc, ok := m.rotationCollector(context.Background(), pc).(*multiCollector)
+		if !ok {
+			t.Fatal("setup: no collector of several mailboxes")
+		}
+		defer mc.Close()
+		if !pc.oneAttempt {
+			t.Fatal("the current mailbox's collector retries inside a collector of several")
+		}
+	})
+}
+
+// An ephemeral mark is kept EphemeralDedupe past its handling or its exp,
+// whichever is later, the exp counting at most ephemeralExpKeep past the
+// handling.
+func TestEphemeralKeep(t *testing.T) {
+	h := time.Now().UTC()
+	for _, c := range []struct {
+		exp, want time.Time
+	}{
+		{h.Add(-time.Minute), h.Add(EphemeralDedupe)},
+		{h.Add(30 * time.Second), h.Add(30*time.Second + EphemeralDedupe)},
+		{h.Add(ephemeralExpKeep), h.Add(ephemeralExpKeep + EphemeralDedupe)},
+		{h.Add(100 * 24 * time.Hour), h.Add(ephemeralExpKeep + EphemeralDedupe)},
+	} {
+		if got := ephemeralKeep(h, c.exp); !got.Equal(c.want) {
+			t.Errorf("exp %v after handling: kept until %v after, want %v", c.exp.Sub(h), got.Sub(h), c.want.Sub(h))
 		}
 	}
 }

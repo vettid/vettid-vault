@@ -582,6 +582,17 @@ func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {
 		t.Fatalf("%d missed calls from a dead offer", n)
 	}
 
+	// A batch that starts before the offer's exp whose handler runs after it
+	// (HandledAt): dead too.
+	d := newSide("cA")
+	d.h.HeldFrom, d.h.Clock = t0, t0.Add(time.Minute)
+	skd, _ := callwire.NewOfferKey()
+	idd := "01JB2Z6V9K3M4N5P6Q7R8S9T0C"
+	featuretest.CallExp(d.f, d.h, t0.Add(10*time.Second), t0.Add(30*time.Second), "connection:cA", "call.offer", peerOffer("cA", idd, "audio", skd.Public().Bytes()))
+	if _, ok := d.f.Get(idd); ok {
+		t.Fatal("an offer handled after its exp, in a batch that began before it, was recorded")
+	}
+
 	// Not held: an offer whose exp is its handling time rings, as before.
 	c := newSide("cA")
 	sk, _ := callwire.NewOfferKey()
@@ -634,6 +645,44 @@ func TestAMailboxsGapStartsTheCountAgain(t *testing.T) {
 		c, _ := b.f.Get(id)
 		if restart := gap > CollectGap; restart != (c.State == StateActive) {
 			t.Fatalf("gap %v: %+v (want the count started again %v)", gap, c.State, restart)
+		}
+	}
+}
+
+// The 12 h bound holds whatever the gaps: an old mailbox failing and
+// returning about once a minute ends a gap each time (CollectGap), which
+// starts the 90 s count again, but a watched call MaxCallDuration old is
+// judged from when its device was last heard from. A dead device's call
+// ends at the first batch at or past its 12 h, also when a gap ends in
+// that batch; a device still heard from goes on.
+func TestTheTwelveHourBoundHoldsWhateverTheGaps(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		b, id := watchedCall(t, true)
+		answered := t0.Add(time.Second)
+		end := answered.Add(MaxCallDuration)
+		batch := func(at time.Time, gap bool) {
+			sess := vault.NewHeldSession(context.Background(), b.h, at, at.Add(-20*time.Second))
+			if gap {
+				sess.SetCollectGap(5 * time.Minute)
+			}
+			b.f.Tick(sess)
+			if live && at.Sub(answered)%(30*time.Second) == 0 {
+				featuretest.Call(b.f, b.h, at, "app", "call.keepalive", `{"call_id":"`+id+`"}`)
+			}
+			b.f.BatchEnd(sess)
+		}
+		n := 0
+		for at := answered.Add(20 * time.Second); at.Before(end); at = at.Add(20 * time.Second) {
+			n++
+			batch(at, n%3 == 0) // a gap ends about once a minute
+		}
+		if c, _ := b.f.Get(id); c.State != StateActive {
+			t.Fatalf("live %v: ended before its 12 h: %+v", live, c)
+		}
+		batch(end, true) // a gap ending right at the deadline
+		c, _ := b.f.Get(id)
+		if live != (c.State == StateActive) || !live && c.Reason != "failed" {
+			t.Fatalf("live %v: at its 12 h: %+v", live, c)
 		}
 	}
 }

@@ -339,9 +339,11 @@ type collectPart struct {
 	// than max under an earlier collector (Manager.shortSeen), which bounds
 	// the horizon until this collector's own (to) passes it.
 	seen time.Time
-	// okAt: the start of its mailbox's latest collect that returned (this
-	// collector's, or an earlier one's), for the gap a collect ends
-	// (takeGap).
+	// okAt: the start of its mailbox's latest collect that returned fewer
+	// than max (this collector's, or an earlier one's; the part's creation
+	// when none is known), for the gap a collect ends (takeGap): a backlog
+	// collected max at a time has not reached the mailbox's recent messages
+	// yet, so the gap ends only at its first collect that returns fewer.
 	okAt time.Time
 	// stream: a WebSocket session, whose batches end on a time window, not
 	// at the relay's max, so they never tell that the backlog is empty:
@@ -564,10 +566,12 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		}
 		c.setPart(p, func() {
 			c.collected, p.short = true, len(msgs) < MaxBatch && !p.stream
-			if !p.okAt.IsZero() && start.Sub(p.okAt) > c.gap {
-				c.gap = start.Sub(p.okAt) // the time its mailbox went uncollected
+			if p.short {
+				if g := start.Sub(p.okAt); !p.okAt.IsZero() && g > c.gap {
+					c.gap = g // the time its mailbox's recent messages went uncollected
+				}
+				p.okAt = start
 			}
-			p.okAt = start
 		})
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
@@ -1183,6 +1187,9 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	// that time, not none at all.
 	for _, p := range parts {
 		p.seen, p.okAt = m.shortSeen[p.mailbox].short, m.shortSeen[p.mailbox].ok
+		if p.okAt.IsZero() {
+			p.okAt = now // none known (an unlock, a rotation's start): its gap counts from here
+		}
 	}
 	switch {
 	case len(parts) == 0:

@@ -76,8 +76,9 @@ func (f *Feature) Tick(s *vault.Session) {
 // again, Tick). A dead device still ends about one hold after its 90 s while
 // every mailbox is collected; while one is not, its call is judged once
 // that mailbox is collected again, and at the latest once the call is
-// MaxCallDuration old: from then its silence is judged at the batch's time,
-// so a call the vault cannot hear from ends at its 12 h.
+// MaxCallDuration old: from then its silence is also judged at the batch's
+// time from its last keep-alive handled (not from a gap's restart), so a
+// call the vault has not heard from in 90 s ends at its 12 h.
 func (f *Feature) BatchEnd(s *vault.Session) {
 	if !s.Collected() {
 		return
@@ -87,11 +88,17 @@ func (f *Feature) BatchEnd(s *vault.Session) {
 	now, through := s.Now(), s.HandledThrough()
 	for _, id := range f.sorted() {
 		c := f.calls[id]
-		at := through
-		if now.Sub(c.Answered) >= MaxCallDuration {
-			at = now // the 12 h bound: no longer held off by a hold
+		if c.State != StateActive || !c.Watched {
+			continue
 		}
-		if c.State == StateActive && c.Watched && at.Sub(f.lastAlive(c, now)) > KeepaliveSilence {
+		silent := through.Sub(f.lastAlive(c, now)) > KeepaliveSilence
+		if now.Sub(c.Answered) >= MaxCallDuration {
+			// The 12 h bound: judged at the batch's time from when the device
+			// was last heard from, neither held off by a hold nor started
+			// again by a gap in collecting.
+			silent = silent || now.Sub(f.heard[c.ID]) > KeepaliveSilence
+		}
+		if silent {
 			f.finish(s, c, "failed")
 			_ = s.SendToConnection(c.Conn, "call.end", endJSON(c.ID, "failed"))
 			endToDevices(s, c, "failed", "")
@@ -122,7 +129,7 @@ func (f *Feature) lastAlive(c *Call, now time.Time) time.Time {
 	if t, ok := f.alive[c.ID]; ok {
 		return t
 	}
-	f.alive[c.ID] = now
+	f.alive[c.ID], f.heard[c.ID] = now, now
 	return now
 }
 
@@ -146,6 +153,7 @@ func (f *Feature) keepalive(s *vault.Session, body []byte) error {
 		return nil
 	}
 	f.alive[id] = s.HandledAt() // as the answer's: when handled, not at the batch's start
+	f.heard[id] = f.alive[id]
 	return nil
 }
 

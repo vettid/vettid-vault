@@ -223,13 +223,17 @@ In 6.6 `trust_cpu` defaults to true (`drivers/char/random.c`; the
 Kconfig option that set the default is gone), so AWS's `=on` only
 restated it, and only `=off` stops the kernel from counting the CPU's
 seed (`arch_get_random_seed_longs`: the SMCCC TRNG call where firmware
-offers one, else RNDRRS; on m7g RNDRRS) as enough to start the CSPRNG. It
-is still mixed in, uncredited. On m7g this changes nothing at boot: the
-CSPRNG is already ready from the seed the hypervisor passes in the device
-tree (`rng-seed`, credited in setup_arch), before `random_init_early`,
-the only step `trust_cpu` acts in. Without that seed the CSPRNG waits for
-the NSM's hardware RNG, which the vault's start already waits for. Each
-kernel release's hardware run records which (§8, step 3).
+offers one, else RNDRRS; on m7g RNDRRS) as enough to start the CSPRNG.
+Its 512 bits are still mixed into the input pool, uncredited, in
+`random_init_early`, so the kernel's own randomness before the CSPRNG is
+ready (drawn from that pool) is no weaker than before. What changes is
+when the CSPRNG is ready, which `getrandom` waits for: the Nitro host
+passes no boot seed (measured on m7g: with `trust_cpu` on, `random: crng
+init done` came in `random_init_early`; with it off, at 1.86 s, once
+`nsm-hwrng` is credited), so it is ready only from the NSM's hardware RNG,
+about 1.9 s into boot. The vault's start waits for that (its `getrandom`
+blocks). Each kernel release's hardware run records when it comes (§8,
+step 3).
 
 ### nsm.ko
 
@@ -476,13 +480,12 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    development build is not checked and logs so). It is a selection check:
    it names the provider selected at that instant, and shows neither that
    the NSM's bytes reached the CSPRNG before the first key nor that the
-   NSM is its only source (the hypervisor's boot seed is one too). Record
-   too, from the debug-mode console, whether `random: crng init done`
-   comes before the `Kernel command line:` line (printed after setup_arch
-   and before `random_init_early`): before it, the boot seed readied the
-   CSPRNG; after it, the CSPRNG waited for the NSM (`random.trust_cpu=off`,
-   §4, "Command line"), and the time to first hello shows the cost. The
-   timestamps do not tell them apart (they read 0 until `time_init`).
+   NSM is its only source (the CPU's seed is mixed in, uncredited). Record
+   too, from the debug-mode console, when `random: crng init done` comes:
+   after the `Kernel command line:` line (printed after setup_arch and
+   before `random_init_early`), once `nsm-hwrng` is credited
+   (`random.trust_cpu=off`, §4, "Command line"; 1.86 s on m7g with 6.6.165).
+   Before that line would mean a boot seed the host does not pass today.
    **Record `rng_current`
    and `rng_available` on a real staging enclave before any release
    carries the check** (the self-test's `kernel.hwrng` line,

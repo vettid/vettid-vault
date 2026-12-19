@@ -503,8 +503,9 @@ func relayRetryAfter(err error) int {
 	return 0
 }
 
-// transient reports a failure worth retrying: a transport error, a 5xx,
-// a 429 rate limit.
+// transient reports a failure worth retrying: a transport error, a 5xx
+// (500–599), a 429 rate limit. A status of 600 or above, which no relay
+// sends, is not.
 func transient(err error) bool {
 	if err == nil {
 		return false
@@ -513,7 +514,7 @@ func transient(err error) bool {
 		return true
 	}
 	st, ok := statusOf(err)
-	return ok && (st >= 500 || st == 429 && RelayCode(err) != CodeQuotaExceeded)
+	return ok && (serverStatus(st) || st == 429 && RelayCode(err) != CodeQuotaExceeded)
 }
 
 // fetchBlob fetches and checks a blob of the own mailbox (sending step 5,

@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -796,5 +797,43 @@ func TestRelayRotStoredAttemptMarkHasItsOwnWrite(t *testing.T) {
 	fx.open()
 	if pr := fx.pending(); pr == nil || !pr.Unconfirmed.Equal(mark) || !pr.Attempt.IsZero() {
 		t.Fatalf("the mark was not stored by its own write: pending %+v (mark %v)", pr, mark)
+	}
+}
+
+// The registration after a rotate answered with a status that is no
+// refusal and no registration: a success status relayclient does not take
+// (202), a status line of 000 (status 0), a status of 600 or above. Each
+// may be a 201 misread, so it is taken as no answer: the key waits
+// freshMailboxWait from the answer, and the attempt after the wait
+// completes it.
+func TestRelayRotRegistrationAnsweredNeitherWaits(t *testing.T) {
+	for _, st := range []int{0, 202, 600} {
+		t.Run(fmt.Sprint(st), func(t *testing.T) {
+			fx := newRotFx(t)
+			fx.w.rotate = []error{relayErr(503, "")}
+			if err := fx.credRotate(); err != nil {
+				t.Fatal(err)
+			}
+			pmb := fx.pendingMailbox()
+			fx.w.mu.Lock()
+			fx.w.register = []error{relayErr(st, "http_"+fmt.Sprint(st))}
+			fx.w.mu.Unlock()
+			fx.setClk(fx.clk.Add(time.Hour))
+			fx.batch() // the sooner retry: the rotate answered, the registration so
+			pr := fx.pending()
+			if pr == nil || fx.pendingMailbox() != pmb || pr.Created.IsZero() {
+				t.Fatalf("status %d: completed at once, or no wait: pending %v", st, pr)
+			}
+			fx.setClk(pr.Created.Add(freshMailboxWait - time.Second))
+			fx.batch()
+			if fx.pendingMailbox() != pmb {
+				t.Fatalf("status %d: completed inside the wait", st)
+			}
+			fx.setClk(pr.Created.Add(freshMailboxWait))
+			fx.batch()
+			if fx.mailbox() != pmb {
+				t.Fatalf("status %d: not made current after the wait", st)
+			}
+		})
 	}
 }

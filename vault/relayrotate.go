@@ -704,7 +704,7 @@ const (
 // is handled before (it leads to the registration).
 func definiteRefusal(err error) bool {
 	st, ok := statusOf(err)
-	if !ok || st < 400 || st >= 500 {
+	if !ok || !clientStatus(st) {
 		return false
 	}
 	switch RelayCode(err) {
@@ -729,10 +729,14 @@ func relaysOwnRefusal(err error) bool {
 // mayHaveBeenCarriedOut reports whether a request that failed with err may
 // still have been carried out by the relay: an error with no answer from it
 // (transport) or a 5xx. Any 4xx is the relay's (or a proxy's) refusal: not
-// carried out.
+// carried out. Any other status is no refusal, so it may have been carried
+// out too: the range is kept wide on purpose. That is a status of 600 or
+// above, which no relay sends, and a Register's status other than 200 or
+// 201 (relayclient returns it as an error: a success status, or 0 for a
+// status line of 000), which may be a 201 misread.
 func mayHaveBeenCarriedOut(err error) bool {
 	st, ok := statusOf(err)
-	return !ok || st >= 500
+	return !ok || !clientStatus(st)
 }
 
 // retryAfterOf is a 429 rate_limited answer's retry_after (a 5xx's, which
@@ -803,8 +807,9 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 		case rerr == nil:
 			m.limits, created = normalLimits(lim), c
 		case mayHaveBeenCarriedOut(rerr):
-			// No answer (a cut call, which carries no status, a transport
-			// failure, a 5xx): the
+			// No answer that refuses it (a cut call, which carries no
+			// status, a transport failure, a 5xx, a status of 600 or above,
+			// a success status other than 200 or 201: mayHaveBeenCarriedOut): the
 			// registration may have been a 201 whose answer was lost (the
 			// successor gone again, made afresh), so it is taken as one and
 			// the key waits freshMailboxWait. The error is reported with the

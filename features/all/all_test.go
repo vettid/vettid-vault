@@ -172,3 +172,34 @@ func TestRequiredAreTheWiredFeatures(t *testing.T) {
 		t.Fatalf("required %v, want %v", got, want)
 	}
 }
+
+// The ephemeral types (VAULT-MESSAGING §8.5) a vault receives are exactly
+// the messages a relay-key rotation's hold judges by their exp at the
+// collect's start (GC #30845); every other type, the durable requests
+// (pin.change, the password change, reset, delete) among them, is judged at
+// its handling (vault.lock, a core type, is tested in vault). §8.5 also
+// lists presence.result and vault.locking, which a vault only sends, so
+// they are not registered.
+func TestTheEphemeralTypes(t *testing.T) {
+	var eph []string
+	durable := map[string]bool{}
+	for _, f := range all.New(all.DevOptions()) {
+		for _, ts := range f.Types() {
+			if ts.Ephemeral {
+				eph = append(eph, ts.Type)
+			} else {
+				durable[ts.Type] = true
+			}
+		}
+	}
+	sort.Strings(eph)
+	want := []string{"call.ice", "call.keepalive", "call.ringing", "location.update", "presence.ping", "presence.pong"}
+	if !reflect.DeepEqual(eph, want) {
+		t.Fatalf("ephemeral types %v, want %v", eph, want)
+	}
+	for _, typ := range []string{"pin.change", "credential.password.change", "credential.reset", "vault.delete", "call.offer", "connection.authenticate.challenge"} {
+		if !durable[typ] {
+			t.Errorf("%s is not a registered durable type", typ)
+		}
+	}
+}

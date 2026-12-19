@@ -838,10 +838,11 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		return errBad // offers carry exp (45 s by default)
 	}
 	if !s.HeldFrom().IsZero() && !s.HandledAt().Before(in.Exp) {
-		// Held back for its order during a relay-key rotation (§3.4.1), its
-		// exp judged at its collect, it is handled after its exp: the caller
-		// has given up. It arrives dead: no ringing, no glare, no ICE, no
-		// missed call (its §7.3 rate is charged as for any message).
+		// Held back for its order during a relay-key rotation (§3.4.1) and
+		// handled after its exp (the vault judged it at its batch's start;
+		// the handler runs later): the caller has given up. It arrives dead:
+		// no ringing, no glare, no ICE, no missed call (its §7.3 rate is
+		// charged as for any message).
 		return nil
 	}
 	if _, dup := f.calls[of.CallID]; dup {

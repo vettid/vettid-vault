@@ -449,3 +449,275 @@ func TestRefusedCollectRoundsDoNotEndLiveCalls(t *testing.T) {
 		t.Fatal("not ended 90 s after the collects' return")
 	}
 }
+
+// heldAt runs one empty batch at now whose collector still holds a message
+// brought by a collect that started at since (Session.HandledThrough).
+func heldAt(s *side, now, since time.Time) {
+	sess := vault.NewHeldSession(context.Background(), s.h, now, since)
+	s.f.Tick(sess)
+	s.f.BatchEnd(sess)
+}
+
+// A relay-key rotation's collector holds messages back for their order (at
+// least 90 s, an hour behind an old mailbox's retry_after). Its batches are
+// Collected, and the silence is judged at the start of the earliest collect
+// still held: an hour's hold, the device's keep-alives among the held
+// messages, ends no watched call; once they are handled the count goes on
+// from them.
+func TestHeldKeepalivesDoNotEndLiveCalls(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	collect(b, answered, answered.Add(20*time.Second))
+	holdFrom := answered.Add(25 * time.Second) // the first collect that is held
+	holdTo := holdFrom.Add(time.Hour)
+	for at := holdFrom; !at.After(holdTo); at = at.Add(5 * time.Second) {
+		heldAt(b, at, holdFrom)
+	}
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("an hour's hold of the device's keep-alives ended a live call")
+	}
+	given := holdTo.Add(5 * time.Second) // the hold's end: its keep-alives handled
+	sess := vault.NewSession(context.Background(), b.h, vault.PeerInfo{}, given, nil)
+	b.f.Tick(sess)
+	featuretest.Call(b.f, b.h, given, "app", "call.keepalive", `{"call_id":"`+id+`"}`)
+	b.f.BatchEnd(sess)
+	collect(b, given, given.Add(90*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("ended within 90 s of the held keep-alives' handling")
+	}
+	tickAt(b, given.Add(91*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("not ended 90 s after the last keep-alive")
+	}
+}
+
+// Another peer's messages held one after the other (each about 90 s) do not
+// put off a silent device's end: the silence is judged at the earliest
+// held collect, 90 s behind, so the call ends about 90 s later than with
+// nothing held, not never.
+func TestASilentDeviceEndsWhileOthersAreHeld(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	var ended time.Time
+	for at := answered.Add(5 * time.Second); at.Before(answered.Add(10 * time.Minute)); at = at.Add(5 * time.Second) {
+		heldAt(b, at, at.Add(-90*time.Second))
+		if c, _ := b.f.Get(id); c.State == StateEnded && ended.IsZero() {
+			ended = at
+		}
+	}
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("a silent device's call never ended while others' messages were held")
+	}
+	if d := ended.Sub(answered); d <= 180*time.Second || d > 190*time.Second {
+		t.Fatalf("ended %v after the answer, want just past 180 s (90 s of silence by the earliest held collect)", d)
+	}
+}
+
+// A call active at the unlock counts from the first batch that looks at it,
+// by its time, even when messages are held then: the hold's start is no
+// time the vault saw the call. It is judged by the earliest held collect
+// after that.
+func TestKeepaliveCountsFromTheUnlockDuringAHold(t *testing.T) {
+	b, id := watchedCall(t, true)
+	state, err := b.f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := New(Options{})
+	if err := f2.Load(state); err != nil {
+		t.Fatal(err)
+	}
+	b.f = f2
+	unlock := t0.Add(time.Hour)
+	heldAt(b, unlock, unlock.Add(-80*time.Second)) // a hold that began before the unlock's first look
+	for at := unlock.Add(5 * time.Second); !at.After(unlock.Add(90 * time.Second)); at = at.Add(5 * time.Second) {
+		heldAt(b, at, at) // nothing held from before: judged at its time
+	}
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatal("ended within 90 s of the unlock's first look")
+	}
+	tickAt(b, unlock.Add(91*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatal("not ended 90 s after the unlock's first look")
+	}
+}
+
+// An offer held back for its order during a relay-key rotation and handled
+// after its exp (the vault judges a durable message's exp at its batch's
+// start, GC #30845; the handler runs later in the batch): it arrives dead. It does not ring, records no call and no missed call, and does not
+// take part in glare with the member's own call to that connection. An
+// offer handled as collected is unchanged: one whose exp is now still rings.
+func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {
+	a, b := newSide("cB"), newSide("cA")
+	link(a, b)
+	lo, hi := newCallID("dead"), newCallID("dead")
+	if !(lo < hi) {
+		t.Fatal("test ids out of order")
+	}
+	ska, _ := callwire.NewOfferKey()
+	skb, _ := callwire.NewOfferKey()
+	if r := featuretest.Call(a.f, a.h, t0, "app", "call.start", startBodyID("cB", lo, ska.Public().Bytes())); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	if r := featuretest.Call(b.f, b.h, t0, "app", "call.start", startBodyID("cA", hi, skb.Public().Bytes())); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	offLo := a.sent(t, "cB", "call.offer")
+	b.h.Reset()
+	// a's offer (lo, which would win glare) held, handled after its exp.
+	b.h.HeldFrom = t0
+	late := offLo.Opt.Exp.Add(time.Second)
+	featuretest.CallExp(b.f, b.h, late, offLo.Opt.Exp, "connection:cA", "call.offer", string(offLo.Body))
+	if _, ok := b.f.Get(lo); ok {
+		t.Fatal("a dead offer was recorded as a call")
+	}
+	if c, _ := b.f.Get(hi); c.State != StateRinging {
+		t.Fatalf("a dead offer took part in glare: b's own call %+v", c)
+	}
+	if len(b.h.Sent) != 0 || b.h.HasActivity("drop.call_glare") {
+		t.Fatalf("a dead offer sent %+v", b.h.Sent)
+	}
+	tickAt(b, late.Add(OfferTTL))
+	if n := missedCount(b); n != 0 {
+		t.Fatalf("%d missed calls from a dead offer", n)
+	}
+
+	// A batch that starts before the offer's exp whose handler runs after it
+	// (HandledAt): dead too.
+	d := newSide("cA")
+	d.h.HeldFrom, d.h.Clock = t0, t0.Add(time.Minute)
+	skd, _ := callwire.NewOfferKey()
+	idd := "01JB2Z6V9K3M4N5P6Q7R8S9T0C"
+	featuretest.CallExp(d.f, d.h, t0.Add(10*time.Second), t0.Add(30*time.Second), "connection:cA", "call.offer", peerOffer("cA", idd, "audio", skd.Public().Bytes()))
+	if _, ok := d.f.Get(idd); ok {
+		t.Fatal("an offer handled after its exp, in a batch that began before it, was recorded")
+	}
+
+	// Not held: an offer whose exp is its handling time rings, as before.
+	c := newSide("cA")
+	sk, _ := callwire.NewOfferKey()
+	id := "01JB2Z6V9K3M4N5P6Q7R8S9T0B"
+	featuretest.CallExp(c.f, c.h, t0, t0, "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
+	if call, ok := c.f.Get(id); !ok || call.State != StateRinging {
+		t.Fatalf("an offer handled as collected at its exp: %+v %v", call, ok)
+	}
+}
+
+// While an old mailbox's collects keep failing (up to its 13-day stop), the
+// horizon stays at its last collect and no silence is judged; a watched
+// call is judged at the batch's time once it is MaxCallDuration old, so a
+// silent device's call ends at its 12 h, not before.
+func TestAHeldOffCallEndsAtItsTwelveHours(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	collect(b, answered, answered.Add(20*time.Second))
+	stuck := answered.Add(20 * time.Second) // the old mailbox's last collect
+	end := answered.Add(MaxCallDuration)
+	for at := stuck.Add(20 * time.Second); at.Before(end); at = at.Add(20 * time.Second) {
+		heldAt(b, at, stuck) // collecting every 20 s: no gap
+	}
+	heldAt(b, end.Add(-time.Second), stuck)
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatalf("ended before its 12 h while held off: %+v", c)
+	}
+	heldAt(b, end, stuck)
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatalf("not ended at its 12 h: %+v", c)
+	}
+}
+
+// A collect that ends a mailbox's gap (Session.CollectGap: an old mailbox
+// whose relay asked to wait, or whose collects failed, during a relay-key
+// rotation) starts the watched calls' count again, as any gap in
+// collecting does: the keep-alives deposited there meanwhile may be past
+// their exp. Not more than CollectGap: no restart.
+func TestAMailboxsGapStartsTheCountAgain(t *testing.T) {
+	for _, gap := range []time.Duration{CollectGap, 5 * time.Minute} {
+		b, id := watchedCall(t, true)
+		answered := t0.Add(time.Second)
+		collect(b, answered, answered.Add(80*time.Second))
+		at := answered.Add(85 * time.Second)
+		sess := vault.NewSession(context.Background(), b.h, vault.PeerInfo{}, at, nil)
+		sess.SetCollectGap(gap)
+		b.f.Tick(sess)
+		b.f.BatchEnd(sess)
+		collect(b, at, answered.Add(95*time.Second))
+		c, _ := b.f.Get(id)
+		if restart := gap > CollectGap; restart != (c.State == StateActive) {
+			t.Fatalf("gap %v: %+v (want the count started again %v)", gap, c.State, restart)
+		}
+	}
+}
+
+// The 12 h bound holds whatever the gaps: an old mailbox failing and
+// returning about once a minute ends a gap each time (CollectGap), which
+// starts the 90 s count again, but a watched call MaxCallDuration old is
+// judged from when its device was last heard from. A dead device's call
+// ends at the first batch at or past its 12 h, also when a gap ends in
+// that batch; a device still heard from goes on.
+func TestTheTwelveHourBoundHoldsWhateverTheGaps(t *testing.T) {
+	for _, live := range []bool{false, true} {
+		b, id := watchedCall(t, true)
+		answered := t0.Add(time.Second)
+		end := answered.Add(MaxCallDuration)
+		batch := func(at time.Time, gap bool) {
+			sess := vault.NewHeldSession(context.Background(), b.h, at, at.Add(-20*time.Second))
+			if gap {
+				sess.SetCollectGap(5 * time.Minute)
+			}
+			b.f.Tick(sess)
+			if live && at.Sub(answered)%(30*time.Second) == 0 {
+				featuretest.Call(b.f, b.h, at, "app", "call.keepalive", `{"call_id":"`+id+`"}`)
+			}
+			b.f.BatchEnd(sess)
+		}
+		n := 0
+		for at := answered.Add(20 * time.Second); at.Before(end); at = at.Add(20 * time.Second) {
+			n++
+			batch(at, n%3 == 0) // a gap ends about once a minute
+		}
+		if c, _ := b.f.Get(id); c.State != StateActive {
+			t.Fatalf("live %v: ended before its 12 h: %+v", live, c)
+		}
+		batch(end, true) // a gap ending right at the deadline
+		c, _ := b.f.Get(id)
+		if live != (c.State == StateActive) || !live && c.Reason != "failed" {
+			t.Fatalf("live %v: at its 12 h: %+v", live, c)
+		}
+	}
+}
+
+// A call active at the unlock is heard from at its first look, also when
+// that batch ends a mailbox's gap (Tick's restart is the first look then):
+// one whose first look comes 30 s before its 12 h is not ended at the 12 h,
+// only 90 s after that look with nothing heard.
+func TestTheTwelveHourBoundCountsFromTheFirstLook(t *testing.T) {
+	for _, gap := range []bool{false, true} {
+		b, id := watchedCall(t, true)
+		state, err := b.f.Save()
+		if err != nil {
+			t.Fatal(err)
+		}
+		f2 := New(Options{})
+		if err := f2.Load(state); err != nil {
+			t.Fatal(err)
+		}
+		b.f = f2
+		end := t0.Add(time.Second).Add(MaxCallDuration)
+		unlock := end.Add(-30 * time.Second)
+		sess := vault.NewSession(context.Background(), b.h, vault.PeerInfo{}, unlock, nil)
+		if gap {
+			sess.SetCollectGap(5 * time.Minute)
+		}
+		b.f.Tick(sess)
+		b.f.BatchEnd(sess)
+		collect(b, unlock, end)
+		if c, _ := b.f.Get(id); c.State != StateActive {
+			t.Fatalf("gap %v: ended at its 12 h, 30 s after the unlock's first look: %+v", gap, c)
+		}
+		collect(b, end, unlock.Add(91*time.Second))
+		if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+			t.Fatalf("gap %v: not ended 90 s after the first look: %+v", gap, c)
+		}
+	}
+}

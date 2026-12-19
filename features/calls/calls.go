@@ -131,6 +131,10 @@ type Feature struct {
 	// alive is when each watched active call's device last showed it was
 	// alive (liveness.go): memory only, never in the state.
 	alive map[string]time.Time
+	// heard: the same, but never moved by a gap in collecting (Tick): when
+	// the device was last heard from, for the MaxCallDuration bound
+	// (BatchEnd).
+	heard map[string]time.Time
 	// lastTick is the previous housekeeping (memory only), to see a gap in
 	// collecting (CollectGap).
 	lastTick time.Time
@@ -152,7 +156,7 @@ func New(o Options) *Feature {
 	if o.ICE == nil {
 		o.ICE = &Pool{}
 	}
-	return &Feature{iceSrc: o.ICE, calls: map[string]*Call{}, alive: map[string]time.Time{},
+	return &Feature{iceSrc: o.ICE, calls: map[string]*Call{}, alive: map[string]time.Time{}, heard: map[string]time.Time{},
 		off: map[string]bool{}, unanswered: map[string][]time.Time{}, limitedSent: map[string]bool{},
 		updRate: map[string][]time.Time{}, updAudit: map[string]time.Time{}}
 }
@@ -250,6 +254,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 		f.unanswered = map[string][]time.Time{}
 	}
 	f.alive = map[string]time.Time{} // memory only: counted again from the first look after the unlock
+	f.heard = map[string]time.Time{}
 	f.lastTick = time.Time{}
 	// (0.98.0) The update rate counts are gone at lock and unlock, as is the
 	// audit coalescing.
@@ -832,6 +837,14 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	if in.Exp.IsZero() || in.Exp.Sub(now) > 2*OfferTTL {
 		return errBad // offers carry exp (45 s by default)
 	}
+	if !s.HeldFrom().IsZero() && !s.HandledAt().Before(in.Exp) {
+		// Held back for its order during a relay-key rotation (§3.4.1) and
+		// handled after its exp (the vault judged it at its batch's start;
+		// the handler runs later): the caller has given up. It arrives dead:
+		// no ringing, no glare, no ICE, no missed call (its §7.3 rate is
+		// charged as for any message).
+		return nil
+	}
 	if _, dup := f.calls[of.CallID]; dup {
 		return nil // idempotent by call_id
 	}
@@ -979,6 +992,7 @@ func (f *Feature) finish(s *vault.Session, c *Call, reason string) {
 	}
 	f.notRinging(c.ID)
 	delete(f.alive, c.ID)
+	delete(f.heard, c.ID)
 	f.forgetUpdates(c.ID)
 	s.Record(vault.Activity{Kind: "call.ended", ConnectionID: c.Conn, Ref: c.ID, Direction: c.Dir, Audit: true})
 }
@@ -1130,6 +1144,7 @@ func (f *Feature) answerFromDevice(s *vault.Session, body []byte) error {
 	f.notRinging(c.ID)
 	f.clearUnanswered(s, c.Conn, now) // an answered call from the connection clears the counts
 	f.alive[c.ID] = s.HandledAt()     // the 90 s count from the answer's handling until the first keep-alive
+	f.heard[c.ID] = f.alive[c.ID]
 	s.NotifyDevicesWith("call.end", endJSON(c.ID, "answered_elsewhere"), s.From().ID, vault.SendOptions{})
 	s.Record(vault.Activity{Kind: "call.answered", ConnectionID: c.Conn, Ref: c.ID, Direction: DirIn, Audit: true})
 	return nil
@@ -1184,6 +1199,7 @@ func (f *Feature) answerFromPeer(s *vault.Session, body []byte) error {
 	c.Form2, c.PeerDeviceIK = c.Offer2 && a.Form2 != nil, append([]byte(nil), a.DeviceIK...)
 	f.notRinging(c.ID)
 	f.alive[c.ID] = s.HandledAt() // the 90 s count from the answer's handling until the first keep-alive
+	f.heard[c.ID] = f.alive[c.ID]
 	s.Record(vault.Activity{Kind: "call.answered", ConnectionID: c.Conn, Ref: c.ID, Direction: DirOut, Audit: true})
 	return nil
 }

@@ -251,6 +251,13 @@ type Session struct {
 	// housekeeping round, the idle collector's, one whose every collect
 	// failed, held messages released without a poll, a hand-off).
 	round bool
+	// horizon: the time by which everything the vault had in the batch's
+	// collector's mailboxes has been handled (zero: now; HandledThrough).
+	horizon time.Time
+	// collectGap: CollectGap.
+	collectGap time.Duration
+	// heldFrom: HeldFrom.
+	heldFrom time.Time
 }
 
 // Approval is what an agent request's referral is held with besides the
@@ -564,6 +571,14 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 	return &Session{host: h, ctx: ctx, now: now, round: true}
 }
 
+// NewHeldSession returns the session of a batch on h whose collector still
+// holds back a message brought by a collect that started at horizon, or
+// whose mailbox was last collected then (HandledThrough): for feature
+// tests.
+func NewHeldSession(ctx context.Context, h Host, now, horizon time.Time) *Session {
+	return &Session{host: h, ctx: ctx, now: now, horizon: horizon}
+}
+
 // Collected reports whether the batch this session's Tick or BatchEnd
 // belongs to followed a collect of the current mailbox that returned (an
 // empty poll counts), where devices' keep-alives arrive. It is false for a
@@ -575,6 +590,43 @@ func NewRoundSession(ctx context.Context, h Host, now time.Time) *Session {
 // current mailbox returned, so work that judges a device's silence by how
 // recently the vault collected (call liveness) must not count it.
 func (s *Session) Collected() bool { return !s.round }
+
+// CollectGap is, for a batch that is a collect (Collected), the longest
+// time one of the mailboxes a relay-key rotation's collector collects went
+// without a collect that returned (an old mailbox whose relay asked to wait,
+// or whose collects failed), ended by a collect since the last such batch;
+// zero when none ended. Messages deposited there meanwhile may be past
+// their exp once collected (§3.4.1): work that judges a device's silence
+// starts its count again, as after any gap in collecting.
+func (s *Session) CollectGap() time.Duration {
+	if s.round {
+		return 0
+	}
+	return s.collectGap
+}
+
+// SetCollectGap sets CollectGap (tests of feature packages).
+func (s *Session) SetCollectGap(d time.Duration) { s.collectGap = d }
+
+// HandledThrough is the time by which every message the vault had in its
+// mailboxes has been handled: the session's time, or earlier during a
+// relay-key rotation, whose collector holds messages back for their order
+// (§3.4.1 "Order of processing": the 90 s freshness window, an old
+// mailbox's retry_after or failing collects): the start of the earliest
+// collect that brought one still held, of any mailbox, and of each
+// mailbox's latest collect that returned fewer than max. Every message
+// collected before it has been given to a batch by the batch's end (one
+// not acked comes again; a held message's exp is judged at its collect's
+// start), so work that judges a device's
+// silence (call liveness) judges it at this time: a held keep-alive, or
+// one waiting in an old mailbox not collected again, does not count as
+// silence, and other held traffic does not put the judgement off.
+func (s *Session) HandledThrough() time.Time {
+	if !s.horizon.IsZero() && s.horizon.Before(s.now) {
+		return s.horizon
+	}
+	return s.now
+}
 
 // PeerInfo is a read-only view of a principal.
 type PeerInfo struct {
@@ -647,6 +699,18 @@ func (s *Session) RelayTimeKnown() bool { return !s.relayAt.IsZero() }
 
 // SetRelayTime sets RelayTime (the Manager, and tests of feature packages).
 func (s *Session) SetRelayTime(t time.Time) { s.relayAt = t }
+
+// HeldFrom is, for a message a relay-key rotation's collector held back for
+// its order (§3.4.1), the start by the vault's clock of the collect that
+// brought it. An ephemeral message's exp was judged then, so it may be
+// handled after its exp; any other's was judged at its batch's start, as
+// one handled as collected, so it may be handled after its exp only within
+// that batch (a handler that takes exp as the life of what it makes checks
+// it again at HandledAt). Zero for a message handled as collected.
+func (s *Session) HeldFrom() time.Time { return s.heldFrom }
+
+// SetHeldFrom sets HeldFrom (the Manager, and tests of feature packages).
+func (s *Session) SetHeldFrom(t time.Time) { s.heldFrom = t }
 
 // Now returns the processing time.
 func (s *Session) Now() time.Time { return s.now }

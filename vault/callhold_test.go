@@ -440,7 +440,9 @@ func TestAHeldCopyPastTheDedupeIsNotHandledAgain(t *testing.T) {
 	fx.run(10*time.Second, 5*time.Second, false) // the old mailbox's wait starts: everything held
 	fx.depositCopy(fx.cur, raw)                  // within its exp, held behind the wait
 	fx.wait(nil)
-	fx.run(time.Hour+5*time.Minute, 20*time.Second, false)
+	fx.run(30*time.Minute, 20*time.Second, false)
+	fx.do(func(m *Manager) { m.prune() }) // a state write's prune: the first copy's mark is past EphemeralDedupe
+	fx.run(35*time.Minute, 20*time.Second, false)
 	if _, handled := fx.live.state(); handled != 1 {
 		t.Fatalf("a copy held past the dedupe was handled again: %d handled", handled)
 	}

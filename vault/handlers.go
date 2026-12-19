@@ -254,6 +254,10 @@ type Session struct {
 	// horizon: the time by which everything the vault had in the batch's
 	// collector's mailboxes has been handled (zero: now; HandledThrough).
 	horizon time.Time
+	// collectGap: CollectGap.
+	collectGap time.Duration
+	// heldFrom: HeldFrom.
+	heldFrom time.Time
 }
 
 // Approval is what an agent request's referral is held with besides the
@@ -587,6 +591,20 @@ func NewHeldSession(ctx context.Context, h Host, now, horizon time.Time) *Sessio
 // recently the vault collected (call liveness) must not count it.
 func (s *Session) Collected() bool { return !s.round }
 
+// CollectGap is, for a batch that is a collect (Collected), the longest
+// time one of the mailboxes a relay-key rotation's collector collects went
+// without a collect that returned (an old mailbox whose relay asked to wait,
+// or whose collects failed), ended by a collect since the last such batch;
+// zero when none ended. Messages deposited there meanwhile may be past
+// their exp once collected (§3.4.1): work that judges a device's silence
+// starts its count again, as after any gap in collecting.
+func (s *Session) CollectGap() time.Duration {
+	if s.round {
+		return 0
+	}
+	return s.collectGap
+}
+
 // HandledThrough is the time by which every message the vault had in its
 // mailboxes has been handled: the session's time, or earlier during a
 // relay-key rotation, whose collector holds messages back for their order
@@ -678,6 +696,16 @@ func (s *Session) RelayTimeKnown() bool { return !s.relayAt.IsZero() }
 
 // SetRelayTime sets RelayTime (the Manager, and tests of feature packages).
 func (s *Session) SetRelayTime(t time.Time) { s.relayAt = t }
+
+// HeldFrom is, for a message a relay-key rotation's collector held back for
+// its order (§3.4.1), the start by the vault's clock of the collect that
+// brought it: its exp was judged then, so it may be handled after its exp
+// (a handler that takes exp as the life of what it makes checks it again).
+// Zero for a message handled as collected.
+func (s *Session) HeldFrom() time.Time { return s.heldFrom }
+
+// SetHeldFrom sets HeldFrom (the Manager, and tests of feature packages).
+func (s *Session) SetHeldFrom(t time.Time) { s.heldFrom = t }
 
 // Now returns the processing time.
 func (s *Session) Now() time.Time { return s.now }

@@ -339,6 +339,10 @@ type collectPart struct {
 	// than max under an earlier collector (Manager.shortSeen), which bounds
 	// the horizon until this collector's own (to) passes it.
 	seen time.Time
+	// okAt: the start of its mailbox's latest collect that returned (this
+	// collector's, or an earlier one's), for the gap a collect ends
+	// (takeGap).
+	okAt time.Time
 	// stream: a WebSocket session, whose batches end on a time window, not
 	// at the relay's max, so they never tell that the backlog is empty:
 	// its collected-to never moves.
@@ -412,6 +416,10 @@ type multiCollector struct {
 	// mailbox (or failed to): §3.4.2 RK14 step 1's "its last collect of K"
 	// (collectedCurrent). With mu held.
 	collected, drainedRound, polledCurrent bool
+	// gap: the longest time a mailbox went without a collect that returned,
+	// ended by a collect since the last batch that took it (takeGap). With
+	// mu held.
+	gap time.Duration
 	// currentFirst: the latest round let messages go before the current
 	// mailbox's long poll, so the next one polls the current mailbox first
 	// (roundOrder): an old mailbox's backlog does not put it off round
@@ -554,7 +562,13 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		if len(msgs) >= MaxBatch {
 			allShort = false
 		}
-		c.setPart(p, func() { c.collected, p.short = true, len(msgs) < MaxBatch && !p.stream })
+		c.setPart(p, func() {
+			c.collected, p.short = true, len(msgs) < MaxBatch && !p.stream
+			if !p.okAt.IsZero() && start.Sub(p.okAt) > c.gap {
+				c.gap = start.Sub(p.okAt) // the time its mailbox went uncollected
+			}
+			p.okAt = start
+		})
 		if len(msgs) < MaxBatch && !p.stream {
 			p.to = start.Add(-collectedToWindow)
 		}
@@ -737,13 +751,17 @@ func (c *multiCollector) horizon() time.Time {
 	return at
 }
 
-// shortSeen is, for each mailbox still collected, the start of its latest
-// collect that returned fewer than max, as far as this collector knows (its
-// own, or the one it was given, seen); zero for one with none.
-func (c *multiCollector) shortSeen() map[string]time.Time {
+// partSeen is what the vault keeps of a collected mailbox across its
+// collectors: the start of its latest collect that returned fewer than max
+// (short) and of its latest that returned (ok).
+type partSeen struct{ short, ok time.Time }
+
+// shortSeen is, for each mailbox still collected, its latest collects as
+// far as this collector knows (its own, or the one it was given).
+func (c *multiCollector) shortSeen() map[string]partSeen {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := map[string]time.Time{}
+	out := map[string]partSeen{}
 	for _, p := range c.parts {
 		if p.gone {
 			continue
@@ -755,11 +773,34 @@ func (c *multiCollector) shortSeen() map[string]time.Time {
 		if p.seen.After(b) {
 			b = p.seen
 		}
-		if !b.IsZero() {
-			out[p.mailbox] = b
+		if !b.IsZero() || !p.okAt.IsZero() {
+			out[p.mailbox] = partSeen{short: b, ok: p.okAt}
 		}
 	}
 	return out
+}
+
+// takeGap returns, and clears, the longest time a mailbox went without a
+// collect that returned, ended since it was last taken (zero: none ended).
+func (c *multiCollector) takeGap() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.gap
+	c.gap = 0
+	return g
+}
+
+// collectOnce has each part's collect make one attempt: its start, which a
+// held message's exp is judged at (§3.4.1), is then the attempt's, not that
+// of relayclient's first try before its retries and retry_after waits; a
+// failed one is retried at the next round (an old mailbox) or by the loop
+// (the current one).
+func collectOnce(parts []*collectPart) {
+	for _, p := range parts {
+		if pc, ok := p.c.(*pollCollector); ok {
+			pc.oneAttempt = true
+		}
+	}
 }
 
 // releasedGot is, for each message of the latest batch released (release,
@@ -1132,7 +1173,7 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 		} else if oc, err := r.Collector(ctx, false); err == nil {
 			c = oc
 		} else {
-			continue
+			continue // left out of this collector: neither held for nor bounding the horizon (not with a ClientRelay, which cannot fail here)
 		}
 		parts = append(parts, &collectPart{mailbox: o.Mailbox, c: c})
 	}
@@ -1141,7 +1182,7 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	// whose first collect of a mailbox waits or fails judges silence up to
 	// that time, not none at all.
 	for _, p := range parts {
-		p.seen = m.shortSeen[p.mailbox]
+		p.seen, p.okAt = m.shortSeen[p.mailbox].short, m.shortSeen[p.mailbox].ok
 	}
 	switch {
 	case len(parts) == 0:
@@ -1149,6 +1190,7 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	case len(parts) == 1 && main != nil && !m.handOffsHold():
 		return main // while a dropped collector's messages wait, one of several holds them (handOff)
 	}
+	collectOnce(parts)
 	// Old mailboxes first: each is polled without waiting before the
 	// current one's long-poll.
 	sort.SliceStable(parts, func(i, j int) bool { return !parts[i].main && parts[j].main })

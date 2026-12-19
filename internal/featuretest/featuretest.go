@@ -37,9 +37,12 @@ type Sent struct {
 
 // Host is a fake vault.Host.
 type Host struct {
-	ID    string
-	Conns map[string]vault.PeerInfo
-	Sent  []Sent
+	// HeldFrom, when set, is the HeldFrom of the sessions Call builds: a
+	// message a relay-key rotation's collector held back, collected then.
+	HeldFrom time.Time
+	ID       string
+	Conns    map[string]vault.PeerInfo
+	Sent     []Sent
 	// Signed are the very ICE configurations SignICEConfig was given, to see what the feature wipes afterwards.
 	Signed     [][]byte
 	Activities []vault.Activity
@@ -811,6 +814,7 @@ func CallInner(f vault.Feature, h *Host, now time.Time, kind string, in *envelop
 		return Result{Code: "forbidden"}
 	}
 	s := vault.NewSession(context.Background(), h, from, now, in)
+	s.SetHeldFrom(h.HeldFrom)
 	s.SetRelayTime(h.RelayAt)
 	out, err := f.Handle(context.Background(), s, in)
 	if err != nil {

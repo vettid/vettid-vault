@@ -715,10 +715,13 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.horizon = collectHorizon(c)
 	if mc, ok := c.(*multiCollector); ok {
 		m.shortSeen = mc.shortSeen() // for the next collector of several, should this one be dropped
+		if !m.unpolled {
+			m.collectGap = mc.takeGap() // a batch that is no collect leaves it to the next that is
+		}
 	}
 	got := collectStarts(c)
 	defer func() {
-		m.notBatch, m.unpolled, m.horizon, m.msgGot = false, false, time.Time{}, time.Time{}
+		m.notBatch, m.unpolled, m.horizon, m.msgGot, m.collectGap = false, false, time.Time{}, time.Time{}, 0
 	}()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
@@ -1156,10 +1159,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// collector) has its exp judged at the start of the collect that
 	// brought it: the vault had it then (owner decision, GC #30426).
 	expAt := now
-	if !m.msgGot.IsZero() && m.msgGot.Before(now) {
+	if !m.msgGot.IsZero() {
 		expAt = m.msgGot
 	}
-	if err := in.CheckTimeExpAt(now, expAt, !eph); err != nil {
+	// An ephemeral message held longer than its dedupe is kept
+	// (EphemeralDedupe, from a copy's handling) is refused: another copy
+	// handled before it may be forgotten by now, so this one would be
+	// handled twice (§8.5).
+	heldLong := eph && !m.msgGot.IsZero() && now.Sub(m.msgGot) > EphemeralDedupe
+	if err := in.CheckTimeExpAt(now, expAt, !eph); err != nil || heldLong {
 		m.auditRef(now, "stale_or_future", p.ID, in.ID) // 0.88.7: ref = its inner id
 		return ackAfterFlush
 	}
@@ -1283,7 +1291,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			return disp(eph)
 		}
 	}
-	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, relayAt: m.relayAt, epoch: ep}
+	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, relayAt: m.relayAt, epoch: ep, heldFrom: m.msgGot}
 	allowed := te.allows(p.Kind) && !(p.Recovering && !recoveryAllowed[in.Type])
 	if (p.Kind == KindAgent || p.Kind == KindDesktop) &&
 		(appOnlyPending(in.Type, in.Body) || m.hasAccess(p, now) && m.appOnlyWithdrawal(in.Type, in.Body)) {

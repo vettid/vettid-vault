@@ -27,7 +27,11 @@ const (
 // Tick implements vault.TickObserver: housekeeping (every collect, at least
 // every 25 s, §12.2, before the batch's messages) ends a ringing call at its
 // exp, and (0.98.0) clears an open call.update offer at its limit. After a
-// gap in collecting it starts the watched calls' count again. A round in
+// gap in collecting it starts the watched calls' count again: a time
+// between two collects that returned, or one of the mailboxes a relay-key
+// rotation's collector collects going uncollected (Session.CollectGap: an
+// old mailbox whose relay asked to wait, or whose collects failed, whose
+// keep-alives may be past their exp once collected). A round in
 // which no collect of the current mailbox returned (Session.Collected false:
 // the relay refuses collects, or only an old mailbox was polled during a
 // relay-key rotation) is no collecting: it neither ends a gap nor judges one, so a
@@ -38,7 +42,7 @@ func (f *Feature) Tick(s *vault.Session) {
 	now := s.Now()
 	gap := false
 	if s.Collected() {
-		gap = !f.lastTick.IsZero() && now.Sub(f.lastTick) > CollectGap
+		gap = !f.lastTick.IsZero() && now.Sub(f.lastTick) > CollectGap || s.CollectGap() > CollectGap
 		f.lastTick = now
 	}
 	f.sweepLimited(s, now) // a limit that lapsed with time is announced
@@ -68,9 +72,12 @@ func (f *Feature) Tick(s *vault.Session) {
 // vault but not been handled, so the silence runs only to the start of the
 // earliest collect still held, and no later than each mailbox's latest
 // collect (a keep-alive in an old mailbox whose relay asked to wait, or
-// whose collects fail, is no silence either). A dead device still ends
-// about one hold after its 90 s while every mailbox is collected; while
-// one is not, its call is judged once that mailbox is collected again.
+// whose collects fail, is no silence either; its gap starts the count
+// again, Tick). A dead device still ends about one hold after its 90 s while
+// every mailbox is collected; while one is not, its call is judged once
+// that mailbox is collected again, and at the latest once the call is
+// MaxCallDuration old: from then its silence is judged at the batch's time,
+// so a call the vault cannot hear from ends at its 12 h.
 func (f *Feature) BatchEnd(s *vault.Session) {
 	if !s.Collected() {
 		return
@@ -80,7 +87,11 @@ func (f *Feature) BatchEnd(s *vault.Session) {
 	now, through := s.Now(), s.HandledThrough()
 	for _, id := range f.sorted() {
 		c := f.calls[id]
-		if c.State == StateActive && c.Watched && through.Sub(f.lastAlive(c, now)) > KeepaliveSilence {
+		at := through
+		if now.Sub(c.Answered) >= MaxCallDuration {
+			at = now // the 12 h bound: no longer held off by a hold
+		}
+		if c.State == StateActive && c.Watched && at.Sub(f.lastAlive(c, now)) > KeepaliveSilence {
 			f.finish(s, c, "failed")
 			_ = s.SendToConnection(c.Conn, "call.end", endJSON(c.ID, "failed"))
 			endToDevices(s, c, "failed", "")

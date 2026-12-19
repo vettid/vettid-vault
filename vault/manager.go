@@ -542,7 +542,9 @@ type Manager struct {
 	// shortSeen: each collected mailbox's latest collect that returned
 	// fewer than max, as the collectors of several mailboxes saw it (kept
 	// across collectors: multiCollector.horizon of the next one).
-	shortSeen map[string]time.Time
+	shortSeen map[string]partSeen
+	// collectGap: the batch's Session.CollectGap (zero: no gap ended).
+	collectGap time.Duration
 	// horizon: the time by which everything the vault had in the batch's
 	// collector's mailboxes has been given to a batch (zero: the batch's
 	// time; collectHorizon, Session.HandledThrough).

@@ -1,9 +1,13 @@
 package vault
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -24,8 +28,10 @@ import (
 // liveFeature judges a device's keep-alives as the calls feature does
 // (features/calls/liveness.go): test.ka is a keep-alive, counted when
 // handled; Tick, in a Collected batch, starts the count again after a gap
-// of more than liveGap; BatchEnd, in a Collected batch, ends the call
-// (failedAt) past liveSilence of silence by HandledThrough.
+// of more than liveGap (between its batches, or Session.CollectGap);
+// BatchEnd, in a Collected batch, ends the call (failedAt) past
+// liveSilence of silence by HandledThrough (the 12 h bound is the calls
+// feature's own, tested there).
 type liveFeature struct {
 	recSink
 	mu       sync.Mutex
@@ -58,7 +64,7 @@ func (f *liveFeature) Tick(s *Session) {
 		return
 	}
 	now := s.Now()
-	if !f.lastTick.IsZero() && now.Sub(f.lastTick) > liveGap && f.alive.Before(now) {
+	if (!f.lastTick.IsZero() && now.Sub(f.lastTick) > liveGap || s.CollectGap() > liveGap) && f.alive.Before(now) {
 		f.alive = now
 	}
 	f.lastTick = now
@@ -109,24 +115,48 @@ func (fx *liveFx) keepalive() { fx.keepaliveIn(fx.cur) }
 // with call.keepalive's exp (30 s, §10.10).
 func (fx *liveFx) keepaliveIn(mb string) { fx.keepaliveExp(mb, fx.clk.Add(30*time.Second)) }
 
+// wait has the old mailbox's relay answer err (nil: answer again).
+func (fx *liveFx) wait(err error) {
+	fx.w.mu.Lock()
+	defer fx.w.mu.Unlock()
+	if err == nil {
+		delete(fx.w.collectErr, fx.old)
+		return
+	}
+	fx.w.collectErr[fx.old] = err
+}
+
 // keepaliveExp deposits a keep-alive from the app in mailbox mb with exp.
-func (fx *liveFx) keepaliveExp(mb string, exp time.Time) {
+func (fx *liveFx) keepaliveExp(mb string, exp time.Time) []byte {
 	fx.t.Helper()
-	fx.n++
-	at := fx.clk
-	id, _ := envelope.NewULID(at)
-	var sender string
-	var raw []byte
-	fx.do(func(m *Manager) {
-		sender = relayauth.EncodeKey(m.st.Devices["dev1"].Relay.PK)
-	})
-	raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: "test.ka", TS: at, Exp: exp, Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+	return fx.keepaliveTS(mb, fx.clk, exp)
+}
+
+// keepaliveTS deposits a keep-alive from the app in mailbox mb with ts and
+// exp, and returns its payload (to deposit a copy, depositCopy).
+func (fx *liveFx) keepaliveTS(mb string, ts, exp time.Time) []byte {
+	fx.t.Helper()
+	id, _ := envelope.NewULID(ts)
+	raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: "test.ka", TS: ts, Exp: exp, Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
 	if err != nil {
 		fx.t.Fatal(err)
 	}
+	fx.depositCopy(mb, raw)
+	return raw
+}
+
+// depositCopy deposits payload raw from the app in mailbox mb, under a new
+// msg_id, at the vault's clock.
+func (fx *liveFx) depositCopy(mb string, raw []byte) {
+	fx.t.Helper()
+	fx.n++
+	var sender string
+	fx.do(func(m *Manager) {
+		sender = relayauth.EncodeKey(m.st.Devices["dev1"].Relay.PK)
+	})
 	fx.w.mu.Lock()
 	fx.w.queue[mb] = append(fx.w.queue[mb], Message{MsgID: fmt.Sprintf("01KA%08d", fx.n), Sender: sender,
-		DepositedAt: at.UTC().Format(time.RFC3339Nano), Payload: raw})
+		DepositedAt: fx.clk.UTC().Format(time.RFC3339Nano), Payload: raw})
 	fx.w.mu.Unlock()
 }
 
@@ -333,31 +363,86 @@ func TestHandledThroughCountsFromTheCollectsStart(t *testing.T) {
 	if now, thr := ts.last(); !thr.Equal(start) || !now.After(start) {
 		t.Fatalf("HandledThrough %v (batch at %v), want the long poll's start %v", thr, now, start)
 	}
+	fx.do(func(m *Manager) {
+		mc := m.collector.(*multiCollector)
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		if i := mc.heldIndex("01KC00000000000000000000A"); i < 0 || !mc.held[i].got.Equal(start) {
+			t.Fatalf("the held message's collect start: index %d, want %v", i, start)
+		}
+	})
+}
+
+// A held message's ts is judged at its handling (only its exp at its
+// collect's start): one whose ts is too far ahead at its collect, but not
+// at its handling, is taken.
+func TestAHeldMessagesTSIsJudgedAtItsHandling(t *testing.T) {
+	fx := newLiveFx(t)
+	ts := fx.clk.Add(envelope.MaxClockSkewFuture + 30*time.Second)
+	fx.keepaliveTS(fx.cur, ts, ts.Add(time.Hour))
+	fx.run(3*time.Minute, 5*time.Second, false)
+	if _, handled := fx.live.state(); handled != 1 {
+		t.Fatalf("%d handled: a held message's ts was judged at its collect", handled)
+	}
 }
 
 // A device that has not followed the address update deposits its
-// keep-alives in the old mailbox, whose relay then asks to wait an hour:
-// they are not collected, and the current mailbox is quiet (nothing held).
-// The old mailbox's latest collect bounds HandledThrough, so its silence is
-// not judged past it until the old mailbox is collected again, and then the
-// keep-alives count.
+// keep-alives in the old mailbox, whose relay asks to wait (429 with
+// retry_after 300 s) or fails (503 for 4 minutes). They are not collected
+// meanwhile, and the current mailbox is quiet (nothing held): the old
+// mailbox's latest collect bounds HandledThrough, so its silence is not
+// judged past it. Once it is collected again, the keep-alives deposited
+// during the wait are past their exp and dropped; the gap its collect ends
+// (Session.CollectGap) starts the count again, and those that follow count.
 func TestKeepalivesInAWaitedOldMailboxDoNotEndALiveCall(t *testing.T) {
-	fx := newLiveFx(t)
-	fx.w.mu.Lock()
-	fx.w.collectErr[fx.old] = &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600}
-	fx.w.mu.Unlock()
-	end := fx.clk.Add(10 * time.Minute)
-	next := fx.clk
-	for fx.clk.Before(end) {
-		if !fx.clk.Before(next) {
-			fx.keepaliveIn(fx.old)
-			next = fx.clk.Add(30 * time.Second)
-		}
-		fx.step()
-		fx.setClk(fx.clk.Add(5 * time.Second))
+	for _, tc := range []struct {
+		name string
+		err  error
+		d    time.Duration
+	}{
+		{"429", &relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 300}, 10 * time.Second},
+		{"503", &relayclient.Error{Status: 503, Code: "unavailable"}, 4 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newLiveFx(t)
+			fx.wait(tc.err)
+			next := fx.clk
+			ka := func(d time.Duration) {
+				for end := fx.clk.Add(d); fx.clk.Before(end); fx.setClk(fx.clk.Add(5 * time.Second)) {
+					if !fx.clk.Before(next) {
+						fx.keepaliveIn(fx.old)
+						next = fx.clk.Add(30 * time.Second)
+					}
+					fx.step()
+				}
+			}
+			ka(tc.d)
+			fx.wait(nil) // the 429's own wait runs on (300 s); the 503s end
+			ka(10 * time.Minute)
+			if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled == 0 {
+				t.Fatalf("ended at %v, %d handled: want a live call, its later keep-alives counted", failedAt, handled)
+			}
+		})
 	}
-	if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled != 0 {
-		t.Fatalf("during the old mailbox's wait: ended at %v, %d handled (want neither)", failedAt, handled)
+}
+
+// A copy of an ephemeral message collected within its exp but held longer
+// than the dedupe remembers the first copy's handling (EphemeralDedupe) is
+// refused: it would be handled twice.
+func TestAHeldCopyPastTheDedupeIsNotHandledAgain(t *testing.T) {
+	fx := newLiveFx(t)
+	raw := fx.keepaliveExp(fx.cur, fx.clk.Add(2*time.Hour)) // a long exp
+	fx.run(3*time.Minute, 5*time.Second, false)
+	if _, handled := fx.live.state(); handled != 1 {
+		t.Fatalf("setup: the first copy: %d handled", handled)
+	}
+	fx.wait(&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 3600})
+	fx.run(10*time.Second, 5*time.Second, false) // the old mailbox's wait starts: everything held
+	fx.depositCopy(fx.cur, raw)                  // within its exp, held behind the wait
+	fx.wait(nil)
+	fx.run(time.Hour+5*time.Minute, 20*time.Second, false)
+	if _, handled := fx.live.state(); handled != 1 {
+		t.Fatalf("a copy held past the dedupe was handled again: %d handled", handled)
 	}
 }
 
@@ -436,10 +521,10 @@ func TestANewCollectorStartsFromTheLatestShortCollects(t *testing.T) {
 	fx.step()
 	t0 := fx.clk.Add(-time.Minute)
 	fx.do(func(m *Manager) {
-		if m.shortSeen[old].IsZero() || m.shortSeen[cur].IsZero() {
-			t.Fatalf("the batches kept no latest short collect: %v", m.shortSeen)
+		if m.shortSeen[old].short.IsZero() || m.shortSeen[cur].short.IsZero() || m.shortSeen[old].ok.IsZero() {
+			t.Fatalf("the batches kept no latest collects: %v", m.shortSeen)
 		}
-		m.shortSeen = map[string]time.Time{old: t0, cur: t0.Add(30 * time.Second)}
+		m.shortSeen = map[string]partSeen{old: {short: t0, ok: t0}, cur: {short: t0.Add(30 * time.Second), ok: t0}}
 		mc, ok := m.rotationCollector(context.Background(), nil).(*multiCollector)
 		if !ok {
 			t.Fatal("setup: no collector of several mailboxes")
@@ -490,5 +575,42 @@ func TestAMessageExpiredBeforeItsCollectIsDropped(t *testing.T) {
 	fx.run(5*time.Minute, 5*time.Second, false)
 	if _, handled := fx.live.state(); handled != 0 {
 		t.Fatalf("%d handled: a keep-alive whose exp passed before its collect was taken", handled)
+	}
+}
+
+// The collectors of a collector of several mailboxes make one attempt per
+// collect: a 503 is not retried inside it, so the collect's start (which a
+// held message's exp is judged at) is that of the attempt that answered.
+func TestACollectorOfSeveralCollectsOnce(t *testing.T) {
+	var mu sync.Mutex
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		mu.Lock()
+		requests++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"code":"unavailable"}`))
+	}))
+	defer srv.Close()
+	r := NewClientRelay(srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{13}, 32)), srv.Client(), nil)
+	defer r.Close()
+	for _, once := range []bool{false, true} {
+		pc := r.NewPollCollector(0).(*pollCollector)
+		if once {
+			collectOnce([]*collectPart{{mailbox: "m", c: pc}})
+		}
+		mu.Lock()
+		requests = 0
+		mu.Unlock()
+		if _, err := pc.Next(context.Background()); err == nil {
+			t.Fatal("setup: the 503 was not returned")
+		}
+		mu.Lock()
+		n := requests
+		mu.Unlock()
+		if once && n != 1 || !once && n < 2 {
+			t.Fatalf("collect once %v: %d requests", once, n)
+		}
 	}
 }

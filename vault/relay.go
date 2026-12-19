@@ -753,6 +753,11 @@ type pollCollector struct {
 	c, once *relayclient.Client
 	wait    time.Duration
 	spread  time.Duration // 0: every poll waits the same
+	// oneAttempt: the collect too makes one attempt, so that its start is
+	// that attempt's (a part of a collector of several mailboxes, which
+	// judges a held message's exp at its collect's start, §3.4.1; its own
+	// rounds retry).
+	oneAttempt bool
 	// start, short: the last collect (Next's caller reads them after it).
 	start time.Time
 	short bool
@@ -767,8 +772,12 @@ type collectReporter interface {
 
 func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
 	start := p.r.now()
+	cl := p.c
+	if p.oneAttempt {
+		cl = p.once
+	}
 	msgs, err := guarded(p.r, ctx, func(c context.Context) ([]Message, error) {
-		return p.c.Collect(c, pollWait(p.wait, p.spread), MaxBatch)
+		return cl.Collect(c, pollWait(p.wait, p.spread), MaxBatch)
 	})
 	// A failed collect is no drain point (0.100.6 §12.2).
 	p.start, p.short = start, err == nil && len(msgs) < MaxBatch

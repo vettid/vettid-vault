@@ -544,23 +544,73 @@ func TestKeepaliveCountsFromTheUnlockDuringAHold(t *testing.T) {
 
 // An offer held back for its order during a relay-key rotation is handled
 // after its exp (judged at its collect, VAULT-MESSAGING §3.4.1): it arrives
-// dead, as one dropped at its exp. It does not ring, records no call and no
-// missed call, and does not take part in glare with the member's own live
-// call to that connection.
+// dead. It does not ring, records no call and no missed call, and does not
+// take part in glare with the member's own call to that connection. An
+// offer handled as collected is unchanged: one whose exp is now still rings.
 func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {
-	b := newSide("cA")
-	sk, _ := callwire.NewOfferKey()
-	id := "01JB2Z6V9K3M4N5P6Q7R8S9T0B"
-	sent := len(b.h.Sent)
-	featuretest.CallExp(b.f, b.h, t0, t0, "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
-	if _, ok := b.f.Get(id); ok {
+	a, b := newSide("cB"), newSide("cA")
+	link(a, b)
+	lo, hi := newCallID("dead"), newCallID("dead")
+	if !(lo < hi) {
+		t.Fatal("test ids out of order")
+	}
+	ska, _ := callwire.NewOfferKey()
+	skb, _ := callwire.NewOfferKey()
+	if r := featuretest.Call(a.f, a.h, t0, "app", "call.start", startBodyID("cB", lo, ska.Public().Bytes())); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	if r := featuretest.Call(b.f, b.h, t0, "app", "call.start", startBodyID("cA", hi, skb.Public().Bytes())); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	offLo := a.sent(t, "cB", "call.offer")
+	b.h.Reset()
+	// a's offer (lo, which would win glare) held, handled after its exp.
+	b.h.HeldFrom = t0
+	late := offLo.Opt.Exp.Add(time.Second)
+	featuretest.CallExp(b.f, b.h, late, offLo.Opt.Exp, "connection:cA", "call.offer", string(offLo.Body))
+	if _, ok := b.f.Get(lo); ok {
 		t.Fatal("a dead offer was recorded as a call")
 	}
-	for _, m := range b.h.Sent[sent:] {
-		t.Fatalf("a dead offer sent %s to %s", m.Type, m.To)
+	if c, _ := b.f.Get(hi); c.State != StateRinging {
+		t.Fatalf("a dead offer took part in glare: b's own call %+v", c)
 	}
-	tickAt(b, t0.Add(OfferTTL+time.Minute))
+	if len(b.h.Sent) != 0 || b.h.HasActivity("drop.call_glare") {
+		t.Fatalf("a dead offer sent %+v", b.h.Sent)
+	}
+	tickAt(b, late.Add(OfferTTL))
 	if n := missedCount(b); n != 0 {
 		t.Fatalf("%d missed calls from a dead offer", n)
+	}
+
+	// Not held: an offer whose exp is its handling time rings, as before.
+	c := newSide("cA")
+	sk, _ := callwire.NewOfferKey()
+	id := "01JB2Z6V9K3M4N5P6Q7R8S9T0B"
+	featuretest.CallExp(c.f, c.h, t0, t0, "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
+	if call, ok := c.f.Get(id); !ok || call.State != StateRinging {
+		t.Fatalf("an offer handled as collected at its exp: %+v %v", call, ok)
+	}
+}
+
+// While an old mailbox's collects keep failing (up to its 13-day stop), the
+// horizon stays at its last collect and no silence is judged; a watched
+// call is judged at the batch's time once it is MaxCallDuration old, so a
+// silent device's call ends at its 12 h, not before.
+func TestAHeldOffCallEndsAtItsTwelveHours(t *testing.T) {
+	b, id := watchedCall(t, true)
+	answered := t0.Add(time.Second)
+	collect(b, answered, answered.Add(20*time.Second))
+	stuck := answered.Add(20 * time.Second) // the old mailbox's last collect
+	end := answered.Add(MaxCallDuration)
+	for at := stuck.Add(20 * time.Second); at.Before(end); at = at.Add(20 * time.Second) {
+		heldAt(b, at, stuck) // collecting every 20 s: no gap
+	}
+	heldAt(b, end.Add(-time.Second), stuck)
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatalf("ended before its 12 h while held off: %+v", c)
+	}
+	heldAt(b, end, stuck)
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatalf("not ended at its 12 h: %+v", c)
 	}
 }

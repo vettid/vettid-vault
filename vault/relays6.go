@@ -192,7 +192,7 @@ func (m *Manager) rotationRefused(e *OutboxEntry, err error, now time.Time) bool
 		return false
 	}
 	st, ok := statusOf(err)
-	if !ok || st < 400 || st >= 500 || st == 429 {
+	if !ok || !clientStatus(st) || st == 429 {
 		return false
 	}
 	id, og := m.reconnectOG(e)

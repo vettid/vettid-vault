@@ -5,11 +5,13 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -493,45 +495,74 @@ func TestCrashDuringALongPoll(t *testing.T) {
 }
 
 // Close during relayclient's retry backoff (after a 503) ends the call:
-// no further request is signed and sent.
+// no further request is signed and sent. The 503 asks for a 30 s wait, so
+// the backoff is still running when Close comes however slow the test
+// runs, and a backoff that went on would keep Register past recvErr's
+// 10 s. Close comes once the client has the 503 (it has
+// read and closed its body, just before its backoff), so it cuts the
+// backoff, not the request.
 func TestRelayCloseDuringRetryBackoff(t *testing.T) {
-	var mu sync.Mutex
-	requests := 0
-	first := make(chan struct{}, 1)
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		mu.Lock()
-		requests++
-		mu.Unlock()
-		select {
-		case first <- struct{}{}:
-		default:
-		}
+		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"code":"unavailable"}`))
+		_, _ = w.Write([]byte(`{"code":"unavailable","retry_after":30}`))
 	}))
 	defer srv.Close()
-	r := NewClientRelay(srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{12}, 32)), srv.Client(), nil)
+	answered := make(chan struct{}, 1)
+	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := srv.Client().Transport.RoundTrip(req)
+		if err == nil {
+			resp.Body = &closeSignal{ReadCloser: resp.Body, closed: answered}
+		}
+		return resp, err
+	})}
+	r := NewClientRelay(srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{12}, 32)), hc, nil)
 	errc := make(chan error, 1)
-	go func() { _, err := r.Register(context.Background()); errc <- err }()
+	go func() { _, err := r.Register(withRetries(context.Background())); errc <- err }()
 	select {
-	case <-first:
+	case <-answered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Register did not reach the relay")
+	}
+	// The 503's 30 s wait: Register is still in the backoff, whatever the
+	// time this takes (a single attempt would have returned the 503).
+	select {
+	case err := <-errc:
+		t.Fatalf("Register returned %v before Close, not waiting out the 503", err)
+	case <-time.After(200 * time.Millisecond):
 	}
 	r.Close()
 	if err := recvErr(t, errc); !errors.Is(err, ErrRelayClosed) {
 		t.Fatalf("Register returned %v, want ErrRelayClosed", err)
 	}
-	// Past the latest the first retry would have been sent: relayclient's
-	// first backoff is 250 ms with up to 250 ms of jitter, the second 500.
-	time.Sleep(1500 * time.Millisecond)
-	mu.Lock()
-	defer mu.Unlock()
-	if requests != 1 {
-		t.Fatalf("%d requests: the retry was sent after Close", requests)
+	// Register has returned, so relayclient's loop has ended: the count
+	// is final.
+	if n := requests.Load(); n != 1 {
+		t.Fatalf("%d requests: the retry was sent after Close", n)
 	}
 }
+
+// closeSignal is a response body that signals, once, when it is closed.
+type closeSignal struct {
+	io.ReadCloser
+	closed chan<- struct{}
+}
+
+func (b *closeSignal) Close() error {
+	err := b.ReadCloser.Close()
+	select {
+	case b.closed <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+// roundTripFunc is an http.RoundTripper made of a function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 // keySeedWiped reports whether a key copy's seed half is all zero (on the
 // timeout path only the seed is wiped).

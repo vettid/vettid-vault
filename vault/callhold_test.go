@@ -668,7 +668,7 @@ func TestABacklogDrainDoesNotEndALiveCall(t *testing.T) {
 			fx.step()
 		}
 	}
-	ka(2*time.Hour, time.Minute)
+	ka(2*time.Hour, 30*time.Second) // 240 waiting: drained in 8 rounds, longer than the 90 s count
 	fx.wait(nil)
 	ka(15*time.Minute, 25*time.Second)
 	if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled == 0 {

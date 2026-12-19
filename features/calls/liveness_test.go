@@ -686,3 +686,29 @@ func TestTheTwelveHourBoundHoldsWhateverTheGaps(t *testing.T) {
 		}
 	}
 }
+
+// A call active at the unlock is heard from at its first look: one whose
+// first look comes 30 s before its 12 h is not ended at the 12 h, only 90 s
+// after that look with nothing heard.
+func TestTheTwelveHourBoundCountsFromTheFirstLook(t *testing.T) {
+	b, id := watchedCall(t, true)
+	state, err := b.f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 := New(Options{})
+	if err := f2.Load(state); err != nil {
+		t.Fatal(err)
+	}
+	b.f = f2
+	end := t0.Add(time.Second).Add(MaxCallDuration)
+	unlock := end.Add(-30 * time.Second)
+	collect(b, unlock.Add(-20*time.Second), end)
+	if c, _ := b.f.Get(id); c.State != StateActive {
+		t.Fatalf("ended at its 12 h, 30 s after the unlock's first look: %+v", c)
+	}
+	collect(b, end, unlock.Add(91*time.Second))
+	if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
+		t.Fatalf("not ended 90 s after the first look: %+v", c)
+	}
+}

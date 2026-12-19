@@ -1179,13 +1179,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	te := m.registry[in.Type]
 	eph := te != nil && te.spec.Ephemeral
-	// A message held back for its order (§3.4.1, a relay-key rotation's
-	// collector) has its exp judged at the start of the collect that
-	// brought it: the vault had it then (owner decision, GC #30426).
 	// A held ephemeral message (a relay-key rotation's collector held it
 	// for its order, §3.4.1) has its exp judged at the start of the collect
 	// that brought it: the vault had it then (GC #30426). Every other held
-	// message is judged at its handling, as one handled as collected: a
+	// message is judged at its batch's start, as one handled as collected: a
 	// request still unhandled at its exp never applies (§11.14.9: a PIN or
 	// password change, a reset, a deletion, a lock; GC #30845).
 	expAt := now

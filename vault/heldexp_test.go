@@ -44,22 +44,18 @@ func (fx *liveFx) sealExp(mb, typ, body string, exp time.Time) {
 
 // Only an ephemeral message held for its order (a relay-key rotation's
 // collector) has its exp judged at its collect's start (GC #30845). A held
-// vault.lock or durable request collected before its exp but handled after
-// it is refused as expired and never applies, as one handled as collected
-// after its exp (a request still unhandled at its exp never applies,
-// §11.14.9); a held keep-alive in the same position is taken.
+// durable request collected before its exp but handled after it is
+// refused as expired and never applies, as one handled as collected after
+// its exp (a request still unhandled at its exp never applies, §11.14.9);
+// a held keep-alive in the same position is taken.
 func TestOnlyAHeldEphemeralMessagesExpIsJudgedAtItsCollect(t *testing.T) {
 	fx := newLiveFx(t)
 	req := &durableReqFeature{}
 	fx.do(func(m *Manager) { m.addFeature(req) })
 	exp := fx.clk.Add(30 * time.Second)
-	fx.sealExp(fx.cur, "vault.lock", `{}`, exp)
 	fx.sealExp(fx.cur, "test.req", `{}`, exp)
 	fx.keepaliveExp(fx.cur, exp)
 	fx.run(3*time.Minute, 5*time.Second, false) // held about 90 s: handled after exp
-	if fx.m.Locked() {
-		t.Fatal("a held vault.lock handled after its exp was carried out")
-	}
 	req.mu.Lock()
 	n := req.n
 	req.mu.Unlock()
@@ -69,17 +65,39 @@ func TestOnlyAHeldEphemeralMessagesExpIsJudgedAtItsCollect(t *testing.T) {
 	if _, handled := fx.live.state(); handled != 1 {
 		t.Fatalf("a held keep-alive collected before its exp: %d handled, want 1", handled)
 	}
-	stale := 0
+	if stale := fx.staleAudits(); stale != 1 {
+		t.Fatalf("%d stale_or_future audits, want the request's", stale)
+	}
+}
+
+// A held vault.lock collected before its exp but handled after it is
+// refused as expired: the vault stays unlocked (§11.14.9).
+func TestAHeldVaultLockPastItsExpIsNotCarriedOut(t *testing.T) {
+	fx := newLiveFx(t)
+	fx.sealExp(fx.cur, "vault.lock", `{}`, fx.clk.Add(30*time.Second))
+	end := fx.clk.Add(3 * time.Minute)
+	for fx.clk.Before(end) {
+		if _, err := fx.m.Step(context.Background()); err != nil || fx.m.Locked() {
+			t.Fatalf("a held vault.lock handled after its exp was carried out (step: %v)", err)
+		}
+		fx.setClk(fx.clk.Add(5 * time.Second))
+	}
+	if stale := fx.staleAudits(); stale != 1 {
+		t.Fatalf("%d stale_or_future audits, want the lock's", stale)
+	}
+}
+
+// staleAudits counts the vault's stale_or_future audits.
+func (fx *liveFx) staleAudits() int {
+	n := 0
 	fx.do(func(m *Manager) {
 		for _, a := range m.st.Audit {
 			if a.Event == "stale_or_future" {
-				stale++
+				n++
 			}
 		}
 	})
-	if stale < 2 {
-		t.Fatalf("%d stale_or_future audits, want the lock's and the request's", stale)
-	}
+	return n
 }
 
 // The same vault.lock, not held (no rotation: a lone collector), handled

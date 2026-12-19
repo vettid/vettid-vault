@@ -542,9 +542,9 @@ func TestKeepaliveCountsFromTheUnlockDuringAHold(t *testing.T) {
 	}
 }
 
-// An offer held back for its order during a relay-key rotation is handled
-// after its exp (judged at its collect, VAULT-MESSAGING §3.4.1): it arrives
-// dead. It does not ring, records no call and no missed call, and does not
+// An offer held back for its order during a relay-key rotation and handled
+// after its exp (the vault judges a durable message's exp at its batch's
+// start, GC #30845; the handler runs later in the batch): it arrives dead. It does not ring, records no call and no missed call, and does not
 // take part in glare with the member's own call to that connection. An
 // offer handled as collected is unchanged: one whose exp is now still rings.
 func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {

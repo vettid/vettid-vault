@@ -703,9 +703,10 @@ func (s *Session) SetRelayTime(t time.Time) { s.relayAt = t }
 // HeldFrom is, for a message a relay-key rotation's collector held back for
 // its order (§3.4.1), the start by the vault's clock of the collect that
 // brought it. An ephemeral message's exp was judged then, so it may be
-// handled after its exp; any other's was judged at its handling (a handler
-// that takes exp as the life of what it makes still checks it, at
-// HandledAt). Zero for a message handled as collected.
+// handled after its exp; any other's was judged at its batch's start, as
+// one handled as collected, so it may be handled after its exp only within
+// that batch (a handler that takes exp as the life of what it makes checks
+// it again at HandledAt). Zero for a message handled as collected.
 func (s *Session) HeldFrom() time.Time { return s.heldFrom }
 
 // SetHeldFrom sets HeldFrom (the Manager, and tests of feature packages).

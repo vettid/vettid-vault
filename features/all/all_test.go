@@ -173,10 +173,13 @@ func TestRequiredAreTheWiredFeatures(t *testing.T) {
 	}
 }
 
-// The ephemeral types (VAULT-MESSAGING §8.5) are exactly the messages a
-// relay-key rotation's hold judges by their exp at the collect's start (GC
-// #30845); every other type, the durable requests (pin.change, password
-// change, reset, delete, lock) among them, is judged at its handling.
+// The ephemeral types (VAULT-MESSAGING §8.5) a vault receives are exactly
+// the messages a relay-key rotation's hold judges by their exp at the
+// collect's start (GC #30845); every other type, the durable requests
+// (pin.change, the password change, reset, delete) among them, is judged at
+// its handling (vault.lock, a core type, is tested in vault). §8.5 also
+// lists presence.result and vault.locking, which a vault only sends, so
+// they are not registered.
 func TestTheEphemeralTypes(t *testing.T) {
 	var eph []string
 	durable := map[string]bool{}

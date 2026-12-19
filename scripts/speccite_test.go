@@ -4,8 +4,8 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
-	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -18,10 +18,37 @@ var (
 	specHeading = regexp.MustCompile(`^#{2,6} (\d+(?:\.\d+)*)[ .]`)
 	// specCite is a section citation: "§3.4.1".
 	specCite = regexp.MustCompile(`§(\d+(?:\.\d+)*)`)
-	// docName is a document name, as comments cite one before its sections:
-	// RELAY-PROTOCOL, VAULT-HOST-PROTOCOL.
-	docName = regexp.MustCompile(`[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+`)
+	// docName is another document, as comments name one before its
+	// sections: a VettID document (RELAY-PROTOCOL, VAULT-HOST-PROTOCOL,
+	// AGENT-PLAN: hyphenated capitals ending in a document word, so that
+	// R29-K9, SHA-256 or UTF-8 are none), an RFC, or the Relay Protocol in
+	// prose. VAULT-MESSAGING itself matches too: it names the spec checked.
+	docName = regexp.MustCompile(`\b(?:(?:[A-Z][A-Z0-9]*-)+(?:PROTOCOL|PLAN|SERVICE|GATEWAY|RELEASES|SCALE|SCALING|CODES|CONTRACT|MESSAGING|LOCK|MIGRATION|SITE|UPDATES|ITEMS|INDEPENDENCE|CREDENTIAL|API|ACCOUNT|NOTES|COVERAGE)|RFC ?\d+|[Rr]elay [Pp]rotocol)\b`)
+	// sentenceBreak ends a sentence: a document named before it does not
+	// own the sections after it.
+	sentenceBreak = regexp.MustCompile(`[.;]\)?\s+[A-Z(]`)
+	// endsWithDoc is a comment line that ends with a document's name, whose
+	// sections the next line goes on to cite.
+	endsWithDoc = regexp.MustCompile(`(?:` + docName.String() + `)[\s,(]*$`)
 )
+
+// citeDoc is the document a § citation at c[at:] belongs to: the last one
+// named before it on its line, within its sentence, or prev (named at the
+// end of the line before) when none is; "" for VAULT-MESSAGING (the code
+// cites it by default; vms/doc.go).
+func citeDoc(c string, at int, prev string) string {
+	before := c[:at]
+	if b := sentenceBreak.FindAllStringIndex(before, -1); len(b) > 0 {
+		before, prev = before[b[len(b)-1][1]-1:], ""
+	}
+	if docs := docName.FindAllString(before, -1); len(docs) > 0 {
+		prev = docs[len(docs)-1]
+	}
+	if prev == "VAULT-MESSAGING" {
+		return ""
+	}
+	return prev
+}
 
 // readLock reads KEY=VALUE lines (comments with #).
 func readLock(t *testing.T, path string) map[string]string {
@@ -44,53 +71,49 @@ func readLock(t *testing.T, path string) map[string]string {
 	return out
 }
 
-// goCites returns, for each Go file under root, the VAULT-MESSAGING sections
-// its // comments cite: "path §N". A citation is VAULT-MESSAGING's unless
-// another document is named before it on the same line (the code cites
-// VAULT-MESSAGING by default; vms/doc.go).
+// goCites returns, for each Go file git tracks under root, the
+// VAULT-MESSAGING sections its // comments cite: "path §N" (citeDoc).
 func goCites(t *testing.T, root string) map[string]bool {
 	t.Helper()
+	ls, err := exec.Command("git", "-C", root, "ls-files", "-z", "--", "*.go").Output()
+	if err != nil {
+		t.Fatalf("git ls-files: %v", err)
+	}
 	out := map[string]bool{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	for _, rel := range strings.Split(strings.TrimRight(string(ls), "\x00"), "\x00") {
+		if rel == "" {
+			continue
+		}
+		f, err := os.Open(filepath.Join(root, rel))
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		if d.IsDir() {
-			if n := d.Name(); n == ".git" || n == "testdata" && path != root {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !strings.HasSuffix(path, ".go") {
-			return nil
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		rel, _ := filepath.Rel(root, path)
-		rel = filepath.ToSlash(rel)
 		s := bufio.NewScanner(f)
 		s.Buffer(make([]byte, 1<<20), 1<<20)
+		prev := ""
 		for s.Scan() {
 			line := s.Text()
 			i := strings.Index(line, "//")
 			if i < 0 {
+				prev = ""
 				continue
 			}
 			c := line[i:]
 			for _, m := range specCite.FindAllStringSubmatchIndex(c, -1) {
-				if docs := docName.FindAllString(c[:m[0]], -1); len(docs) > 0 && docs[len(docs)-1] != "VAULT-MESSAGING" {
-					continue // another document's section
+				if citeDoc(c, m[0], prev) == "" {
+					out[rel+" §"+c[m[2]:m[3]]] = true
 				}
-				out[rel+" §"+c[m[2]:m[3]]] = true
+			}
+			prev = ""
+			if m := endsWithDoc.FindStringSubmatch(c); m != nil {
+				prev = docName.FindString(m[0])
 			}
 		}
-		return s.Err()
-	})
-	if err != nil {
-		t.Fatal(err)
+		err = s.Err()
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	return out
 }
@@ -153,10 +176,12 @@ func TestVaultMessagingCitations(t *testing.T) {
 	}
 	sort.Strings(missing)
 	sort.Strings(gone)
-	for _, c := range gone {
-		t.Logf("in the baseline, no longer missing (take it out): %s", c)
-	}
 	if len(missing) > 0 {
-		t.Fatalf("cited VAULT-MESSAGING sections the spec at %.12s does not have:\n%s", lock["commit"], strings.Join(missing, "\n"))
+		t.Errorf("cited VAULT-MESSAGING sections the spec at %.12s does not have:\n%s", lock["commit"], strings.Join(missing, "\n"))
+	}
+	if len(gone) > 0 {
+		// The baseline only shrinks: an entry left would let a new bad
+		// citation of that section in that file pass.
+		t.Errorf("in vault-messaging-cites.baseline but no longer cited and missing (take them out):\n%s", strings.Join(gone, "\n"))
 	}
 }

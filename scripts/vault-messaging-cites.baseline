@@ -1,28 +1,13 @@
 # VAULT-MESSAGING section citations in Go comments that the pinned spec
 # (vault-messaging.lock) does not have, as of this file: "path §N".
-# TestVaultMessagingCitations fails on any other. Most are another
-# document's sections named on an earlier line. Card #28272 clears them.
-e2e/paircode_test.go §6.9.1
-enclave/egress/h2pool.go §8.7
-enclave/releasecfg/releasecfg.go §2.5.5
-features/itemspec/ways.go §7.6.1
-internal/cbor/encode.go §4.2.1
-internal/selftest/capacity.go §8.8
+# TestVaultMessagingCitations fails on any other, and on an entry here that
+# is no longer cited and missing. These cite another document (RELAY-PROTOCOL,
+# the R29 rule list, a version of VAULT-HOST-PROTOCOL) named a line or more
+# before, or not at all: card #28272 names it next to them.
 internal/trustmodel/coverage_test.go §9.4
 internal/trustmodel/reach_test.go §9.4
 internal/trustmodel/relay_test.go §6.10
 parent/parent.go §5.6
-vault/collectorgo_test.go §4.2.2
 vault/paircode.go §6.9
-vault/paircode.go §6.9.1
-vault/paircode_test.go §6.9.1
 vault/r29_relayrot_test.go §6.10
-vault/relayrotate.go §6.10
 vault/relayrot_fresh_rotate_test.go §6.10
-vault/relayrot_rotating_retry_test.go §6.10
-vms/jcs/jcs.go §3.2.2.2
-vms/jcs/jcs.go §3.2.3
-vms/paircode/paircode.go §6.9.1
-vms/votewire/body.go §2.1.3.2
-vms/votewire/bundle.go §2.3
-vms/votewire/merkle.go §2.1.3.2

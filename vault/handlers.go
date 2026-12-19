@@ -605,6 +605,9 @@ func (s *Session) CollectGap() time.Duration {
 	return s.collectGap
 }
 
+// SetCollectGap sets CollectGap (tests of feature packages).
+func (s *Session) SetCollectGap(d time.Duration) { s.collectGap = d }
+
 // HandledThrough is the time by which every message the vault had in its
 // mailboxes has been handled: the session's time, or earlier during a
 // relay-key rotation, whose collector holds messages back for their order

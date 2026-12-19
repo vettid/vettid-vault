@@ -614,3 +614,26 @@ func TestAHeldOffCallEndsAtItsTwelveHours(t *testing.T) {
 		t.Fatalf("not ended at its 12 h: %+v", c)
 	}
 }
+
+// A collect that ends a mailbox's gap (Session.CollectGap: an old mailbox
+// whose relay asked to wait, or whose collects failed, during a relay-key
+// rotation) starts the watched calls' count again, as any gap in
+// collecting does: the keep-alives deposited there meanwhile may be past
+// their exp. Not more than CollectGap: no restart.
+func TestAMailboxsGapStartsTheCountAgain(t *testing.T) {
+	for _, gap := range []time.Duration{CollectGap, 5 * time.Minute} {
+		b, id := watchedCall(t, true)
+		answered := t0.Add(time.Second)
+		collect(b, answered, answered.Add(80*time.Second))
+		at := answered.Add(85 * time.Second)
+		sess := vault.NewSession(context.Background(), b.h, vault.PeerInfo{}, at, nil)
+		sess.SetCollectGap(gap)
+		b.f.Tick(sess)
+		b.f.BatchEnd(sess)
+		collect(b, at, answered.Add(95*time.Second))
+		c, _ := b.f.Get(id)
+		if restart := gap > CollectGap; restart != (c.State == StateActive) {
+			t.Fatalf("gap %v: %+v (want the count started again %v)", gap, c.State, restart)
+		}
+	}
+}

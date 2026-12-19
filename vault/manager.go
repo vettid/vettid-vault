@@ -340,7 +340,8 @@ type Manager struct {
 	msgPolled string
 	// msgGot is the start of the collect that brought the message being
 	// handled, when a collector of several mailboxes held it back for its
-	// order (zero otherwise): its exp is judged then (§3.4.1).
+	// order (zero otherwise): an ephemeral message's exp is judged then
+	// (§3.4.1), any other's at its handling.
 	msgGot time.Time
 	// msgSender is the collect sender of the message being dispatched
 	// (rule U's end checks, §3.4.1).

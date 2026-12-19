@@ -739,7 +739,8 @@ func TestRotationCollectorPartsCollectOnce(t *testing.T) {
 
 // An ephemeral mark is kept EphemeralDedupe past its handling or its exp,
 // whichever is later, the exp counting at most ephemeralExpKeep past the
-// handling.
+// handling; with rotation off, EphemeralDedupe past its handling, as
+// before.
 func TestEphemeralKeep(t *testing.T) {
 	h := time.Now().UTC()
 	for _, c := range []struct {
@@ -750,8 +751,11 @@ func TestEphemeralKeep(t *testing.T) {
 		{h.Add(ephemeralExpKeep), h.Add(ephemeralExpKeep + EphemeralDedupe)},
 		{h.Add(100 * 24 * time.Hour), h.Add(ephemeralExpKeep + EphemeralDedupe)},
 	} {
-		if got := ephemeralKeep(h, c.exp); !got.Equal(c.want) {
+		if got := ephemeralKeep(h, c.exp, true); !got.Equal(c.want) {
 			t.Errorf("exp %v after handling: kept until %v after, want %v", c.exp.Sub(h), got.Sub(h), c.want.Sub(h))
+		}
+		if got := ephemeralKeep(h, c.exp, false); !got.Equal(h.Add(EphemeralDedupe)) {
+			t.Errorf("rotation off, exp %v after handling: kept until %v after, want %v", c.exp.Sub(h), got.Sub(h), EphemeralDedupe)
 		}
 	}
 }
@@ -794,5 +798,40 @@ func TestAGapEndsAtTheFirstShortCollect(t *testing.T) {
 	}
 	if g := c.takeGap(); g != 5*time.Minute {
 		t.Fatalf("the first short collect ended a gap of %v, want 5m", g)
+	}
+}
+
+// With relay-key rotation off (a single mailbox), an ephemeral mark is
+// kept EphemeralDedupe past its handling, as before, whatever its exp;
+// with rotation on, past its exp (at most ephemeralExpKeep).
+func TestAnEphemeralMarkWithRotationOff(t *testing.T) {
+	for _, rotation := range []bool{false, true} {
+		fx := newRotFx(t)
+		lf := &liveFx{rotFx: fx, cur: fx.mailbox(), live: &liveFeature{}}
+		fx.do(func(m *Manager) {
+			m.opt.RelayKeyRotation = rotation
+			lf.live.alive = m.now()
+			m.addFeature(lf.live)
+		})
+		handled := fx.clk
+		lf.keepaliveExp(lf.cur, handled.Add(30*time.Minute))
+		fx.step()
+		if _, n := lf.live.state(); n != 1 {
+			t.Fatalf("rotation %v: setup: %d handled", rotation, n)
+		}
+		want := handled.Add(EphemeralDedupe)
+		if rotation {
+			want = handled.Add(30*time.Minute + EphemeralDedupe)
+		}
+		fx.do(func(m *Manager) {
+			if len(m.ephemeralSeen) != 1 {
+				t.Fatalf("rotation %v: %d marks", rotation, len(m.ephemeralSeen))
+			}
+			for _, until := range m.ephemeralSeen {
+				if d := until.Sub(want); d < -time.Millisecond || d > time.Millisecond { // exp is carried in ms
+					t.Fatalf("rotation %v: kept until %v after its handling, want %v", rotation, until.Sub(handled), want.Sub(handled))
+				}
+			}
+		})
 	}
 }

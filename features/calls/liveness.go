@@ -54,8 +54,12 @@ func (f *Feature) Tick(s *vault.Session) {
 		case c.State == StateRinging && !now.Before(c.Exp):
 			f.ringTimeout(s, c)
 		case gap && c.State == StateActive && c.Watched:
-			if t, ok := f.alive[c.ID]; !ok || t.Before(now) {
+			t, ok := f.alive[c.ID]
+			if !ok || t.Before(now) {
 				f.alive[c.ID] = now
+			}
+			if !ok {
+				f.heard[c.ID] = now // a first look (after an unlock) hears from it, as lastAlive's does
 			}
 		}
 	}

@@ -21,15 +21,17 @@ import (
 
 // Retention windows (§8.2).
 // ephemeralKeep is how long an ephemeral message's mark is kept (§8.5):
-// EphemeralDedupe after its handling or after its exp, whichever is later,
-// so that a copy collected before its exp and handled within
-// EphemeralDedupe of that collect (a relay-key rotation's hold, heldLong)
-// still finds it. The exp counts at most ephemeralExpKeep past the
-// handling: a peer's far exp cannot keep marks for good, and a copy
-// collected later than that is a redelivery, as before.
-func ephemeralKeep(handled, exp time.Time) time.Time {
+// EphemeralDedupe after its handling; with relay-key rotation on
+// (rotation), after its handling or after its exp, whichever is later, so
+// that a copy collected before its exp and handled within EphemeralDedupe
+// of that collect (a rotation's hold, heldLong) still finds it. The exp
+// counts at most ephemeralExpKeep past the handling: a peer's far exp
+// cannot keep marks for good, and a copy collected later than that is a
+// redelivery, as before. Not only for held messages: a first copy handled
+// just before a rotation starts needs it too.
+func ephemeralKeep(handled, exp time.Time, rotation bool) time.Time {
 	until := handled
-	if exp.After(until) {
+	if rotation && exp.After(until) {
 		until = exp
 	}
 	if lim := handled.Add(ephemeralExpKeep); until.After(lim) {
@@ -1202,7 +1204,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if _, dup := m.ephemeralSeen[key]; dup {
 			return ackNow
 		}
-		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp)
+		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp, m.relayRotation())
 	}
 	if !eph && p.Kind == KindConnection && !m.rateAllow(p.ID, now) {
 		m.audit(now, "rate_limited", p.ID) // §7.3: acked, dropped, audited

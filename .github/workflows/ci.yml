@@ -30,6 +30,14 @@ jobs:
         run: make check-tcb
       - name: the App Attest verifier against a real iPhone (must run, never skip)
         run: make real-attest
+      # Every VAULT-MESSAGING section a Go comment cites exists in the spec at
+      # the vettid.org commit scripts/vault-messaging.lock pins (the test checks
+      # the file's SHA-256 against the lock).
+      - name: VAULT-MESSAGING section citations (pinned spec)
+        run: |
+          commit="$(sed -n 's/^commit=//p' scripts/vault-messaging.lock)"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/VAULT-MESSAGING.md" "https://raw.githubusercontent.com/vettid/vettid.org/$commit/docs/VAULT-MESSAGING.md"
+          VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestVaultMessagingCitations$' -v ./scripts
       # -race on the vault package takes about 6 minutes on a usual runner
       # and over 9 on a slow one, too close to go test's 10-minute default:
       # an explicit timeout, so a slow runner isn't taken for a hang.

@@ -17,6 +17,7 @@ out=""; url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
+    --retry) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -29,6 +30,7 @@ case "$url" in
   */commits/HEAD) f=aws-head.json ;;
   *) echo "stub curl: unknown URL $url" >&2; exit 22 ;;
 esac
+if [ ! -e "$STUB_DIR/$f" ]; then echo "stub curl: $url: 404" >&2; exit 22; fi
 if [ -n "$out" ]; then cp "$STUB_DIR/$f" "$out"; else cat "$STUB_DIR/$f"; fi
 `
 
@@ -36,7 +38,8 @@ if [ -n "$out" ]; then cp "$STUB_DIR/$f" "$out"; else cat "$STUB_DIR/$f"; fi
 // whose first newer release (pinned 6.6.165, so 6.6.166) is not in the
 // CDN index yet: an unknown date, exit 10, the report written. It used to
 // exit silently under pipefail at the date's grep. With the release in the
-// index, its date is read.
+// index, its date is read. An index that cannot be fetched still fails the
+// check (curl's exit code, under set -e).
 func TestCheckCurrentFirstReleaseNotInTheIndexYet(t *testing.T) {
 	for _, tool := range []string{"jq", "awk", "date"} {
 		if _, err := exec.LookPath(tool); err != nil {
@@ -53,7 +56,8 @@ func TestCheckCurrentFirstReleaseNotInTheIndexYet(t *testing.T) {
 			awsCommit = v
 		}
 	}
-	for _, inIndex := range []bool{false, true} {
+	for _, tc := range []struct{ inIndex, noIndex bool }{{false, false}, {true, false}, {false, true}} {
+		inIndex := tc.inIndex
 		dir := t.TempDir()
 		bin := filepath.Join(dir, "bin")
 		if err := os.Mkdir(bin, 0o755); err != nil {
@@ -70,6 +74,9 @@ func TestCheckCurrentFirstReleaseNotInTheIndexYet(t *testing.T) {
 		if inIndex {
 			files["index.html"] += "\n" + `<a href="linux-6.6.166.tar.xz">linux-6.6.166.tar.xz</a>  19-Dec-2026 09:00  1`
 		}
+		if tc.noIndex {
+			delete(files, "index.html") // the index's fetch fails: still a failed check, exit 1
+		}
 		for name, body := range files {
 			mode := os.FileMode(0o644)
 			if name == "bin/curl" {
@@ -84,6 +91,14 @@ func TestCheckCurrentFirstReleaseNotInTheIndexYet(t *testing.T) {
 		cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "STUB_DIR="+dir, "KERNEL_VERSION=6.6.165", "MAX_DAYS_BEHIND=100000")
 		out, err := cmd.CombinedOutput()
 		var exit *exec.ExitError
+		if tc.noIndex {
+			// A failed check: not 0 (current) nor 10 to 13 (a report). Under
+			// set -e the script exits with curl's own code (22 here).
+			if !errors.As(err, &exit) || exit.ExitCode() == 0 || exit.ExitCode() >= 10 && exit.ExitCode() <= 13 {
+				t.Fatalf("no index: %v, want a failed check; output:\n%s", err, out)
+			}
+			continue
+		}
 		if !errors.As(err, &exit) || exit.ExitCode() != 10 {
 			t.Fatalf("in the index %v: %v, want exit 10; output:\n%s", inIndex, err, out)
 		}

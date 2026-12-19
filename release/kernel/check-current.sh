@@ -64,7 +64,10 @@ status=0
       major="${series%%.*}"
       curl -fsSL --retry 3 -o "$tmp/index.html" "https://cdn.kernel.org/pub/linux/kernel/v$major.x/"
       next="$series.$((patch + 1))"
-      first_date="$(grep -o "linux-$next\.tar\.xz</a> *[0-9]*-[A-Za-z]*-[0-9]*" "$tmp/index.html" | awk '{print $NF}' | head -1)"
+      # No match (kernel.org's list can name a release before its index
+      # does): an unknown date, not a failed grep that pipefail would turn
+      # into a silent exit.
+      first_date="$({ grep -o "linux-$next\.tar\.xz</a> *[0-9]*-[A-Za-z]*-[0-9]*" "$tmp/index.html" || true; } | awk '{print $NF}' | head -1)"
       days=""
       if [ -n "$first_date" ]; then
         days=$((($(date -u +%s) - $(date -u -d "$first_date" +%s)) / 86400))

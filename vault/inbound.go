@@ -20,6 +20,30 @@ import (
 )
 
 // Retention windows (§8.2).
+// ephemeralKeep is how long an ephemeral message's mark is kept (§8.5):
+// EphemeralDedupe after its handling; with relay-key rotation on
+// (rotation), after its handling or after its exp, whichever is later, so
+// that a copy collected before its exp and handled within EphemeralDedupe
+// of that collect (a rotation's hold, heldLong) still finds it. The exp
+// counts at most ephemeralExpKeep past the handling: a peer's far exp
+// cannot keep marks for good, and a copy collected later than that is a
+// redelivery, as before. Not only for held messages: a first copy handled
+// just before a rotation starts needs it too.
+func ephemeralKeep(handled, exp time.Time, rotation bool) time.Time {
+	until := handled
+	if rotation && exp.After(until) {
+		until = exp
+	}
+	if lim := handled.Add(ephemeralExpKeep); until.After(lim) {
+		until = lim
+	}
+	return until.Add(EphemeralDedupe)
+}
+
+// ephemeralExpKeep bounds how far past its handling an ephemeral message's
+// exp keeps its mark (ephemeralKeep).
+const ephemeralExpKeep = time.Hour
+
 const (
 	DedupeRetention   = 16 * 24 * time.Hour
 	ResponseRetention = 24 * time.Hour
@@ -708,13 +732,28 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	// mailbox, a lone one's or the main part's, is no longer current).
 	m.unpolled = !collectReturned(c) || !collectsCurrent(c) || m.inHandOff ||
 		m.polledMailbox() != m.st.Relay.Mailbox
-	defer func() { m.notBatch, m.unpolled = false, false }()
+	// Session.HandledThrough: while the collector holds messages back for
+	// their order (a relay-key rotation's freshness window, an old
+	// mailbox's retry_after or failing collects), a keep-alive among them,
+	// or still in a mailbox not collected again, has not been handled.
+	m.horizon = collectHorizon(c)
+	if mc, ok := c.(*multiCollector); ok {
+		m.shortSeen = mc.shortSeen() // for the next collector of several, should this one be dropped
+		if !m.unpolled {
+			m.collectGap = mc.takeGap() // a batch that is no collect leaves it to the next that is
+		}
+	}
+	got := collectStarts(c)
+	defer func() {
+		m.notBatch, m.unpolled, m.horizon, m.msgGot, m.collectGap = false, false, time.Time{}, time.Time{}, 0
+	}()
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)
 	var durable, ephemeral []string
 	processed := make([]bool, len(msgs))
 	for i, msg := range msgs {
+		m.msgGot = got[msg.MsgID]
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
 		m.msgPolled = collectMailbox(c, msg.MsgID, m.polledMailbox())
 		// The mailbox it was collected from: the one polled (collectedFrom),
@@ -1140,7 +1179,19 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	te := m.registry[in.Type]
 	eph := te != nil && te.spec.Ephemeral
-	if err := in.CheckTime(now, !eph); err != nil {
+	// A message held back for its order (§3.4.1, a relay-key rotation's
+	// collector) has its exp judged at the start of the collect that
+	// brought it: the vault had it then (owner decision, GC #30426).
+	expAt := now
+	if !m.msgGot.IsZero() {
+		expAt = m.msgGot
+	}
+	// An ephemeral message held longer than its dedupe is kept
+	// (EphemeralDedupe, from a copy's handling) is refused: another copy
+	// handled before it may be forgotten by now, so this one would be
+	// handled twice (§8.5).
+	heldLong := eph && !m.msgGot.IsZero() && now.Sub(m.msgGot) > EphemeralDedupe
+	if err := in.CheckTimeExpAt(now, expAt, !eph); err != nil || heldLong {
 		m.auditRef(now, "stale_or_future", p.ID, in.ID) // 0.88.7: ref = its inner id
 		return ackAfterFlush
 	}
@@ -1153,7 +1204,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if _, dup := m.ephemeralSeen[key]; dup {
 			return ackNow
 		}
-		m.ephemeralSeen[key] = now
+		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp, m.relayRotation())
 	}
 	if !eph && p.Kind == KindConnection && !m.rateAllow(p.ID, now) {
 		m.audit(now, "rate_limited", p.ID) // §7.3: acked, dropped, audited
@@ -1264,7 +1315,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			return disp(eph)
 		}
 	}
-	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, relayAt: m.relayAt, epoch: ep}
+	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, relayAt: m.relayAt, epoch: ep, heldFrom: m.msgGot}
 	allowed := te.allows(p.Kind) && !(p.Recovering && !recoveryAllowed[in.Type])
 	if (p.Kind == KindAgent || p.Kind == KindDesktop) &&
 		(appOnlyPending(in.Type, in.Body) || m.hasAccess(p, now) && m.appOnlyWithdrawal(in.Type, in.Body)) {
@@ -1711,8 +1762,8 @@ func (m *Manager) prune() {
 			delete(m.st.Responses, k)
 		}
 	}
-	for k, t := range m.ephemeralSeen {
-		if now.Sub(t) > EphemeralDedupe {
+	for k, until := range m.ephemeralSeen {
+		if now.After(until) {
 			delete(m.ephemeralSeen, k)
 		}
 	}

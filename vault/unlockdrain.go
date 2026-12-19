@@ -57,6 +57,28 @@ func collectsCurrent(c Collector) bool {
 	return true
 }
 
+// collectHorizon is, for a collector of several mailboxes during a
+// relay-key rotation (which holds messages back for their order, §3.4.1),
+// the time by which everything the vault had in its mailboxes has been
+// given to a batch (multiCollector.horizon); zero for a lone collector,
+// which holds nothing: the batch's time.
+func collectHorizon(c Collector) time.Time {
+	if mc, ok := c.(*multiCollector); ok {
+		return mc.horizon()
+	}
+	return time.Time{}
+}
+
+// collectStarts is, for the messages a collector of several mailboxes
+// released for the batch, the start of the collect that brought each
+// (nil for a lone collector, whose messages are handled as collected).
+func collectStarts(c Collector) map[string]time.Time {
+	if mc, ok := c.(*multiCollector); ok {
+		return mc.releasedGot()
+	}
+	return nil
+}
+
 // drainingCollect reports whether msgs from c ends the first drain: a
 // collect that returned fewer than max, all given. Of several mailboxes,
 // every one in the set collected so in the latest round that polled (in a

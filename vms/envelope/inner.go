@@ -393,13 +393,20 @@ func (in *Inner) Wipe() {
 // 5 minutes in the future; for durable types also more than 16 days in the
 // past; and reject a message whose `exp` has passed.
 func (in *Inner) CheckTime(now time.Time, durable bool) error {
+	return in.CheckTimeExpAt(now, now, durable)
+}
+
+// CheckTimeExpAt is CheckTime with exp judged at expAt rather than now: a
+// message the vault had at expAt but handles later (one held back for its
+// order, VAULT-MESSAGING §3.4.1).
+func (in *Inner) CheckTimeExpAt(now, expAt time.Time, durable bool) error {
 	if in.TS.Sub(now) > MaxClockSkewFuture {
 		return ErrClockFuture
 	}
 	if durable && now.Sub(in.TS) > MaxDurableAge {
 		return ErrClockPast
 	}
-	if !in.Exp.IsZero() && now.After(in.Exp) {
+	if !in.Exp.IsZero() && expAt.After(in.Exp) {
 		return ErrExpired
 	}
 	return nil

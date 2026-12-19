@@ -49,6 +49,7 @@ type rotWorld struct {
 	blobErr     error                    // every blob upload's answer (nil: stored; relays6_test.go)
 	blobDelErr  map[string]error         // a mailbox's answer to blob deletions (nil: deleted)
 	onBlob      func()                   // runs during each blob upload, outside the lock (relays9b_test.go)
+	onCollect   func(mb string)          // runs in each collect of mb, before it returns, outside the lock (callhold_test.go)
 	blobTo      []string                 // each blob upload's mailbox (relays9b_test.go)
 	deleteErr   map[string]error         // a mailbox's answer to its deletion (nil: deleted, then in deleted)
 	deletedOnce []string                 // the mailboxes asked to be deleted with one attempt (no withRetries)
@@ -87,6 +88,12 @@ type rotCollector struct {
 }
 
 func (c *rotCollector) Next(context.Context) ([]Message, error) {
+	c.w.mu.Lock()
+	hook := c.w.onCollect
+	c.w.mu.Unlock()
+	if hook != nil {
+		hook(c.mb) // a collect that takes time: before it returns, outside the lock
+	}
 	c.w.mu.Lock()
 	defer c.w.mu.Unlock()
 	c.w.collects = append(c.w.collects, c.mb)

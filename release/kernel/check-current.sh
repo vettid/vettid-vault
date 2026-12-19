@@ -13,7 +13,9 @@
 # check itself failed, or kernel.org's answer is not what it should be
 # (never "current" on an answer it cannot read). MAX_DAYS_BEHIND (default
 # 30): exit 12 instead of 10 when the first newer release is older than
-# that. Exit 13: the kernel
+# that (its date from kernel.org's v6.x index, or from releases.json while
+# the index does not list it yet and it is the newest; an older one missing
+# from the index, or a date that cannot be read, is exit 1). Exit 13: the kernel
 # is current but AWS's recipe has new commits.
 set -euo pipefail
 
@@ -65,16 +67,28 @@ status=0
       curl -fsSL --retry 3 -o "$tmp/index.html" "https://cdn.kernel.org/pub/linux/kernel/v$major.x/"
       next="$series.$((patch + 1))"
       # No match (kernel.org's list can name a release before its index
-      # does): an unknown date, not a failed grep that pipefail would turn
-      # into a silent exit.
+      # does) is no failed grep that pipefail would turn into a silent exit.
       first_date="$({ grep -o "linux-$next\.tar\.xz</a> *[0-9]*-[A-Za-z]*-[0-9]*" "$tmp/index.html" || true; } | awk '{print $NF}' | head -1)"
-      days=""
-      if [ -n "$first_date" ]; then
-        days=$((($(date -u +%s) - $(date -u -d "$first_date" +%s)) / 86400))
+      if [ -z "$first_date" ]; then
+        if [ "$next" != "$newest" ]; then
+          # An older release than the newest missing from the index: the
+          # index is not what it should be.
+          echo "check: $next is not in kernel.org's v$major.x index (newest $newest): not understood" >&2
+          exit 1
+        fi
+        # The newest, not in the index yet: releases.json's date is its own.
+        first_date="$released"
       fi
+      # A date date(1) cannot read fails the check here: inside the report
+      # block an arithmetic error would leave it without set -e stopping it.
+      if ! first_s="$(date -u -d "$first_date" +%s 2>/dev/null)"; then
+        echo "check: kernel.org dates $next \"$first_date\": not understood" >&2
+        exit 1
+      fi
+      days=$((($(date -u +%s) - first_s) / 86400))
       curl -fsSL --retry 3 -o "$tmp/sha256sums.asc" "https://cdn.kernel.org/pub/linux/kernel/v$major.x/sha256sums.asc"
       new_sha="$(awk -v f="linux-$newest.tar.xz" '$2 == f {print $1}' "$tmp/sha256sums.asc")"
-      echo "**Linux $newest is out** ($released), $behind point release(s) after the pinned $pinned; the first of them, $next, came out ${first_date:-on an unknown date}${days:+ ($days days ago)}."
+      echo "**Linux $newest is out** ($released), $behind point release(s) after the pinned $pinned; the first of them, $next, came out $first_date ($days days ago)."
       echo
       echo "To pick it up (docs/KERNEL.md, \"A new point release\"): in release/kernel/kernel.lock set"
       echo

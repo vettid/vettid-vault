@@ -224,16 +224,18 @@ Kconfig option that set the default is gone), so AWS's `=on` only
 restated it, and only `=off` stops the kernel from counting the CPU's
 seed (`arch_get_random_seed_longs`: the SMCCC TRNG call where firmware
 offers one, else RNDRRS; on m7g RNDRRS) as enough to start the CSPRNG.
-Its 512 bits are still mixed into the input pool, uncredited, in
-`random_init_early`, so the kernel's own randomness before the CSPRNG is
-ready (drawn from that pool) is no weaker than before. What changes is
-when the CSPRNG is ready, which `getrandom` waits for: the Nitro host
-passes no boot seed (measured on m7g: with `trust_cpu` on, `random: crng
-init done` came in `random_init_early`; with it off, at 1.86 s, once
-`nsm-hwrng` is credited), so it is ready only from the NSM's hardware RNG,
-about 1.9 s into boot. The vault's start waits for that (its `getrandom`
-blocks). Each kernel release's hardware run records when it comes (§8,
-step 3).
+Its words (up to 512 bits) are still mixed into the input pool,
+uncredited, in `random_init_early`, so the kernel's own randomness before
+the CSPRNG is ready (drawn from that pool) is no weaker than before. What
+changes is when the CSPRNG is ready, which `getrandom` waits for: the
+credit must come from elsewhere. The Nitro host passes no boot seed. On
+m7g with 6.6.165, measured in debug mode: `rng_current` is `nsm-hwrng`,
+the only provider available, and `random: crng init done` comes at
+1.86 s (with `trust_cpu` on it came in `random_init_early`). The kernel
+does not make the NSM the only creditor: interrupt and timer-jitter
+entropy are credited too, so which source completed the credit is not
+shown. The vault's start waits for readiness (its `getrandom` blocks).
+Each kernel release's hardware run records when it comes (§8, step 3).
 
 ### nsm.ko
 
@@ -466,7 +468,8 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
 1. The enclave boots (the loader takes the Image, init runs, heartbeat on
    vsock 9000, `RUNNING`, not debug); boot time against 6.6.79.
 2. `kernel.release` (now required) equals the lock's `kernel_release`,
-   6.6.158 for the test EIF; `/proc/cmdline` equals `cmdline`.
+   the kernel of the EIF under test (6.6.165 for `kernel/6.6.165-1`);
+   `/proc/cmdline` equals `cmdline`.
 3. NSM built in: `/dev/nsm` exists without any module load; no `nsm.ko`
    left in `/`; `nsm.measurements` and `nsm.attestation_verifies` pass;
    attested PCR0 equals CI's; record whether `getrandom` blocks, and the
@@ -480,12 +483,13 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    development build is not checked and logs so). It is a selection check:
    it names the provider selected at that instant, and shows neither that
    the NSM's bytes reached the CSPRNG before the first key nor that the
-   NSM is its only source (the CPU's seed is mixed in, uncredited). Record
-   too, from the debug-mode console, when `random: crng init done` comes:
-   after the `Kernel command line:` line (printed after setup_arch and
-   before `random_init_early`), once `nsm-hwrng` is credited
-   (`random.trust_cpu=off`, §4, "Command line"; 1.86 s on m7g with 6.6.165).
-   Before that line would mean a boot seed the host does not pass today.
+   NSM is its only source (the CPU's words are mixed in, uncredited, and
+   interrupt and timer-jitter entropy are credited too). Record too, from
+   the debug-mode console, when `random: crng init done` comes: after the
+   `Kernel command line:` line (printed after setup_arch and before
+   `random_init_early`) with `random.trust_cpu=off` (§4, "Command line";
+   1.86 s on m7g with 6.6.165). Before that line would mean a boot seed
+   the host does not pass today.
    **Record `rng_current`
    and `rng_available` on a real staging enclave before any release
    carries the check** (the self-test's `kernel.hwrng` line,

@@ -7,9 +7,10 @@ import (
 	"github.com/vettid/vettid-vault/internal/featuretest"
 )
 
-// A challenge held back for its order during a relay-key rotation is
-// handled after its exp (judged at its collect, VAULT-MESSAGING §3.4.1):
-// it arrives dead. No pending challenge, no notice to the devices, and no
+// A challenge held back for its order during a relay-key rotation and
+// handled after its exp (the vault judges a durable message's exp at its
+// batch's start, GC #30845; the handler runs later in the batch): it
+// arrives dead. No pending challenge, no notice to the devices, and no
 // ask: no bucket, cooldown or held answer. One handled as collected at its
 // exp is unchanged.
 func TestAChallengeHandledAfterItsExpArrivesDead(t *testing.T) {

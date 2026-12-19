@@ -54,13 +54,13 @@ func hwrngAvailable(root fs.FS) string {
 // hwrngPath) must read exactly nsm-hwrng, as the kernel writes it (with its
 // newline, or without). Any other content (spaces, another case, another
 // name around it, more than hwrngReadMax bytes), an empty or missing file,
-// or one that cannot be read stops a release build (fail closed: the
-// enclave does not start). It is a selection check: rng_current names the
-// provider the kernel has selected at that instant. It shows neither that
-// the NSM's bytes reached the CSPRNG before the first key, nor that the NSM
-// is its only source (random.trust_cpu=on credits the CPU's too). A
-// development build (dev, -tags devenclave) has no NSM device to check and
-// says so on log instead.
+// or one that cannot be read stops a release build (fail closed: the enclave
+// does not start). It is a selection check: rng_current names the provider
+// the kernel has selected at that instant. It shows neither that the NSM's
+// bytes reached the CSPRNG before the first key, nor that the NSM is its
+// only source (the CPU's seed is mixed in, not counted:
+// random.trust_cpu=off). A development build (dev,
+// -tags devenclave) has no NSM device to check and says so on log instead.
 func checkHWRNG(root fs.FS, dev bool, log io.Writer) error {
 	if dev {
 		fmt.Fprintln(log, "vault-enclave: DEVELOPMENT build: the hardware RNG is not checked (a release enclave requires nsm-hwrng)")

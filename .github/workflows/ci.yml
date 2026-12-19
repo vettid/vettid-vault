@@ -186,6 +186,24 @@ jobs:
             fi
           done
 
+  # Every VAULT-MESSAGING section a Go comment cites exists in the spec at
+  # the vettid.org commit scripts/vault-messaging.lock pins (the test checks
+  # the file's SHA-256 against the lock). Its own job: a failed fetch costs
+  # only this check's signal.
+  spec-citations:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: VAULT-MESSAGING section citations (pinned spec)
+        run: |
+          commit="$(sed -n 's/^commit=//p' scripts/vault-messaging.lock)"
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/VAULT-MESSAGING.md" "https://raw.githubusercontent.com/vettid/vettid.org/$commit/docs/VAULT-MESSAGING.md"
+          VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestVaultMessagingCitations$' -v ./scripts
+
   gitleaks:
     # Pinned binary over the full history reachable from the checked-out
     # commit (main plus this branch); not over other branches, whose

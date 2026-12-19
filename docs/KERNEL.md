@@ -216,16 +216,20 @@ reproducibility unless the seed is published, which defeats it).
 
 **Command line**: AWS's, minus `nomodules` (which never did anything: the
 kernel's parameter is `nomodule`; and with `MODULES=n` there is nothing
-to switch off) and minus `random.trust_cpu=on` (owner decision, GC #30556):
-`reboot=k panic=30 pci=off console=ttyS0 root=/dev/ram0`.
-On m7g the kernel's CSPRNG is ready at boot from the seed the hypervisor
-passes (`random: crng init done` at t=0, before setup_arch's
-`smccc: KVM: hypervisor services detected`, so before the early random
-setup that `trust_cpu` acts in); `trust_cpu` added no credit there, only
-the claim that the CPU's RNDR alone may start the CSPRNG. RNDR is still
-mixed in, uncredited. Without a boot seed the CSPRNG would wait for the
-NSM's hardware RNG, which the vault's start already waits for. Each
-kernel release's hardware run checks the boot order (§8, step 3).
+to switch off), and with `random.trust_cpu=off` in place of AWS's
+`random.trust_cpu=on` (owner decisions, GC #30556 and #30787):
+`reboot=k panic=30 pci=off console=ttyS0 random.trust_cpu=off root=/dev/ram0`.
+In 6.6 `trust_cpu` defaults to true (`drivers/char/random.c`; the
+Kconfig option that set the default is gone), so AWS's `=on` only
+restated it, and only `=off` stops the kernel from counting the CPU's
+seed (`arch_get_random_seed_longs`: the SMCCC TRNG call where firmware
+offers one, else RNDRRS; on m7g RNDRRS) as enough to start the CSPRNG. It
+is still mixed in, uncredited. On m7g this changes nothing at boot: the
+CSPRNG is already ready from the seed the hypervisor passes in the device
+tree (`rng-seed`, credited in setup_arch), before `random_init_early`,
+the only step `trust_cpu` acts in. Without that seed the CSPRNG waits for
+the NSM's hardware RNG, which the vault's start already waits for. Each
+kernel release's hardware run records which (§8, step 3).
 
 ### nsm.ko
 
@@ -472,11 +476,14 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    development build is not checked and logs so). It is a selection check:
    it names the provider selected at that instant, and shows neither that
    the NSM's bytes reached the CSPRNG before the first key nor that the
-   NSM is its only source (the hypervisor's boot seed is one too). On a
-   kernel without `random.trust_cpu`, the debug-mode console must show
-   `random: crng init done` at t=0, before
-   `smccc: KVM: hypervisor services detected` (§4, "Command line"); if
-   it comes later, `trust_cpu` goes back before the tag. **Record `rng_current`
+   NSM is its only source (the hypervisor's boot seed is one too). Record
+   too, from the debug-mode console, whether `random: crng init done`
+   comes before the `Kernel command line:` line (printed after setup_arch
+   and before `random_init_early`): before it, the boot seed readied the
+   CSPRNG; after it, the CSPRNG waited for the NSM (`random.trust_cpu=off`,
+   §4, "Command line"), and the time to first hello shows the cost. The
+   timestamps do not tell them apart (they read 0 until `time_init`).
+   **Record `rng_current`
    and `rng_available` on a real staging enclave before any release
    carries the check** (the self-test's `kernel.hwrng` line,
    docs/SMOKE.md, which every release's smoke test records; it exists only

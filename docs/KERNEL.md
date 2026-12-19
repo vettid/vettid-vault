@@ -194,8 +194,14 @@ hardware run measures).
 (`SGETMASK_SYSCALL`, `KCMP`). The `config` CI job lists every difference
 against AWS's config.
 
+**Hardware RNGs**: `HW_RANDOM_VIRTIO=n`, `HW_RANDOM_ARM_SMCCC_TRNG=n`.
+On m7g neither binds to anything (staging release 38's kernel, measured
+in debug mode: `rng_available` is `nsm-hwrng` alone), so they are unused
+code (owner decision, GC #30556). `HW_RANDOM_CN10K` (Marvell's) is still
+on as AWS has it; it binds to nothing on Graviton either.
+
 Kept as AWS has them: `SECCOMP_FILTER`, `VSOCKETS`,
-`VIRTIO_VSOCKETS`, `VIRTIO_MMIO`, `HW_RANDOM_VIRTIO`, `ACPI`, `NET`, `INET`
+`VIRTIO_VSOCKETS`, `VIRTIO_MMIO`, `ACPI`, `NET`, `INET`
 (not used by a release enclave, but not proven unneeded),
 `STACKPROTECTOR_STRONG`, `INIT_STACK_ALL_ZERO`, PAC/BTI/MTE, `KEXEC=n`,
 `IKCONFIG=n`.
@@ -207,8 +213,16 @@ reproducibility unless the seed is published, which defeats it).
 
 **Command line**: AWS's, minus `nomodules` (which never did anything: the
 kernel's parameter is `nomodule`; and with `MODULES=n` there is nothing
-to switch off):
-`reboot=k panic=30 pci=off console=ttyS0 random.trust_cpu=on root=/dev/ram0`.
+to switch off) and minus `random.trust_cpu=on` (owner decision, GC #30556):
+`reboot=k panic=30 pci=off console=ttyS0 root=/dev/ram0`.
+On m7g the kernel's CSPRNG is ready at boot from the seed the hypervisor
+passes (`random: crng init done` at t=0, before setup_arch's
+`smccc: KVM: hypervisor services detected`, so before the early random
+setup that `trust_cpu` acts in); `trust_cpu` added no credit there, only
+the claim that the CPU's RNDR alone may start the CSPRNG. RNDR is still
+mixed in, uncredited. Without a boot seed the CSPRNG would wait for the
+NSM's hardware RNG, which the vault's start already waits for. Each
+kernel release's hardware run checks the boot order (§8, step 3).
 
 ### nsm.ko
 
@@ -455,7 +469,11 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    development build is not checked and logs so). It is a selection check:
    it names the provider selected at that instant, and shows neither that
    the NSM's bytes reached the CSPRNG before the first key nor that the
-   NSM is its only source (`random.trust_cpu=on`). **Record `rng_current`
+   NSM is its only source (the hypervisor's boot seed is one too). On a
+   kernel without `random.trust_cpu`, the debug-mode console must show
+   `random: crng init done` at t=0, before
+   `smccc: KVM: hypervisor services detected` (§4, "Command line"); if
+   it comes later, `trust_cpu` goes back before the tag. **Record `rng_current`
    and `rng_available` on a real staging enclave before any release
    carries the check** (the self-test's `kernel.hwrng` line,
    docs/SMOKE.md, which every release's smoke test records; it exists only
@@ -463,9 +481,10 @@ built from this blob set (artifact `eif-a`), after #88 is in it:
    refusal, but a release enclave's console cannot be read: run the same
    EIF by hand with `nitro-cli run-enclave --debug-mode` and read
    `nitro-cli console`; its PCRs read zero, so that run is for the reading
-   only): the config also enables `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO` and
-   `CN10K`, and one of them at the default quality (1024) would outrank
-   `nsm-hwrng` (1000), so every release enclave would refuse to start. If
+   only): the config enabled `HW_RANDOM_ARM_SMCCC_TRNG`, `VIRTIO` and
+   `CN10K` (the first two now off, §4), and one of them at the default
+   quality (1024) would outrank `nsm-hwrng` (1000), so every release
+   enclave would refuse to start. If
    `rng_current` is not `nsm-hwrng`, the fix is the kernel config, not a
    looser check.
 4. vsock, TLS egress, KMS with attestation, S3 checks; the capacity run

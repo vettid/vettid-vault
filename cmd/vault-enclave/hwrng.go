@@ -58,8 +58,8 @@ func hwrngAvailable(root fs.FS) string {
 // enclave does not start). It is a selection check: rng_current names the
 // provider the kernel has selected at that instant. It shows neither that
 // the NSM's bytes reached the CSPRNG before the first key, nor that the NSM
-// is its only source (random.trust_cpu=on credits the CPU's too). A
-// development build (dev, -tags devenclave) has no NSM device to check and
+// is its only source (the hypervisor's boot seed is one too, and the CPU's
+// RNDR is mixed in, uncredited). A development build (dev, -tags devenclave) has no NSM device to check and
 // says so on log instead.
 func checkHWRNG(root fs.FS, dev bool, log io.Writer) error {
 	if dev {

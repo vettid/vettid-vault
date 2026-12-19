@@ -204,8 +204,9 @@ func TestARotationsHoldDoesNotEndALiveCall(t *testing.T) {
 
 // An old mailbox whose relay asked to wait an hour holds every message of
 // the current mailbox for that hour: no live call ends for it, nor at the
-// release, when the held keep-alives are handled (each judged by its exp
-// at its collect's start) and the count goes on from them.
+// release: the old mailbox's gap starts the count again, and the held
+// keep-alives collected within EphemeralDedupe count (each judged by its
+// exp at its collect's start).
 func TestAnHourLongHoldDoesNotEndALiveCall(t *testing.T) {
 	fx := newLiveFx(t)
 	fx.w.mu.Lock()
@@ -227,8 +228,11 @@ func TestAnHourLongHoldDoesNotEndALiveCall(t *testing.T) {
 	if !failedAt.IsZero() {
 		t.Fatalf("a live device's call ended at %v, at the hour's release", failedAt)
 	}
-	if handled-before < sent {
-		t.Fatalf("%d keep-alives handled after the release, want at least the wait's %d (setup)", handled-before, sent)
+	// Those collected more than EphemeralDedupe before their release are
+	// refused (a copy could be handled twice); the later ones count, and the
+	// old mailbox's gap started the count again at its collect.
+	if n := handled - before; n == 0 || n >= sent {
+		t.Fatalf("%d keep-alives handled after the release, want the last %v's of the wait's %d only", n, EphemeralDedupe, sent)
 	}
 }
 

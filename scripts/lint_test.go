@@ -11,8 +11,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func read(t *testing.T, p string) string {
@@ -130,11 +132,16 @@ func TestHostFiles(t *testing.T) {
 		t.Errorf("deploy/host/SHA256SUMS is stale (make host-sums):\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
 	}
 
-	for _, s := range []string{"install.sh", "vault-host-config", "vault-lifecycle", "chrony-sources-check"} {
+	for _, s := range []string{"install.sh", "vault-host-config", "vault-lifecycle", "chrony-sources-check", "vault-time-check"} {
 		p := filepath.Join(dir, s)
 		src := read(t, p)
-		if !strings.HasPrefix(src, "#!/usr/bin/env bash\n") || !strings.Contains(src, "set -euo pipefail") {
-			t.Errorf("%s: missing shebang or set -euo pipefail", s)
+		// vault-time-check only logs: no -e, so it never stops part way.
+		set := "set -euo pipefail"
+		if s == "vault-time-check" {
+			set = "set -uo pipefail"
+		}
+		if !strings.HasPrefix(src, "#!/usr/bin/env bash\n") || !strings.Contains(src, "\n"+set+"\n") {
+			t.Errorf("%s: missing shebang or %s", s, set)
 		}
 		if st, err := os.Stat(p); err != nil || st.Mode()&0o111 == 0 {
 			t.Errorf("%s is not executable", s)
@@ -203,27 +210,64 @@ func TestHostTimeAndLookups(t *testing.T) {
 	}
 	inst := read(t, filepath.Join(dir, "install.sh"))
 	for _, want := range []string{
+		"install -m 0755 vault-host-config vault-lifecycle vault-time-check /opt/vettid/bin/\n",
 		"install -m 0644 chrony-link-local.sources /etc/chrony.d/link-local-ipv4.sources\n",
 		"install -m 0644 chronyd-default-sources.conf /etc/systemd/system/chronyd.service.d/default-sources.conf\n",
 		"masked=(update-motd.service update-motd.timer update-motd-onboot.timer chrony-config.service chrony-config.timer)\n" +
-			"for u in \"${masked[@]}\"; do\n\tsystemctl disable --now \"$u\" 2>/dev/null || true\n\tsystemctl mask \"$u\"\ndone\n",
-		// The image build's checks: the files (TestChronySourcesCheck), the
-		// masks, and no drop-in adding the public NTP pool.
+			"for u in \"${masked[@]}\"; do\n\tsystemctl disable --now \"$u\" 2>/dev/null || true\n\tsystemctl mask \"$u\"\ndone\n" +
+			"systemctl enable chronyd.service\nsystemctl daemon-reload\n",
+		"if [[ -f /var/lib/update-motd/motd ]]; then\n\t: >/var/lib/update-motd/motd\nfi\n",
+		// The image build's checks: the files (TestChronySourcesCheck),
+		// chronyd, the masks, chronyd's dependencies and start commands.
 		"\nbash chrony-sources-check /\n",
-		"[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) == masked ]] || {\n",
-		"pre=$(systemctl show -p ExecStartPre chronyd.service)\nif [[ $pre == *ntp-pool* ]]; then\n",
+		"[[ -x /usr/sbin/chronyd ]] || {\n\techo \"install.sh: chronyd is not installed\" >&2\n\texit 1\n}\n",
+		"[[ $(systemctl is-enabled chronyd.service 2>/dev/null || true) == enabled ]] || {\n" +
+			"\techo \"install.sh: chronyd.service is not enabled\" >&2\n\texit 1\n}\n",
+		"mapfile -t units < <(systemctl list-unit-files --no-legend --plain 'update-motd*' 'chrony-config*' | awk '{print $1}')\n" +
+			"for u in \"${masked[@]}\" \"${units[@]}\"; do\n" +
+			"\t[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) == masked ]] || {\n" +
+			"\t\techo \"install.sh: $u is not masked\" >&2\n\t\texit 1\n\t}\ndone\n",
+		"for p in Requires Requisite BindsTo; do\n" +
+			"\tfor u in $(systemctl show -p \"$p\" --value chronyd.service); do\n" +
+			"\t\t[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) != masked ]] || {\n" +
+			"\t\t\techo \"install.sh: chronyd.service $p masked $u\" >&2\n\t\t\texit 1\n\t\t}\n\tdone\ndone\n",
+		"mapfile -t cmds < <(systemctl show -p ExecStartPre -p ExecStart chronyd.service | grep -o 'argv\\[\\]=[^;]*')\n" +
+			"for c in \"${cmds[@]}\"; do\n\tc=${c#'argv[]='}\n\tc=${c%' '}\n" +
+			"\tif [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && ($c == *pool* || $c == */run/chrony.d*) ]]; then\n" +
+			"\t\techo \"install.sh: a chronyd start command adds a source: $c\" >&2\n\t\texit 1\n\tfi\ndone\n",
 	} {
 		if !strings.Contains(inst, want) {
 			t.Errorf("install.sh lacks %q", want)
 		}
 	}
+	// chrony-config with USE_AMAZON_NTP_POOL=no links the public NTP pool.
+	if strings.Contains(inst, "USE_AMAZON_NTP_POOL=") {
+		t.Error("install.sh sets USE_AMAZON_NTP_POOL")
+	}
 	cfg := read(t, filepath.Join(dir, "vault-host-config"))
-	if !strings.Contains(cfg, "grep -q '^\\^\\* 169\\.254\\.169\\.123 '") {
-		t.Error("vault-host-config does not check that 169.254.169.123 is selected")
+	for _, want := range []string{
+		"time_budget=$((TIME_CHECK_END_S - SECONDS))\n((time_budget <= 60)) || time_budget=60\n((time_budget >= 0)) || time_budget=0\n" +
+			"/opt/vettid/bin/vault-time-check \"$time_budget\" || log \"warning: time: vault-time-check failed\"\n",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("vault-host-config lacks %q", want)
+		}
 	}
 	unit := read(t, filepath.Join(dir, "vault-host-config.service"))
 	if !regexp.MustCompile(`(?m)^After=.*\bchronyd\.service\b`).MatchString(unit) {
 		t.Error("vault-host-config.service is not ordered after chronyd")
+	}
+	// The time check ends (TIME_CHECK_END_S, plus one chronyc call and a
+	// sleep) before systemd's TimeoutStartSec kills the unit.
+	end := regexp.MustCompile(`\nTIME_CHECK_END_S=\$\{TIME_CHECK_END_S:-(\d+)\}\n`).FindStringSubmatch(cfg)
+	stop := regexp.MustCompile(`(?m)^TimeoutStartSec=(\d+)$`).FindStringSubmatch(unit)
+	if end == nil || stop == nil {
+		t.Fatalf("TIME_CHECK_END_S %q, TimeoutStartSec %q", end, stop)
+	}
+	e, _ := strconv.Atoi(end[1])
+	o, _ := strconv.Atoi(stop[1])
+	if e+10 > o {
+		t.Errorf("TIME_CHECK_END_S %d + 10 s exceeds TimeoutStartSec %d", e, o)
 	}
 }
 
@@ -536,27 +580,40 @@ func TestChronySourcesCheck(t *testing.T) {
 	const stock = "# Use public servers from the pool.ntp.org project.\n#pool 2.pool.ntp.org iburst\n" +
 		"sourcedir /run/chrony.d\nconfdir /etc/chrony.d\nsourcedir /etc/chrony.d\n" +
 		"driftfile /var/lib/chrony/drift\nmakestep 1.0 3\nrtcsync\nkeyfile /etc/chrony.keys\n"
+	const other = "other time sources or directories in "
 	ours := read(t, "../deploy/host/chrony-link-local.sources")
 	cases := []struct {
-		name  string
-		files map[string]string // relative to the root; "" removes the file
-		mode  os.FileMode       // for etc/chrony.d/extra.sources, when set
-		want  string            // "" passes; else a part of the error
+		name       string
+		files      map[string]string // relative to the root; "" leaves the file out
+		unreadable string            // a file made mode 000
+		dir        string            // a directory made in the file's place
+		want       string            // "" passes; else a part of the error
 	}{
-		{"stock", nil, 0, ""},
-		{"a README with server in it", map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}, 0, ""},
-		{"pool in chrony.conf", map[string]string{"etc/chrony.conf": stock + "pool time.aws.com iburst\n"}, 0, "other time sources in /etc/chrony.conf"},
-		{"indented peer", map[string]string{"etc/chrony.conf": stock + "  peer 10.0.0.1\n"}, 0, "other time sources in /etc/chrony.conf"},
-		{"server in a .conf", map[string]string{"etc/chrony.d/foo.conf": "server 10.0.0.2 iburst\n"}, 0, "other time sources in /etc/chrony.d/foo.conf"},
-		{"another .sources", map[string]string{"etc/chrony.d/amazon-pool.sources": "pool time.aws.com iburst\n"}, 0, "other time sources in /etc/chrony.d/amazon-pool.sources"},
-		{"no sourcedir /etc/chrony.d", map[string]string{"etc/chrony.conf": strings.Replace(stock, "sourcedir /etc/chrony.d\n", "", 1)}, 0, "does not read /etc/chrony.d"},
-		{"no link-local source", map[string]string{"etc/chrony.d/link-local-ipv4.sources": ""}, 0, "lacks the link-local server"},
-		{"another link-local address", map[string]string{"etc/chrony.d/link-local-ipv4.sources": "server 169.254.169.124 prefer iburst minpoll 4 maxpoll 4\n"}, 0, "lacks the link-local server"},
-		{"unreadable", map[string]string{"etc/chrony.d/extra.sources": "\n"}, 0o000, "cannot read /etc/chrony.d/extra.sources"},
+		{name: "stock"},
+		{name: "a README with server in it", files: map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}},
+		{name: "comments in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": "# x\n! y\n\n" + ours}},
+		{name: "pool in chrony.conf", files: map[string]string{"etc/chrony.conf": stock + "pool time.aws.com iburst\n"}, want: other + "/etc/chrony.conf"},
+		{name: "Pool in capitals", files: map[string]string{"etc/chrony.d/x.sources": "Pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/x.sources"},
+		{name: "indented peer", files: map[string]string{"etc/chrony.conf": stock + "  peer 10.0.0.1\n"}, want: other + "/etc/chrony.conf"},
+		{name: "server in a .conf", files: map[string]string{"etc/chrony.d/foo.conf": "server 10.0.0.2 iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "another .sources", files: map[string]string{"etc/chrony.d/amazon-pool.sources": "pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/amazon-pool.sources"},
+		{name: "refclock", files: map[string]string{"etc/chrony.d/foo.conf": "refclock PHC /dev/ptp0\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "include", files: map[string]string{"etc/chrony.conf": stock + "include /etc/ntp.conf\n"}, want: other + "/etc/chrony.conf"},
+		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
+		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
+		{name: "a stock line outside chrony.conf", files: map[string]string{"etc/chrony.d/foo.conf": "sourcedir /run/chrony.d\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "no sourcedir /etc/chrony.d", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "sourcedir /etc/chrony.d\n", "", 1)}, want: "does not read /etc/chrony.d"},
+		{name: "no link-local source", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": ""}, want: "cannot read /etc/chrony.d/link-local-ipv4.sources"},
+		{name: "an empty link-local source", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": "# none\n"}, want: "is not just the link-local server"},
+		{name: "another link-local address", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": "server 169.254.169.124 prefer iburst minpoll 4 maxpoll 4\n"}, want: "is not just the link-local server"},
+		{name: "a second line in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": ours + "server 10.0.0.3\n"}, want: "is not just the link-local server"},
+		{name: "no chrony.conf", files: map[string]string{"etc/chrony.conf": ""}, want: "cannot read /etc/chrony.conf"},
+		{name: "a directory", dir: "etc/chrony.d/extra.conf", want: "cannot read /etc/chrony.d/extra.conf"},
+		{name: "unreadable", files: map[string]string{"etc/chrony.d/extra.sources": "\n"}, unreadable: "etc/chrony.d/extra.sources", want: "cannot read /etc/chrony.d/extra.sources"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.mode == 0o000 && tc.want != "" && os.Geteuid() == 0 {
+			if tc.unreadable != "" && os.Geteuid() == 0 {
 				t.Skip("root reads a mode-000 file")
 			}
 			root := t.TempDir()
@@ -564,20 +621,24 @@ func TestChronySourcesCheck(t *testing.T) {
 			for k, v := range tc.files {
 				files[k] = v
 			}
+			if err := os.MkdirAll(filepath.Join(root, "etc/chrony.d"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 			for k, v := range files {
 				if v == "" {
 					continue
 				}
-				p := filepath.Join(root, k)
-				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(p, []byte(v), 0o644); err != nil {
+				if err := os.WriteFile(filepath.Join(root, k), []byte(v), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if tc.want == "cannot read /etc/chrony.d/extra.sources" {
-				if err := os.Chmod(filepath.Join(root, "etc/chrony.d/extra.sources"), tc.mode); err != nil {
+			if tc.dir != "" {
+				if err := os.Mkdir(filepath.Join(root, tc.dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.unreadable != "" {
+				if err := os.Chmod(filepath.Join(root, tc.unreadable), 0); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -587,6 +648,98 @@ func TestChronySourcesCheck(t *testing.T) {
 				t.Fatalf("refused: %v\n%s", err, out)
 			case tc.want != "" && (err == nil || !strings.Contains(string(out), tc.want)):
 				t.Fatalf("got %v %q, want a refusal with %q", err, out, tc.want)
+			}
+		})
+	}
+}
+
+// vault-time-check against a stub chronyc: what it logs for each state of
+// chronyd's sources, that it waits for the selection only within its
+// budget, and that it always exits 0 (the time check never stops a boot).
+func TestVaultTimeCheck(t *testing.T) {
+	const (
+		sel   = "^* 169.254.169.123               3   4   377    12    -21us[  -25us] +/-  301us\n"
+		unsel = "^? 169.254.169.123               0   4     0     -     +0ns[   +0ns] +/-    0ns\n"
+		extra = "^? 54.90.191.9                   4   6     1     2  -1105us[-1105us] +/- 7004us\n"
+		head  = "MS Name/IP address         Stratum Poll Reach LastRx Last sample\n" +
+			"===============================================================================\n"
+		only     = "time: Amazon Time Sync (169.254.169.123) selected, the only source"
+		notSel   = "warning: time: 169.254.169.123 not selected"
+		besides  = "warning: time: sources besides 169.254.169.123: 54.90.191.9"
+		noSource = "warning: time: chronyd lists no time source"
+	)
+	script, err := filepath.Abs("../deploy/host/vault-time-check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		outputs []string // chronyc's output on each call (the last repeats); "HANG" sleeps
+		budget  string
+		want    []string
+		not     []string
+		min     time.Duration // at least this long (it waited)
+		max     time.Duration
+	}{
+		{name: "selected", outputs: []string{head + sel}, budget: "60", want: []string{only, "time source: ^* 169.254.169.123"}, not: []string{"warning"}, max: 3 * time.Second},
+		{name: "selected on the third call", outputs: []string{"", head + unsel, head + sel}, budget: "60", want: []string{only}, not: []string{"warning"}, min: 3 * time.Second, max: 8 * time.Second},
+		{name: "selected with another source", outputs: []string{head + sel + extra}, budget: "60", want: []string{besides, "time source: ^? 54.90.191.9"}, not: []string{only, notSel}, max: 3 * time.Second},
+		{name: "not selected", outputs: []string{head + unsel + extra}, budget: "5", want: []string{notSel, besides}, not: []string{only}, min: 2 * time.Second, max: 8 * time.Second},
+		{name: "no sources", outputs: []string{"506 Cannot talk to daemon\n"}, budget: "3", want: []string{noSource}, not: []string{only, notSel}, max: 6 * time.Second},
+		{name: "no budget", outputs: []string{head + unsel}, budget: "0", want: []string{notSel}, max: 2 * time.Second},
+		{name: "a bad budget", outputs: []string{head + unsel}, budget: "x", want: []string{notSel}, max: 2 * time.Second},
+		{name: "chronyc hangs", outputs: []string{"HANG"}, budget: "4", want: []string{noSource}, min: 3 * time.Second, max: 9 * time.Second},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			for i, o := range tc.outputs {
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("out%d", i)), []byte(o), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The stub counts its calls, records its arguments and prints
+			// out<n>, the last one once the calls run past them.
+			stub := fmt.Sprintf(`#!/usr/bin/env bash
+d=%q
+n=$(cat "$d/n" 2>/dev/null || echo 0)
+echo $((n + 1)) >"$d/n"
+echo "$*" >>"$d/args"
+((n < %d)) || n=%d
+f="$d/out$n"
+[[ $(<"$f") == HANG ]] && exec sleep 30
+cat "$f"
+[[ -s $f && $(<"$f") != 506* ]]
+`, dir, len(tc.outputs)-1, len(tc.outputs)-1)
+			if err := os.WriteFile(filepath.Join(dir, "chronyc"), []byte(stub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("bash", script, tc.budget)
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
+			start := time.Now()
+			out, err := cmd.CombinedOutput()
+			took := time.Since(start)
+			if err != nil {
+				t.Fatalf("exit %v, want 0\n%s", err, out)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(string(out), w) {
+					t.Errorf("lacks %q:\n%s", w, out)
+				}
+			}
+			for _, w := range tc.not {
+				if strings.Contains(string(out), w) {
+					t.Errorf("has %q:\n%s", w, out)
+				}
+			}
+			if took < tc.min || took > tc.max {
+				t.Errorf("took %v, want %v to %v", took, tc.min, tc.max)
+			}
+			for _, a := range strings.Split(strings.TrimSpace(read(t, filepath.Join(dir, "args"))), "\n") {
+				if a != "-n sources -a" {
+					t.Errorf("chronyc %q, want -n sources -a", a)
+				}
 			}
 		})
 	}

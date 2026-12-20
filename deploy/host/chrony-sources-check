@@ -2,36 +2,61 @@
 # chrony-sources-check [ROOT]: run by install.sh at the image build (ROOT
 # /). Fails unless chronyd, as ROOT/etc/chrony.conf configures it, reads
 # /etc/chrony.d and no source but /etc/chrony.d/link-local-ipv4.sources:
-# no server, pool or peer line in chrony.conf, in /etc/chrony.d/*.conf or
-# in another /etc/chrony.d/*.sources. An unreadable file fails it too.
+# - that file holds exactly the link-local server line (comments aside);
+# - no server, pool, peer, refclock or include directive in chrony.conf,
+#   in /etc/chrony.d/*.conf or in another /etc/chrony.d/*.sources;
+# - no confdir or sourcedir but chrony.conf's three stock lines
+#   (sourcedir /run/chrony.d, confdir /etc/chrony.d, sourcedir /etc/chrony.d).
+# chronyd reads directives in any case, so these checks ignore case. A file
+# that cannot be read fails it too.
 set -euo pipefail
 
 root=${1:-/}
 root=${root%/}
 conf=$root/etc/chrony.conf
 ours=$root/etc/chrony.d/link-local-ipv4.sources
+want='server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4'
 
 fail() {
 	echo "chrony-sources-check: $*" >&2
 	exit 1
 }
 
-[[ -r $conf ]] || fail "$conf is not readable"
-grep -qE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" ||
+readable() {
+	[[ -f $1 && -r $1 ]] || fail "cannot read ${1#"$root"}"
+}
+
+readable "$conf"
+grep -qiE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" ||
 	fail "/etc/chrony.conf does not read /etc/chrony.d"
-grep -qxF 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4' "$ours" 2>/dev/null ||
-	fail "/etc/chrony.d/link-local-ipv4.sources lacks the link-local server"
+readable "$ours"
+body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
+[[ $body == "$want" ]] ||
+	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"
+
+# Prints each line of $1 that adds a time source, a directory of them or
+# another file; with $2 = 1 (chrony.conf) the three stock lines pass.
+directives() {
+	awk -v isconf="$2" '
+		{ d = tolower($1) }
+		d ~ /^(server|pool|peer|refclock|include)$/ { print; next }
+		d == "confdir" || d == "sourcedir" {
+			if (isconf == 1 && NF == 2 &&
+				((d == "sourcedir" && ($2 == "/run/chrony.d" || $2 == "/etc/chrony.d")) ||
+				 (d == "confdir" && $2 == "/etc/chrony.d")))
+				next
+			print
+		}' "$1"
+}
 
 shopt -s nullglob
 others=()
 for f in "$conf" "$root"/etc/chrony.d/*.conf "$root"/etc/chrony.d/*.sources; do
 	[[ $f == "$ours" ]] && continue
-	rc=0
-	grep -sqE '^[[:space:]]*(server|pool|peer)[[:space:]]' "$f" || rc=$?
-	case $rc in
-	0) others+=("${f#"$root"}") ;;
-	1) ;;
-	*) fail "cannot read ${f#"$root"}" ;;
-	esac
+	readable "$f"
+	isconf=0
+	[[ $f == "$conf" ]] && isconf=1
+	out=$(directives "$f" "$isconf") || fail "cannot read ${f#"$root"}"
+	[[ -z $out ]] || others+=("${f#"$root"}")
 done
-((${#others[@]} == 0)) || fail "other time sources in ${others[*]}"
+((${#others[@]} == 0)) || fail "other time sources or directories in ${others[*]}"

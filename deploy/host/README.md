@@ -38,10 +38,14 @@ a VPC DHCP option set's NTP servers, now ignored) and `update-motd`
 check-release-update`). Its `chronyd.service.d/default-sources.conf`
 replaces AL2023's drop-in of that name, which adds the public NTP pool
 when chrony-config has not run. The image build fails if chronyd would
-read any other source (`chrony-sources-check`), if one of those units is
-not masked, or if a chronyd drop-in still adds the pool. At boot
-`vault-host-config` logs the sources and whether 169.254.169.123 is
-selected (a warning only, for up to a minute). The launch template's user
+read any other source, source directory or included file
+(`chrony-sources-check`), if chronyd is missing or not enabled, if any
+`update-motd*` or `chrony-config*` unit is not masked or chronyd requires
+one, or if chronyd's start commands still add a source. At boot
+`vault-host-config` runs `vault-time-check`, which logs the sources
+(`chronyc -n sources -a`) and warns, starting `warning: time:`, when
+169.254.169.123 is not selected within a minute, when there is another
+source, or when chronyd lists none (warnings only). The launch template's user
 data must not set cloud-init's `ntp`, `repo_upgrade`, `package_update` or
 `package_upgrade`, which would look names up again.
 

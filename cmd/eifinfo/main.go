@@ -105,7 +105,9 @@ func run(args []string) error {
 
 // mustMatch are the measurements two builds of one release must share;
 // the rest (eif_sha256: nitro-cli's unmeasured metadata; the toolchain of
-// a host build) is printed for the record.
+// a host build; source_date_epoch, which the PCRs already cover through
+// the image's file times; and the fields older releases' files lack) is
+// printed for the record when it differs.
 var mustMatch = []string{"source_commit", "channel", "release", "releasecfg_sha256", "binary_sha256", "parent_sha256",
 	"eif_measured_sha256", "pcr0", "pcr1", "pcr2"}
 
@@ -137,7 +139,7 @@ func match(pa, pb string) error {
 			bad = append(bad, fmt.Sprintf("%s: %v != %v", k, va, vb))
 		}
 	}
-	for _, k := range []string{"eif_sha256", "nitro_cli_version", "blobs_version", "toolchain_lock_sha256"} {
+	for _, k := range []string{"source_date_epoch", "eif_sha256", "nitro_cli_version", "blobs_version", "kernel_lock_sha256", "toolchain_lock_sha256"} {
 		if fmt.Sprint(a[k]) != fmt.Sprint(b[k]) {
 			fmt.Printf("eifinfo: %s differs (not required to match): %v / %v\n", k, a[k], b[k])
 		}

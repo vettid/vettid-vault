@@ -371,8 +371,15 @@ cannot land ahead of the pin. The steps:
    only. With `kernel_hardened=true` the supervisor also starts **no vault
    process** unless lockdown reads `[confidentiality]` (as for the user
    namespace and NSM checks), self-test or not.
-4. **measurements.json** carries `blobs_version` already; add
-   `kernel_lock_sha256`.
+4. **measurements.json** carries `blobs_version` and
+   `kernel_lock_sha256`, both copied from the lock by
+   `scripts/build-eif.sh` for the reader (`toolchain_lock_sha256`, the
+   lock's own hash, already pins them). Releases up to staging 38 do not
+   have `kernel_lock_sha256`; `eifinfo match` prints either when it
+   differs but does not require it to match.
+   `build-eif.sh` refuses to build when the lock's
+   `kernel_lock_sha256` is not `release/kernel/kernel.lock`'s hash (or,
+   on AWS's kernel, is set), and reads the written file back.
 5. PCR0 and PCR1 change (kernel, command line, first ramdisk with init
    and `nsm.ko`); PCR2 changes with the binary. It rides an ordinary
    release with its hardware run.

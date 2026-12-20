@@ -21,7 +21,7 @@ func e1Resent(t *testing.T, fx *rotFx, c string) *OutboxEntry {
 		}
 		u := liveUpdates(m, c)
 		if len(u) != 1 {
-			t.Fatalf("setup: %d updates queued at the advance, want 1", len(u))
+			t.Fatalf("%d updates queued at the advance to K1, want 1", len(u))
 		}
 		upd = u[0]
 	})

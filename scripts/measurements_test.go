@@ -1,6 +1,7 @@
 package scripts
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -162,5 +163,59 @@ func TestMeasurementsBlockArgs(t *testing.T) {
 		if got := fmt.Sprint(m[field]); got != want {
 			t.Errorf("measurements.json %s is %q, want $%s (%q)", field, got, v, want)
 		}
+	}
+}
+
+// The checks build-eif.sh makes of the lock before a pinned-toolchain
+// build, run on a copy of this tree's lock files and on broken ones.
+func TestBuildEIFLockChecks(t *testing.T) {
+	sh := read(t, "build-eif.sh")
+	i, j := strings.Index(sh, "lockval() {"), strings.Index(sh, "command -v docker")
+	if i < 0 || j < i {
+		t.Fatal("build-eif.sh: the lock checks are not found")
+	}
+	script := "set -euo pipefail\nlog() { echo \"build-eif: $*\" >&2; }\n" + sh[i:j] + "echo \"$blobsver $kernlock\"\n"
+	lock, ek, kl := read(t, "../release/eif-toolchain.lock"), read(t, "../release/enclave-kernel"), read(t, "../release/kernel/kernel.lock")
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(kl)))
+	klLine := regexp.MustCompile(`(?m)^kernel_lock_sha256=.*\n`)
+	hard := regexp.MustCompile(`(?m)^kernel_hardened=true$`)
+	cases := []struct {
+		name     string
+		lock, ek string
+		ok       bool
+	}{
+		{"this tree", lock, ek, true},
+		{"line twice", lock + klLine.FindString(lock), ek, false},
+		{"line missing", klLine.ReplaceAllString(lock, ""), ek, false},
+		{"another hash", klLine.ReplaceAllString(lock, "kernel_lock_sha256="+strings.Repeat("0", 64)+"\n"), ek, false},
+		{"AWS's kernel with the line", lock, hard.ReplaceAllString(ek, "kernel_hardened=false"), false},
+		{"AWS's kernel without it", klLine.ReplaceAllString(lock, "kernel_lock_sha256=\n"), hard.ReplaceAllString(ek, "kernel_hardened=false"), true},
+		{"blobs_version missing", regexp.MustCompile(`(?m)^blobs_version=.*\n`).ReplaceAllString(lock, ""), ek, false},
+	}
+	if !hard.MatchString(ek) {
+		t.Skip("this tree uses AWS's kernel: the source-built cases do not apply")
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for p, s := range map[string]string{"release/eif-toolchain.lock": c.lock, "release/enclave-kernel": c.ek, "release/kernel/kernel.lock": kl} {
+				if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(p)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, p), []byte(s), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cmd := exec.Command("bash", "-c", script)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "EIF_BUILDER=x")
+			out, err := cmd.CombinedOutput()
+			if c.ok != (err == nil) {
+				t.Fatalf("ok %v, want %v: %s", err == nil, c.ok, out)
+			}
+			if c.ok && c.name == "this tree" && !strings.Contains(string(out), " "+sum) {
+				t.Fatalf("kernel_lock_sha256 read as %q, want kernel.lock's %s", out, sum)
+			}
+		})
 	}
 }

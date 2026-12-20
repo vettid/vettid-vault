@@ -17,9 +17,11 @@ end=$((SECONDS + budget))
 # -a: chronyc's plain listing hides sources still being resolved (a pool
 # name the DNS firewall refuses stays unresolved).
 selected=
+failed=
 lines=()
 while :; do
-	out=$(timeout 3 chronyc -n sources -a 2>/dev/null) || out=
+	failed=
+	out=$(timeout 3 chronyc -n sources -a 2>/dev/null) || failed=1
 	mapfile -t lines < <(grep -E '^[=#^][*+?x~-] ' <<<"$out" || true)
 	selected=
 	for l in "${lines[@]}"; do
@@ -36,8 +38,16 @@ for l in "${lines[@]}"; do
 	read -r _ name _ <<<"$l"
 	[[ $name == 169.254.169.123 ]] || others+=("$name")
 done
+# A source still being resolved shows as ID#n; -N gives its name.
+if [[ " ${others[*]}" == *" ID#"* ]]; then
+	while read -r l; do
+		log "time source name: $l"
+	done < <(timeout 3 chronyc -N sources -a 2>/dev/null | grep -E '^[=#^][*+?x~-] ' || true)
+fi
 
-if ((${#lines[@]} == 0)); then
+if ((${#lines[@]} == 0)) && [[ -n $failed ]]; then
+	log "warning: time: chronyc cannot read chronyd's sources"
+elif ((${#lines[@]} == 0)); then
 	log "warning: time: chronyd lists no time source"
 elif [[ -z $selected ]]; then
 	log "warning: time: 169.254.169.123 not selected"

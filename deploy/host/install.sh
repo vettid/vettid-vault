@@ -105,11 +105,25 @@ for p in Requires Requisite BindsTo; do
 		}
 	done
 done
-mapfile -t cmds < <(systemctl show -p ExecStartPre -p ExecStart chronyd.service | grep -o 'argv\[\]=[^;]*')
+# chronyd starts as AL2023 ships it: its options (-F 2) from
+# /etc/sysconfig/chronyd only, no -f or directives on the command line.
+[[ $(systemctl show -p ExecStart chronyd.service | grep -o 'argv\[\]=[^;]*') == 'argv[]=/usr/sbin/chronyd $OPTIONS ' &&
+	$(systemctl show -p EnvironmentFiles --value chronyd.service) == '/etc/sysconfig/chronyd (ignore_errors=yes)' &&
+	-z $(systemctl show -p Environment --value chronyd.service) &&
+	$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS=' /etc/sysconfig/chronyd) == 'OPTIONS="-F 2"' ]] || {
+	echo "install.sh: chronyd does not start as AL2023 ships it (ExecStart, OPTIONS)" >&2
+	exit 1
+}
+start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service)
+if [[ $start == *pool* ]]; then
+	echo "install.sh: a chronyd start command names a pool" >&2
+	exit 1
+fi
+mapfile -t cmds < <(grep -o 'argv\[\]=[^;]*' <<<"$start")
 for c in "${cmds[@]}"; do
 	c=${c#'argv[]='}
 	c=${c%' '}
-	if [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && ($c == *pool* || $c == */run/chrony.d*) ]]; then
+	if [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && $c == */run/chrony.d* ]]; then
 		echo "install.sh: a chronyd start command adds a source: $c" >&2
 		exit 1
 	fi

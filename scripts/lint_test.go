@@ -231,9 +231,16 @@ func TestHostTimeAndLookups(t *testing.T) {
 			"\tfor u in $(systemctl show -p \"$p\" --value chronyd.service); do\n" +
 			"\t\t[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) != masked ]] || {\n" +
 			"\t\t\techo \"install.sh: chronyd.service $p masked $u\" >&2\n\t\t\texit 1\n\t\t}\n\tdone\ndone\n",
-		"mapfile -t cmds < <(systemctl show -p ExecStartPre -p ExecStart chronyd.service | grep -o 'argv\\[\\]=[^;]*')\n" +
+		"[[ $(systemctl show -p ExecStart chronyd.service | grep -o 'argv\\[\\]=[^;]*') == 'argv[]=/usr/sbin/chronyd $OPTIONS ' &&\n" +
+			"\t$(systemctl show -p EnvironmentFiles --value chronyd.service) == '/etc/sysconfig/chronyd (ignore_errors=yes)' &&\n" +
+			"\t-z $(systemctl show -p Environment --value chronyd.service) &&\n" +
+			"\t$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS=' /etc/sysconfig/chronyd) == 'OPTIONS=\"-F 2\"' ]] || {\n" +
+			"\techo \"install.sh: chronyd does not start as AL2023 ships it (ExecStart, OPTIONS)\" >&2\n\texit 1\n}\n",
+		"start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service)\n" +
+			"if [[ $start == *pool* ]]; then\n\techo \"install.sh: a chronyd start command names a pool\" >&2\n\texit 1\nfi\n" +
+			"mapfile -t cmds < <(grep -o 'argv\\[\\]=[^;]*' <<<\"$start\")\n" +
 			"for c in \"${cmds[@]}\"; do\n\tc=${c#'argv[]='}\n\tc=${c%' '}\n" +
-			"\tif [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && ($c == *pool* || $c == */run/chrony.d*) ]]; then\n" +
+			"\tif [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && $c == */run/chrony.d* ]]; then\n" +
 			"\t\techo \"install.sh: a chronyd start command adds a source: $c\" >&2\n\t\texit 1\n\tfi\ndone\n",
 	} {
 		if !strings.Contains(inst, want) {
@@ -598,6 +605,7 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "server in a .conf", files: map[string]string{"etc/chrony.d/foo.conf": "server 10.0.0.2 iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "another .sources", files: map[string]string{"etc/chrony.d/amazon-pool.sources": "pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/amazon-pool.sources"},
 		{name: "refclock", files: map[string]string{"etc/chrony.d/foo.conf": "refclock PHC /dev/ptp0\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "initstepslew", files: map[string]string{"etc/chrony.d/foo.conf": "InitStepSlew 10 pool.ntp.org\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "include", files: map[string]string{"etc/chrony.conf": stock + "include /etc/ntp.conf\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
@@ -667,6 +675,8 @@ func TestVaultTimeCheck(t *testing.T) {
 		notSel   = "warning: time: 169.254.169.123 not selected"
 		besides  = "warning: time: sources besides 169.254.169.123: 54.90.191.9"
 		noSource = "warning: time: chronyd lists no time source"
+		noRead   = "warning: time: chronyc cannot read chronyd's sources"
+		unres    = "^? ID#0000000001                0   6     0     -     +0ns[   +0ns] +/-    0ns\n"
 	)
 	script, err := filepath.Abs("../deploy/host/vault-time-check")
 	if err != nil {
@@ -685,10 +695,12 @@ func TestVaultTimeCheck(t *testing.T) {
 		{name: "selected on the third call", outputs: []string{"", head + unsel, head + sel}, budget: "60", want: []string{only}, not: []string{"warning"}, min: 3 * time.Second, max: 8 * time.Second},
 		{name: "selected with another source", outputs: []string{head + sel + extra}, budget: "60", want: []string{besides, "time source: ^? 54.90.191.9"}, not: []string{only, notSel}, max: 3 * time.Second},
 		{name: "not selected", outputs: []string{head + unsel + extra}, budget: "5", want: []string{notSel, besides}, not: []string{only}, min: 2 * time.Second, max: 8 * time.Second},
-		{name: "no sources", outputs: []string{"506 Cannot talk to daemon\n"}, budget: "3", want: []string{noSource}, not: []string{only, notSel}, max: 6 * time.Second},
+		{name: "chronyd down", outputs: []string{"506 Cannot talk to daemon\n"}, budget: "3", want: []string{noRead}, not: []string{only, notSel, noSource}, max: 6 * time.Second},
+		{name: "no sources", outputs: []string{head}, budget: "3", want: []string{noSource}, not: []string{only, notSel, noRead}, max: 6 * time.Second},
+		{name: "an unresolved pool", outputs: []string{head + sel + unres}, budget: "60", want: []string{"sources besides 169.254.169.123: ID#0000000001", "time source name: ^? ID#0000000001"}, not: []string{only}, max: 4 * time.Second},
 		{name: "no budget", outputs: []string{head + unsel}, budget: "0", want: []string{notSel}, max: 2 * time.Second},
 		{name: "a bad budget", outputs: []string{head + unsel}, budget: "x", want: []string{notSel}, max: 2 * time.Second},
-		{name: "chronyc hangs", outputs: []string{"HANG"}, budget: "4", want: []string{noSource}, min: 3 * time.Second, max: 9 * time.Second},
+		{name: "chronyc hangs", outputs: []string{"HANG"}, budget: "4", want: []string{noRead}, min: 3 * time.Second, max: 9 * time.Second},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -737,7 +749,7 @@ cat "$f"
 				t.Errorf("took %v, want %v to %v", took, tc.min, tc.max)
 			}
 			for _, a := range strings.Split(strings.TrimSpace(read(t, filepath.Join(dir, "args"))), "\n") {
-				if a != "-n sources -a" {
+				if a != "-n sources -a" && !(a == "-N sources -a" && strings.Contains(tc.name, "unresolved")) {
 					t.Errorf("chronyc %q, want -n sources -a", a)
 				}
 			}

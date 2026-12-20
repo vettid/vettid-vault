@@ -598,6 +598,7 @@ func TestChronySourcesCheck(t *testing.T) {
 	}{
 		{name: "stock"},
 		{name: "a README with server in it", files: map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}},
+		{name: "SourceDir in capitals", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "sourcedir /etc/chrony.d\n", "SourceDir /etc/chrony.d\n", 1)}},
 		{name: "comments in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": "# x\n! y\n\n" + ours}},
 		{name: "pool in chrony.conf", files: map[string]string{"etc/chrony.conf": stock + "pool time.aws.com iburst\n"}, want: other + "/etc/chrony.conf"},
 		{name: "Pool in capitals", files: map[string]string{"etc/chrony.d/x.sources": "Pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/x.sources"},

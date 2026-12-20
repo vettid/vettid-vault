@@ -84,10 +84,17 @@ func TestE1ResendAtAdvanceToKeyBetween(t *testing.T) {
 				if m.rk.resent[c] {
 					t.Fatal("the resend counted as the unlock's resend")
 				}
-				// An unlock's resend within the hour sends nothing more.
+				// An unlock's resend within the hour sends nothing more, once
+				// the resend is out of the outbox; an hour later it does.
+				now[0].Done = true
+				m.resendAddressUpdates(m.now())
+				if n := len(liveUpdates(m, c)); n != 0 {
+					t.Fatalf("%d updates after an unlock's resend within the hour, want none", n)
+				}
+				rec.Sent = rec.Sent.Add(-addressUpdateResendEvery)
 				m.resendAddressUpdates(m.now())
 				if n := len(liveUpdates(m, c)); n != 1 {
-					t.Fatalf("%d updates after an unlock's resend within the hour, want 1", n)
+					t.Fatalf("%d updates after an unlock's resend an hour on, want 1", n)
 				}
 			})
 		})
@@ -133,4 +140,75 @@ func TestE1ResendGuards(t *testing.T) {
 			})
 		})
 	}
+}
+
+// After the reconnect token for K1 alone, the resend waits for the
+// standing token for K1 and then goes, signed with K1; if instead the held
+// standing token names a key newer than K1, it ends unsent (§3.4.1 S1: an
+// update only on a token naming the key for the peer).
+func TestE1ResendWaitsForTheStandingToken(t *testing.T) {
+	t.Run("standing token for K1 arrives", func(t *testing.T) {
+		fx, c := rk17Fx(t)
+		fx.drain()
+		var k1MB string
+		var upd *OutboxEntry
+		fx.do(func(m *Manager) {
+			k1MB = relayauth.MailboxID(rk17Key(m, 1))
+			fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+			if u := liveUpdates(m, c); len(u) == 1 {
+				upd = u[0]
+			} else {
+				t.Fatalf("setup: %d updates queued at the advance, want 1", len(u))
+			}
+		})
+		n := fx.depositCount()
+		fx.drain()
+		fx.do(func(m *Manager) {
+			if upd.Done || upd.Tried {
+				t.Fatal("the resend was deposited before the standing token for K1 arrived")
+			}
+		})
+		for _, s := range fx.signersTo(c, n) {
+			if s == k1MB {
+				t.Fatal("a deposit was signed with K1 before the standing token for K1 arrived")
+			}
+		}
+		n = fx.depositCount()
+		fx.do(func(m *Manager) { fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1") })
+		fx.drain()
+		got := false
+		for _, s := range fx.signersTo(c, n) {
+			got = got || s == k1MB
+		}
+		fx.do(func(m *Manager) {
+			if !got || !upd.Tried {
+				t.Fatal("the resend was not deposited with K1 once the standing token for K1 arrived")
+			}
+		})
+	})
+	t.Run("held standing token names a newer key", func(t *testing.T) {
+		fx, c := rk17Fx(t)
+		fx.drain()
+		var upd *OutboxEntry
+		fx.do(func(m *Manager) {
+			fx.issue(m, c, TokReconnect, 1, 20*24*time.Hour, "rc-k1")
+			u := liveUpdates(m, c)
+			if len(u) != 1 {
+				t.Fatalf("setup: %d updates queued at the advance, want 1", len(u))
+			}
+			upd = u[0]
+			// A standing token for K2 held while the key for the peer is K1
+			// (as a carried one is held: it moves nothing).
+			m.peer(c).Standing = fx.peerTok(m, c, rk17Key(m, 2), 20*24*time.Hour, "held-k2")
+		})
+		fx.drain()
+		fx.do(func(m *Manager) {
+			if keyFor(m, c) != 1 {
+				t.Fatalf("setup: the key for the peer moved to K%d", keyFor(m, c))
+			}
+			if !upd.Done || upd.Tried {
+				t.Fatal("the resend did not end unsent on a standing token naming K2")
+			}
+		})
+	})
 }

@@ -189,13 +189,20 @@ func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 // that token if only the reconnect token has come). Not while locked, while
 // a rotation of the vault's own is pending, or after a definite refusal
 // ended the resends to p; then §3.4 (b)'s fallback stays. It restarts (b)'s
-// hourly clock (rec.Sent) but does not count as the unlock's resend.
+// hourly clock (rec.Sent) but does not count as the unlock's resend; an
+// update the second write still owed is sent by it.
 // Between two vaults only: toward a device S2 moves only to the current key.
 func (m *Manager) resendAtKeyBetween(p *Peer, rec *RelayRecipient, now time.Time) {
 	if p.Kind != KindConnection || rec.Ended || m.locked || m.st.Relay.Pending != nil {
 		return
 	}
-	m.depositAddressUpdate(p, rec, now)
+	if m.depositAddressUpdate(p, rec, now) {
+		// It announces the current key, as an owed update from the second
+		// write would: that one is sent with it, so that a later
+		// sendAddressUpdates does not end it and queue another inside
+		// §3.4 (b)'s hour.
+		rec.UpdateDue = false
+	}
 }
 
 // standingBehindKeyFor reports whether p is a connection whose held

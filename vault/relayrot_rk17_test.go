@@ -545,8 +545,10 @@ func TestRK17CarriedWaitMatchesAdoption(t *testing.T) {
 	}
 }
 
-// At an advance to a key between, an update still owed stays owed, and an
-// update in the outbox (its links from the key the peer has passed) ends.
+// At an advance to a key between, an update in the outbox (its links from
+// the key the peer has passed) ends, and the resend queued in its place
+// (0.100.21 RK17) also sends an update still owed. While the resend is not
+// queued (here: locked) the owed update stays owed.
 func TestRK17AdvanceBetweenUpdates(t *testing.T) {
 	fx, c := rk17Fx(t)
 	fx.do(func(m *Manager) {
@@ -560,8 +562,18 @@ func TestRK17AdvanceBetweenUpdates(t *testing.T) {
 		if !upd.Done {
 			t.Fatal("the update with links from K0 was not ended at the advance to K1")
 		}
+		if rec.UpdateDue {
+			t.Fatal("an owed update was still owed after the resend at the advance to K1")
+		}
+	})
+	fx2, c2 := rk17Fx(t)
+	fx2.do(func(m *Manager) {
+		rec := m.st.Relay.Recipients[c2]
+		rec.UpdateDue, m.locked = true, true
+		fx2.issue(m, c2, TokStanding, 1, 20*24*time.Hour, "st-k1")
+		m.locked = false
 		if !rec.UpdateDue {
-			t.Fatal("an owed update was no longer owed after an advance to a key between")
+			t.Fatal("an owed update was no longer owed after an advance with no resend")
 		}
 	})
 }

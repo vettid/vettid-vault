@@ -377,6 +377,9 @@ cannot land ahead of the pin. The steps:
    lock's own hash, already pins them). Releases up to staging 38 do not
    have `kernel_lock_sha256`; `eifinfo match` prints either when it
    differs but does not require it to match.
+   `build-eif.sh` refuses to build when the lock's
+   `kernel_lock_sha256` is not `release/kernel/kernel.lock`'s hash (or,
+   on AWS's kernel, is set), and reads the written file back.
 5. PCR0 and PCR1 change (kernel, command line, first ramdisk with init
    and `nsm.ko`); PCR2 changes with the binary. It rides an ordinary
    release with its hardware run.

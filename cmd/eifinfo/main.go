@@ -24,6 +24,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -112,21 +113,30 @@ func run(args []string) error {
 var mustMatch = []string{"source_commit", "channel", "release", "releasecfg_sha256", "binary_sha256", "parent_sha256",
 	"eif_measured_sha256", "pcr0", "pcr1", "pcr2"}
 
-func match(pa, pb string) error {
-	read := func(p string) (map[string]any, error) {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
-		}
-		// Numbers as written (source_date_epoch, release), not as float64.
-		d := json.NewDecoder(bytes.NewReader(b))
-		d.UseNumber()
-		var m map[string]any
-		if err := d.Decode(&m); err != nil {
-			return nil, fmt.Errorf("%s: %w", p, err)
-		}
-		return m, nil
+// readMeasurements reads a measurements.json: one JSON object and nothing
+// after it, numbers as written (source_date_epoch, release), not as float64.
+func readMeasurements(p string) (map[string]any, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
 	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var m map[string]any
+	if err := d.Decode(&m); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if m == nil {
+		return nil, fmt.Errorf("%s: not a JSON object", p)
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%s: data after the JSON object", p)
+	}
+	return m, nil
+}
+
+func match(pa, pb string) error {
+	read := readMeasurements
 	a, err := read(pa)
 	if err != nil {
 		return err

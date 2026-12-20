@@ -67,6 +67,45 @@ case "$channel" in
   *) log "FAIL unknown CHANNEL $channel (prod, staging or none)"; exit 1 ;;
 esac
 
+# With the pinned toolchain the lock names the kernel blob set's release
+# (blobs_version) and, for a source-built kernel (release/enclave-kernel
+# kernel_hardened=true), the SHA-256 of the recipe's kernel.lock the set
+# was built from (kernel_lock_sha256); measurements.json carries both, for
+# the reader (the lock's own hash, toolchain_lock_sha256, pins them). Each
+# is checked here, before the build: one line, of the right form, and the
+# kernel.lock hash the one in this tree. On AWS's kernel (false) there is
+# no kernel.lock behind the set, and the line must be absent or empty.
+lockval() {
+  local n
+  n="$(grep -c "^$1=" release/eif-toolchain.lock || true)"
+  [ "$n" = 1 ] || { log "FAIL release/eif-toolchain.lock has $n $1= lines, want 1"; return 1; }
+  sed -n "s/^$1=//p" release/eif-toolchain.lock
+}
+blobsver=""
+kernlock=""
+if [ -n "${EIF_BUILDER:-}" ]; then
+  blobsver="$(lockval blobs_version)"
+  [[ "$blobsver" =~ ^[A-Za-z0-9._-]+$ ]] || { log "FAIL blobs_version '$blobsver' in release/eif-toolchain.lock"; exit 1; }
+  hardened="$(sed -n 's/^kernel_hardened=//p' release/enclave-kernel)"
+  case "$hardened" in
+    true)
+      kernlock="$(lockval kernel_lock_sha256)"
+      want="$(sha256sum release/kernel/kernel.lock | cut -d' ' -f1)"
+      if ! [[ "$kernlock" =~ ^[0-9a-f]{64}$ ]] || [ "$kernlock" != "$want" ]; then
+        log "FAIL kernel_lock_sha256 '$kernlock' in release/eif-toolchain.lock is not release/kernel/kernel.lock's $want"
+        exit 1
+      fi
+      ;;
+    false)
+      if [ -n "$(sed -n 's/^kernel_lock_sha256=//p' release/eif-toolchain.lock)" ]; then
+        log "FAIL kernel_lock_sha256 set in release/eif-toolchain.lock while release/enclave-kernel says kernel_hardened=false"
+        exit 1
+      fi
+      ;;
+    *) log "FAIL release/enclave-kernel: kernel_hardened '$hardened' (true or false)"; exit 1 ;;
+  esac
+fi
+
 command -v docker >/dev/null || { log "FAIL docker not found"; exit 1; }
 command -v "$go" >/dev/null || { log "FAIL go not found (set GO)"; exit 1; }
 if [ -z "${EIF_BUILDER:-}" ]; then
@@ -117,17 +156,11 @@ fi
 "$go" run ./cmd/eifinfo pcrs "$out/vault-enclave.eif" "$out/build-enclave.json" >&2
 "$go" run ./cmd/eifinfo describe "$out/vault-enclave.eif" >"$out/eif.json"
 
-# With the pinned toolchain: the lock's SHA-256, the kernel blob set's
-# release (blobs_version) and the SHA-256 of the kernel recipe's
-# kernel.lock the set was built from (kernel_lock_sha256), both read from
-# the lock for the reader: the lock's hash already pins them.
+# With the pinned toolchain: the lock's SHA-256 (blobs_version and
+# kernel_lock_sha256 were read and checked above).
 locksum=""
-blobsver=""
-kernlock=""
 if [ -n "${EIF_BUILDER:-}" ]; then
   locksum="$(sha256sum release/eif-toolchain.lock | cut -d' ' -f1)"
-  blobsver="$(sed -n 's/^blobs_version=//p' release/eif-toolchain.lock)"
-  kernlock="$(sed -n 's/^kernel_lock_sha256=//p' release/eif-toolchain.lock)"
 fi
 
 python3 - "$out/eif.json" "$commit" "$binsum" "$channel" "$cfgsum" "$release" "$parentsum" "$nitro_version" "$locksum" "$SOURCE_DATE_EPOCH" "$blobsver" "$kernlock" <<'PY' | tee "$out/measurements.json"
@@ -149,5 +182,13 @@ print(json.dumps({
     "kernel_lock_sha256": sys.argv[12],
     "toolchain_lock_sha256": sys.argv[9],
 }, indent=2))
+PY
+# Read back what was written: the lock's values, each in its own field.
+python3 - "$out/measurements.json" "$blobsver" "$kernlock" "$locksum" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+for k, want in (("blobs_version", sys.argv[2]), ("kernel_lock_sha256", sys.argv[3]), ("toolchain_lock_sha256", sys.argv[4])):
+    if m.get(k) != want:
+        sys.exit("build-eif: FAIL measurements.json %s is %r, want %r" % (k, m.get(k), want))
 PY
 log "PASS EIF at $out/vault-enclave.eif"

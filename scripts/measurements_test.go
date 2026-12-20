@@ -1,6 +1,11 @@
 package scripts
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -73,14 +78,89 @@ func TestMeasurementsFields(t *testing.T) {
 		}
 	}
 
+	// Each lock line the build reads (lockval) is one the lock sets, once;
+	// kernel_lock_sha256 only for a source-built kernel: on AWS's
+	// (kernel_hardened=false) it is absent or empty.
 	lock := read(t, "../release/eif-toolchain.lock")
-	reads := regexp.MustCompile(`sed -n 's/\^([a-z0-9_]+)=//p' release/eif-toolchain.lock`).FindAllStringSubmatch(sh, -1)
+	hardened := regexp.MustCompile(`(?m)^kernel_hardened=true$`).MatchString(read(t, "../release/enclave-kernel"))
+	reads := regexp.MustCompile(`\$\(lockval ([a-z0-9_]+)\)`).FindAllStringSubmatch(sh, -1)
 	if len(reads) < 2 {
 		t.Fatalf("build-eif.sh: %d lock lines read, want blobs_version and kernel_lock_sha256 at least", len(reads))
 	}
 	for _, m := range reads {
-		if !regexp.MustCompile(`(?m)^` + m[1] + `=\S+$`).MatchString(lock) {
-			t.Errorf("build-eif.sh reads %s, which the lock does not set", m[1])
+		n := len(regexp.MustCompile(`(?m)^`+m[1]+`=\S+$`).FindAllString(lock, -1))
+		switch {
+		case m[1] == "kernel_lock_sha256" && !hardened:
+			if n != 0 {
+				t.Errorf("the lock sets kernel_lock_sha256 for AWS's kernel")
+			}
+		case n != 1:
+			t.Errorf("build-eif.sh reads %s, which the lock sets %d times, want once", m[1], n)
+		}
+	}
+}
+
+// The measurements block of build-eif.sh, run with a distinct value in
+// each argument: every field takes the argument it names (a field reading
+// its neighbour's argument passes the checks of names alone).
+func TestMeasurementsBlockArgs(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("no python3")
+	}
+	sh := read(t, "build-eif.sh")
+	call := regexp.MustCompile(`(?m)^python3 - "\$out/eif\.json" (.*) <<'PY' \| tee "\$out/measurements\.json"\n((?s:.*?))\nPY\n`).FindStringSubmatch(sh)
+	if call == nil {
+		t.Fatal("build-eif.sh: the measurements block is not found")
+	}
+	var args []string
+	for _, a := range regexp.MustCompile(`"\$([A-Za-z_]+)"`).FindAllStringSubmatch(call[1], -1) {
+		args = append(args, a[1])
+	}
+	// What each field must hold, by the shell variable it comes from.
+	from := map[string]string{
+		"source_commit": "commit", "binary_sha256": "binsum", "channel": "channel", "releasecfg_sha256": "cfgsum",
+		"release": "release", "parent_sha256": "parentsum", "nitro_cli_version": "nitro_version",
+		"toolchain_lock_sha256": "locksum", "source_date_epoch": "SOURCE_DATE_EPOCH", "blobs_version": "blobsver",
+		"kernel_lock_sha256": "kernlock",
+	}
+	val := func(v string) string { // numbers for the int() fields, a tag for the rest
+		for i, a := range args {
+			if a == v {
+				if v == "release" || v == "SOURCE_DATE_EPOCH" {
+					return fmt.Sprint(1000 + i)
+				}
+				return "v-" + v
+			}
+		}
+		return ""
+	}
+	dir := t.TempDir()
+	eif := filepath.Join(dir, "eif.json")
+	if err := os.WriteFile(eif, []byte(`{"eif_sha256":"e","eif_measured_sha256":"m","pcr0":"0","pcr1":"1","pcr2":"2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	argv := []string{"-I", "-", eif}
+	for _, a := range args {
+		argv = append(argv, val(a))
+	}
+	cmd := exec.Command("python3", argv...)
+	cmd.Stdin = strings.NewReader(call[2])
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the measurements block: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatal(err)
+	}
+	for field, v := range from {
+		want := val(v)
+		if want == "" {
+			t.Errorf("build-eif.sh does not pass $%s to the measurements block", v)
+			continue
+		}
+		if got := fmt.Sprint(m[field]); got != want {
+			t.Errorf("measurements.json %s is %q, want $%s (%q)", field, got, v, want)
 		}
 	}
 }

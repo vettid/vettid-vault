@@ -110,13 +110,21 @@ func TestE1ResendNotQueuedKeepsTheOwedUpdate(t *testing.T) {
 }
 
 // RK17 resends at an advance to a key between whatever S1's state: a
-// connection whose S1 went stale gets the resend, and stays stale.
+// connection whose S1 ended stale (as S1's end leaves it: the record
+// stale, the connection stale) gets the resend, and stays stale.
 func TestE1ResendToAStaleS1(t *testing.T) {
 	fx, c := rk17Fx(t)
-	fx.do(func(m *Manager) { m.st.Relay.Recipients[c].Stale = true })
+	fx.do(func(m *Manager) {
+		p, rec := m.peer(c), m.st.Relay.Recipients[c]
+		rec.Stale = true
+		m.s1EndStale(p, rec, false, m.now())
+		if p.State != PeerStale {
+			t.Fatalf("setup: the connection is %s after S1 ended stale, want stale", p.State)
+		}
+	})
 	e1Resent(t, fx, c)
 	fx.do(func(m *Manager) {
-		if !m.st.Relay.Recipients[c].Stale {
+		if !m.st.Relay.Recipients[c].Stale || m.peer(c).State != PeerStale {
 			t.Fatal("an advance to a key between ended a stale S1")
 		}
 	})

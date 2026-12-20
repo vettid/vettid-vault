@@ -174,8 +174,28 @@ func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 	m.endUpdates(p.ID)
 	if cur {
 		rec.UpdateDue = false
+	} else {
+		m.resendAtKeyBetween(p, rec, now)
 	}
 	return true
+}
+
+// resendAtKeyBetween is §3.4.2 RK17's resend at an advance to a key between
+// (VAULT-MESSAGING 0.100.21): in the advance's write, with the updates
+// still in the outbox just ended (endUpdates), one new update is queued as
+// §3.4 (b)'s resend builds it (a new inner id, links from the new key for p
+// to the current key, tokens for p's current key, identity links sealed
+// afresh), deposited on p's standing token for the new key (it waits for
+// that token if only the reconnect token has come). Not while locked, while
+// a rotation of the vault's own is pending, or after a definite refusal
+// ended the resends to p; then §3.4 (b)'s fallback stays. It restarts (b)'s
+// hourly clock (rec.Sent) but does not count as the unlock's resend.
+// Between two vaults only: toward a device S2 moves only to the current key.
+func (m *Manager) resendAtKeyBetween(p *Peer, rec *RelayRecipient, now time.Time) {
+	if p.Kind != KindConnection || rec.Ended || m.locked || m.st.Relay.Pending != nil {
+		return
+	}
+	m.depositAddressUpdate(p, rec, now)
 }
 
 // standingBehindKeyFor reports whether p is a connection whose held

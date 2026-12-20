@@ -173,6 +173,56 @@ func TestHostFiles(t *testing.T) {
 	}
 }
 
+// The host's time and its background lookups: chronyd's one source is
+// Amazon Time Sync at its link-local address (no name to resolve), the
+// units that look up time.aws.com, the public NTP pool or the package
+// repositories are masked, and the image build checks there is no other
+// source.
+func TestHostTimeAndLookups(t *testing.T) {
+	const dir = "../deploy/host"
+	src := read(t, filepath.Join(dir, "chrony-link-local.sources"))
+	var directives []string
+	for _, l := range strings.Split(src, "\n") {
+		if l = strings.TrimSpace(l); l != "" && !strings.HasPrefix(l, "#") {
+			directives = append(directives, l)
+		}
+	}
+	if len(directives) != 1 || directives[0] != "server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4" {
+		t.Errorf("chrony-link-local.sources: %q, want the one link-local server", directives)
+	}
+	// Its directives: only the [Service] section and the run directory.
+	dropin := read(t, filepath.Join(dir, "chronyd-default-sources.conf"))
+	var lines []string
+	for _, l := range strings.Split(dropin, "\n") {
+		if l != "" && !strings.HasPrefix(l, "#") {
+			lines = append(lines, l)
+		}
+	}
+	if strings.Join(lines, "\n") != "[Service]\nExecStartPre=/usr/bin/mkdir -p /run/chrony.d" {
+		t.Errorf("chronyd-default-sources.conf: %q", lines)
+	}
+	inst := read(t, filepath.Join(dir, "install.sh"))
+	for _, want := range []string{
+		"install -m 0644 chrony-link-local.sources /etc/chrony.d/link-local-ipv4.sources\n",
+		"install -m 0644 chronyd-default-sources.conf /etc/systemd/system/chronyd.service.d/default-sources.conf\n",
+		"for u in update-motd.service update-motd.timer chrony-config.service chrony-config.timer; do\n" +
+			"\tsystemctl disable --now \"$u\" 2>/dev/null || true\n\tsystemctl mask \"$u\"\ndone\n",
+		"\"install.sh: other time sources in ",
+	} {
+		if !strings.Contains(inst, want) {
+			t.Errorf("install.sh lacks %q", want)
+		}
+	}
+	cfg := read(t, filepath.Join(dir, "vault-host-config"))
+	if !strings.Contains(cfg, "grep -q '^\\^\\* 169\\.254\\.169\\.123 '") {
+		t.Error("vault-host-config does not check that 169.254.169.123 is selected")
+	}
+	unit := read(t, filepath.Join(dir, "vault-host-config.service"))
+	if !regexp.MustCompile(`(?m)^After=.*\bchronyd\.service\b`).MatchString(unit) {
+		t.Error("vault-host-config.service is not ordered after chronyd")
+	}
+}
+
 // The EIF toolchain (VAULT-RELEASES §5.1): the builder's base image is the
 // lock's, pinned by digest; the lock pins the nitro-cli packages and every
 // blob by SHA-256; the release workflow pins every action by commit.

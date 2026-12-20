@@ -34,6 +34,15 @@ install -m 0644 allocator.yaml /etc/nitro_enclaves/allocator.yaml
 install -m 0644 vettid.logrotate /etc/logrotate.d/vettid
 install -m 0644 vault-host-config.service vault-parent.service vault-enclave.service vault-lifecycle.service /etc/systemd/system/
 
+# The host's one time source is Amazon Time Sync at its link-local address,
+# reached without DNS: no time.aws.com (chrony-config's pool) and no public
+# NTP pool (chronyd's fallback when chrony-config has not run), both names
+# the DNS firewall refuses. A regular file in /etc/chrony.d also stops
+# chrony-config adding sources, should it ever run.
+install -d -m 0755 /etc/chrony.d /etc/systemd/system/chronyd.service.d
+install -m 0644 chrony-link-local.sources /etc/chrony.d/link-local-ipv4.sources
+install -m 0644 chronyd-default-sources.conf /etc/systemd/system/chronyd.service.d/default-sources.conf
+
 systemctl daemon-reload
 systemctl enable nitro-enclaves-allocator.service vault-host-config.service vault-enclave.service \
 	vault-parent.service vault-lifecycle.service
@@ -48,5 +57,32 @@ for t in dnf-makecache.timer dnf-automatic.timer dnf-automatic-install.timer \
 	systemctl disable --now "$t" 2>/dev/null || true
 	systemctl mask "$t"
 done
+
+# update-motd runs dnf (updateinfo, check-release-update) at each boot and
+# every 12-24 h; chrony-config writes the time.aws.com pool (and runs every
+# 30 minutes).
+for u in update-motd.service update-motd.timer chrony-config.service chrony-config.timer; do
+	systemctl disable --now "$u" 2>/dev/null || true
+	systemctl mask "$u"
+done
+
+# Fail the image build if chronyd would read any other source.
+grep -qE '^sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' /etc/chrony.conf || {
+	echo "install.sh: /etc/chrony.conf does not read /etc/chrony.d" >&2
+	exit 1
+}
+shopt -s nullglob
+others=()
+for f in /etc/chrony.conf /etc/chrony.d/*.conf /etc/chrony.d/*.sources; do
+	[[ $f == /etc/chrony.d/link-local-ipv4.sources ]] && continue
+	if grep -qE '^[[:space:]]*(server|pool|peer)[[:space:]]' "$f"; then
+		others+=("$f")
+	fi
+done
+shopt -u nullglob
+((${#others[@]} == 0)) || {
+	echo "install.sh: other time sources in ${others[*]}" >&2
+	exit 1
+}
 
 echo "install.sh: installed; units enabled (not started)"

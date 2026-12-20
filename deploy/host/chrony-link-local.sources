@@ -1,0 +1,3 @@
+# The vault host's one time source: Amazon Time Sync at its link-local
+# address, reached without DNS (install.sh: /etc/chrony.d/link-local-ipv4.sources).
+server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4

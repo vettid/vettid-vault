@@ -29,6 +29,17 @@ enables `nitro-enclaves-allocator`, `vault-host-config`, `vault-enclave`,
 `vault-parent` and `vault-lifecycle`, and masks the dnf timers (the host's
 DNS firewall blocks the repositories).
 
+It also leaves chronyd one time source, Amazon Time Sync at its link-local
+address 169.254.169.123 (`/etc/chrony.d/link-local-ipv4.sources`), and
+masks the units that would look names up that the DNS firewall refuses:
+`chrony-config` (service and timer, which add the `time.aws.com` pool) and
+`update-motd` (service and timer, which run `dnf updateinfo` and `dnf
+check-release-update`). Its `chronyd.service.d/default-sources.conf`
+replaces AL2023's drop-in of that name, which adds the public NTP pool
+when chrony-config has not run. The image build fails if chronyd would
+read any other source. At boot `vault-host-config` logs the sources and
+whether 169.254.169.123 is selected (a warning only, after a minute).
+
 After changing a file here, regenerate the sums with `make host-sums`
 (`go test ./scripts/` fails on a stale `SHA256SUMS`). The release's
 vettid.org entry pins `sha256sum deploy/host/SHA256SUMS` at C

@@ -179,4 +179,24 @@ if [[ -x $CWA_CTL && -r $CWA_TEMPLATE ]]; then
 else
 	log "warning: CloudWatch agent or template missing; host logs stay local"
 fi
+
+# --- time (logged only; a failure here does not stop the vault) ---
+# install.sh leaves chronyd one source, Amazon Time Sync at 169.254.169.123.
+# Up to a minute for it to be selected; the sources go to the host log.
+time_ok=
+for _ in $(seq 30); do
+	if sources=$(chronyc -n sources 2>/dev/null) && grep -q '^\^\* 169\.254\.169\.123 ' <<<"$sources"; then
+		time_ok=1
+		break
+	fi
+	sleep 2
+done
+while read -r line; do
+	log "time source: $line"
+done < <(grep -E '^[=#^][*+?x~-] ' <<<"${sources:-}" || true)
+if [[ -n $time_ok ]]; then
+	log "time: Amazon Time Sync (169.254.169.123) selected"
+else
+	log "warning: time: 169.254.169.123 not selected after a minute"
+fi
 log "done"

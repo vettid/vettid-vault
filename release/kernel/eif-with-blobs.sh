@@ -44,9 +44,9 @@ sleep 1
 sum() { sha256sum "$blobs/$1" | cut -d' ' -f1; }
 python3 - "$lock" "$kver" "http://$gw:$port/vettid-enclave-blobs.txz" \
   "$(sum vettid-enclave-blobs.txz)" "$(sum Image)" "$(sum Image.config)" "$(sum cmdline)" \
-  "$(sum init)" "$(sum linuxkit)" "$(sum nsm.ko)" <<'PY'
+  "$(sum init)" "$(sum linuxkit)" "$(sum nsm.ko)" "$(sha256sum release/kernel/kernel.lock | cut -d' ' -f1)" <<'PY'
 import re, sys
-p, kver, url, arch, *blob = sys.argv[1:]
+p, kver, url, arch, *blob, klock = sys.argv[1:]
 s = open(p).read()
 def setv(k, v):
     global s
@@ -55,6 +55,9 @@ def setv(k, v):
 setv("blobs_version", "vettid-test-" + kver)
 setv("blobs_url", url)
 setv("blobs_dir", "vettid-enclave-blobs/aarch64")
+# The test set is built from this tree's recipe: its kernel.lock, not the
+# adopted set's (measurements.json names it as kernel_lock_sha256).
+setv("kernel_lock_sha256", klock)
 s, n = re.subn(r"(?m)^[0-9a-f]{64}(  /toolchain/)enclaves-blobs\.txz$", arch + r"\1enclaves-blobs.txz", s)
 assert n == 1
 for name, h in zip(["Image", "Image.config", "cmdline", "init", "linuxkit", "nsm.ko"], blob):

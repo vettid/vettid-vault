@@ -18,12 +18,10 @@ func TestMeasurementsFields(t *testing.T) {
 	if i < 0 || j < i {
 		t.Fatal("build-eif.sh: the measurements block is not found")
 	}
+	// Every key, several on a line included ("pcr0": e["pcr0"], "pcr1": ...);
+	// a value's e["..."] has no colon after it.
 	var built []string
-	for _, m := range regexp.MustCompile(`(?m)^\s*"([a-z0-9_]+)":`).FindAllStringSubmatch(sh[i:j], -1) {
-		built = append(built, m[1])
-	}
-	// "pcr0": e["pcr0"], "pcr1": ... share a line.
-	for _, m := range regexp.MustCompile(`"(pcr[0-9])":`).FindAllStringSubmatch(sh[i:j], -1) {
+	for _, m := range regexp.MustCompile(`"([a-z0-9_]+)"\s*:`).FindAllStringSubmatch(sh[i:j], -1) {
 		if !slices.Contains(built, m[1]) {
 			built = append(built, m[1])
 		}
@@ -76,7 +74,11 @@ func TestMeasurementsFields(t *testing.T) {
 	}
 
 	lock := read(t, "../release/eif-toolchain.lock")
-	for _, m := range regexp.MustCompile(`sed -n 's/\^([a-z0-9_]+)=//p' release/eif-toolchain.lock`).FindAllStringSubmatch(sh, -1) {
+	reads := regexp.MustCompile(`sed -n 's/\^([a-z0-9_]+)=//p' release/eif-toolchain.lock`).FindAllStringSubmatch(sh, -1)
+	if len(reads) < 2 {
+		t.Fatalf("build-eif.sh: %d lock lines read, want blobs_version and kernel_lock_sha256 at least", len(reads))
+	}
+	for _, m := range reads {
 		if !regexp.MustCompile(`(?m)^` + m[1] + `=\S+$`).MatchString(lock) {
 			t.Errorf("build-eif.sh reads %s, which the lock does not set", m[1])
 		}

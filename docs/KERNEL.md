@@ -372,10 +372,11 @@ cannot land ahead of the pin. The steps:
    process** unless lockdown reads `[confidentiality]` (as for the user
    namespace and NSM checks), self-test or not.
 4. **measurements.json** carries `blobs_version` and
-   `kernel_lock_sha256`, both from the lock (`scripts/build-eif.sh`; for
-   the reader, as the lock's own hash, `toolchain_lock_sha256`, pins
-   them). Releases up to staging 38 do not
-   have it; `eifinfo match` does not require either to match.
+   `kernel_lock_sha256`, both copied from the lock by
+   `scripts/build-eif.sh` for the reader (`toolchain_lock_sha256`, the
+   lock's own hash, already pins them). Releases up to staging 38 do not
+   have `kernel_lock_sha256`; `eifinfo match` prints either when it
+   differs but does not require it to match.
 5. PCR0 and PCR1 change (kernel, command line, first ramdisk with init
    and `nsm.ko`); PCR2 changes with the binary. It rides an ordinary
    release with its hardware run.

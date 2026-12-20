@@ -21,6 +21,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -117,8 +118,11 @@ func match(pa, pb string) error {
 		if err != nil {
 			return nil, err
 		}
+		// Numbers as written (source_date_epoch, release), not as float64.
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.UseNumber()
 		var m map[string]any
-		if err := json.Unmarshal(b, &m); err != nil {
+		if err := d.Decode(&m); err != nil {
 			return nil, fmt.Errorf("%s: %w", p, err)
 		}
 		return m, nil

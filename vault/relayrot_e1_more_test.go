@@ -30,28 +30,38 @@ func e1Resent(t *testing.T, fx *rotFx, c string) *OutboxEntry {
 
 // A definite refusal of the resend's deposit, on the standing token for
 // K1 its resends would use, ends the resends to the peer (§3.4 (b)); the
-// entry itself waits for a fresh token. A mailbox_unknown is held instead
-// (RK14) and ends nothing.
+// entry itself waits for a fresh token: after token_revoked, S1 toward K2
+// still going on, for the token for the current key (§3.4.1 S9). A
+// mailbox_unknown is held instead (RK14) and ends nothing.
 func TestE1ResendRefused(t *testing.T) {
-	t.Run("token_revoked ends the resends", func(t *testing.T) {
-		fx, c := rk17Fx(t)
-		fx.drain()
-		upd := e1Resent(t, fx, c)
-		var mb string
-		fx.do(func(m *Manager) { mb = m.peer(c).Relay.Mailbox })
-		fx.w.mu.Lock()
-		fx.w.depositErr = map[string]error{mb: relayErr(401, CodeTokenRevoked)}
-		fx.w.mu.Unlock()
-		fx.drain()
-		fx.do(func(m *Manager) {
-			if !m.st.Relay.Recipients[c].Ended {
-				t.Fatal("a definite refusal of the resend did not end the resends")
-			}
-			if upd.Done || !upd.AwaitToken {
-				t.Fatal("the refused resend did not wait for a fresh token (0.88.2 §8.6: that token only)")
-			}
+	for _, code := range []string{CodeTokenRevoked, CodeTokenExpired} {
+		t.Run(code+" ends the resends", func(t *testing.T) {
+			fx, c := rk17Fx(t)
+			fx.drain()
+			upd := e1Resent(t, fx, c)
+			var mb string
+			fx.do(func(m *Manager) { mb = m.peer(c).Relay.Mailbox })
+			fx.w.mu.Lock()
+			fx.w.depositErr = map[string]error{mb: relayErr(401, code)}
+			fx.w.mu.Unlock()
+			fx.drain()
+			fx.do(func(m *Manager) {
+				rec := m.st.Relay.Recipients[c]
+				if upd.Attempts == 0 {
+					t.Fatal("setup: the resend was not the deposit refused")
+				}
+				if !rec.Ended {
+					t.Fatal("a definite refusal of the resend did not end the resends")
+				}
+				if upd.Done || !upd.AwaitToken {
+					t.Fatal("the refused resend did not wait for a fresh token")
+				}
+				if code == CodeTokenRevoked && rec.S9At.IsZero() {
+					t.Fatal("token_revoked in S1 did not start S9's wait for the token for the current key")
+				}
+			})
 		})
-	})
+	}
 	t.Run("mailbox_unknown is held", func(t *testing.T) {
 		fx, c := rk17Fx(t)
 		fx.drain()
@@ -82,12 +92,13 @@ func TestE1ResendNotQueuedKeepsTheOwedUpdate(t *testing.T) {
 		rec.UpdateDue = true
 		rec.Standing = "" // no token to carry: no update can be built
 		rec.Sent = time.Time{}
+		bodies := captureUpdates(m)
 		fx.issue(m, c, TokStanding, 1, 20*24*time.Hour, "st-k1")
 		if keyFor(m, c) != 1 {
 			t.Fatalf("setup: the key for the peer is K%d, want K1", keyFor(m, c))
 		}
-		if n := len(liveUpdates(m, c)); n != 0 {
-			t.Fatalf("setup: %d updates queued, want none", n)
+		if n := len(liveUpdates(m, c)); n != 0 || len(*bodies) != 0 {
+			t.Fatalf("setup: %d updates queued (%d built), want none", n, len(*bodies))
 		}
 		if !rec.UpdateDue {
 			t.Fatal("the owed update was cleared though no resend was queued")

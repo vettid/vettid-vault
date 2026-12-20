@@ -21,8 +21,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -105,22 +107,36 @@ func run(args []string) error {
 
 // mustMatch are the measurements two builds of one release must share;
 // the rest (eif_sha256: nitro-cli's unmeasured metadata; the toolchain of
-// a host build) is printed for the record.
+// a host build; source_date_epoch, which the PCRs already cover through
+// the image's file times; and the fields older releases' files lack) is
+// printed for the record when it differs.
 var mustMatch = []string{"source_commit", "channel", "release", "releasecfg_sha256", "binary_sha256", "parent_sha256",
 	"eif_measured_sha256", "pcr0", "pcr1", "pcr2"}
 
-func match(pa, pb string) error {
-	read := func(p string) (map[string]any, error) {
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
-		}
-		var m map[string]any
-		if err := json.Unmarshal(b, &m); err != nil {
-			return nil, fmt.Errorf("%s: %w", p, err)
-		}
-		return m, nil
+// readMeasurements reads a measurements.json: one JSON object and nothing
+// after it, numbers as written (source_date_epoch, release), not as float64.
+func readMeasurements(p string) (map[string]any, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
 	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	var m map[string]any
+	if err := d.Decode(&m); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	if m == nil {
+		return nil, fmt.Errorf("%s: not a JSON object", p)
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%s: data after the JSON object", p)
+	}
+	return m, nil
+}
+
+func match(pa, pb string) error {
+	read := readMeasurements
 	a, err := read(pa)
 	if err != nil {
 		return err
@@ -137,7 +153,7 @@ func match(pa, pb string) error {
 			bad = append(bad, fmt.Sprintf("%s: %v != %v", k, va, vb))
 		}
 	}
-	for _, k := range []string{"eif_sha256", "nitro_cli_version", "blobs_version", "toolchain_lock_sha256"} {
+	for _, k := range []string{"source_date_epoch", "eif_sha256", "nitro_cli_version", "blobs_version", "kernel_lock_sha256", "toolchain_lock_sha256"} {
 		if fmt.Sprint(a[k]) != fmt.Sprint(b[k]) {
 			fmt.Printf("eifinfo: %s differs (not required to match): %v / %v\n", k, a[k], b[k])
 		}

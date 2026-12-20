@@ -32,13 +32,18 @@ DNS firewall blocks the repositories).
 It also leaves chronyd one time source, Amazon Time Sync at its link-local
 address 169.254.169.123 (`/etc/chrony.d/link-local-ipv4.sources`), and
 masks the units that would look names up that the DNS firewall refuses:
-`chrony-config` (service and timer, which add the `time.aws.com` pool) and
-`update-motd` (service and timer, which run `dnf updateinfo` and `dnf
+`chrony-config` (service and timer, which add the `time.aws.com` pool and
+a VPC DHCP option set's NTP servers, now ignored) and `update-motd`
+(service, timer and onboot timer, which run `dnf updateinfo` and `dnf
 check-release-update`). Its `chronyd.service.d/default-sources.conf`
 replaces AL2023's drop-in of that name, which adds the public NTP pool
 when chrony-config has not run. The image build fails if chronyd would
-read any other source. At boot `vault-host-config` logs the sources and
-whether 169.254.169.123 is selected (a warning only, after a minute).
+read any other source (`chrony-sources-check`), if one of those units is
+not masked, or if a chronyd drop-in still adds the pool. At boot
+`vault-host-config` logs the sources and whether 169.254.169.123 is
+selected (a warning only, for up to a minute). The launch template's user
+data must not set cloud-init's `ntp`, `repo_upgrade`, `package_update` or
+`package_upgrade`, which would look names up again.
 
 After changing a file here, regenerate the sums with `make host-sums`
 (`go test ./scripts/` fails on a stale `SHA256SUMS`). The release's

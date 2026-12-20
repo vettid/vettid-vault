@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# chrony-sources-check [ROOT]: run by install.sh at the image build (ROOT
+# /). Fails unless chronyd, as ROOT/etc/chrony.conf configures it, reads
+# /etc/chrony.d and no source but /etc/chrony.d/link-local-ipv4.sources:
+# no server, pool or peer line in chrony.conf, in /etc/chrony.d/*.conf or
+# in another /etc/chrony.d/*.sources. An unreadable file fails it too.
+set -euo pipefail
+
+root=${1:-/}
+root=${root%/}
+conf=$root/etc/chrony.conf
+ours=$root/etc/chrony.d/link-local-ipv4.sources
+
+fail() {
+	echo "chrony-sources-check: $*" >&2
+	exit 1
+}
+
+[[ -r $conf ]] || fail "$conf is not readable"
+grep -qE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" ||
+	fail "/etc/chrony.conf does not read /etc/chrony.d"
+grep -qxF 'server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4' "$ours" 2>/dev/null ||
+	fail "/etc/chrony.d/link-local-ipv4.sources lacks the link-local server"
+
+shopt -s nullglob
+others=()
+for f in "$conf" "$root"/etc/chrony.d/*.conf "$root"/etc/chrony.d/*.sources; do
+	[[ $f == "$ours" ]] && continue
+	rc=0
+	grep -sqE '^[[:space:]]*(server|pool|peer)[[:space:]]' "$f" || rc=$?
+	case $rc in
+	0) others+=("${f#"$root"}") ;;
+	1) ;;
+	*) fail "cannot read ${f#"$root"}" ;;
+	esac
+done
+((${#others[@]} == 0)) || fail "other time sources in ${others[*]}"

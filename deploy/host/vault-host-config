@@ -18,6 +18,7 @@ CWA_CONFIG=/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
 CWA_CTL=/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
 IMDS=http://169.254.169.254
 SSM_DEADLINE_S=${SSM_DEADLINE_S:-300}
+TIME_CHECK_END_S=${TIME_CHECK_END_S:-440}
 
 log() { printf '%s vault-host-config: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() {
@@ -182,13 +183,19 @@ fi
 
 # --- time (logged only; a failure here does not stop the vault) ---
 # install.sh leaves chronyd one source, Amazon Time Sync at 169.254.169.123.
-# Up to a minute for it to be selected; the sources go to the host log.
+# Up to a minute for it to be selected, but never past TIME_CHECK_END_S
+# of the unit's TimeoutStartSec (480 s) after a slow SSM; the sources go to
+# the host log.
 time_ok=
-for _ in $(seq 30); do
-	if sources=$(chronyc -n sources 2>/dev/null) && grep -q '^\^\* 169\.254\.169\.123 ' <<<"$sources"; then
+time_end=$((SECONDS + 60))
+((time_end <= TIME_CHECK_END_S)) || time_end=$TIME_CHECK_END_S
+sources=''
+while :; do
+	if sources=$(timeout 3 chronyc -n sources 2>/dev/null) && grep -q '^\^\* 169\.254\.169\.123 ' <<<"$sources"; then
 		time_ok=1
 		break
 	fi
+	((SECONDS + 2 < time_end)) || break
 	sleep 2
 done
 while read -r line; do
@@ -197,6 +204,6 @@ done < <(grep -E '^[=#^][*+?x~-] ' <<<"${sources:-}" || true)
 if [[ -n $time_ok ]]; then
 	log "time: Amazon Time Sync (169.254.169.123) selected"
 else
-	log "warning: time: 169.254.169.123 not selected after a minute"
+	log "warning: time: 169.254.169.123 not selected"
 fi
 log "done"

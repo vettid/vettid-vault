@@ -130,7 +130,7 @@ func TestHostFiles(t *testing.T) {
 		t.Errorf("deploy/host/SHA256SUMS is stale (make host-sums):\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
 	}
 
-	for _, s := range []string{"install.sh", "vault-host-config", "vault-lifecycle"} {
+	for _, s := range []string{"install.sh", "vault-host-config", "vault-lifecycle", "chrony-sources-check"} {
 		p := filepath.Join(dir, s)
 		src := read(t, p)
 		if !strings.HasPrefix(src, "#!/usr/bin/env bash\n") || !strings.Contains(src, "set -euo pipefail") {
@@ -205,9 +205,13 @@ func TestHostTimeAndLookups(t *testing.T) {
 	for _, want := range []string{
 		"install -m 0644 chrony-link-local.sources /etc/chrony.d/link-local-ipv4.sources\n",
 		"install -m 0644 chronyd-default-sources.conf /etc/systemd/system/chronyd.service.d/default-sources.conf\n",
-		"for u in update-motd.service update-motd.timer chrony-config.service chrony-config.timer; do\n" +
-			"\tsystemctl disable --now \"$u\" 2>/dev/null || true\n\tsystemctl mask \"$u\"\ndone\n",
-		"\"install.sh: other time sources in ",
+		"masked=(update-motd.service update-motd.timer update-motd-onboot.timer chrony-config.service chrony-config.timer)\n" +
+			"for u in \"${masked[@]}\"; do\n\tsystemctl disable --now \"$u\" 2>/dev/null || true\n\tsystemctl mask \"$u\"\ndone\n",
+		// The image build's checks: the files (TestChronySourcesCheck), the
+		// masks, and no drop-in adding the public NTP pool.
+		"\nbash chrony-sources-check /\n",
+		"[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) == masked ]] || {\n",
+		"pre=$(systemctl show -p ExecStartPre chronyd.service)\nif [[ $pre == *ntp-pool* ]]; then\n",
 	} {
 		if !strings.Contains(inst, want) {
 			t.Errorf("install.sh lacks %q", want)
@@ -522,5 +526,68 @@ func TestKernelCommitInHistory(t *testing.T) {
 	}
 	if err := kernelCommitInHistory(shallow, recipe); !errors.Is(err, errNoHistory) {
 		t.Errorf("shallow clone: %v, want errNoHistory", err)
+	}
+}
+
+// chrony-sources-check, as install.sh runs it at the image build, on a
+// root shaped as AL2023's chrony leaves it: it passes only when chronyd
+// reads /etc/chrony.d and no source but the link-local server.
+func TestChronySourcesCheck(t *testing.T) {
+	const stock = "# Use public servers from the pool.ntp.org project.\n#pool 2.pool.ntp.org iburst\n" +
+		"sourcedir /run/chrony.d\nconfdir /etc/chrony.d\nsourcedir /etc/chrony.d\n" +
+		"driftfile /var/lib/chrony/drift\nmakestep 1.0 3\nrtcsync\nkeyfile /etc/chrony.keys\n"
+	ours := read(t, "../deploy/host/chrony-link-local.sources")
+	cases := []struct {
+		name  string
+		files map[string]string // relative to the root; "" removes the file
+		mode  os.FileMode       // for etc/chrony.d/extra.sources, when set
+		want  string            // "" passes; else a part of the error
+	}{
+		{"stock", nil, 0, ""},
+		{"a README with server in it", map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}, 0, ""},
+		{"pool in chrony.conf", map[string]string{"etc/chrony.conf": stock + "pool time.aws.com iburst\n"}, 0, "other time sources in /etc/chrony.conf"},
+		{"indented peer", map[string]string{"etc/chrony.conf": stock + "  peer 10.0.0.1\n"}, 0, "other time sources in /etc/chrony.conf"},
+		{"server in a .conf", map[string]string{"etc/chrony.d/foo.conf": "server 10.0.0.2 iburst\n"}, 0, "other time sources in /etc/chrony.d/foo.conf"},
+		{"another .sources", map[string]string{"etc/chrony.d/amazon-pool.sources": "pool time.aws.com iburst\n"}, 0, "other time sources in /etc/chrony.d/amazon-pool.sources"},
+		{"no sourcedir /etc/chrony.d", map[string]string{"etc/chrony.conf": strings.Replace(stock, "sourcedir /etc/chrony.d\n", "", 1)}, 0, "does not read /etc/chrony.d"},
+		{"no link-local source", map[string]string{"etc/chrony.d/link-local-ipv4.sources": ""}, 0, "lacks the link-local server"},
+		{"another link-local address", map[string]string{"etc/chrony.d/link-local-ipv4.sources": "server 169.254.169.124 prefer iburst minpoll 4 maxpoll 4\n"}, 0, "lacks the link-local server"},
+		{"unreadable", map[string]string{"etc/chrony.d/extra.sources": "\n"}, 0o000, "cannot read /etc/chrony.d/extra.sources"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.mode == 0o000 && tc.want != "" && os.Geteuid() == 0 {
+				t.Skip("root reads a mode-000 file")
+			}
+			root := t.TempDir()
+			files := map[string]string{"etc/chrony.conf": stock, "etc/chrony.d/link-local-ipv4.sources": ours}
+			for k, v := range tc.files {
+				files[k] = v
+			}
+			for k, v := range files {
+				if v == "" {
+					continue
+				}
+				p := filepath.Join(root, k)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(v), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.want == "cannot read /etc/chrony.d/extra.sources" {
+				if err := os.Chmod(filepath.Join(root, "etc/chrony.d/extra.sources"), tc.mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := exec.Command("bash", "../deploy/host/chrony-sources-check", root).CombinedOutput()
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("refused: %v\n%s", err, out)
+			case tc.want != "" && (err == nil || !strings.Contains(string(out), tc.want)):
+				t.Fatalf("got %v %q, want a refusal with %q", err, out, tc.want)
+			}
+		})
 	}
 }

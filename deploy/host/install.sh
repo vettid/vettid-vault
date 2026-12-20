@@ -58,31 +58,30 @@ for t in dnf-makecache.timer dnf-automatic.timer dnf-automatic-install.timer \
 	systemctl mask "$t"
 done
 
-# update-motd runs dnf (updateinfo, check-release-update) at each boot and
-# every 12-24 h; chrony-config writes the time.aws.com pool (and runs every
-# 30 minutes).
-for u in update-motd.service update-motd.timer chrony-config.service chrony-config.timer; do
+# update-motd runs dnf (updateinfo, check-release-update) at each boot (its
+# onboot timer too) and every 12-24 h; chrony-config writes the
+# time.aws.com pool (and runs every 30 minutes).
+masked=(update-motd.service update-motd.timer update-motd-onboot.timer chrony-config.service chrony-config.timer)
+for u in "${masked[@]}"; do
 	systemctl disable --now "$u" 2>/dev/null || true
 	systemctl mask "$u"
 done
+systemctl daemon-reload
 
-# Fail the image build if chronyd would read any other source.
-grep -qE '^sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' /etc/chrony.conf || {
-	echo "install.sh: /etc/chrony.conf does not read /etc/chrony.d" >&2
-	exit 1
-}
-shopt -s nullglob
-others=()
-for f in /etc/chrony.conf /etc/chrony.d/*.conf /etc/chrony.d/*.sources; do
-	[[ $f == /etc/chrony.d/link-local-ipv4.sources ]] && continue
-	if grep -qE '^[[:space:]]*(server|pool|peer)[[:space:]]' "$f"; then
-		others+=("$f")
-	fi
+# Fail the image build if chronyd would read any other source, if a unit
+# above is not masked, or if chronyd's drop-ins still add the public NTP
+# pool (AL2023 renaming the drop-in this replaces).
+bash chrony-sources-check /
+for u in "${masked[@]}"; do
+	[[ $(systemctl is-enabled "$u" 2>/dev/null || true) == masked ]] || {
+		echo "install.sh: $u is not masked" >&2
+		exit 1
+	}
 done
-shopt -u nullglob
-((${#others[@]} == 0)) || {
-	echo "install.sh: other time sources in ${others[*]}" >&2
+pre=$(systemctl show -p ExecStartPre chronyd.service)
+if [[ $pre == *ntp-pool* ]]; then
+	echo "install.sh: a chronyd drop-in still adds the public NTP pool" >&2
 	exit 1
-}
+fi
 
 echo "install.sh: installed; units enabled (not started)"

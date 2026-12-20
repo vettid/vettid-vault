@@ -125,6 +125,7 @@ func TestE1ResendGuards(t *testing.T) {
 				}
 				old := liveUpdates(m, c)
 				tc.set(m, rec)
+				rec.Sent = time.Time{}
 				bodies := captureUpdates(m)
 				// The advance itself, as a kept token makes it.
 				if !m.s2AdvanceTo(m.peer(c), relayauth.EncodeKey(rk17Key(m, tc.toKey)), m.now()) {
@@ -136,6 +137,9 @@ func TestE1ResendGuards(t *testing.T) {
 				}
 				if n := len(liveUpdates(m, c)); n != 0 || len(*bodies) != 0 {
 					t.Fatalf("%d updates queued (%d built), want none", n, len(*bodies))
+				}
+				if !rec.Sent.IsZero() {
+					t.Fatal("§3.4 (b)'s hourly clock restarted with no resend")
 				}
 			})
 		})

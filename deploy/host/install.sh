@@ -82,9 +82,9 @@ fi
 # Fail the image build if chronyd would read any other source
 # (chrony-sources-check), or if chronyd is missing, not enabled or not
 # started as AL2023 ships it, an update-motd or chrony-config unit is not
-# masked, chronyd requires a unit that is not loaded (masked or missing),
-# or chronyd's start commands add a source, as when AL2023 renames the
-# drop-in this replaces (chrony-units-check).
+# masked, chronyd requires or binds to a unit that is not loaded (masked or
+# missing), or chronyd's start commands add a source, as when AL2023
+# renames the drop-in this replaces (chrony-units-check).
 bash chrony-sources-check /
 bash chrony-units-check / "${masked[@]}"
 

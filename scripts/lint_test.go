@@ -812,7 +812,7 @@ func TestChronyUnitsCheck(t *testing.T) {
 		name      string
 		answers   map[string]string // replaces stock answers
 		state     map[string]string // replaces is-enabled states
-		load      map[string]string // replaces LoadStates ("FAIL": the query fails)
+		load      map[string]string // replaces LoadStates ("FAIL\n<rest>": prints <rest>, then fails)
 		sysconfig string            // replaces the sysconfig file; "-" removes it
 		noChronyd bool
 		want      string // "" passes; else a part of the error

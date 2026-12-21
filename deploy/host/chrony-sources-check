@@ -12,7 +12,8 @@
 # control character other than tab (\v, \f, \r...) could hide a directive
 # from them, and chronyd may read a line longer than its buffer as two, so
 # a line with either, in any of these files, ours included, fails it, as
-# does a file that cannot be read. Messages name files shell-quoted.
+# does a file that cannot be read. Messages name files shell-quoted, and
+# the readers' own messages, which would print a name raw, are dropped.
 set -euo pipefail
 
 root=${1:-/}
@@ -28,10 +29,12 @@ q() {
 }
 
 fail() {
-	echo "chrony-sources-check: $*" >&2
+	printf 'chrony-sources-check: %s\n' "$*" >&2
 	exit 1
 }
 
+# Run as root (install.sh is), this only refuses what is not a file: root
+# reads a file of any mode, and a read that fails later fails the reader.
 readable() {
 	[[ -f $1 && -r $1 ]] || fail "cannot read $(q "$1")"
 }
@@ -74,7 +77,7 @@ directives() {
 				 (d == "confdir" && $2 == "/etc/chrony.d")))
 				next
 			print show()
-		}' "$1"
+		}' "$1" 2>/dev/null
 }
 
 # Every file chronyd reads is scanned first, ours included, so a refused
@@ -99,8 +102,13 @@ done
 ((${#others[@]} == 0)) ||
 	fail "other time sources, directories, control characters or long lines in ${others[*]}"
 
-grep -qiE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" ||
-	fail "/etc/chrony.conf does not read /etc/chrony.d"
-body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
+# grep exits 1 for no line, 2 when it cannot read.
+rc=0
+grep -qiE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" 2>/dev/null || rc=$?
+((rc < 2)) || fail "cannot read $(q "$conf")"
+((rc == 0)) || fail "/etc/chrony.conf does not read /etc/chrony.d"
+rc=0
+body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" 2>/dev/null) || rc=$?
+((rc < 2)) || fail "cannot read $(q "$ours")"
 [[ $body == "$want" ]] ||
 	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"

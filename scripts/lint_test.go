@@ -586,7 +586,8 @@ func TestChronySourcesCheck(t *testing.T) {
 		dir        string            // a directory made in the file's place
 		want       string            // "" passes; else a part of the error
 		absent     string            // must not be in the output
-		awkFails   bool              // awk fails on a file whose name holds an ESC
+		stub       string            // a command that fails, after a raw diagnostic, ...
+		stubArg    string            // ... when an argument matches this bash pattern
 	}{
 		{name: "stock"},
 		{name: "a README with server in it", files: map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}},
@@ -644,8 +645,12 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "a directory with a control character in its name", dir: "etc/chrony.d/x\x1b[2Jy.conf", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.conf'\n"},
 		{name: "an unreadable file with a control character in its name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"},
 			unreadable: "etc/chrony.d/x\x1b[2Jy.sources", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
-		{name: "a scan that fails on a control character name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"}, awkFails: true,
+		{name: "a scan that fails on a control character name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"}, stub: "awk", stubArg: `*$'\e'*`,
 			want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
+		{name: "a failed read of chrony.conf's sourcedir", stub: "grep", stubArg: "*/etc/chrony.conf",
+			want: "chrony-sources-check: cannot read /etc/chrony.conf\n"},
+		{name: "a failed read of our server line", stub: "grep", stubArg: "*/link-local-ipv4.sources",
+			want: "chrony-sources-check: cannot read /etc/chrony.d/link-local-ipv4.sources\n"},
 		{name: "a CR on our server line", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": strings.Replace(ours, "maxpoll 4\n", "maxpoll 4\r\n", 1)},
 			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line " + strconv.Itoa(strings.Count(ours, "\n")) + ": control character\n"},
 		{name: "a backslash-t typed in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool a\\tb\tc\n"},
@@ -688,8 +693,8 @@ func TestChronySourcesCheck(t *testing.T) {
 			// locale itself wherever it needs bytes.
 			cmd := exec.Command("bash", "../deploy/host/chrony-sources-check", root)
 			cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
-			if tc.awkFails {
-				awk, err := exec.LookPath("awk")
+			if tc.stub != "" {
+				orig, err := exec.LookPath(tc.stub)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -697,8 +702,11 @@ func TestChronySourcesCheck(t *testing.T) {
 				if err := os.Mkdir(bin, 0o755); err != nil {
 					t.Fatal(err)
 				}
-				stub := fmt.Sprintf("#!/usr/bin/env bash\nfor a; do [[ $a == *$'\\e'* ]] && exit 2; done\nexec %q \"$@\"\n", awk)
-				if err := os.WriteFile(filepath.Join(bin, "awk"), []byte(stub), 0o755); err != nil {
+				// The diagnostic holds a tab, an ESC and the raw argument,
+				// none of which may reach the script's stderr.
+				stub := fmt.Sprintf("#!/usr/bin/env bash\nfor a; do\n\tif [[ $a == %s ]]; then\n"+
+					"\t\tprintf 'stub: cannot open\\t\\e[2J%%s\\n' \"$a\" >&2\n\t\texit 2\n\tfi\ndone\nexec %q \"$@\"\n", tc.stubArg, orig)
+				if err := os.WriteFile(filepath.Join(bin, tc.stub), []byte(stub), 0o755); err != nil {
 					t.Fatal(err)
 				}
 				cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))

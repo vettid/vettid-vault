@@ -4,6 +4,7 @@
 package scripts
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -575,7 +576,8 @@ func TestChronySourcesCheck(t *testing.T) {
 	const stock = "# Use public servers from the pool.ntp.org project.\n#pool 2.pool.ntp.org iburst\n" +
 		"sourcedir /run/chrony.d\nconfdir /etc/chrony.d\nsourcedir /etc/chrony.d\n" +
 		"driftfile /var/lib/chrony/drift\nmakestep 1.0 3\nrtcsync\nkeyfile /etc/chrony.keys\n"
-	const other = "other time sources, directories or control characters in "
+	const other = "other time sources, directories, control characters or long lines in "
+	long := "#" + strings.Repeat("a", 2046) + "pool evil.example iburst\n"
 	ours := read(t, "../deploy/host/chrony-link-local.sources")
 	cases := []struct {
 		name       string
@@ -583,6 +585,9 @@ func TestChronySourcesCheck(t *testing.T) {
 		unreadable string            // a file made mode 000
 		dir        string            // a directory made in the file's place
 		want       string            // "" passes; else a part of the error
+		absent     string            // must not be in the output
+		stub       string            // a command that fails, after a raw diagnostic, ...
+		stubArg    string            // ... when an argument matches this bash pattern
 	}{
 		{name: "stock"},
 		{name: "a README with server in it", files: map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}},
@@ -599,6 +604,30 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
 		{name: "a confdir with two directories", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "confdir /etc/chrony.d\n", "confdir /etc/chrony.d /etc/more\n", 1)}, want: other + "/etc/chrony.conf"},
+		{name: "a NUL line named with its line", files: map[string]string{"etc/chrony.d/foo.conf": "# x\n\x00\n"}, want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 2: control character\n"},
+		{name: "a line of only a NUL", files: map[string]string{"etc/chrony.d/foo.conf": "\x00\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "a directive named with its line", files: map[string]string{"etc/chrony.conf": stock + "pool time.aws.com iburst\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: pool time.aws.com iburst\n"},
+		{name: "a pool after a long comment", files: map[string]string{"etc/chrony.d/foo.conf": long},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: longer than 1024 bytes\n"},
+		{name: "a long comment in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": long + ours},
+			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line 1: longer than 1024 bytes\n"},
+		{name: "a control character in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": "# x\rpool evil.example\n" + ours},
+			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line 1: control character\n"},
+		{name: "a 1024-byte line", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("a", 1023) + "\n"}},
+		{name: "a 1025-byte line", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("a", 1024) + "\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: longer than 1024 bytes\n"},
+		{name: "a line counted in bytes", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("\u00e9", 600) + "\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: longer than 1024 bytes\n"},
+		{name: "a directive with a C1 control and a direction mark", files: map[string]string{"etc/chrony.d/foo.conf": "pool a.example \u009b31m\u202eevil\n"},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: a directive with bytes over 127\n", absent: "\u202e"},
+		{name: "a sourcedir with a direction mark", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/\u202eb\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: a directive with bytes over 127\n", absent: "\u202e"},
+		{name: "a direction mark in a file name", files: map[string]string{"etc/chrony.d/a\u202eb.sources": "pool time.aws.com\n"},
+			want: "chrony-sources-check: $'/etc/chrony.d/a\\342\\200\\256b.sources': line 1: pool time.aws.com\n", absent: "\u202e"},
+		{name: "non-ASCII in a comment", files: map[string]string{"etc/chrony.conf": stock + "# caf\u00e9\n"}},
+		{name: "a control character in a file name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "pool time.aws.com\n"},
+			want: "chrony-sources-check: $'/etc/chrony.d/x\\E[2Jy.sources': line 1: pool time.aws.com\n", absent: "\x1b"},
 		{name: "a NUL before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\x00pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a vertical tab before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\vpool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a form feed before server", files: map[string]string{"etc/chrony.conf": stock + "\fserver 10.0.0.4\n"}, want: other + "/etc/chrony.conf"},
@@ -613,6 +642,21 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "no chrony.conf", files: map[string]string{"etc/chrony.conf": ""}, want: "cannot read /etc/chrony.conf"},
 		{name: "a directory", dir: "etc/chrony.d/extra.conf", want: "cannot read /etc/chrony.d/extra.conf"},
 		{name: "unreadable", files: map[string]string{"etc/chrony.d/extra.sources": "\n"}, unreadable: "etc/chrony.d/extra.sources", want: "cannot read /etc/chrony.d/extra.sources"},
+		{name: "a directory with a control character in its name", dir: "etc/chrony.d/x\x1b[2Jy.conf", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.conf'\n"},
+		{name: "an unreadable file with a control character in its name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"},
+			unreadable: "etc/chrony.d/x\x1b[2Jy.sources", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
+		{name: "a scan that fails on a control character name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"}, stub: "awk", stubArg: `*$'\e'*`,
+			want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
+		{name: "a failed read of chrony.conf's sourcedir", stub: "grep", stubArg: "*/etc/chrony.conf",
+			want: "chrony-sources-check: cannot read /etc/chrony.conf\n"},
+		{name: "a failed read of our server line", stub: "grep", stubArg: "*/link-local-ipv4.sources",
+			want: "chrony-sources-check: cannot read /etc/chrony.d/link-local-ipv4.sources\n"},
+		{name: "a CR on our server line", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": strings.Replace(ours, "maxpoll 4\n", "maxpoll 4\r\n", 1)},
+			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line " + strconv.Itoa(strings.Count(ours, "\n")) + ": control character\n"},
+		{name: "a backslash-t typed in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool a\\tb\tc\n"},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: pool a\\\\tb\\tc\n"},
+		{name: "tabs in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool\ttime.aws.com\tiburst\n"},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: pool\\ttime.aws.com\\tiburst\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -645,12 +689,48 @@ func TestChronySourcesCheck(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			out, err := exec.Command("bash", "../deploy/host/chrony-sources-check", root).CombinedOutput()
+			// A UTF-8 locale, as on a host, so the script must set the C
+			// locale itself wherever it needs bytes.
+			cmd := exec.Command("bash", "../deploy/host/chrony-sources-check", root)
+			cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+			if tc.stub != "" {
+				orig, err := exec.LookPath(tc.stub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				bin := filepath.Join(t.TempDir(), "bin")
+				if err := os.Mkdir(bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				// The diagnostic holds a tab, an ESC and the raw argument,
+				// none of which may reach the script's stderr.
+				stub := fmt.Sprintf("#!/usr/bin/env bash\nfor a; do\n\tif [[ $a == %s ]]; then\n"+
+					"\t\tprintf 'stub: cannot open\\t\\e[2J%%s\\n' \"$a\" >&2\n\t\texit 2\n\tfi\ndone\nexec %q \"$@\"\n", tc.stubArg, orig)
+				if err := os.WriteFile(filepath.Join(bin, tc.stub), []byte(stub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
+			}
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			out := stderr.String()
 			switch {
+			case stdout.Len() != 0:
+				t.Fatalf("stdout %q, want nothing", stdout.String())
 			case tc.want == "" && err != nil:
 				t.Fatalf("refused: %v\n%s", err, out)
-			case tc.want != "" && (err == nil || !strings.Contains(string(out), tc.want)):
+			case tc.want != "" && (err == nil || !strings.Contains(out, tc.want)):
 				t.Fatalf("got %v %q, want a refusal with %q", err, out, tc.want)
+			case tc.absent != "" && strings.Contains(out, tc.absent):
+				t.Fatalf("got %q, holding %q", out, tc.absent)
+			}
+			// Every message prints in plain ASCII: no control byte but the
+			// newline, and nothing over 126.
+			for i := 0; i < len(out); i++ {
+				if c := out[i]; (c < 0x20 && c != '\n') || c > 0x7e {
+					t.Fatalf("stderr byte %d is %#x: %q", i, c, out)
+				}
 			}
 		})
 	}
@@ -811,7 +891,7 @@ func TestChronyUnitsCheck(t *testing.T) {
 		name      string
 		answers   map[string]string // replaces stock answers
 		state     map[string]string // replaces is-enabled states
-		load      map[string]string // replaces LoadStates ("FAIL": the query fails)
+		load      map[string]string // replaces LoadStates ("FAIL\n<rest>": prints <rest>, then fails)
 		sysconfig string            // replaces the sysconfig file; "-" removes it
 		noChronyd bool
 		want      string // "" passes; else a part of the error
@@ -833,6 +913,8 @@ func TestChronyUnitsCheck(t *testing.T) {
 			want: "chronyd.service BindsTo update-motd.service is not loaded (masked)"},
 		{name: "Requires a missing unit", answers: map[string]string{"show-Requires": "sysinit.target nosuch.service\n"}, want: "chronyd.service Requires nosuch.service is not loaded (not-found)"},
 		{name: "a failed LoadState lookup", load: map[string]string{"system.slice": "FAIL"}, want: "chronyd.service Requires system.slice is not loaded (no state)"},
+		{name: "a LoadState printed, then the lookup fails", load: map[string]string{"system.slice": "FAIL\nloaded"}, want: "chronyd.service Requires system.slice is not loaded (no state)"},
+		{name: "an unknown LoadState", load: map[string]string{"system.slice": "error"}, want: "chronyd.service Requires system.slice is not loaded (error)"},
 		{name: "an empty LoadState", load: map[string]string{"sysinit.target": ""}, want: "chronyd.service Requires sysinit.target is not loaded (no state)"},
 		{name: "show EnvironmentFiles fails part way", answers: map[string]string{"show-EnvironmentFiles": "FAIL\n/etc/sysconfig/chronyd (ignore_errors=yes)\n"}, want: "systemctl show chronyd.service failed"},
 		{name: "show Requires fails", answers: map[string]string{"show-Requires": "FAIL\n"}, want: "systemctl show -p Requires chronyd.service failed"},
@@ -933,9 +1015,13 @@ case "$*" in
 "list-unit-files --no-legend --plain") answer list ;;
 "show -p ExecCondition -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service") answer show-exec ;;
 "show -p LoadState --value -- "*)
-	l=$(cat "$d/load/$6" 2>/dev/null || echo not-found)
-	[[ $l == FAIL ]] && exit 1
-	echo "$l" ;;
+	f="$d/load/$6"
+	[[ -f $f ]] || { echo not-found; exit 0; }
+	if [[ $(head -1 "$f") == FAIL ]]; then
+		tail -n +2 "$f"
+		exit 1
+	fi
+	cat "$f" ;;
 "show -p "*" --value chronyd.service") answer "show-$3" ;;
 *) echo "stub systemctl: $*" >&2; exit 3 ;;
 esac

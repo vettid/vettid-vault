@@ -189,5 +189,7 @@ fi
 time_budget=$((TIME_CHECK_END_S - SECONDS))
 ((time_budget <= 60)) || time_budget=60
 ((time_budget >= 0)) || time_budget=0
-/opt/vettid/bin/vault-time-check "$time_budget" || log "warning: time: vault-time-check failed"
+# timeout: a hung check still ends 10 s past its budget (450 s at most).
+timeout -k 2 $((time_budget + 10)) /opt/vettid/bin/vault-time-check "$time_budget" ||
+	log "warning: time: vault-time-check failed"
 log "done"

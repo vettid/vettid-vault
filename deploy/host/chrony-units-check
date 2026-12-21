@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# chrony-units-check ROOT UNIT...: run by install.sh at the image build
+# (ROOT /, the units it masks), after chrony-sources-check. Fails unless
+# chronyd is installed and enabled and starts as AL2023 ships it
+# (/usr/sbin/chronyd $OPTIONS, OPTIONS="-F 2" from ROOT/etc/sysconfig/chronyd,
+# no other environment), each UNIT and every update-motd* and chrony-config*
+# unit is masked, chronyd has no Requires, Requisite or BindsTo on a masked
+# unit, and no ExecStartPre, ExecStart or ExecStartPost names a pool or
+# touches /run/chrony.d beyond `mkdir -p /run/chrony.d`. It asks systemctl
+# (from PATH); a failed query fails it.
+set -euo pipefail
+
+root=${1:?usage: chrony-units-check ROOT UNIT...}
+root=${root%/}
+shift
+
+[[ -x $root/usr/sbin/chronyd ]] || {
+	echo "chrony-units-check: chronyd is not installed" >&2
+	exit 1
+}
+[[ $(systemctl is-enabled -- chronyd.service 2>/dev/null || true) == enabled ]] || {
+	echo "chrony-units-check: chronyd.service is not enabled" >&2
+	exit 1
+}
+# Each systemctl query's status is checked: a failed query must not read
+# as an empty list.
+all=$(systemctl list-unit-files --no-legend --plain) || {
+	echo "chrony-units-check: systemctl list-unit-files failed" >&2
+	exit 1
+}
+mapfile -t units < <(awk '$1 ~ /^(update-motd|chrony-config)/ {print $1}' <<<"$all")
+for u in "$@" "${units[@]}"; do
+	[[ $(systemctl is-enabled -- "$u" 2>/dev/null || true) == masked ]] || {
+		echo "chrony-units-check: $u is not masked" >&2
+		exit 1
+	}
+done
+for p in Requires Requisite BindsTo; do
+	deps=$(systemctl show -p "$p" --value chronyd.service) || {
+		echo "chrony-units-check: systemctl show -p $p chronyd.service failed" >&2
+		exit 1
+	}
+	for u in $deps; do
+		[[ $(systemctl is-enabled -- "$u" 2>/dev/null || true) != masked ]] || {
+			echo "chrony-units-check: chronyd.service $p masked $u" >&2
+			exit 1
+		}
+	done
+done
+# chronyd starts as AL2023 ships it: its options (-F 2) from
+# /etc/sysconfig/chronyd only, no -f or directives on the command line.
+start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service) &&
+	envfiles=$(systemctl show -p EnvironmentFiles --value chronyd.service) &&
+	envs=$(systemctl show -p Environment --value chronyd.service) || {
+	echo "chrony-units-check: systemctl show chronyd.service failed" >&2
+	exit 1
+}
+[[ $(grep -o 'ExecStart={ path=[^;]*; argv\[\]=[^;]*' <<<"$start") == 'ExecStart={ path=/usr/sbin/chronyd ; argv[]=/usr/sbin/chronyd $OPTIONS ' &&
+	$envfiles == '/etc/sysconfig/chronyd (ignore_errors=yes)' && -z $envs &&
+	$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS=' "$root"/etc/sysconfig/chronyd 2>/dev/null) == 'OPTIONS="-F 2"' ]] || {
+	echo "chrony-units-check: chronyd does not start as AL2023 ships it (ExecStart, OPTIONS)" >&2
+	exit 1
+}
+if [[ $start == *pool* ]]; then
+	echo "chrony-units-check: a chronyd start command names a pool" >&2
+	exit 1
+fi
+mapfile -t cmds < <(grep -o 'argv\[\]=[^;]*' <<<"$start")
+for c in "${cmds[@]}"; do
+	c=${c#'argv[]='}
+	c=${c%' '}
+	if [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && $c == */run/chrony.d* ]]; then
+		echo "chrony-units-check: a chronyd start command adds a source: $c" >&2
+		exit 1
+	fi
+done

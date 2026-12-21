@@ -58,13 +58,15 @@ for t in dnf-makecache.timer dnf-automatic.timer dnf-automatic-install.timer \
 	systemctl mask "$t"
 done
 
-# update-motd runs dnf (updateinfo, check-release-update) at each boot
-# (update-motd-onboot.timer, which update-motd-2.3-1.amzn2023.0.2 ships)
-# and every 12-24 h; chrony-config writes the time.aws.com pool (and runs
-# every 30 minutes). Masking a unit that is not installed is harmless.
+# update-motd runs dnf (updateinfo, check-release-update) at each boot and
+# every 12-24 h; update-motd-onboot.timer is new in update-motd
+# 2.3-1.amzn2023.0.2 (2.3-1.amzn2023.0.1 has only the service and timer),
+# and masking a unit that is not installed is harmless. chrony-config
+# writes the time.aws.com pool (and runs every 30 minutes).
 # /etc/sysconfig/chronyd keeps USE_AMAZON_NTP_POOL as shipped: chrony-config
-# is masked and stops at our source file anyway, and "no" would make it link
-# the public NTP pool instead.
+# is masked, and in amazon-chrony-config 4.3-1.amzn2023.0.6 it exits on a
+# non-empty regular /etc/chrony.d/*.sources, while "no" makes it link the
+# public NTP pool (public_pool).
 masked=(update-motd.service update-motd.timer update-motd-onboot.timer chrony-config.service chrony-config.timer)
 for u in "${masked[@]}"; do
 	systemctl disable --now "$u" 2>/dev/null || true
@@ -77,56 +79,12 @@ if [[ -f /var/lib/update-motd/motd ]]; then
 	: >/var/lib/update-motd/motd
 fi
 
-# Fail the image build if chronyd would read any other source, if
-# chronyd is missing or not enabled, if an update-motd or chrony-config unit
-# is not masked or chronyd requires one, or if chronyd's start commands add
-# a source (AL2023 renaming the drop-in this replaces).
+# Fail the image build if chronyd would read any other source
+# (chrony-sources-check), or if chronyd is missing, not enabled or not
+# started as AL2023 ships it, an update-motd or chrony-config unit is not
+# masked or chronyd requires one, or chronyd's start commands add a source,
+# as when AL2023 renames the drop-in this replaces (chrony-units-check).
 bash chrony-sources-check /
-[[ -x /usr/sbin/chronyd ]] || {
-	echo "install.sh: chronyd is not installed" >&2
-	exit 1
-}
-[[ $(systemctl is-enabled chronyd.service 2>/dev/null || true) == enabled ]] || {
-	echo "install.sh: chronyd.service is not enabled" >&2
-	exit 1
-}
-mapfile -t units < <(systemctl list-unit-files --no-legend --plain 'update-motd*' 'chrony-config*' | awk '{print $1}')
-for u in "${masked[@]}" "${units[@]}"; do
-	[[ $(systemctl is-enabled "$u" 2>/dev/null || true) == masked ]] || {
-		echo "install.sh: $u is not masked" >&2
-		exit 1
-	}
-done
-for p in Requires Requisite BindsTo; do
-	for u in $(systemctl show -p "$p" --value chronyd.service); do
-		[[ $(systemctl is-enabled "$u" 2>/dev/null || true) != masked ]] || {
-			echo "install.sh: chronyd.service $p masked $u" >&2
-			exit 1
-		}
-	done
-done
-# chronyd starts as AL2023 ships it: its options (-F 2) from
-# /etc/sysconfig/chronyd only, no -f or directives on the command line.
-[[ $(systemctl show -p ExecStart chronyd.service | grep -o 'argv\[\]=[^;]*') == 'argv[]=/usr/sbin/chronyd $OPTIONS ' &&
-	$(systemctl show -p EnvironmentFiles --value chronyd.service) == '/etc/sysconfig/chronyd (ignore_errors=yes)' &&
-	-z $(systemctl show -p Environment --value chronyd.service) &&
-	$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS=' /etc/sysconfig/chronyd) == 'OPTIONS="-F 2"' ]] || {
-	echo "install.sh: chronyd does not start as AL2023 ships it (ExecStart, OPTIONS)" >&2
-	exit 1
-}
-start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service)
-if [[ $start == *pool* ]]; then
-	echo "install.sh: a chronyd start command names a pool" >&2
-	exit 1
-fi
-mapfile -t cmds < <(grep -o 'argv\[\]=[^;]*' <<<"$start")
-for c in "${cmds[@]}"; do
-	c=${c#'argv[]='}
-	c=${c%' '}
-	if [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && $c == */run/chrony.d* ]]; then
-		echo "install.sh: a chronyd start command adds a source: $c" >&2
-		exit 1
-	fi
-done
+bash chrony-units-check / "${masked[@]}"
 
 echo "install.sh: installed; units enabled (not started)"

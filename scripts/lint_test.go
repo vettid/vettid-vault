@@ -132,7 +132,7 @@ func TestHostFiles(t *testing.T) {
 		t.Errorf("deploy/host/SHA256SUMS is stale (make host-sums):\n%s\nwant:\n%s", got, strings.Join(want, "\n"))
 	}
 
-	for _, s := range []string{"install.sh", "vault-host-config", "vault-lifecycle", "chrony-sources-check", "vault-time-check"} {
+	for _, s := range []string{"install.sh", "vault-host-config", "vault-lifecycle", "chrony-sources-check", "chrony-units-check", "vault-time-check"} {
 		p := filepath.Join(dir, s)
 		src := read(t, p)
 		// vault-time-check only logs: no -e, so it never stops part way.
@@ -218,30 +218,8 @@ func TestHostTimeAndLookups(t *testing.T) {
 			"systemctl enable chronyd.service\nsystemctl daemon-reload\n",
 		"if [[ -f /var/lib/update-motd/motd ]]; then\n\t: >/var/lib/update-motd/motd\nfi\n",
 		// The image build's checks: the files (TestChronySourcesCheck),
-		// chronyd, the masks, chronyd's dependencies and start commands.
-		"\nbash chrony-sources-check /\n",
-		"[[ -x /usr/sbin/chronyd ]] || {\n\techo \"install.sh: chronyd is not installed\" >&2\n\texit 1\n}\n",
-		"[[ $(systemctl is-enabled chronyd.service 2>/dev/null || true) == enabled ]] || {\n" +
-			"\techo \"install.sh: chronyd.service is not enabled\" >&2\n\texit 1\n}\n",
-		"mapfile -t units < <(systemctl list-unit-files --no-legend --plain 'update-motd*' 'chrony-config*' | awk '{print $1}')\n" +
-			"for u in \"${masked[@]}\" \"${units[@]}\"; do\n" +
-			"\t[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) == masked ]] || {\n" +
-			"\t\techo \"install.sh: $u is not masked\" >&2\n\t\texit 1\n\t}\ndone\n",
-		"for p in Requires Requisite BindsTo; do\n" +
-			"\tfor u in $(systemctl show -p \"$p\" --value chronyd.service); do\n" +
-			"\t\t[[ $(systemctl is-enabled \"$u\" 2>/dev/null || true) != masked ]] || {\n" +
-			"\t\t\techo \"install.sh: chronyd.service $p masked $u\" >&2\n\t\t\texit 1\n\t\t}\n\tdone\ndone\n",
-		"[[ $(systemctl show -p ExecStart chronyd.service | grep -o 'argv\\[\\]=[^;]*') == 'argv[]=/usr/sbin/chronyd $OPTIONS ' &&\n" +
-			"\t$(systemctl show -p EnvironmentFiles --value chronyd.service) == '/etc/sysconfig/chronyd (ignore_errors=yes)' &&\n" +
-			"\t-z $(systemctl show -p Environment --value chronyd.service) &&\n" +
-			"\t$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS=' /etc/sysconfig/chronyd) == 'OPTIONS=\"-F 2\"' ]] || {\n" +
-			"\techo \"install.sh: chronyd does not start as AL2023 ships it (ExecStart, OPTIONS)\" >&2\n\texit 1\n}\n",
-		"start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service)\n" +
-			"if [[ $start == *pool* ]]; then\n\techo \"install.sh: a chronyd start command names a pool\" >&2\n\texit 1\nfi\n" +
-			"mapfile -t cmds < <(grep -o 'argv\\[\\]=[^;]*' <<<\"$start\")\n" +
-			"for c in \"${cmds[@]}\"; do\n\tc=${c#'argv[]='}\n\tc=${c%' '}\n" +
-			"\tif [[ $c != '/usr/bin/mkdir -p /run/chrony.d' && $c == */run/chrony.d* ]]; then\n" +
-			"\t\techo \"install.sh: a chronyd start command adds a source: $c\" >&2\n\t\texit 1\n\tfi\ndone\n",
+		// then the units (TestChronyUnitsCheck), with the masked list.
+		"\nbash chrony-sources-check /\nbash chrony-units-check / \"${masked[@]}\"\n",
 	} {
 		if !strings.Contains(inst, want) {
 			t.Errorf("install.sh lacks %q", want)
@@ -254,7 +232,9 @@ func TestHostTimeAndLookups(t *testing.T) {
 	cfg := read(t, filepath.Join(dir, "vault-host-config"))
 	for _, want := range []string{
 		"time_budget=$((TIME_CHECK_END_S - SECONDS))\n((time_budget <= 60)) || time_budget=60\n((time_budget >= 0)) || time_budget=0\n" +
-			"/opt/vettid/bin/vault-time-check \"$time_budget\" || log \"warning: time: vault-time-check failed\"\n",
+			"# timeout: a hung check still ends 10 s past its budget (450 s at most).\n" +
+			"timeout -k 2 $((time_budget + 10)) /opt/vettid/bin/vault-time-check \"$time_budget\" ||\n" +
+			"\tlog \"warning: time: vault-time-check failed\"\n",
 	} {
 		if !strings.Contains(cfg, want) {
 			t.Errorf("vault-host-config lacks %q", want)
@@ -273,8 +253,9 @@ func TestHostTimeAndLookups(t *testing.T) {
 	}
 	e, _ := strconv.Atoi(end[1])
 	o, _ := strconv.Atoi(stop[1])
-	if e+10 > o {
-		t.Errorf("TIME_CHECK_END_S %d + 10 s exceeds TimeoutStartSec %d", e, o)
+	// The outer timeout: the budget + 10 s, then 2 s to kill.
+	if e+12 >= o {
+		t.Errorf("TIME_CHECK_END_S %d + 12 s reaches TimeoutStartSec %d", e, o)
 	}
 }
 
@@ -587,7 +568,7 @@ func TestChronySourcesCheck(t *testing.T) {
 	const stock = "# Use public servers from the pool.ntp.org project.\n#pool 2.pool.ntp.org iburst\n" +
 		"sourcedir /run/chrony.d\nconfdir /etc/chrony.d\nsourcedir /etc/chrony.d\n" +
 		"driftfile /var/lib/chrony/drift\nmakestep 1.0 3\nrtcsync\nkeyfile /etc/chrony.keys\n"
-	const other = "other time sources or directories in "
+	const other = "other time sources, directories or control characters in "
 	ours := read(t, "../deploy/host/chrony-link-local.sources")
 	cases := []struct {
 		name       string
@@ -610,6 +591,11 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "include", files: map[string]string{"etc/chrony.conf": stock + "include /etc/ntp.conf\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
+		{name: "a confdir with two directories", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "confdir /etc/chrony.d\n", "confdir /etc/chrony.d /etc/more\n", 1)}, want: other + "/etc/chrony.conf"},
+		{name: "a vertical tab before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\vpool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "a form feed before server", files: map[string]string{"etc/chrony.conf": stock + "\fserver 10.0.0.4\n"}, want: other + "/etc/chrony.conf"},
+		{name: "a carriage return", files: map[string]string{"etc/chrony.d/foo.conf": "# note\r\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "a tab is whitespace", files: map[string]string{"etc/chrony.d/foo.conf": "# a\tcomment\nmakestep\t1.0 3\n"}},
 		{name: "a stock line outside chrony.conf", files: map[string]string{"etc/chrony.d/foo.conf": "sourcedir /run/chrony.d\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "no sourcedir /etc/chrony.d", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "sourcedir /etc/chrony.d\n", "", 1)}, want: "does not read /etc/chrony.d"},
 		{name: "no link-local source", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": ""}, want: "cannot read /etc/chrony.d/link-local-ipv4.sources"},
@@ -677,6 +663,7 @@ func TestVaultTimeCheck(t *testing.T) {
 		besides  = "warning: time: sources besides 169.254.169.123: 54.90.191.9"
 		noSource = "warning: time: chronyd lists no time source"
 		noRead   = "warning: time: chronyc cannot read chronyd's sources"
+		noTime   = "warning: time: no time left to check the sources"
 		unres    = "^? ID#0000000001                0   6     0     -     +0ns[   +0ns] +/-    0ns\n"
 	)
 	script, err := filepath.Abs("../deploy/host/vault-time-check")
@@ -691,6 +678,7 @@ func TestVaultTimeCheck(t *testing.T) {
 		not     []string
 		min     time.Duration // at least this long (it waited)
 		max     time.Duration
+		noCall  bool // chronyc is never run
 	}{
 		{name: "selected", outputs: []string{head + sel}, budget: "60", want: []string{only, "time source: ^* 169.254.169.123"}, not: []string{"warning"}, max: 3 * time.Second},
 		{name: "selected on the third call", outputs: []string{"", head + unsel, head + sel}, budget: "60", want: []string{only}, not: []string{"warning"}, min: 3 * time.Second, max: 8 * time.Second},
@@ -699,8 +687,11 @@ func TestVaultTimeCheck(t *testing.T) {
 		{name: "chronyd down", outputs: []string{"506 Cannot talk to daemon\n"}, budget: "3", want: []string{noRead}, not: []string{only, notSel, noSource}, max: 6 * time.Second},
 		{name: "no sources", outputs: []string{head}, budget: "3", want: []string{noSource}, not: []string{only, notSel, noRead}, max: 6 * time.Second},
 		{name: "an unresolved pool", outputs: []string{head + sel + unres}, budget: "60", want: []string{"sources besides 169.254.169.123: ID#0000000001", "time source name: ^? ID#0000000001"}, not: []string{only}, max: 4 * time.Second},
-		{name: "no budget", outputs: []string{head + unsel}, budget: "0", want: []string{notSel}, max: 2 * time.Second},
-		{name: "a bad budget", outputs: []string{head + unsel}, budget: "x", want: []string{notSel}, max: 2 * time.Second},
+		{name: "no budget", outputs: []string{head + sel}, budget: "0", want: []string{noTime}, not: []string{only, "time source:"}, max: 2 * time.Second, noCall: true},
+		{name: "a bad budget", outputs: []string{head + sel}, budget: "x", want: []string{noTime}, not: []string{only}, max: 2 * time.Second, noCall: true},
+		{name: "selected but chronyc failed", outputs: []string{"FAIL\n" + head + sel}, budget: "3", want: []string{noRead}, not: []string{only, noSource}, min: 2 * time.Second, max: 7 * time.Second},
+		{name: "169.254.169.123 twice", outputs: []string{head + sel + unsel}, budget: "60", want: []string{"sources besides 169.254.169.123: 169.254.169.123"}, not: []string{only, notSel}, max: 3 * time.Second},
+		{name: "another source selected", outputs: []string{head + unsel + "^* 54.90.191.9                   4   6   377     2  -1105us[-1105us] +/- 7004us\n"}, budget: "3", want: []string{notSel, besides}, not: []string{only}, min: 2 * time.Second, max: 7 * time.Second},
 		{name: "chronyc hangs", outputs: []string{"HANG"}, budget: "4", want: []string{noRead}, min: 3 * time.Second, max: 9 * time.Second},
 	}
 	for _, tc := range cases {
@@ -722,6 +713,10 @@ echo "$*" >>"$d/args"
 ((n < %d)) || n=%d
 f="$d/out$n"
 [[ $(<"$f") == HANG ]] && exec sleep 30
+if [[ $(head -1 "$f") == FAIL ]]; then
+	tail -n +2 "$f"
+	exit 1
+fi
 cat "$f"
 [[ -s $f && $(<"$f") != 506* ]]
 `, dir, len(tc.outputs)-1, len(tc.outputs)-1)
@@ -749,10 +744,166 @@ cat "$f"
 			if took < tc.min || took > tc.max {
 				t.Errorf("took %v, want %v to %v", took, tc.min, tc.max)
 			}
+			if tc.noCall {
+				if _, err := os.Stat(filepath.Join(dir, "args")); err == nil {
+					t.Error("chronyc ran")
+				}
+				return
+			}
 			for _, a := range strings.Split(strings.TrimSpace(read(t, filepath.Join(dir, "args"))), "\n") {
 				if a != "-n sources -a" && !(a == "-N sources -a" && strings.Contains(tc.name, "unresolved")) {
 					t.Errorf("chronyc %q, want -n sources -a", a)
 				}
+			}
+		})
+	}
+}
+
+// chrony-units-check, as install.sh runs it at the image build, against a
+// stub systemctl answering as AL2023 with install.sh's changes would: it
+// passes only then, and fails on each departure and on any failed query.
+func TestChronyUnitsCheck(t *testing.T) {
+	script, err := filepath.Abs("../deploy/host/chrony-units-check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	masked := []string{"update-motd.service", "update-motd.timer", "update-motd-onboot.timer", "chrony-config.service", "chrony-config.timer"}
+	const (
+		pre   = "ExecStartPre={ path=/usr/bin/mkdir ; argv[]=/usr/bin/mkdir -p /run/chrony.d ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+		start = "ExecStart={ path=/usr/sbin/chronyd ; argv[]=/usr/sbin/chronyd $OPTIONS ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n"
+		list  = "chrony-config.service masked enabled\nchronyd.service enabled enabled\nupdate-motd.service masked disabled\n" +
+			"chrony-config.timer masked enabled\nupdate-motd-onboot.timer masked enabled\nupdate-motd.timer masked enabled\n"
+		sysconfig = "# Command-line options for chronyd\nOPTIONS=\"-F 2\"\n\nUSE_AMAZON_NTP_POOL=\"yes\"\n"
+	)
+	// Each file is one answer of the stub: name -> content; "FAIL" as its
+	// first line makes the stub print the rest and exit 1.
+	stock := map[string]string{
+		"list":                  list,
+		"show-exec":             pre + start,
+		"show-Requires":         "sysinit.target system.slice\n",
+		"show-Requisite":        "\n",
+		"show-BindsTo":          "\n",
+		"show-EnvironmentFiles": "/etc/sysconfig/chronyd (ignore_errors=yes)\n",
+		"show-Environment":      "\n",
+	}
+	enabled := map[string]string{"chronyd.service": "enabled", "sysinit.target": "static", "system.slice": "static"}
+	for _, u := range masked {
+		enabled[u] = "masked"
+	}
+	cases := []struct {
+		name      string
+		answers   map[string]string // replaces stock answers
+		state     map[string]string // replaces is-enabled states
+		sysconfig string            // replaces the sysconfig file; "-" removes it
+		noChronyd bool
+		want      string // "" passes; else a part of the error
+	}{
+		{name: "as install.sh leaves it"},
+		{name: "no chronyd", noChronyd: true, want: "chronyd is not installed"},
+		{name: "chronyd disabled", state: map[string]string{"chronyd.service": "disabled"}, want: "chronyd.service is not enabled"},
+		{name: "list-unit-files fails", answers: map[string]string{"list": "FAIL\n"}, want: "systemctl list-unit-files failed"},
+		{name: "list-unit-files fails part way", answers: map[string]string{"list": "FAIL\nchronyd.service enabled enabled\n"}, want: "systemctl list-unit-files failed"},
+		{name: "a listed unit not masked", answers: map[string]string{"list": list + "update-motd-extra.timer enabled enabled\n"}, state: map[string]string{"update-motd-extra.timer": "enabled"}, want: "update-motd-extra.timer is not masked"},
+		{name: "a named unit not masked", state: map[string]string{"update-motd-onboot.timer": "enabled"}, want: "update-motd-onboot.timer is not masked"},
+		{name: "a named unit missing", state: map[string]string{"chrony-config.timer": "not-found"}, want: "chrony-config.timer is not masked"},
+		{name: "Requires a masked unit", answers: map[string]string{"show-Requires": "sysinit.target chrony-config.service\n"}, want: "chronyd.service Requires masked chrony-config.service"},
+		{name: "BindsTo a masked unit", answers: map[string]string{"show-BindsTo": "update-motd.service\n"}, want: "chronyd.service BindsTo masked update-motd.service"},
+		{name: "show Requires fails", answers: map[string]string{"show-Requires": "FAIL\n"}, want: "systemctl show -p Requires chronyd.service failed"},
+		{name: "show Requisite fails part way", answers: map[string]string{"show-Requisite": "FAIL\nsysinit.target\n"}, want: "systemctl show -p Requisite chronyd.service failed"},
+		{name: "show of the commands fails", answers: map[string]string{"show-exec": "FAIL\n" + pre + start}, want: "systemctl show chronyd.service failed"},
+		{name: "show Environment fails", answers: map[string]string{"show-Environment": "FAIL\n"}, want: "systemctl show chronyd.service failed"},
+		{name: "another ExecStart", answers: map[string]string{"show-exec": pre + strings.Replace(start, "chronyd $OPTIONS", "chronyd -f /etc/alt.conf", 1)}, want: "does not start as AL2023 ships it"},
+		{name: "another environment file", answers: map[string]string{"show-EnvironmentFiles": "/etc/default/chronyd (ignore_errors=yes)\n"}, want: "does not start as AL2023 ships it"},
+		{name: "an Environment", answers: map[string]string{"show-Environment": "OPTIONS=-f/x\n"}, want: "does not start as AL2023 ships it"},
+		{name: "other OPTIONS", sysconfig: "OPTIONS=\"-F 2 -f /etc/alt.conf\"\n", want: "does not start as AL2023 ships it"},
+		{name: "two OPTIONS", sysconfig: sysconfig + "export OPTIONS=\"-f /x\"\n", want: "does not start as AL2023 ships it"},
+		{name: "no sysconfig", sysconfig: "-", want: "does not start as AL2023 ships it"},
+		{name: "the stock pool drop-in", answers: map[string]string{"show-exec": pre +
+			"ExecStartPre={ path=/bin/sh ; argv[]=/bin/sh -c [ -f /run/chrony.d/.configured ] || ln -s /usr/share/chrony/ntp-pool.sources /run/chrony.d/ ; ignore_errors=no }\n" + start},
+			want: "a chronyd start command names a pool"},
+		{name: "a source into /run/chrony.d", answers: map[string]string{"show-exec": pre +
+			"ExecStartPre={ path=/bin/cp ; argv[]=/bin/cp /etc/x.sources /run/chrony.d/ ; ignore_errors=no }\n" + start},
+			want: "a chronyd start command adds a source: /bin/cp /etc/x.sources /run/chrony.d/"},
+		{name: "a pool after a semicolon", answers: map[string]string{"show-exec": pre + start +
+			"ExecStartPost={ path=/bin/sh ; argv[]=/bin/sh -c true; ln -s /usr/share/chrony/ntp-pool.sources /var/x ; ignore_errors=no }\n"},
+			want: "a chronyd start command names a pool"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			root := filepath.Join(dir, "root")
+			for _, d := range []string{"usr/sbin", "etc/sysconfig", "ans", "state", "bin"} {
+				if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write := func(p, v string, mode os.FileMode) {
+				t.Helper()
+				if err := os.WriteFile(p, []byte(v), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !tc.noChronyd {
+				write(filepath.Join(root, "usr/sbin/chronyd"), "#!/bin/sh\n", 0o755)
+			}
+			sc := sysconfig
+			if tc.sysconfig != "" {
+				sc = tc.sysconfig
+			}
+			if sc != "-" {
+				write(filepath.Join(root, "etc/sysconfig/chronyd"), sc, 0o644)
+			}
+			ans := map[string]string{}
+			for k, v := range stock {
+				ans[k] = v
+			}
+			for k, v := range tc.answers {
+				ans[k] = v
+			}
+			for k, v := range ans {
+				write(filepath.Join(root, "ans", k), v, 0o644)
+			}
+			st := map[string]string{}
+			for k, v := range enabled {
+				st[k] = v
+			}
+			for k, v := range tc.state {
+				st[k] = v
+			}
+			for k, v := range st {
+				write(filepath.Join(root, "state", k), v+"\n", 0o644)
+			}
+			// The stub answers the queries chrony-units-check makes, and
+			// fails on any other.
+			write(filepath.Join(root, "bin/systemctl"), fmt.Sprintf(`#!/usr/bin/env bash
+d=%q
+answer() {
+	if [[ $(head -1 "$d/ans/$1") == FAIL ]]; then
+		tail -n +2 "$d/ans/$1"
+		exit 1
+	fi
+	cat "$d/ans/$1"
+}
+case "$*" in
+"is-enabled -- "*)
+	s=$(cat "$d/state/$3" 2>/dev/null || echo not-found)
+	echo "$s"
+	[[ $s == enabled || $s == static ]] ;;
+"list-unit-files --no-legend --plain") answer list ;;
+"show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service") answer show-exec ;;
+"show -p "*" --value chronyd.service") answer "show-$3" ;;
+*) echo "stub systemctl: $*" >&2; exit 3 ;;
+esac
+`, root), 0o755)
+			cmd := exec.Command("bash", append([]string{script, root}, masked...)...)
+			cmd.Env = append(os.Environ(), "PATH="+filepath.Join(root, "bin")+":"+os.Getenv("PATH"))
+			out, err := cmd.CombinedOutput()
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("refused: %v\n%s", err, out)
+			case tc.want != "" && (err == nil || !strings.Contains(string(out), tc.want)):
+				t.Fatalf("got %v %q, want a refusal with %q", err, out, tc.want)
 			}
 		})
 	}

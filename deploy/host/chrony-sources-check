@@ -8,8 +8,9 @@
 #   /etc/chrony.d/*.sources;
 # - no confdir or sourcedir but chrony.conf's three stock lines
 #   (sourcedir /run/chrony.d, confdir /etc/chrony.d, sourcedir /etc/chrony.d).
-# chronyd reads directives in any case, so these checks ignore case. A file
-# that cannot be read fails it too.
+# chronyd reads directives in any case, so these checks ignore case. A
+# control character other than tab (\v, \f, \r...) could hide a directive
+# from them, so one fails it, as does a file that cannot be read.
 set -euo pipefail
 
 root=${1:-/}
@@ -36,9 +37,11 @@ body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
 	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"
 
 # Prints each line of $1 that adds a time source, a directory of them or
-# another file; with $2 = 1 (chrony.conf) the three stock lines pass.
+# another file, or holds a control character other than tab; with $2 = 1
+# (chrony.conf) the three stock lines pass.
 directives() {
-	awk -v isconf="$2" '
+	LC_ALL=C awk -v isconf="$2" '
+		/[\001-\010\013-\037\177]/ { print; next }
 		{ d = tolower($1) }
 		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print; next }
 		d == "confdir" || d == "sourcedir" {
@@ -60,4 +63,4 @@ for f in "$conf" "$root"/etc/chrony.d/*.conf "$root"/etc/chrony.d/*.sources; do
 	out=$(directives "$f" "$isconf") || fail "cannot read ${f#"$root"}"
 	[[ -z $out ]] || others+=("${f#"$root"}")
 done
-((${#others[@]} == 0)) || fail "other time sources or directories in ${others[*]}"
+((${#others[@]} == 0)) || fail "other time sources, directories or control characters in ${others[*]}"

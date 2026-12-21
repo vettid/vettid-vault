@@ -34,12 +34,15 @@ address 169.254.169.123 (`/etc/chrony.d/link-local-ipv4.sources`), and
 masks the units that would look names up that the DNS firewall refuses:
 `chrony-config` (service and timer, which add the `time.aws.com` pool and
 a VPC DHCP option set's NTP servers, now ignored) and `update-motd`
-(service, timer and onboot timer, which run `dnf updateinfo` and `dnf
-check-release-update`). Its `chronyd.service.d/default-sources.conf`
+(service and timer, which run `dnf updateinfo` and `dnf
+check-release-update`, and the onboot timer that update-motd
+2.3-1.amzn2023.0.2 adds), and clears the motd update-motd cached at the
+build. Its `chronyd.service.d/default-sources.conf`
 replaces AL2023's drop-in of that name, which adds the public NTP pool
 when chrony-config has not run. The image build fails if chronyd would
 read any other source, source directory or included file
-(`chrony-sources-check`), if chronyd is missing or not enabled, if any
+(`chrony-sources-check`), if chronyd is missing, not enabled or does not
+start as AL2023 ships it (`OPTIONS="-F 2"`, no other environment), if any
 `update-motd*` or `chrony-config*` unit is not masked or chronyd requires
 one, or if chronyd's start commands still add a source. At boot
 `vault-host-config` runs `vault-time-check`, which logs the sources

@@ -586,6 +586,7 @@ func TestChronySourcesCheck(t *testing.T) {
 		dir        string            // a directory made in the file's place
 		want       string            // "" passes; else a part of the error
 		absent     string            // must not be in the output
+		awkFails   bool              // awk fails on a file whose name holds an ESC
 	}{
 		{name: "stock"},
 		{name: "a README with server in it", files: map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}},
@@ -643,6 +644,8 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "a directory with a control character in its name", dir: "etc/chrony.d/x\x1b[2Jy.conf", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.conf'\n"},
 		{name: "an unreadable file with a control character in its name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"},
 			unreadable: "etc/chrony.d/x\x1b[2Jy.sources", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
+		{name: "a scan that fails on a control character name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"}, awkFails: true,
+			want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
 		{name: "a CR on our server line", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": strings.Replace(ours, "maxpoll 4\n", "maxpoll 4\r\n", 1)},
 			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line " + strconv.Itoa(strings.Count(ours, "\n")) + ": control character\n"},
 		{name: "tabs in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool\ttime.aws.com\tiburst\n"},
@@ -683,6 +686,21 @@ func TestChronySourcesCheck(t *testing.T) {
 			// locale itself wherever it needs bytes.
 			cmd := exec.Command("bash", "../deploy/host/chrony-sources-check", root)
 			cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+			if tc.awkFails {
+				awk, err := exec.LookPath("awk")
+				if err != nil {
+					t.Fatal(err)
+				}
+				bin := filepath.Join(t.TempDir(), "bin")
+				if err := os.Mkdir(bin, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				stub := fmt.Sprintf("#!/usr/bin/env bash\nfor a; do [[ $a == *$'\\e'* ]] && exit 2; done\nexec %q \"$@\"\n", awk)
+				if err := os.WriteFile(filepath.Join(bin, "awk"), []byte(stub), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
+			}
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()

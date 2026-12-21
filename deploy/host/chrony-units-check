@@ -5,9 +5,9 @@
 # (/usr/sbin/chronyd $OPTIONS, OPTIONS="-F 2" from ROOT/etc/sysconfig/chronyd,
 # no other environment), each UNIT and every update-motd* and chrony-config*
 # unit is masked, chronyd has no Requires, Requisite or BindsTo on a masked
-# unit, and no ExecStartPre, ExecStart or ExecStartPost names a pool or
-# touches /run/chrony.d beyond `mkdir -p /run/chrony.d`. It asks systemctl
-# (from PATH); a failed query fails it.
+# unit, and no ExecCondition, ExecStartPre, ExecStart or ExecStartPost
+# names a pool or touches /run/chrony.d beyond `mkdir -p /run/chrony.d`.
+# It asks systemctl (from PATH); a failed query fails it.
 set -euo pipefail
 
 root=${1:?usage: chrony-units-check ROOT UNIT...}
@@ -49,7 +49,7 @@ for p in Requires Requisite BindsTo; do
 done
 # chronyd starts as AL2023 ships it: its options (-F 2) from
 # /etc/sysconfig/chronyd only, no -f or directives on the command line.
-start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service) &&
+start=$(systemctl show -p ExecCondition -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service) &&
 	envfiles=$(systemctl show -p EnvironmentFiles --value chronyd.service) &&
 	envs=$(systemctl show -p Environment --value chronyd.service) || {
 	echo "chrony-units-check: systemctl show chronyd.service failed" >&2
@@ -57,7 +57,7 @@ start=$(systemctl show -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.ser
 }
 [[ $(grep -o 'ExecStart={ path=[^;]*; argv\[\]=[^;]*' <<<"$start") == 'ExecStart={ path=/usr/sbin/chronyd ; argv[]=/usr/sbin/chronyd $OPTIONS ' &&
 	$envfiles == '/etc/sysconfig/chronyd (ignore_errors=yes)' && -z $envs &&
-	$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS=' "$root"/etc/sysconfig/chronyd 2>/dev/null) == 'OPTIONS="-F 2"' ]] || {
+	$(grep -E '^[[:space:]]*(export[[:space:]]+)?OPTIONS[[:space:]]*=' "$root"/etc/sysconfig/chronyd 2>/dev/null) == 'OPTIONS="-F 2"' ]] || {
 	echo "chrony-units-check: chronyd does not start as AL2023 ships it (ExecStart, OPTIONS)" >&2
 	exit 1
 }

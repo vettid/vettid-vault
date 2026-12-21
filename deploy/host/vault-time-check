@@ -11,7 +11,10 @@ set -uo pipefail
 log() { printf '%s vault-host-config: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 
 budget=${1:-60}
-[[ $budget =~ ^[0-9]+$ ]] || budget=0
+if [[ ! $budget =~ ^[0-9]+$ ]]; then
+	log "warning: time: vault-time-check: not a number of seconds: $budget"
+	exit 0
+fi
 if ((budget == 0)); then
 	log "warning: time: no time left to check the sources"
 	exit 0

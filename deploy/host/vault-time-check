@@ -3,9 +3,9 @@
 # (installed in /opt/vettid/bin). Logs chronyd's time sources and whether
 # Amazon Time Sync at 169.254.169.123 is selected and the only one: what
 # install.sh configures. It waits up to SECONDS (default 60) for the
-# selection, each chronyc call bounded to 3 s; with 0 it only warns. Logged
-# only: it always exits 0, as a failure here must not stop the vault. The
-# warnings start "warning: time:".
+# selection, each chronyc call bounded to at most 4 s (TERM at 3 s, KILL
+# 1 s later); with 0 it only warns. Logged only: it always exits 0, as a
+# failure here must not stop the vault. The warnings start "warning: time:".
 set -uo pipefail
 
 log() { printf '%s vault-host-config: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }

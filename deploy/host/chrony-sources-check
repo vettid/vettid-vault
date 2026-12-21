@@ -41,7 +41,7 @@ body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
 # (chrony.conf) the three stock lines pass.
 directives() {
 	LC_ALL=C awk -v isconf="$2" '
-		/[\001-\010\013-\037\177]/ { print; next }
+		/[\000-\010\013-\037\177]/ { print; next }
 		{ d = tolower($1) }
 		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print; next }
 		d == "confdir" || d == "sourcedir" {

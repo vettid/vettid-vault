@@ -229,6 +229,12 @@ func TestHostTimeAndLookups(t *testing.T) {
 	if strings.Contains(inst, "USE_AMAZON_NTP_POOL=") {
 		t.Error("install.sh sets USE_AMAZON_NTP_POOL")
 	}
+	tc := read(t, filepath.Join(dir, "vault-time-check"))
+	for _, want := range []string{"out=$(timeout -k 1 3 chronyc -n sources -a 2>/dev/null) || failed=1\n", "< <(timeout -k 1 3 chronyc -N sources -a 2>/dev/null |"} {
+		if !strings.Contains(tc, want) {
+			t.Errorf("vault-time-check lacks %q", want)
+		}
+	}
 	cfg := read(t, filepath.Join(dir, "vault-host-config"))
 	for _, want := range []string{
 		"time_budget=$((TIME_CHECK_END_S - SECONDS))\n((time_budget <= 60)) || time_budget=60\n((time_budget >= 0)) || time_budget=0\n",
@@ -593,6 +599,7 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
 		{name: "a confdir with two directories", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "confdir /etc/chrony.d\n", "confdir /etc/chrony.d /etc/more\n", 1)}, want: other + "/etc/chrony.conf"},
+		{name: "a NUL before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\x00pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a vertical tab before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\vpool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a form feed before server", files: map[string]string{"etc/chrony.conf": stock + "\fserver 10.0.0.4\n"}, want: other + "/etc/chrony.conf"},
 		{name: "a carriage return", files: map[string]string{"etc/chrony.d/foo.conf": "# note\r\n"}, want: other + "/etc/chrony.d/foo.conf"},
@@ -680,6 +687,7 @@ func TestVaultTimeCheck(t *testing.T) {
 		min     time.Duration // at least this long (it waited)
 		max     time.Duration
 		noCall  bool // chronyc is never run
+		hangN   bool // chronyc -N hangs
 	}{
 		{name: "selected", outputs: []string{head + sel}, budget: "60", want: []string{only, "time source: ^* 169.254.169.123"}, not: []string{"warning"}, max: 3 * time.Second},
 		{name: "selected on the third call", outputs: []string{"", head + unsel, head + sel}, budget: "60", want: []string{only}, not: []string{"warning"}, min: 3 * time.Second, max: 8 * time.Second},
@@ -687,12 +695,13 @@ func TestVaultTimeCheck(t *testing.T) {
 		{name: "not selected", outputs: []string{head + unsel + extra}, budget: "5", want: []string{notSel, besides}, not: []string{only}, min: 2 * time.Second, max: 8 * time.Second},
 		{name: "chronyd down", outputs: []string{"506 Cannot talk to daemon\n"}, budget: "3", want: []string{noRead}, not: []string{only, notSel, noSource}, max: 6 * time.Second},
 		{name: "no sources", outputs: []string{head}, budget: "3", want: []string{noSource}, not: []string{only, notSel, noRead}, max: 6 * time.Second},
+		{name: "an unresolved pool, -N hanging", outputs: []string{head + sel + unres}, budget: "60", hangN: true, want: []string{"sources besides 169.254.169.123: ID#0000000001"}, not: []string{only, "time source name:"}, min: 3 * time.Second, max: 8 * time.Second},
 		{name: "an unresolved pool", outputs: []string{head + sel + unres}, budget: "60", want: []string{"sources besides 169.254.169.123: ID#0000000001", "time source name: ^? ID#0000000001"}, not: []string{only}, max: 4 * time.Second},
 		{name: "no budget", outputs: []string{head + sel}, budget: "0", want: []string{noTime}, not: []string{only, "time source:"}, max: 2 * time.Second, noCall: true},
 		{name: "a bad budget", outputs: []string{head + sel}, budget: "x", want: []string{"warning: time: vault-time-check: not a number of seconds: x"}, not: []string{only, noTime}, max: 2 * time.Second, noCall: true},
-		{name: "selected but chronyc failed", outputs: []string{"FAIL\n" + head + sel}, budget: "3", want: []string{noRead}, not: []string{only, noSource}, min: 2 * time.Second, max: 7 * time.Second},
+		{name: "selected but chronyc failed", outputs: []string{"FAIL\n" + head + sel}, budget: "4", want: []string{noRead}, not: []string{only, noSource}, min: 2 * time.Second, max: 8 * time.Second},
 		{name: "169.254.169.123 twice", outputs: []string{head + sel + unsel}, budget: "60", want: []string{"sources besides 169.254.169.123: 169.254.169.123"}, not: []string{only, notSel}, max: 3 * time.Second},
-		{name: "another source selected", outputs: []string{head + unsel + "^* 54.90.191.9                   4   6   377     2  -1105us[-1105us] +/- 7004us\n"}, budget: "3", want: []string{notSel, besides}, not: []string{only}, min: 2 * time.Second, max: 7 * time.Second},
+		{name: "another source selected", outputs: []string{head + unsel + "^* 54.90.191.9                   4   6   377     2  -1105us[-1105us] +/- 7004us\n"}, budget: "4", want: []string{notSel, besides}, not: []string{only}, min: 2 * time.Second, max: 8 * time.Second},
 		{name: "chronyc hangs", outputs: []string{"HANG"}, budget: "4", want: []string{noRead}, min: 3 * time.Second, max: 9 * time.Second},
 	}
 	for _, tc := range cases {
@@ -704,10 +713,17 @@ func TestVaultTimeCheck(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if tc.hangN {
+				if err := os.WriteFile(filepath.Join(dir, "hangN"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 			// The stub counts its calls, records its arguments and prints
-			// out<n>, the last one once the calls run past them.
+			// out<n>, the last one once the calls run past them; with
+			// hangN, -N sleeps.
 			stub := fmt.Sprintf(`#!/usr/bin/env bash
 d=%q
+[[ $1 == -N && -e $d/hangN ]] && { echo "$*" >>"$d/args"; exec sleep 30; }
 n=$(cat "$d/n" 2>/dev/null || echo 0)
 echo $((n + 1)) >"$d/n"
 echo "$*" >>"$d/args"
@@ -752,7 +768,7 @@ cat "$f"
 				return
 			}
 			for _, a := range strings.Split(strings.TrimSpace(read(t, filepath.Join(dir, "args"))), "\n") {
-				if a != "-n sources -a" && !(a == "-N sources -a" && strings.Contains(tc.name, "unresolved")) {
+				if a != "-n sources -a" && (a != "-N sources -a" || !strings.Contains(tc.name, "unresolved")) {
 					t.Errorf("chronyc %q, want -n sources -a", a)
 				}
 			}
@@ -795,6 +811,7 @@ func TestChronyUnitsCheck(t *testing.T) {
 		name      string
 		answers   map[string]string // replaces stock answers
 		state     map[string]string // replaces is-enabled states
+		load      map[string]string // replaces LoadStates ("FAIL": the query fails)
 		sysconfig string            // replaces the sysconfig file; "-" removes it
 		noChronyd bool
 		want      string // "" passes; else a part of the error
@@ -809,8 +826,15 @@ func TestChronyUnitsCheck(t *testing.T) {
 		{name: "a named unit missing", state: map[string]string{"chrony-config.timer": "not-found"}, want: "chrony-config.timer is not masked"},
 		{name: "a named unit neither installed nor masked", answers: map[string]string{"list": strings.Replace(list, "update-motd-onboot.timer masked enabled\n", "", 1)},
 			state: map[string]string{"update-motd-onboot.timer": "not-found"}, want: "update-motd-onboot.timer is not masked"},
-		{name: "Requires a masked unit", answers: map[string]string{"show-Requires": "sysinit.target chrony-config.service\n"}, want: "chronyd.service Requires masked chrony-config.service"},
-		{name: "BindsTo a masked unit", answers: map[string]string{"show-BindsTo": "update-motd.service\n"}, want: "chronyd.service BindsTo masked update-motd.service"},
+		{name: "a listed unit masked at runtime only", state: map[string]string{"chrony-config.service": "masked-runtime"}, want: "chrony-config.service is not masked"},
+		{name: "Requires a masked unit", answers: map[string]string{"show-Requires": "sysinit.target chrony-config.service\n"}, load: map[string]string{"chrony-config.service": "masked"},
+			want: "chronyd.service Requires chrony-config.service is not loaded (masked)"},
+		{name: "BindsTo a masked unit", answers: map[string]string{"show-BindsTo": "update-motd.service\n"}, load: map[string]string{"update-motd.service": "masked"},
+			want: "chronyd.service BindsTo update-motd.service is not loaded (masked)"},
+		{name: "Requires a missing unit", answers: map[string]string{"show-Requires": "sysinit.target nosuch.service\n"}, want: "chronyd.service Requires nosuch.service is not loaded (not-found)"},
+		{name: "a failed LoadState lookup", load: map[string]string{"system.slice": "FAIL"}, want: "chronyd.service Requires system.slice is not loaded (no state)"},
+		{name: "an empty LoadState", load: map[string]string{"sysinit.target": ""}, want: "chronyd.service Requires sysinit.target is not loaded (no state)"},
+		{name: "show EnvironmentFiles fails part way", answers: map[string]string{"show-EnvironmentFiles": "FAIL\n/etc/sysconfig/chronyd (ignore_errors=yes)\n"}, want: "systemctl show chronyd.service failed"},
 		{name: "show Requires fails", answers: map[string]string{"show-Requires": "FAIL\n"}, want: "systemctl show -p Requires chronyd.service failed"},
 		{name: "show Requisite fails part way", answers: map[string]string{"show-Requisite": "FAIL\nsysinit.target\n"}, want: "systemctl show -p Requisite chronyd.service failed"},
 		{name: "show of the commands fails", answers: map[string]string{"show-exec": "FAIL\n" + pre + start}, want: "systemctl show chronyd.service failed"},
@@ -842,7 +866,7 @@ func TestChronyUnitsCheck(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
 			root := filepath.Join(dir, "root")
-			for _, d := range []string{"usr/sbin", "etc/sysconfig", "ans", "state", "bin"} {
+			for _, d := range []string{"usr/sbin", "etc/sysconfig", "ans", "state", "load", "bin"} {
 				if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -883,6 +907,13 @@ func TestChronyUnitsCheck(t *testing.T) {
 			for k, v := range st {
 				write(filepath.Join(root, "state", k), v+"\n", 0o644)
 			}
+			ld := map[string]string{"sysinit.target": "loaded", "system.slice": "loaded"}
+			for k, v := range tc.load {
+				ld[k] = v
+			}
+			for k, v := range ld {
+				write(filepath.Join(root, "load", k), v+"\n", 0o644)
+			}
 			// The stub answers the queries chrony-units-check makes, and
 			// fails on any other.
 			write(filepath.Join(root, "bin/systemctl"), fmt.Sprintf(`#!/usr/bin/env bash
@@ -901,6 +932,10 @@ case "$*" in
 	[[ $s == enabled || $s == static ]] ;;
 "list-unit-files --no-legend --plain") answer list ;;
 "show -p ExecCondition -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service") answer show-exec ;;
+"show -p LoadState --value -- "*)
+	l=$(cat "$d/load/$6" 2>/dev/null || echo not-found)
+	[[ $l == FAIL ]] && exit 1
+	echo "$l" ;;
 "show -p "*" --value chronyd.service") answer "show-$3" ;;
 *) echo "stub systemctl: $*" >&2; exit 3 ;;
 esac

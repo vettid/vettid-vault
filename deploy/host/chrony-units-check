@@ -4,9 +4,10 @@
 # chronyd is installed and enabled and starts as AL2023 ships it
 # (/usr/sbin/chronyd $OPTIONS, OPTIONS="-F 2" from ROOT/etc/sysconfig/chronyd,
 # no other environment), each UNIT and every update-motd* and chrony-config*
-# unit is masked, chronyd has no Requires, Requisite or BindsTo on a masked
-# unit, and no ExecCondition, ExecStartPre, ExecStart or ExecStartPost
-# names a pool or touches /run/chrony.d beyond `mkdir -p /run/chrony.d`.
+# unit is masked, chronyd has no Requires, Requisite or BindsTo on a unit
+# that is not loaded (masked or missing), and no ExecCondition,
+# ExecStartPre, ExecStart or ExecStartPost names a pool or touches
+# /run/chrony.d beyond `mkdir -p /run/chrony.d`.
 # It asks systemctl (from PATH); a failed query fails it.
 set -euo pipefail
 
@@ -40,9 +41,13 @@ for p in Requires Requisite BindsTo; do
 		echo "chrony-units-check: systemctl show -p $p chronyd.service failed" >&2
 		exit 1
 	}
+	# Each must be loaded: LoadState is "masked" for a mask (runtime too)
+	# and "not-found" for a missing unit; is-enabled has no state for a
+	# unit without a file, such as system.slice.
 	for u in $deps; do
-		[[ $(systemctl is-enabled -- "$u" 2>/dev/null || true) != masked ]] || {
-			echo "chrony-units-check: chronyd.service $p masked $u" >&2
+		state=$(systemctl show -p LoadState --value -- "$u") || state=
+		[[ $state == loaded ]] || {
+			echo "chrony-units-check: chronyd.service $p $u is not loaded (${state:-no state})" >&2
 			exit 1
 		}
 	done

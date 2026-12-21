@@ -614,6 +614,8 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "a 1024-byte line", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("a", 1023) + "\n"}},
 		{name: "a 1025-byte line", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("a", 1024) + "\n"},
 			want: "chrony-sources-check: /etc/chrony.conf: line 10: longer than 1024 bytes\n"},
+		{name: "a line counted in bytes", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("\u00e9", 600) + "\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: longer than 1024 bytes\n"},
 		{name: "a control character in a file name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "pool time.aws.com\n"},
 			want: "chrony-sources-check: $'/etc/chrony.d/x\\E[2Jy.sources': line 1: pool time.aws.com\n", absent: "\x1b"},
 		{name: "a NUL before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\x00pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},

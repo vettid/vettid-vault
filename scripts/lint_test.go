@@ -575,7 +575,8 @@ func TestChronySourcesCheck(t *testing.T) {
 	const stock = "# Use public servers from the pool.ntp.org project.\n#pool 2.pool.ntp.org iburst\n" +
 		"sourcedir /run/chrony.d\nconfdir /etc/chrony.d\nsourcedir /etc/chrony.d\n" +
 		"driftfile /var/lib/chrony/drift\nmakestep 1.0 3\nrtcsync\nkeyfile /etc/chrony.keys\n"
-	const other = "other time sources, directories or control characters in "
+	const other = "other time sources, directories, control characters or long lines in "
+	long := "#" + strings.Repeat("a", 2046) + "pool evil.example iburst\n"
 	ours := read(t, "../deploy/host/chrony-link-local.sources")
 	cases := []struct {
 		name       string
@@ -583,6 +584,7 @@ func TestChronySourcesCheck(t *testing.T) {
 		unreadable string            // a file made mode 000
 		dir        string            // a directory made in the file's place
 		want       string            // "" passes; else a part of the error
+		absent     string            // must not be in the output
 	}{
 		{name: "stock"},
 		{name: "a README with server in it", files: map[string]string{"etc/chrony.d/README": "server 1.2.3.4\n"}},
@@ -599,7 +601,21 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
 		{name: "a confdir with two directories", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "confdir /etc/chrony.d\n", "confdir /etc/chrony.d /etc/more\n", 1)}, want: other + "/etc/chrony.conf"},
-		{name: "a line of only a NUL", files: map[string]string{"etc/chrony.d/foo.conf": "\x00\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "a line of only a NUL", files: map[string]string{"etc/chrony.d/foo.conf": "# x\n\x00\n"}, want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 2: control character\n"},
+		{name: "a NUL-only line fails it", files: map[string]string{"etc/chrony.d/foo.conf": "\x00\n"}, want: other + "/etc/chrony.d/foo.conf"},
+		{name: "a directive named with its line", files: map[string]string{"etc/chrony.conf": stock + "pool time.aws.com iburst\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: pool time.aws.com iburst\n"},
+		{name: "a pool after a long comment", files: map[string]string{"etc/chrony.d/foo.conf": long},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: longer than 1024 bytes\n"},
+		{name: "a long comment in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": long + ours},
+			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line 1: longer than 1024 bytes\n"},
+		{name: "a control character in ours", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": "# x\rpool evil.example\n" + ours},
+			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line 1: control character\n"},
+		{name: "a 1024-byte line", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("a", 1023) + "\n"}},
+		{name: "a 1025-byte line", files: map[string]string{"etc/chrony.conf": stock + "#" + strings.Repeat("a", 1024) + "\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: longer than 1024 bytes\n"},
+		{name: "a control character in a file name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "pool time.aws.com\n"},
+			want: "chrony-sources-check: $'/etc/chrony.d/x\\E[2Jy.sources': line 1: pool time.aws.com\n", absent: "\x1b"},
 		{name: "a NUL before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\x00pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a vertical tab before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\vpool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a form feed before server", files: map[string]string{"etc/chrony.conf": stock + "\fserver 10.0.0.4\n"}, want: other + "/etc/chrony.conf"},
@@ -652,6 +668,8 @@ func TestChronySourcesCheck(t *testing.T) {
 				t.Fatalf("refused: %v\n%s", err, out)
 			case tc.want != "" && (err == nil || !strings.Contains(string(out), tc.want)):
 				t.Fatalf("got %v %q, want a refusal with %q", err, out, tc.want)
+			case tc.absent != "" && strings.Contains(string(out), tc.absent):
+				t.Fatalf("got %q, holding %q", out, tc.absent)
 			}
 		})
 	}

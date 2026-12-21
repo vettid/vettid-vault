@@ -41,10 +41,11 @@ update-motd cached at the build. Its
 `chronyd.service.d/default-sources.conf` replaces AL2023's drop-in of that
 name, which adds the public NTP pool when chrony-config has not run. The
 image build fails if chronyd would read any other source, source directory
-or included file (`chrony-sources-check`), if chronyd is missing, not
-enabled or does not start as AL2023 ships it (`OPTIONS="-F 2"`, no other
-environment), if any `update-motd*` or `chrony-config*` unit is not
-masked, if chronyd requires a unit that is not loaded (masked, at runtime
+or included file, or a line with a control character or over 1024 bytes
+(`chrony-sources-check`), if chronyd is missing, not enabled or does not
+start as AL2023 ships it (`OPTIONS="-F 2"`, no other environment), if any
+`update-motd*` or `chrony-config*` unit is not masked, if a unit in
+chronyd's Requires, Requisite or BindsTo is not loaded (masked, at runtime
 too, or missing), or if chronyd's start commands still add a source. At
 boot `vault-host-config` runs `vault-time-check`, which logs the sources
 (`chronyc -n sources -a`) and warns, starting `warning: time:`, when

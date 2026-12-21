@@ -10,7 +10,9 @@
 #   (sourcedir /run/chrony.d, confdir /etc/chrony.d, sourcedir /etc/chrony.d).
 # chronyd reads directives in any case, so these checks ignore case. A
 # control character other than tab (\v, \f, \r...) could hide a directive
-# from them, so one fails it, as does a file that cannot be read.
+# from them, and chronyd may read a line longer than its buffer as two, so
+# a line with either, in any of these files, ours included, fails it, as
+# does a file that cannot be read. Messages name files shell-quoted.
 set -euo pipefail
 
 root=${1:-/}
@@ -19,13 +21,19 @@ conf=$root/etc/chrony.conf
 ours=$root/etc/chrony.d/link-local-ipv4.sources
 want='server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4'
 
+# $1 below ROOT, shell-quoted so a control character in a name prints
+# escaped.
+q() {
+	printf '%q' "${1#"$root"}"
+}
+
 fail() {
 	echo "chrony-sources-check: $*" >&2
 	exit 1
 }
 
 readable() {
-	[[ -f $1 && -r $1 ]] || fail "cannot read ${1#"$root"}"
+	[[ -f $1 && -r $1 ]] || fail "cannot read $(q "$1")"
 }
 
 readable "$conf"
@@ -36,32 +44,41 @@ body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
 [[ $body == "$want" ]] ||
 	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"
 
-# Prints each line of $1 that adds a time source, a directory of them or
-# another file, and a fixed marker for a line holding a control character
-# other than tab (the shell drops a NUL, so the line itself could print as
-# nothing); with $2 = 1 (chrony.conf) the three stock lines pass.
+# Prints, as "line N: ...", each line of $1 that holds a control character
+# other than tab or is longer than 1024 bytes (as a fixed text: the shell
+# drops a NUL, so the line itself could print as nothing) or adds a time
+# source, a directory of them or another file (the line itself). With $2 =
+# 1 (chrony.conf) the three stock lines pass; with $2 = 2 (our file, whose
+# lines the check above reads) only the first two checks apply.
 directives() {
 	LC_ALL=C awk -v isconf="$2" '
-		/[\000-\010\013-\037\177]/ { print "control character at line " NR; next }
+		/[\000-\010\013-\037\177]/ { print "line " NR ": control character"; next }
+		length($0) > 1024 { print "line " NR ": longer than 1024 bytes"; next }
+		isconf == 2 { next }
 		{ d = tolower($1) }
-		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print; next }
+		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print "line " NR ": " $0; next }
 		d == "confdir" || d == "sourcedir" {
 			if (isconf == 1 && NF == 2 &&
 				((d == "sourcedir" && ($2 == "/run/chrony.d" || $2 == "/etc/chrony.d")) ||
 				 (d == "confdir" && $2 == "/etc/chrony.d")))
 				next
-			print
+			print "line " NR ": " $0
 		}' "$1"
 }
 
 shopt -s nullglob
 others=()
 for f in "$conf" "$root"/etc/chrony.d/*.conf "$root"/etc/chrony.d/*.sources; do
-	[[ $f == "$ours" ]] && continue
 	readable "$f"
 	isconf=0
 	[[ $f == "$conf" ]] && isconf=1
-	out=$(directives "$f" "$isconf") || fail "cannot read ${f#"$root"}"
-	[[ -z $out ]] || others+=("${f#"$root"}")
+	[[ $f == "$ours" ]] && isconf=2
+	out=$(directives "$f" "$isconf") || fail "cannot read $(q "$f")"
+	[[ -z $out ]] && continue
+	others+=("$(q "$f")")
+	while IFS= read -r l; do
+		echo "chrony-sources-check: $(q "$f"): $l" >&2
+	done <<<"$out"
 done
-((${#others[@]} == 0)) || fail "other time sources, directories or control characters in ${others[*]}"
+((${#others[@]} == 0)) ||
+	fail "other time sources, directories, control characters or long lines in ${others[*]}"

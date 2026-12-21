@@ -29,6 +29,31 @@ enables `nitro-enclaves-allocator`, `vault-host-config`, `vault-enclave`,
 `vault-parent` and `vault-lifecycle`, and masks the dnf timers (the host's
 DNS firewall blocks the repositories).
 
+It also leaves chronyd one time source, Amazon Time Sync at its link-local
+address 169.254.169.123 (`/etc/chrony.d/link-local-ipv4.sources`), and
+masks the units that would look names up that the DNS firewall refuses:
+`chrony-config` (service and timer, which add the `time.aws.com` pool and
+a VPC DHCP option set's NTP servers, now ignored) and `update-motd`
+(service and timer, which run `dnf updateinfo` and `dnf
+check-release-update`, and the onboot timer update-motd 2.3-1.amzn2023.0.2
+ships, masked in case the installed release has it), and clears the motd
+update-motd cached at the build. Its
+`chronyd.service.d/default-sources.conf` replaces AL2023's drop-in of that
+name, which adds the public NTP pool when chrony-config has not run. The
+image build fails if chronyd would read any other source, source directory
+or included file (`chrony-sources-check`), if chronyd is missing, not
+enabled or does not start as AL2023 ships it (`OPTIONS="-F 2"`, no other
+environment), if any `update-motd*` or `chrony-config*` unit is not
+masked, if chronyd requires a unit that is not loaded (masked, at runtime
+too, or missing), or if chronyd's start commands still add a source. At
+boot `vault-host-config` runs `vault-time-check`, which logs the sources
+(`chronyc -n sources -a`) and warns, starting `warning: time:`, when
+169.254.169.123 is not selected within a minute, when there is another
+source, when chronyd lists none, when chronyc cannot read the sources, or
+when the check times out (warnings only). The launch template's user data
+must not set cloud-init's `ntp`, `repo_upgrade`, `package_update` or
+`package_upgrade`, which would look names up again.
+
 After changing a file here, regenerate the sums with `make host-sums`
 (`go test ./scripts/` fails on a stale `SHA256SUMS`). The release's
 vettid.org entry pins `sha256sum deploy/host/SHA256SUMS` at C

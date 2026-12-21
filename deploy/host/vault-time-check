@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# vault-time-check [SECONDS]: run by vault-host-config at the end of a boot
+# (installed in /opt/vettid/bin). Logs chronyd's time sources and whether
+# Amazon Time Sync at 169.254.169.123 is selected and the only one: what
+# install.sh configures. It waits up to SECONDS (default 60) for the
+# selection, each chronyc call bounded to at most 4 s (TERM at 3 s, KILL
+# 1 s later); with 0 it only warns. Logged only: it always exits 0, as a
+# failure here must not stop the vault. The warnings start "warning: time:".
+set -uo pipefail
+
+log() { printf '%s vault-host-config: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
+
+budget=${1:-60}
+if [[ ! $budget =~ ^[0-9]+$ ]]; then
+	log "warning: time: vault-time-check: not a number of seconds: $budget"
+	exit 0
+fi
+if ((budget == 0)); then
+	log "warning: time: no time left to check the sources"
+	exit 0
+fi
+end=$((SECONDS + budget))
+
+# -a: chronyc's plain listing hides sources still being resolved (a pool
+# name the DNS firewall refuses stays unresolved). A failed chronyc's
+# output counts as listed but never as the selection.
+selected=
+failed=
+lines=()
+while :; do
+	failed=
+	out=$(timeout -k 1 3 chronyc -n sources -a 2>/dev/null) || failed=1
+	mapfile -t lines < <(grep -E '^[=#^][*+?x~-] ' <<<"$out" || true)
+	selected=
+	for l in "${lines[@]}"; do
+		[[ $l =~ ^\^\*\ 169\.254\.169\.123\  ]] && selected=1
+	done
+	[[ -n $selected && -z $failed ]] && break
+	((SECONDS + 2 < end)) || break
+	sleep 2
+done
+
+# Every row but the first 169.254.169.123 one is another source, a
+# repeated 169.254.169.123 included.
+others=()
+ours=
+for l in "${lines[@]}"; do
+	log "time source: $l"
+	read -r _ name _ <<<"$l"
+	if [[ $name == 169.254.169.123 && -z $ours ]]; then
+		ours=1
+	else
+		others+=("$name")
+	fi
+done
+# A source still being resolved shows as ID#n; -N gives its name.
+if [[ " ${others[*]}" == *" ID#"* ]]; then
+	while read -r l; do
+		log "time source name: $l"
+	done < <(timeout -k 1 3 chronyc -N sources -a 2>/dev/null | grep -E '^[=#^][*+?x~-] ' || true)
+fi
+
+if [[ -n $failed ]]; then
+	log "warning: time: chronyc cannot read chronyd's sources"
+elif ((${#lines[@]} == 0)); then
+	log "warning: time: chronyd lists no time source"
+elif [[ -z $selected ]]; then
+	log "warning: time: 169.254.169.123 not selected"
+fi
+if ((${#others[@]} > 0)); then
+	log "warning: time: sources besides 169.254.169.123: ${others[*]}"
+fi
+if [[ -n $selected && -z $failed ]] && ((${#others[@]} == 0)); then
+	log "time: Amazon Time Sync (169.254.169.123) selected, the only source"
+fi
+exit 0

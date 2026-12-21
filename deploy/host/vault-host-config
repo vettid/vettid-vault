@@ -18,6 +18,7 @@ CWA_CONFIG=/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
 CWA_CTL=/opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl
 IMDS=http://169.254.169.254
 SSM_DEADLINE_S=${SSM_DEADLINE_S:-300}
+TIME_CHECK_END_S=${TIME_CHECK_END_S:-440}
 
 log() { printf '%s vault-host-config: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() {
@@ -179,4 +180,22 @@ if [[ -x $CWA_CTL && -r $CWA_TEMPLATE ]]; then
 else
 	log "warning: CloudWatch agent or template missing; host logs stay local"
 fi
+
+# --- time (logged only; a failure here does not stop the vault) ---
+# install.sh leaves chronyd one source, Amazon Time Sync at 169.254.169.123;
+# vault-time-check logs the sources and waits up to a minute for it to be
+# selected, but never past TIME_CHECK_END_S of the unit's TimeoutStartSec
+# (480 s) after a slow SSM.
+time_budget=$((TIME_CHECK_END_S - SECONDS))
+((time_budget <= 60)) || time_budget=60
+((time_budget >= 0)) || time_budget=0
+# timeout: a hung check gets TERM 10 s past its budget and KILL 2 s later
+# (452 s at most).
+time_rc=0
+timeout -k 2 $((time_budget + 10)) /opt/vettid/bin/vault-time-check "$time_budget" || time_rc=$?
+case $time_rc in
+0) ;;
+124 | 137) log "warning: time: vault-time-check timed out" ;;
+*) log "warning: time: vault-time-check failed ($time_rc)" ;;
+esac
 log "done"

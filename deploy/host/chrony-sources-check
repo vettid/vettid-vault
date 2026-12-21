@@ -21,10 +21,10 @@ conf=$root/etc/chrony.conf
 ours=$root/etc/chrony.d/link-local-ipv4.sources
 want='server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4'
 
-# $1 below ROOT, shell-quoted so a control character in a name prints
-# escaped.
+# $1 below ROOT, shell-quoted in the C locale so a control character or
+# any byte over 127 in a name prints escaped.
 q() {
-	printf '%q' "${1#"$root"}"
+	LC_ALL=C printf '%q' "${1#"$root"}"
 }
 
 fail() {
@@ -47,22 +47,27 @@ body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
 # Prints, as "line N: ...", each line of $1 that holds a control character
 # other than tab or is longer than 1024 bytes (as a fixed text: the shell
 # drops a NUL, so the line itself could print as nothing) or adds a time
-# source, a directory of them or another file (the line itself). With $2 =
+# source, a directory of them or another file (the line itself, or a
+# fixed text if it holds a byte over 127, such as a terminal control or a
+# text-direction mark). With $2 =
 # 1 (chrony.conf) the three stock lines pass; with $2 = 2 (our file, whose
 # lines the check above reads) only the first two checks apply.
 directives() {
 	LC_ALL=C awk -v isconf="$2" '
+		function show() {
+			return "line " NR ": " ($0 ~ /[\200-\377]/ ? "a directive with bytes over 127" : $0)
+		}
 		/[\000-\010\013-\037\177]/ { print "line " NR ": control character"; next }
 		length($0) > 1024 { print "line " NR ": longer than 1024 bytes"; next }
 		isconf == 2 { next }
 		{ d = tolower($1) }
-		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print "line " NR ": " $0; next }
+		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print show(); next }
 		d == "confdir" || d == "sourcedir" {
 			if (isconf == 1 && NF == 2 &&
 				((d == "sourcedir" && ($2 == "/run/chrony.d" || $2 == "/etc/chrony.d")) ||
 				 (d == "confdir" && $2 == "/etc/chrony.d")))
 				next
-			print "line " NR ": " $0
+			print show()
 		}' "$1"
 }
 

@@ -80,8 +80,8 @@ if [[ -f /var/lib/update-motd/motd ]]; then
 fi
 
 # Fail the image build if chronyd would read any other source, or a file
-# it reads holds a control character or a line over 1024 bytes
-# (chrony-sources-check), or if chronyd is missing, not enabled or not
+# it reads holds a control character other than tab or a line over 1024
+# bytes (chrony-sources-check), or if chronyd is missing, not enabled or not
 # started as AL2023 ships it, an update-motd or chrony-config unit is not
 # masked, a unit in chronyd's Requires, Requisite or BindsTo is not loaded
 # (masked or missing), or chronyd's start commands add a source, as when

@@ -599,6 +599,7 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "another sourcedir", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/lib/sources\n"}, want: other + "/etc/chrony.conf"},
 		{name: "another confdir", files: map[string]string{"etc/chrony.conf": stock + "CONFDIR /etc/more\n"}, want: other + "/etc/chrony.conf"},
 		{name: "a confdir with two directories", files: map[string]string{"etc/chrony.conf": strings.Replace(stock, "confdir /etc/chrony.d\n", "confdir /etc/chrony.d /etc/more\n", 1)}, want: other + "/etc/chrony.conf"},
+		{name: "a line of only a NUL", files: map[string]string{"etc/chrony.d/foo.conf": "\x00\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a NUL before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\x00pool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a vertical tab before pool", files: map[string]string{"etc/chrony.d/foo.conf": "\vpool time.aws.com iburst\n"}, want: other + "/etc/chrony.d/foo.conf"},
 		{name: "a form feed before server", files: map[string]string{"etc/chrony.conf": stock + "\fserver 10.0.0.4\n"}, want: other + "/etc/chrony.conf"},
@@ -833,6 +834,8 @@ func TestChronyUnitsCheck(t *testing.T) {
 			want: "chronyd.service BindsTo update-motd.service is not loaded (masked)"},
 		{name: "Requires a missing unit", answers: map[string]string{"show-Requires": "sysinit.target nosuch.service\n"}, want: "chronyd.service Requires nosuch.service is not loaded (not-found)"},
 		{name: "a failed LoadState lookup", load: map[string]string{"system.slice": "FAIL"}, want: "chronyd.service Requires system.slice is not loaded (no state)"},
+		{name: "a LoadState printed, then the lookup fails", load: map[string]string{"system.slice": "FAIL\nloaded"}, want: "chronyd.service Requires system.slice is not loaded (no state)"},
+		{name: "an unknown LoadState", load: map[string]string{"system.slice": "error"}, want: "chronyd.service Requires system.slice is not loaded (error)"},
 		{name: "an empty LoadState", load: map[string]string{"sysinit.target": ""}, want: "chronyd.service Requires sysinit.target is not loaded (no state)"},
 		{name: "show EnvironmentFiles fails part way", answers: map[string]string{"show-EnvironmentFiles": "FAIL\n/etc/sysconfig/chronyd (ignore_errors=yes)\n"}, want: "systemctl show chronyd.service failed"},
 		{name: "show Requires fails", answers: map[string]string{"show-Requires": "FAIL\n"}, want: "systemctl show -p Requires chronyd.service failed"},
@@ -933,9 +936,13 @@ case "$*" in
 "list-unit-files --no-legend --plain") answer list ;;
 "show -p ExecCondition -p ExecStartPre -p ExecStart -p ExecStartPost chronyd.service") answer show-exec ;;
 "show -p LoadState --value -- "*)
-	l=$(cat "$d/load/$6" 2>/dev/null || echo not-found)
-	[[ $l == FAIL ]] && exit 1
-	echo "$l" ;;
+	f="$d/load/$6"
+	[[ -f $f ]] || { echo not-found; exit 0; }
+	if [[ $(head -1 "$f") == FAIL ]]; then
+		tail -n +2 "$f"
+		exit 1
+	fi
+	cat "$f" ;;
 "show -p "*" --value chronyd.service") answer "show-$3" ;;
 *) echo "stub systemctl: $*" >&2; exit 3 ;;
 esac

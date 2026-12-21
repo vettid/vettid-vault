@@ -37,11 +37,12 @@ body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
 	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"
 
 # Prints each line of $1 that adds a time source, a directory of them or
-# another file, or holds a control character other than tab; with $2 = 1
-# (chrony.conf) the three stock lines pass.
+# another file, and a fixed marker for a line holding a control character
+# other than tab (the shell drops a NUL, so the line itself could print as
+# nothing); with $2 = 1 (chrony.conf) the three stock lines pass.
 directives() {
 	LC_ALL=C awk -v isconf="$2" '
-		/[\000-\010\013-\037\177]/ { print; next }
+		/[\000-\010\013-\037\177]/ { print "control character at line " NR; next }
 		{ d = tolower($1) }
 		d ~ /^(server|pool|peer|refclock|include|initstepslew)$/ { print; next }
 		d == "confdir" || d == "sourcedir" {

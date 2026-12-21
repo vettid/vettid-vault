@@ -42,16 +42,17 @@ update-motd cached at the build. Its
 name, which adds the public NTP pool when chrony-config has not run. The
 image build fails if chronyd would read any other source, source directory
 or included file, or a line with a control character other than tab or
-over 1024 bytes (`chrony-sources-check`), if chronyd is missing, not enabled or does not
-start as AL2023 ships it (`OPTIONS="-F 2"`, no other environment), if any
-`update-motd*` or `chrony-config*` unit is not masked, if a unit in
-chronyd's Requires, Requisite or BindsTo is not loaded (masked, at runtime
-too, or missing), or if chronyd's start commands still add a source. At
-boot `vault-host-config` runs `vault-time-check`, which logs the sources
-(`chronyc -n sources -a`) and warns, starting `warning: time:`, when
-169.254.169.123 is not selected within a minute, when there is another
-source, when chronyd lists none, when chronyc cannot read the sources, or
-when the check times out (warnings only). The launch template's user data
+over 1024 bytes (`chrony-sources-check`), if chronyd is missing, not
+enabled or does not start as AL2023 ships it (`OPTIONS="-F 2"`, no other
+environment), if any `update-motd*` or `chrony-config*` unit is not
+masked, if a unit in chronyd's Requires, Requisite or BindsTo is not
+loaded (masked, at runtime too, or missing), or if chronyd's start
+commands still add a source. At boot `vault-host-config` runs
+`vault-time-check`, which logs the sources (`chronyc -n sources -a`) and
+warns, starting `warning: time:`, when 169.254.169.123 is not selected
+within a minute, when there is another source, when chronyd lists none,
+when chronyc cannot read the sources, or when the check times out
+(warnings only). The launch template's user data
 must not set cloud-init's `ntp`, `repo_upgrade`, `package_update` or
 `package_upgrade`, which would look names up again.
 

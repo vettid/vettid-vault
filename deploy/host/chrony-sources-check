@@ -36,26 +36,26 @@ readable() {
 	[[ -f $1 && -r $1 ]] || fail "cannot read $(q "$1")"
 }
 
-readable "$conf"
-grep -qiE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" ||
-	fail "/etc/chrony.conf does not read /etc/chrony.d"
-readable "$ours"
-body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
-[[ $body == "$want" ]] ||
-	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"
-
 # Prints, as "line N: ...", each line of $1 that holds a control character
 # other than tab or is longer than 1024 bytes (as a fixed text: the shell
 # drops a NUL, so the line itself could print as nothing) or adds a time
-# source, a directory of them or another file (the line itself, or a
-# fixed text if it holds a byte over 127, such as a terminal control or a
-# text-direction mark). With $2 =
-# 1 (chrony.conf) the three stock lines pass; with $2 = 2 (our file, whose
-# lines the check above reads) only the first two checks apply.
+# source, a directory of them or another file (the line itself, its tabs
+# as \t, or a fixed text if it holds a byte over 127, such as a terminal
+# control or a text-direction mark). With $2 = 1 (chrony.conf) the three
+# stock lines pass; with $2 = 2 (our file, whose lines the checks after
+# this loop read) only the first two checks apply.
 directives() {
 	LC_ALL=C awk -v isconf="$2" '
-		function show() {
-			return "line " NR ": " ($0 ~ /[\200-\377]/ ? "a directive with bytes over 127" : $0)
+		function show(n, i, parts, s) {
+			if ($0 ~ /[\200-\377]/)
+				return "line " NR ": a directive with bytes over 127"
+			# Tabs joined back as \t by concatenation, which reads the same
+			# in every awk (a gsub replacement with a backslash does not).
+			n = split($0, parts, "\t")
+			s = parts[1]
+			for (i = 2; i <= n; i++)
+				s = s "\\t" parts[i]
+			return "line " NR ": " s
 		}
 		/[\000-\010\013-\037\177]/ { print "line " NR ": control character"; next }
 		length($0) > 1024 { print "line " NR ": longer than 1024 bytes"; next }
@@ -71,6 +71,11 @@ directives() {
 		}' "$1"
 }
 
+# Every file chronyd reads is scanned first, ours included, so a refused
+# line is always named with its file and line, before the checks of what
+# chrony.conf and our file say.
+readable "$conf"
+readable "$ours"
 shopt -s nullglob
 others=()
 for f in "$conf" "$root"/etc/chrony.d/*.conf "$root"/etc/chrony.d/*.sources; do
@@ -82,8 +87,14 @@ for f in "$conf" "$root"/etc/chrony.d/*.conf "$root"/etc/chrony.d/*.sources; do
 	[[ -z $out ]] && continue
 	others+=("$(q "$f")")
 	while IFS= read -r l; do
-		echo "chrony-sources-check: $(q "$f"): $l" >&2
+		printf 'chrony-sources-check: %s: %s\n' "$(q "$f")" "$l" >&2
 	done <<<"$out"
 done
 ((${#others[@]} == 0)) ||
 	fail "other time sources, directories, control characters or long lines in ${others[*]}"
+
+grep -qiE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" ||
+	fail "/etc/chrony.conf does not read /etc/chrony.d"
+body=$(grep -vE '^[[:space:]]*([#!;%]|$)' "$ours" || true)
+[[ $body == "$want" ]] ||
+	fail "/etc/chrony.d/link-local-ipv4.sources is not just the link-local server"

@@ -4,6 +4,7 @@
 package scripts
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -639,6 +640,13 @@ func TestChronySourcesCheck(t *testing.T) {
 		{name: "no chrony.conf", files: map[string]string{"etc/chrony.conf": ""}, want: "cannot read /etc/chrony.conf"},
 		{name: "a directory", dir: "etc/chrony.d/extra.conf", want: "cannot read /etc/chrony.d/extra.conf"},
 		{name: "unreadable", files: map[string]string{"etc/chrony.d/extra.sources": "\n"}, unreadable: "etc/chrony.d/extra.sources", want: "cannot read /etc/chrony.d/extra.sources"},
+		{name: "a directory with a control character in its name", dir: "etc/chrony.d/x\x1b[2Jy.conf", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.conf'\n"},
+		{name: "an unreadable file with a control character in its name", files: map[string]string{"etc/chrony.d/x\x1b[2Jy.sources": "\n"},
+			unreadable: "etc/chrony.d/x\x1b[2Jy.sources", want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
+		{name: "a CR on our server line", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": strings.Replace(ours, "maxpoll 4\n", "maxpoll 4\r\n", 1)},
+			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line " + strconv.Itoa(strings.Count(ours, "\n")) + ": control character\n"},
+		{name: "tabs in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool\ttime.aws.com\tiburst\n"},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: pool\\ttime.aws.com\\tiburst\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -671,14 +679,30 @@ func TestChronySourcesCheck(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			out, err := exec.Command("bash", "../deploy/host/chrony-sources-check", root).CombinedOutput()
+			// A UTF-8 locale, as on a host, so the script must set the C
+			// locale itself wherever it needs bytes.
+			cmd := exec.Command("bash", "../deploy/host/chrony-sources-check", root)
+			cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			out := stderr.String()
 			switch {
+			case stdout.Len() != 0:
+				t.Fatalf("stdout %q, want nothing", stdout.String())
 			case tc.want == "" && err != nil:
 				t.Fatalf("refused: %v\n%s", err, out)
-			case tc.want != "" && (err == nil || !strings.Contains(string(out), tc.want)):
+			case tc.want != "" && (err == nil || !strings.Contains(out, tc.want)):
 				t.Fatalf("got %v %q, want a refusal with %q", err, out, tc.want)
-			case tc.absent != "" && strings.Contains(string(out), tc.absent):
+			case tc.absent != "" && strings.Contains(out, tc.absent):
 				t.Fatalf("got %q, holding %q", out, tc.absent)
+			}
+			// Every message prints in plain ASCII: no control byte but the
+			// newline, and nothing over 126.
+			for i := 0; i < len(out); i++ {
+				if c := out[i]; (c < 0x20 && c != '\n') || c > 0x7e {
+					t.Fatalf("stderr byte %d is %#x: %q", i, c, out)
+				}
 			}
 		})
 	}

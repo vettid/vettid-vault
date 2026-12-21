@@ -102,7 +102,7 @@ done
 ((${#others[@]} == 0)) ||
 	fail "other time sources, directories, control characters or long lines in ${others[*]}"
 
-# grep exits 1 for no line, 2 when it cannot read.
+# grep exits 1 for no line, 2 or more when it cannot read.
 rc=0
 grep -qiE '^[[:space:]]*sourcedir[[:space:]]+/etc/chrony\.d[[:space:]]*$' "$conf" 2>/dev/null || rc=$?
 ((rc < 2)) || fail "cannot read $(q "$conf")"

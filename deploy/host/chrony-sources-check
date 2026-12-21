@@ -46,15 +46,21 @@ readable() {
 # this loop read) only the first two checks apply.
 directives() {
 	LC_ALL=C awk -v isconf="$2" '
-		function show(n, i, parts, s) {
+		function show(i, c, s) {
 			if ($0 ~ /[\200-\377]/)
 				return "line " NR ": a directive with bytes over 127"
-			# Tabs joined back as \t by concatenation, which reads the same
-			# in every awk (a gsub replacement with a backslash does not).
-			n = split($0, parts, "\t")
-			s = parts[1]
-			for (i = 2; i <= n; i++)
-				s = s "\\t" parts[i]
+			# A backslash as \\ and a tab as \t, a byte at a time, which reads
+			# the same in every awk (a gsub replacement with a backslash does
+			# not).
+			s = ""
+			for (i = 1; i <= length($0); i++) {
+				c = substr($0, i, 1)
+				if (c == "\\")
+					c = "\\\\"
+				else if (c == "\t")
+					c = "\\t"
+				s = s c
+			}
 			return "line " NR ": " s
 		}
 		/[\000-\010\013-\037\177]/ { print "line " NR ": control character"; next }

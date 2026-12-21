@@ -52,9 +52,9 @@ commands still add a source. At boot `vault-host-config` runs
 warns, starting `warning: time:`, when 169.254.169.123 is not selected
 within a minute, when there is another source, when chronyd lists none,
 when chronyc cannot read the sources, or when the check times out
-(warnings only). The launch template's user data
-must not set cloud-init's `ntp`, `repo_upgrade`, `package_update` or
-`package_upgrade`, which would look names up again.
+(warnings only). The launch template's user data must not set cloud-init's
+`ntp`, `repo_upgrade`, `package_update` or `package_upgrade`, which would
+look names up again.
 
 After changing a file here, regenerate the sums with `make host-sums`
 (`go test ./scripts/` fails on a stale `SHA256SUMS`). The release's

@@ -648,6 +648,8 @@ func TestChronySourcesCheck(t *testing.T) {
 			want: "cannot read $'/etc/chrony.d/x\\E[2Jy.sources'\n"},
 		{name: "a CR on our server line", files: map[string]string{"etc/chrony.d/link-local-ipv4.sources": strings.Replace(ours, "maxpoll 4\n", "maxpoll 4\r\n", 1)},
 			want: "chrony-sources-check: /etc/chrony.d/link-local-ipv4.sources: line " + strconv.Itoa(strings.Count(ours, "\n")) + ": control character\n"},
+		{name: "a backslash-t typed in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool a\\tb\tc\n"},
+			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: pool a\\\\tb\\tc\n"},
 		{name: "tabs in a refused directive", files: map[string]string{"etc/chrony.d/foo.conf": "pool\ttime.aws.com\tiburst\n"},
 			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: pool\\ttime.aws.com\\tiburst\n"},
 	}

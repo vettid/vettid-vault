@@ -618,6 +618,8 @@ func TestChronySourcesCheck(t *testing.T) {
 			want: "chrony-sources-check: /etc/chrony.conf: line 10: longer than 1024 bytes\n"},
 		{name: "a directive with a C1 control and a direction mark", files: map[string]string{"etc/chrony.d/foo.conf": "pool a.example \u009b31m\u202eevil\n"},
 			want: "chrony-sources-check: /etc/chrony.d/foo.conf: line 1: a directive with bytes over 127\n", absent: "\u202e"},
+		{name: "a sourcedir with a direction mark", files: map[string]string{"etc/chrony.conf": stock + "sourcedir /var/\u202eb\n"},
+			want: "chrony-sources-check: /etc/chrony.conf: line 10: a directive with bytes over 127\n", absent: "\u202e"},
 		{name: "a direction mark in a file name", files: map[string]string{"etc/chrony.d/a\u202eb.sources": "pool time.aws.com\n"},
 			want: "chrony-sources-check: $'/etc/chrony.d/a\\342\\200\\256b.sources': line 1: pool time.aws.com\n", absent: "\u202e"},
 		{name: "non-ASCII in a comment", files: map[string]string{"etc/chrony.conf": stock + "# caf\u00e9\n"}},

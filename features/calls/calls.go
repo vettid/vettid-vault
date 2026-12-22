@@ -59,9 +59,10 @@ const (
 	StateEnded   = "ended"
 )
 
-// Reasons are the call.end reasons.
+// Reasons are the call.end reasons. (0.100.26) not_encrypted comes only from a device (a call that could not be
+// encrypted); the vault records and forwards it, and never sends it itself.
 var Reasons = map[string]bool{"hangup": true, "decline": true, "busy": true, "timeout": true,
-	"answered_elsewhere": true, "unavailable": true, "failed": true}
+	"answered_elsewhere": true, "unavailable": true, "failed": true, "not_encrypted": true}
 
 // Call is one call record.
 type Call struct {

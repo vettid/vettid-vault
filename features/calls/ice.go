@@ -48,7 +48,7 @@ const (
 	// supervisor's own bound.
 	RequestTime = 10 * time.Second
 	// MaxGiven bounds the calls whose credential the pool remembers (to retire it when the call is placed or
-	// answered); an older call's credential simply stays in use.
+	// answered); when it forgets a call, it retires that call's credential then (0.100.25).
 	MaxGiven = 16
 )
 
@@ -115,7 +115,7 @@ type ICEStatus interface {
 func (p *Pool) Status(s *vault.Session, now time.Time) (PoolStatus, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.issuerFor(s) == nil {
+	if p.closed || p.issuerFor(s) == nil {
 		return PoolStatus{}, false
 	}
 	p.usable(now)
@@ -143,8 +143,9 @@ func (p *Pool) String() string { return "calls.Pool" }
 // GoString is String, for %#v.
 func (p *Pool) GoString() string { return p.String() }
 
-// Zeroize forgets everything the pool holds and closes it (the vault locks): the credentials, the URLs and the
-// calls given them; a request in flight is cancelled, and its answer, if it still comes, is not taken.
+// Zeroize forgets everything the pool holds and closes it (the vault locks): the credentials, the URLs, the calls
+// given them and how the last request ended; a request in flight is cancelled, and its answer, if it still comes,
+// is not taken. A closed pool gives no servers, calls_stun included.
 func (p *Pool) Zeroize() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -154,6 +155,8 @@ func (p *Pool) Zeroize() {
 	}
 	clear(p.creds)
 	p.creds, p.stun, p.turn, p.given, p.givenOrder = nil, nil, nil, nil, nil
+	p.sent, p.failures, p.next = nil, 0, time.Time{}
+	p.lastFetch, p.lastAt = "", time.Time{}
 }
 
 func (p *Pool) issuerFor(s *vault.Session) vault.CallsIssuer {
@@ -299,6 +302,9 @@ func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwi
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	exp := now.Add(ICETTL)
+	if p.closed {
+		return nil, exp, nil
+	}
 	var out []callwire.ICEServer
 	// (0.100.24) The STUN URLs of the last accepted answer that listed any; while none has, calls_stun.
 	stun := p.stun
@@ -311,6 +317,14 @@ func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwi
 	p.usable(now)
 	if len(p.turn) == 0 || len(p.creds) == 0 {
 		return out, exp, nil
+	}
+	// (0.100.25) A new call that would make the pool remember more than MaxGiven calls makes it forget the
+	// oldest first, retiring that call's credential, so this configuration never carries a retired credential.
+	if _, again := p.given[callID]; !again && len(p.givenOrder) >= MaxGiven {
+		p.forgetOldest()
+		if len(p.creds) == 0 {
+			return out, exp, nil
+		}
 	}
 	// The first usable credential: credentials are only appended and taken out, so a call made again gets the
 	// one it had while that is still in the pool.
@@ -327,17 +341,22 @@ func (p *Pool) give(callID, user string) {
 	}
 	if _, ok := p.given[callID]; !ok {
 		p.givenOrder = append(p.givenOrder, callID)
-		if len(p.givenOrder) > MaxGiven {
-			// The oldest call is forgotten: its credential is retired now, since a later answer to that call could
-			// no longer retire it, and a credential a device used must never go to another call.
-			if u, ok := p.given[p.givenOrder[0]]; ok {
-				p.creds = slices.DeleteFunc(p.creds, func(c callswire.Credential) bool { return c.Username == u })
-			}
-			delete(p.given, p.givenOrder[0])
-			p.givenOrder = p.givenOrder[1:]
-		}
 	}
 	p.given[callID] = user
+}
+
+// forgetOldest forgets the oldest call given a credential and retires that credential now, since a later answer
+// to that call could no longer retire it, and a credential a device used must never go to another call; under mu.
+func (p *Pool) forgetOldest() {
+	if len(p.givenOrder) == 0 {
+		return
+	}
+	oldest := p.givenOrder[0]
+	if u, ok := p.given[oldest]; ok {
+		p.creds = slices.DeleteFunc(p.creds, func(c callswire.Credential) bool { return c.Username == u })
+	}
+	delete(p.given, oldest)
+	p.givenOrder = p.givenOrder[1:]
 }
 
 // Drop implements ICESource: the credential goes as a retired one does.

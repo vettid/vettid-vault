@@ -447,9 +447,17 @@ func TestPoolGivenIsBounded(t *testing.T) {
 	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
 	p := poolWith(is)
 	prime(p, t0)
-	first := p.creds[0].Username
-	for i := range MaxGiven + 1 {
-		_, _, _ = p.Servers(nil, "call-"+strconv.Itoa(i), t0)
+	first, second := p.creds[0].Username, p.creds[1].Username
+	for i := range MaxGiven {
+		servers, _, _ := p.Servers(nil, "call-"+strconv.Itoa(i), t0)
+		if c, ok := turnOf(servers); !ok || c.Username != first { // unanswered calls share the first credential
+			t.Fatalf("call %d: %+v", i, servers)
+		}
+	}
+	// The call that makes the pool forget call-0 retires its credential first: it never carries a retired one.
+	servers, _, _ := p.Servers(nil, "call-"+strconv.Itoa(MaxGiven), t0)
+	if c, ok := turnOf(servers); !ok || c.Username != second || p.given["call-"+strconv.Itoa(MaxGiven)] != second {
+		t.Fatalf("the call that forgot call-0 did not get the next credential: %+v", servers)
 	}
 	if len(p.given) != MaxGiven || len(p.givenOrder) != MaxGiven {
 		t.Fatalf("%d given, %d in order", len(p.given), len(p.givenOrder))
@@ -461,13 +469,39 @@ func TestPoolGivenIsBounded(t *testing.T) {
 	if len(p.creds) != PoolSize-1 {
 		t.Fatal("a forgotten call retired another credential")
 	}
-	servers, _, _ := p.Servers(nil, "call-next", t0)
+	servers, _, _ = p.Servers(nil, "call-next", t0)
 	if c, ok := turnOf(servers); !ok || c.Username == first {
 		t.Fatalf("a call got the forgotten call's credential: %+v", servers)
 	}
 	p.Retire("call-next")
 	if len(p.creds) != PoolSize-2 {
 		t.Fatalf("the newest call's retire: %d credentials", len(p.creds))
+	}
+}
+
+// The call that makes the pool forget its oldest call, when that call's credential was the last one, gets no TURN
+// entry and is not remembered.
+func TestPoolForgetEmptiesThePool(t *testing.T) {
+	// One credential, then the issuer cannot be reached: no refill.
+	p := poolWith(&scriptIssuer{
+		answers: []*callswire.Answer{{TURN: []string{"turn:calls.example.org:3478"},
+			Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(6 * time.Hour)}}}, nil},
+		errs: []error{nil, errors.New("unreachable")},
+	})
+	prime(p, t0)
+	for i := range MaxGiven {
+		prime(p, t0) // a refill that may start ends before the call
+		if servers, _, _ := p.Servers(nil, "call-"+strconv.Itoa(i), t0); len(servers) != 1 {
+			t.Fatalf("call %d: %+v", i, servers)
+		}
+	}
+	prime(p, t0)
+	servers, _, _ := p.Servers(nil, "call-last", t0)
+	if _, ok := turnOf(servers); ok || len(p.creds) != 0 {
+		t.Fatalf("a TURN entry after the last credential was retired: %+v", servers)
+	}
+	if _, ok := p.given["call-last"]; ok || len(p.givenOrder) != MaxGiven-1 {
+		t.Fatalf("%d remembered", len(p.givenOrder))
 	}
 }
 
@@ -653,13 +687,26 @@ func TestPoolOneRequestInFlight(t *testing.T) {
 func TestPoolZeroizedAtLock(t *testing.T) {
 	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
 	p := poolWith(is)
+	p.STUN = func(*vault.Session) []string { return []string{"stun:fallback.example:3478"} }
 	prime(p, t0)
 	_, _, _ = p.Servers(nil, "x", t0)
+	if p.lastFetch != FetchOK {
+		t.Fatalf("lastFetch %q before the lock", p.lastFetch)
+	}
 	f := New(Options{ICE: p})
 	var z vault.Zeroizer = f
 	z.Zeroize()
 	if len(p.creds) != 0 || p.stun != nil || p.turn != nil || len(p.given) != 0 {
 		t.Fatal("the pool kept something at lock")
+	}
+	if p.lastFetch != "" || !p.lastAt.IsZero() {
+		t.Fatalf("the pool kept its last fetch at lock: %q %v", p.lastFetch, p.lastAt)
+	}
+	if len(p.sent) != 0 || p.failures != 0 || !p.next.IsZero() {
+		t.Fatalf("the pool kept its request count or backoff at lock: %d %d %v", len(p.sent), p.failures, p.next)
+	}
+	if st, ok := p.Status(nil, t0); ok {
+		t.Fatalf("a locked pool gave a status: %+v", st)
 	}
 	prime(p, t0.Add(time.Hour))
 	if len(is.asked()) != 1 {

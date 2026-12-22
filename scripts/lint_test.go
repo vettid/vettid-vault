@@ -694,21 +694,9 @@ func TestChronySourcesCheck(t *testing.T) {
 			cmd := exec.Command("bash", "../deploy/host/chrony-sources-check", root)
 			cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
 			if tc.stub != "" {
-				orig, err := exec.LookPath(tc.stub)
-				if err != nil {
-					t.Fatal(err)
-				}
-				bin := filepath.Join(t.TempDir(), "bin")
-				if err := os.Mkdir(bin, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				// The diagnostic holds a tab, an ESC and the raw argument,
+				// Its diagnostic holds a tab, an ESC and the raw argument,
 				// none of which may reach the script's stderr.
-				stub := fmt.Sprintf("#!/usr/bin/env bash\nfor a; do\n\tif [[ $a == %s ]]; then\n"+
-					"\t\tprintf 'stub: cannot open\\t\\e[2J%%s\\n' \"$a\" >&2\n\t\texit 2\n\tfi\ndone\nexec %q \"$@\"\n", tc.stubArg, orig)
-				if err := os.WriteFile(filepath.Join(bin, tc.stub), []byte(stub), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				bin := failingStub(t, tc.stub, tc.stubArg)
 				cmd.Env = append(cmd.Env, "PATH="+bin+":"+os.Getenv("PATH"))
 			}
 			var stdout, stderr bytes.Buffer
@@ -731,6 +719,79 @@ func TestChronySourcesCheck(t *testing.T) {
 				if c := out[i]; (c < 0x20 && c != '\n') || c > 0x7e {
 					t.Fatalf("stderr byte %d is %#x: %q", i, c, out)
 				}
+			}
+		})
+	}
+}
+
+// failingStub writes, in a new directory it returns, a command called name
+// that stands in for the real one: when any argument matches the bash
+// pattern, it prints "stub: cannot open", a tab, an ESC sequence and that
+// argument raw to stderr and exits 2, as a tool that cannot read a file does;
+// otherwise it runs the real command with the same arguments.
+func failingStub(t *testing.T, name, pattern string) string {
+	t.Helper()
+	orig, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stub := fmt.Sprintf("#!/usr/bin/env bash\nfor a; do\n\tif [[ $a == %s ]]; then\n"+
+		"\t\tprintf 'stub: cannot open\\t\\e[2J%%s\\n' \"$a\" >&2\n\t\texit 2\n\tfi\ndone\nexec %q \"$@\"\n", pattern, orig)
+	if err := os.WriteFile(filepath.Join(bin, name), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// TestFailingStub checks the stub TestChronySourcesCheck fails awk and grep
+// with: for a matching argument it exits 2 and prints its diagnostic, control
+// bytes and all (else the ASCII check there would pass on a silent stub); any
+// other call reaches the real tool, with its output and exit status.
+func TestFailingStub(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "plain")
+	if err := os.WriteFile(file, []byte("one\ntwo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	esc := filepath.Join(dir, "x\x1b[2Jy")
+	if err := os.WriteFile(esc, []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, tool, pattern string
+		args                []string
+		code                int
+		stdout, stderr      string
+	}{
+		{name: "grep on a matching path", tool: "grep", pattern: "*/plain", args: []string{"-q", "one", file},
+			code: 2, stderr: "stub: cannot open\t\x1b[2J" + file + "\n"},
+		{name: "grep on another path", tool: "grep", pattern: "*/other", args: []string{"-c", "o", file}, stdout: "2\n"},
+		{name: "grep's own no-match status", tool: "grep", pattern: "*/other", args: []string{"-q", "three", file}, code: 1},
+		{name: "awk on a name with an ESC", tool: "awk", pattern: `*$'\e'*`, args: []string{"{ print }", esc},
+			code: 2, stderr: "stub: cannot open\t\x1b[2J" + esc + "\n"},
+		{name: "awk on a plain name", tool: "awk", pattern: `*$'\e'*`, args: []string{"END { print NR }", file}, stdout: "2\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := failingStub(t, tc.tool, tc.pattern)
+			cmd := exec.Command(filepath.Join(bin, tc.tool), tc.args...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
+			code := 0
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				code = exit.ExitCode()
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if code != tc.code || stdout.String() != tc.stdout || stderr.String() != tc.stderr {
+				t.Fatalf("got exit %d, stdout %q, stderr %q; want %d, %q, %q",
+					code, stdout.String(), stderr.String(), tc.code, tc.stdout, tc.stderr)
 			}
 		})
 	}

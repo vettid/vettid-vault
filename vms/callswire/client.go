@@ -101,6 +101,11 @@ func (c *Client) do(ctx context.Context, key ed25519.PrivateKey, path string, bo
 		return 0, nil, ErrTransport
 	}
 	if len(ans) > MaxAnswer {
+		if resp.StatusCode != http.StatusOK {
+			// An error answer, whatever its size: an *Error named by its status (VAULT-MESSAGING 0.100.24: failed,
+			// not a discarded answer).
+			return resp.StatusCode, nil, nil
+		}
 		return 0, nil, ErrOversized
 	}
 	return resp.StatusCode, ans, nil

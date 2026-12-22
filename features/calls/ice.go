@@ -119,7 +119,11 @@ func (p *Pool) Status(s *vault.Session, now time.Time) (PoolStatus, bool) {
 		return PoolStatus{}, false
 	}
 	p.usable(now)
-	return PoolStatus{Usable: len(p.creds), LastFetch: p.lastFetch, LastAt: p.lastAt}, true
+	usable := len(p.creds)
+	if len(p.turn) == 0 {
+		usable = 0 // no TURN URLs known: no TURN entry can be given (0.100.24)
+	}
+	return PoolStatus{Usable: usable, LastFetch: p.lastFetch, LastAt: p.lastAt}, true
 }
 
 // fallbackSTUN is calls_stun (or the STUN hook's); under mu.
@@ -324,6 +328,11 @@ func (p *Pool) give(callID, user string) {
 	if _, ok := p.given[callID]; !ok {
 		p.givenOrder = append(p.givenOrder, callID)
 		if len(p.givenOrder) > MaxGiven {
+			// The oldest call is forgotten: its credential is retired now, since a later answer to that call could
+			// no longer retire it, and a credential a device used must never go to another call.
+			if u, ok := p.given[p.givenOrder[0]]; ok {
+				p.creds = slices.DeleteFunc(p.creds, func(c callswire.Credential) bool { return c.Username == u })
+			}
 			delete(p.given, p.givenOrder[0])
 			p.givenOrder = p.givenOrder[1:]
 		}

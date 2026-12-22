@@ -138,9 +138,6 @@ func New(opt Options) (*Instance, error) {
 			opt.Vault.Push = &pushwire.Client{BaseURL: opt.Config.PushURL, HTTP: opt.Vault.HTTP,
 				Attest: func(pub ed25519.PublicKey, d [32]byte) ([]byte, error) { return nsm.Attest(d[:], nil, pub) }}
 		}
-		if opt.Vault.CallsSTUN == nil {
-			opt.Vault.CallsSTUN = opt.Config.CallsSTUN
-		}
 		if opt.Vault.Calls == nil && opt.Config.CallsURL != "" {
 			// In process (tests, development): the client attests each request's key itself.
 			opt.Vault.Calls = &callswire.Client{BaseURL: opt.Config.CallsURL, HTTP: opt.Vault.HTTP,

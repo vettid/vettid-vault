@@ -88,8 +88,9 @@ func TestPoolSTUNFallback(t *testing.T) {
 func TestPoolStatus(t *testing.T) {
 	issuerErr := &callswire.Error{Status: 429, Code: "busy"}
 	is := &scriptIssuer{
-		answers: []*callswire.Answer{nil, nil, nil, {Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(9 * time.Hour)}}}},
-		errs:    []error{errors.New("unreachable"), fmt.Errorf("parse: %w", callswire.ErrResponse), issuerErr, nil},
+		answers: []*callswire.Answer{nil, nil, nil, {TURN: []string{"turn:calls.example.org:3478"},
+			Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(9 * time.Hour)}}}},
+		errs: []error{errors.New("unreachable"), fmt.Errorf("parse: %w", callswire.ErrResponse), issuerErr, nil},
 	}
 	p := poolWith(is)
 	p.Since = func(time.Time) time.Duration { return 3*time.Second + 400*time.Millisecond }
@@ -107,6 +108,12 @@ func TestPoolStatus(t *testing.T) {
 	}
 	if st, _ := p.Status(nil, at); st.Usable != 1 {
 		t.Fatalf("usable %d", st.Usable)
+	}
+	// Credentials without TURN URLs can give no TURN entry: none usable.
+	q := poolWith(&scriptIssuer{answers: []*callswire.Answer{{Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(9 * time.Hour)}}}}})
+	prime(q, t0)
+	if st, _ := q.Status(nil, t0); st.Usable != 0 || st.LastFetch != FetchOK {
+		t.Fatalf("without TURN URLs: %+v", st)
 	}
 	if _, ok := (&Pool{}).Status(nil, t0); ok {
 		t.Fatal("a status without an issuer")

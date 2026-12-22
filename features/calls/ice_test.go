@@ -441,25 +441,33 @@ func (noTurnIssuer) Credentials(context.Context, int) (*callswire.Answer, error)
 		Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(6 * time.Hour)}}}, nil
 }
 
-// The calls whose credential is remembered are bounded (MaxGiven): the oldest is forgotten (its retire then does
-// nothing), and a retire still finds the newest.
+// The calls whose credential is remembered are bounded (MaxGiven): the oldest is forgotten, and its credential is
+// retired then, since a later answer to it could no longer retire it; a retire still finds the newest.
 func TestPoolGivenIsBounded(t *testing.T) {
 	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
 	p := poolWith(is)
 	prime(p, t0)
+	first := p.creds[0].Username
 	for i := range MaxGiven + 1 {
 		_, _, _ = p.Servers(nil, "call-"+strconv.Itoa(i), t0)
 	}
 	if len(p.given) != MaxGiven || len(p.givenOrder) != MaxGiven {
 		t.Fatalf("%d given, %d in order", len(p.given), len(p.givenOrder))
 	}
-	p.Retire("call-0")
-	if len(p.creds) != PoolSize {
-		t.Fatal("a forgotten call retired a credential")
+	if len(p.creds) != PoolSize-1 || p.creds[0].Username == first {
+		t.Fatalf("the forgotten call's credential was not retired: %d left", len(p.creds))
 	}
-	p.Retire("call-" + strconv.Itoa(MaxGiven))
-	if len(p.creds) != PoolSize-1 || len(p.givenOrder) != MaxGiven-1 {
-		t.Fatalf("the newest call's retire: %d credentials, %d in order", len(p.creds), len(p.givenOrder))
+	p.Retire("call-0") // forgotten: nothing more to retire
+	if len(p.creds) != PoolSize-1 {
+		t.Fatal("a forgotten call retired another credential")
+	}
+	servers, _, _ := p.Servers(nil, "call-next", t0)
+	if c, ok := turnOf(servers); !ok || c.Username == first {
+		t.Fatalf("a call got the forgotten call's credential: %+v", servers)
+	}
+	p.Retire("call-next")
+	if len(p.creds) != PoolSize-2 {
+		t.Fatalf("the newest call's retire: %d credentials", len(p.creds))
 	}
 }
 

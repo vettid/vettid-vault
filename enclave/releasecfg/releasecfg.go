@@ -70,6 +70,11 @@ var PushURLs = map[string]string{ChannelProd: "https://push.vettid.org", Channel
 // from a production issuer nor the reverse; production has none until it has a calling service.
 var CallsURLs = map[string]string{ChannelStaging: "https://calls.staging.vettid.org"}
 
+// CallsSTUNs are the channels' STUN URLs for when no issuer answer since the unlock has given any (VAULT-MESSAGING
+// 0.100.24 §10.10, §11.10.8; CALLING-SERVICE 0.3.5 §5.4): optional, and only with calls_url. A channel file that
+// names them must name its own channel's, exactly.
+var CallsSTUNs = map[string][]string{ChannelStaging: {"stun:turn.staging.vettid.org:3478"}}
+
 // AndroidPackages are the channels' Android packages (VAULT-MESSAGING
 // 0.26.0 §11.10.8, "Android package"): a channel file must name its own,
 // so a production image can never accept the staging app's package in key
@@ -133,6 +138,9 @@ type Config struct {
 	// CallsURL is the channel's calling-service issuer (§10.10, §11.10.8): optional, "" without one, and then
 	// every call's ICE configuration has an empty server list.
 	CallsURL string
+	// CallsSTUN are the channel's STUN URLs while no issuer answer since the unlock has given any (0.100.24, §10.10,
+	// §11.10.8): optional, nil without them, and only with CallsURL.
+	CallsSTUN []string
 	// AndroidPackage is the Android package accepted in key attestation
 	// (0.26.0, §11.7, §11.10.8): the channel's own.
 	AndroidPackage string
@@ -296,9 +304,10 @@ func Parse(b []byte) (*File, error) {
 		"retirement_principal", "retirement_window_days", "android_signers", "relay_url", "push_url", "android_package", "ios_app_id", "features",
 		"recovery_counter", "recovery_request_keys", "recovery_wait_unit_seconds", "recovery_quiet_seconds", "recovery_offered",
 		"android_min_version_code", "time_scale"}
-	// Optional members: automation_attestation (staging only) and calls_url (a channel with a calling service).
+	// Optional members: automation_attestation (staging only), calls_url and calls_stun (a channel with a calling
+	// service).
 	optional := 0
-	for _, m := range []string{"automation_attestation", "calls_url"} {
+	for _, m := range []string{"automation_attestation", "calls_url", "calls_stun"} {
 		if o.Has(m) {
 			optional++
 		}
@@ -383,6 +392,11 @@ func Parse(b []byte) (*File, error) {
 		}
 		c.CallsURL = u
 	}
+	if o.Has("calls_stun") {
+		if c.CallsSTUN, err = callsSTUN(o, c.Channel); err != nil {
+			return nil, err
+		}
+	}
 	if c.AndroidPackage, err = value(o, "android_package", func(s string) bool { return s == AndroidPackages[c.Channel] }, missing); err != nil {
 		return nil, err
 	}
@@ -402,6 +416,10 @@ func Parse(b []byte) (*File, error) {
 	// §11.10.8: calls_url may be present only when features lists calls (calls without one stays legal: its calls
 	// carry no ICE servers).
 	if c.CallsURL != "" && !slices.Contains(c.Features, "calls") {
+		return nil, ErrFormat
+	}
+	// (0.100.24) calls_stun may be present only with calls_url.
+	if c.CallsSTUN != nil && c.CallsURL == "" {
 		return nil, ErrFormat
 	}
 	if c.FileTimeScale, err = parseTimeScale(o, c.Channel); err != nil {
@@ -1013,4 +1031,23 @@ func parseAutomation(o strictjson.Object, missing func(string)) (*Automation, er
 		return nil, ErrFormat
 	}
 	return a, nil
+}
+
+// callsSTUN reads calls_stun: an array of the channel's own STUN URLs, exactly as CallsSTUNs lists them (0.100.24,
+// §11.10.8).
+func callsSTUN(o strictjson.Object, channel string) ([]string, error) {
+	raw, err := o.Array("calls_stun")
+	want := CallsSTUNs[channel]
+	if err != nil || len(want) == 0 || len(raw) != len(want) {
+		return nil, ErrFormat
+	}
+	out := make([]string, len(raw))
+	for i, r := range raw {
+		u, err := strictjson.AsString(r)
+		if err != nil || u != want[i] {
+			return nil, ErrFormat
+		}
+		out[i] = u
+	}
+	return out, nil
 }

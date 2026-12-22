@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/enclave/releasecfg"
+	"github.com/vettid/vettid-vault/vms/devattest"
 )
 
 // VAULT-MESSAGING 0.33.2 §11.14.4: the channel's counter lock period goes
@@ -90,5 +91,17 @@ func TestRecoveryOfferedReachesCapabilities(t *testing.T) {
 	}
 	if cfg := releaseConfigFor(rc, "i-1", DefaultRelayURL); !rc.RecoveryOffered || cfg.Recovery.Offered != rc.RecoveryOffered {
 		t.Fatal("staging's recovery_offered lost on the way to the configuration")
+	}
+}
+
+// (VAULT-MESSAGING 0.100.24) calls_stun reaches every vault's options, in a vault process as in process.
+func TestVaultOptionsCarryCallsSTUN(t *testing.T) {
+	stun := []string{"stun:turn.staging.vettid.org:3478"}
+	c := &Core{cfg: Config{CallsSTUN: stun, DeviceAttest: &devattest.Policy{}}, now: time.Now}
+	if o := c.vaultOptions(nil); len(o.CallsSTUN) != 1 || o.CallsSTUN[0] != stun[0] {
+		t.Fatalf("CallsSTUN %v", o.CallsSTUN)
+	}
+	if o := (&Core{cfg: Config{DeviceAttest: &devattest.Policy{}}, now: time.Now}).vaultOptions(nil); o.CallsSTUN != nil {
+		t.Fatalf("CallsSTUN without calls_stun: %v", o.CallsSTUN)
 	}
 }

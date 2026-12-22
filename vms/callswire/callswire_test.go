@@ -196,6 +196,22 @@ func TestOversizedAnswerIsRefused(t *testing.T) {
 	}
 }
 
+// (VAULT-MESSAGING 0.100.24) An oversized error answer is still an issuer error, named by its status: a failed
+// attempt, not a discarded answer.
+func TestOversizedErrorAnswerIsAnError(t *testing.T) {
+	is := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write(bytes.Repeat([]byte(" "), MaxAnswer+1))
+	}))
+	defer is.Close()
+	c := &Client{BaseURL: is.URL, HTTP: is.Client()}
+	_, err := c.Credentials(context.Background(), 1)
+	var e *Error
+	if !errors.As(err, &e) || e.Status != http.StatusTooManyRequests || errors.Is(err, ErrResponse) {
+		t.Fatalf("an oversized 429: %v", err)
+	}
+}
+
 // Error codes are taken only when they read as Relay Protocol §7.1 codes: lower-case letters, digits and _, 1-64.
 func TestParseErrorCodes(t *testing.T) {
 	for _, c := range []string{"Bad", "a-b", "", strings.Repeat("a", 65), "a b"} {

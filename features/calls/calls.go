@@ -1411,7 +1411,14 @@ func (f *Feature) list(s *vault.Session, body []byte) (json.RawMessage, error) {
 	}
 	// (C2) v: 2 tells a device its vault's level ("Mixed releases"); now is
 	// the vault's clock.
-	return strictjson.NewBuilder().Uint("v", 2).String("now", envelope.FormatTS(s.Now())).Raw("calls", append(arr, ']')).Bytes(), nil
+	b := strictjson.NewBuilder().Uint("v", 2).String("now", envelope.FormatTS(s.Now())).Raw("calls", append(arr, ']'))
+	// (0.100.24) The pool's state, without a URL, username or credential; absent in a release without an issuer.
+	if src, ok := f.iceSrc.(ICEStatus); ok {
+		if st, has := src.Status(s, s.Now()); has {
+			b.Raw("ice_pool", icePoolJSON(st))
+		}
+	}
+	return b.Bytes(), nil
 }
 
 // ConnectionRemoved implements vault.ConnectionRemovedObserver: live calls
@@ -1441,3 +1448,12 @@ func (f *Feature) Get(id string) (Call, bool) {
 }
 
 var _ vault.CallKeeper = (*Feature)(nil) // (0.97.0 §10.10) a drifted signature would drop every held message
+
+// icePoolJSON is call.list's ice_pool (0.100.24): usable, and last_fetch with last_fetch_at once a request was made.
+func icePoolJSON(st PoolStatus) []byte {
+	b := strictjson.NewBuilder().Uint("usable", uint64(st.Usable))
+	if st.LastFetch != "" {
+		b.String("last_fetch", st.LastFetch).String("last_fetch_at", envelope.FormatTS(st.LastAt))
+	}
+	return b.Bytes()
+}

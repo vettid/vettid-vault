@@ -118,6 +118,9 @@ type Options struct {
 	// Calls is the channel's calling-service issuer (VAULT-MESSAGING §10.10 "Servers and credentials"); nil: the
 	// release has none, and every call's ICE configuration has an empty server list.
 	Calls CallsIssuer
+	// CallsSTUN are the channel's STUN URLs for a call's ICE configuration while no issuer answer since the unlock
+	// has given any (VAULT-MESSAGING 0.100.24 §10.10, the release constant calls_stun); nil without them.
+	CallsSTUN []string
 	// PushTiming overrides the wake rules' numbers (tests).
 	PushTiming *PushTiming
 	// Transfers is the instance's admission of blob transfers (the

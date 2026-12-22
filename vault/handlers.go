@@ -733,6 +733,15 @@ func (s *Session) HandledAt() time.Time {
 // HandlingClock is a test host's clock for Session.HandledAt (zero: the session's time).
 type HandlingClock interface{ HandledAt() time.Time }
 
+// CallsSTUN is the channel's STUN URLs for when no issuer answer has given any (Options.CallsSTUN, the release
+// constant calls_stun); nil without them, or for a session no Manager built. The caller must not change them.
+func (s *Session) CallsSTUN() []string {
+	if s.m == nil {
+		return nil
+	}
+	return s.m.opt.CallsSTUN
+}
+
 // CallsIssuer is the channel's calling-service issuer (Options.Calls); nil without one, or for a session no
 // Manager built.
 func (s *Session) CallsIssuer() CallsIssuer {

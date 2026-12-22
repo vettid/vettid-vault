@@ -21,6 +21,9 @@
   "relay_url": "https://relay.vettid.org",
   "push_url": "https://push.staging.vettid.org",
   "calls_url": "https://calls.staging.vettid.org",
+  "calls_stun": [
+    "stun:turn.staging.vettid.org:3478"
+  ],
   "android_package": "com.vettid.app.staging",
   "ios_app_id": "3X25CJ86MV.com.vettid.app.staging",
   "features": [

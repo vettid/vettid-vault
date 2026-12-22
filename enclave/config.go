@@ -41,6 +41,9 @@ type Config struct {
 	PushURL string
 	// CallsURL is the channel's calling-service issuer (§10.10, §11.10.8); empty: calls carry no ICE servers.
 	CallsURL string
+	// CallsSTUN are the channel's STUN URLs while no issuer answer since the unlock has given any (0.100.24 §10.10,
+	// §11.10.8, the release constant calls_stun); nil without them.
+	CallsSTUN []string
 	// KDF returns the KDF parameters for new vaults (default
 	// vault.DefaultKDF: Argon2id t=3, m=64 MiB, p=1).
 	KDF func() (vault.KDFParams, error)
@@ -253,6 +256,7 @@ func releaseConfigFor(c *releasecfg.Config, instanceID, relayURL string) Config 
 		cfg.DeviceAttest.AndroidAutomationRoots = c.AutomationRoots()
 		cfg.PushURL = c.PushURL
 		cfg.CallsURL = c.CallsURL
+		cfg.CallsSTUN = c.CallsSTUN
 		cfg.Recovery = RecoveryConfig{Counter: c.RecoveryCounter, RequestKeys: c.RecoveryRequestKeys,
 			WaitUnit: time.Duration(c.RecoveryWaitUnitSeconds) * time.Second, Quiet: time.Duration(c.RecoveryQuietSeconds) * time.Second,
 			CounterLock: c.CounterLock(), Offered: c.RecoveryOffered, AndroidMinVersionCode: c.AndroidMinVersionCode}

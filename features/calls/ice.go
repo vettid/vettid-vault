@@ -27,8 +27,8 @@ type ICESource interface {
 	// made (it would have been too large to sign): it is not offered again.
 	Drop(callID string)
 	// Prime asks the issuer for credentials when the pool is short and the limits and the waits after a failed
-	// attempt allow: at unlock and at each tick. (Servers also asks, before it picks, and with no usable credential
-	// past those waits; the answer goes to a later configuration.)
+	// attempt allow: at unlock and at each tick. (Servers also asks, before it picks, and, with no usable
+	// credential, past those waits; the answer goes to a later configuration.)
 	Prime(s *vault.Session, now time.Time)
 }
 

@@ -59,9 +59,10 @@ const (
 	StateEnded   = "ended"
 )
 
-// Reasons are the call.end reasons.
+// Reasons are the call.end reasons. (0.100.26) not_encrypted comes only from a device (a call that could not be
+// encrypted); the vault records and forwards it, and never sends it itself.
 var Reasons = map[string]bool{"hangup": true, "decline": true, "busy": true, "timeout": true,
-	"answered_elsewhere": true, "unavailable": true, "failed": true}
+	"answered_elsewhere": true, "unavailable": true, "failed": true, "not_encrypted": true}
 
 // Call is one call record.
 type Call struct {
@@ -1203,7 +1204,7 @@ func ParseEnd(body []byte) (*End, error) {
 	return e, nil
 }
 
-// end: a hang-up, decline, busy or timeout, from a device or the peer.
+// end: a call.end from a device or the peer, with one of the Reasons.
 func (f *Feature) end(s *vault.Session, body []byte, fromConn bool) error {
 	e, err := ParseEnd(body)
 	if err != nil {
@@ -1214,8 +1215,17 @@ func (f *Feature) end(s *vault.Session, body []byte, fromConn bool) error {
 		return nil
 	}
 	ringing := c.State == StateRinging
+	// not_encrypted before an answer comes only from the callee, whose
+	// device failed at Answer (§10.10, 0.100.27). From the caller's side
+	// it changes nothing: the caller's vault refuses it from its device,
+	// and the callee's vault drops it from the peer.
+	notEncrypted := e.Reason == "not_encrypted"
 	if fromConn {
 		if c.Conn != s.From().ID {
+			return nil
+		}
+		if notEncrypted && c.Dir == DirIn && ringing {
+			s.Record(vault.Activity{Kind: "drop.call_end", ConnectionID: c.Conn, Ref: c.ID, Audit: true})
 			return nil
 		}
 		live := c.live(s.Now())
@@ -1231,9 +1241,14 @@ func (f *Feature) end(s *vault.Session, body []byte, fromConn bool) error {
 	if c.Device != s.From().ID && !(c.Dir == DirIn && ringing) {
 		return nil
 	}
+	if notEncrypted && c.Dir == DirOut && ringing {
+		return errBad
+	}
 	f.finish(s, c, e.Reason)
-	if c.Dir == DirIn && ringing {
-		f.noteUnanswered(s, c.Conn, c.Ended) // declined: counts toward the limit (§10.10, V5)
+	// Declined: counts toward the limit (§10.10, V5). A not_encrypted
+	// doesn't: the member tried to answer (0.100.27).
+	if c.Dir == DirIn && ringing && !notEncrypted {
+		f.noteUnanswered(s, c.Conn, c.Ended)
 	}
 	_ = s.SendToConnection(c.Conn, "call.end", endJSON(c.ID, e.Reason))
 	s.NotifyDevicesWith("call.end", endJSON(c.ID, e.Reason), s.From().ID, vault.SendOptions{})
@@ -1411,7 +1426,14 @@ func (f *Feature) list(s *vault.Session, body []byte) (json.RawMessage, error) {
 	}
 	// (C2) v: 2 tells a device its vault's level ("Mixed releases"); now is
 	// the vault's clock.
-	return strictjson.NewBuilder().Uint("v", 2).String("now", envelope.FormatTS(s.Now())).Raw("calls", append(arr, ']')).Bytes(), nil
+	b := strictjson.NewBuilder().Uint("v", 2).String("now", envelope.FormatTS(s.Now())).Raw("calls", append(arr, ']'))
+	// (0.100.24) The pool's state, without a URL, username or credential; absent in a release without an issuer.
+	if src, ok := f.iceSrc.(ICEStatus); ok {
+		if st, has := src.Status(s, s.Now()); has {
+			b.Raw("ice_pool", icePoolJSON(st))
+		}
+	}
+	return b.Bytes(), nil
 }
 
 // ConnectionRemoved implements vault.ConnectionRemovedObserver: live calls
@@ -1441,3 +1463,12 @@ func (f *Feature) Get(id string) (Call, bool) {
 }
 
 var _ vault.CallKeeper = (*Feature)(nil) // (0.97.0 §10.10) a drifted signature would drop every held message
+
+// icePoolJSON is call.list's ice_pool (0.100.24): usable, and last_fetch with last_fetch_at once a request was made.
+func icePoolJSON(st PoolStatus) []byte {
+	b := strictjson.NewBuilder().Uint("usable", uint64(st.Usable))
+	if st.LastFetch != "" {
+		b.String("last_fetch", st.LastFetch).String("last_fetch_at", envelope.FormatTS(st.LastAt))
+	}
+	return b.Bytes()
+}

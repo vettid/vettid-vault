@@ -178,19 +178,22 @@ func TestPoolRefillAndUsable(t *testing.T) {
 	}
 }
 
-// The vault's limits: 4 requests in an hour, 24 in a day (an issuer that answers with no credentials leaves the
-// pool short, so it asks at every chance).
+// The vault's limits: 15 requests in an hour, 120 in a day (0.100.24; an issuer that answers with no credentials
+// leaves the pool short, so it asks at every chance).
 func TestPoolLimits(t *testing.T) {
+	if RequestsPerHour != 15 || RequestsPerDay != 120 {
+		t.Fatalf("limits %d an hour, %d a day: VAULT-MESSAGING 0.100.24 says 15 and 120", RequestsPerHour, RequestsPerDay)
+	}
 	is := &fakeIssuer{}
 	p := poolWith(&emptyIssuer{is})
-	for range 10 {
+	for range 2 * RequestsPerHour {
 		prime(p, t0)
 	}
 	if n := len(is.asked()); n != RequestsPerHour {
 		t.Fatalf("%d requests in an hour", n)
 	}
 	for h := range 20 { // all within the day of the first request
-		for range 10 {
+		for range 2 * RequestsPerHour {
 			prime(p, t0.Add(time.Duration(h+1)*time.Hour))
 		}
 	}
@@ -216,9 +219,9 @@ func (e *emptyIssuer) Credentials(ctx context.Context, n int) (*callswire.Answer
 func TestPoolBackoff(t *testing.T) {
 	is := &fakeIssuer{exp: t0.Add(6 * time.Hour), err: errors.New("unreachable")}
 	p := poolWith(is)
-	// Attempts at 0, 1, 6 and 21 minutes (the waits 1, 5, 15); the next wait (30) would allow 51, but the hour's 4
-	// requests hold it to 60; then 30 minutes between attempts.
-	for i, at := range []time.Duration{0, time.Minute, 6 * time.Minute, 21 * time.Minute, 60 * time.Minute, 90 * time.Minute} {
+	// Attempts at 0, 1, 6 and 21 minutes (the waits 1, 5, 15), then 30 minutes between attempts (the hour's 15
+	// requests do not bind here).
+	for i, at := range []time.Duration{0, time.Minute, 6 * time.Minute, 21 * time.Minute, 51 * time.Minute, 81 * time.Minute} {
 		n := len(is.asked())
 		if at > 0 {
 			prime(p, t0.Add(at-time.Second))
@@ -403,8 +406,8 @@ func TestFailedSendsAndTheCredential(t *testing.T) {
 func TestPoolDayWindowEdge(t *testing.T) {
 	is := &fakeIssuer{}
 	p := poolWith(&emptyIssuer{is})
-	for h := range 6 {
-		for range 10 {
+	for h := range RequestsPerDay / RequestsPerHour {
+		for range 2 * RequestsPerHour {
 			prime(p, t0.Add(time.Duration(h)*time.Hour))
 		}
 	}
@@ -438,25 +441,86 @@ func (noTurnIssuer) Credentials(context.Context, int) (*callswire.Answer, error)
 		Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(6 * time.Hour)}}}, nil
 }
 
-// The calls whose credential is remembered are bounded (MaxGiven): the oldest is forgotten (its retire then does
-// nothing), and a retire still finds the newest.
+// The calls whose credential is remembered are bounded (MaxGiven): the oldest is forgotten, and its credential is
+// retired then, since a later answer to it could no longer retire it; a retire still finds the newest.
 func TestPoolGivenIsBounded(t *testing.T) {
 	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
 	p := poolWith(is)
 	prime(p, t0)
-	for i := range MaxGiven + 1 {
-		_, _, _ = p.Servers(nil, "call-"+strconv.Itoa(i), t0)
+	first, second := p.creds[0].Username, p.creds[1].Username
+	for i := range MaxGiven {
+		servers, _, _ := p.Servers(nil, "call-"+strconv.Itoa(i), t0)
+		if c, ok := turnOf(servers); !ok || c.Username != first { // unanswered calls share the first credential
+			t.Fatalf("call %d: %+v", i, servers)
+		}
+	}
+	// The call that makes the pool forget call-0 retires its credential first: it never carries a retired one.
+	servers, _, _ := p.Servers(nil, "call-"+strconv.Itoa(MaxGiven), t0)
+	if c, ok := turnOf(servers); !ok || c.Username != second || p.given["call-"+strconv.Itoa(MaxGiven)] != second {
+		t.Fatalf("the call that forgot call-0 did not get the next credential: %+v", servers)
 	}
 	if len(p.given) != MaxGiven || len(p.givenOrder) != MaxGiven {
 		t.Fatalf("%d given, %d in order", len(p.given), len(p.givenOrder))
 	}
-	p.Retire("call-0")
-	if len(p.creds) != PoolSize {
-		t.Fatal("a forgotten call retired a credential")
+	if len(p.creds) != PoolSize-1 || p.creds[0].Username == first {
+		t.Fatalf("the forgotten call's credential was not retired: %d left", len(p.creds))
 	}
-	p.Retire("call-" + strconv.Itoa(MaxGiven))
-	if len(p.creds) != PoolSize-1 || len(p.givenOrder) != MaxGiven-1 {
-		t.Fatalf("the newest call's retire: %d credentials, %d in order", len(p.creds), len(p.givenOrder))
+	p.Retire("call-0") // forgotten: nothing more to retire
+	if len(p.creds) != PoolSize-1 {
+		t.Fatal("a forgotten call retired another credential")
+	}
+	servers, _, _ = p.Servers(nil, "call-next", t0)
+	if c, ok := turnOf(servers); !ok || c.Username == first {
+		t.Fatalf("a call got the forgotten call's credential: %+v", servers)
+	}
+	p.Retire("call-next")
+	if len(p.creds) != PoolSize-2 {
+		t.Fatalf("the newest call's retire: %d credentials", len(p.creds))
+	}
+}
+
+// The call that makes the pool forget its oldest call, when that call's credential was the last one, gets no TURN
+// entry and is not remembered.
+func TestPoolForgetEmptiesThePool(t *testing.T) {
+	// One credential, then the issuer cannot be reached: no refill.
+	p := poolWith(&scriptIssuer{
+		answers: []*callswire.Answer{{TURN: []string{"turn:calls.example.org:3478"},
+			Credentials: []callswire.Credential{{Username: "u", Credential: "c", Exp: t0.Add(6 * time.Hour)}}}, nil},
+		errs: []error{nil, errors.New("unreachable")},
+	})
+	prime(p, t0)
+	for i := range MaxGiven {
+		prime(p, t0) // a refill that may start ends before the call
+		if servers, _, _ := p.Servers(nil, "call-"+strconv.Itoa(i), t0); len(servers) != 1 {
+			t.Fatalf("call %d: %+v", i, servers)
+		}
+	}
+	prime(p, t0)
+	servers, _, _ := p.Servers(nil, "call-last", t0)
+	if _, ok := turnOf(servers); ok || len(p.creds) != 0 {
+		t.Fatalf("a TURN entry after the last credential was retired: %+v", servers)
+	}
+	if _, ok := p.given["call-last"]; ok || len(p.givenOrder) != MaxGiven-1 {
+		t.Fatalf("%d remembered", len(p.givenOrder))
+	}
+}
+
+// A call the pool already remembers, asked for again at capacity, forgets nothing: it gets the credential it had,
+// and no other call's credential is retired.
+func TestPoolRepeatAtCapacityForgetsNothing(t *testing.T) {
+	p := poolWith(&fakeIssuer{exp: t0.Add(6 * time.Hour)})
+	prime(p, t0)
+	for i := range MaxGiven {
+		_, _, _ = p.Servers(nil, "call-"+strconv.Itoa(i), t0)
+	}
+	before, order := len(p.creds), slices.Clone(p.givenOrder)
+	had := p.given["call-0"]
+	servers, _, _ := p.Servers(nil, "call-0", t0)
+	if c, ok := turnOf(servers); !ok || c.Username != had {
+		t.Fatalf("the repeat did not get its own credential: %+v", servers)
+	}
+	if len(p.creds) != before || !slices.Equal(p.givenOrder, order) {
+		t.Fatalf("a repeat at capacity forgot a call: %d credentials (was %d), %v", len(p.creds), before, p.givenOrder)
 	}
 }
 
@@ -642,13 +706,37 @@ func TestPoolOneRequestInFlight(t *testing.T) {
 func TestPoolZeroizedAtLock(t *testing.T) {
 	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
 	p := poolWith(is)
+	p.STUN = func(*vault.Session) []string { return []string{"stun:fallback.example:3478"} }
 	prime(p, t0)
 	_, _, _ = p.Servers(nil, "x", t0)
+	if p.lastFetch != FetchOK {
+		t.Fatalf("lastFetch %q before the lock", p.lastFetch)
+	}
 	f := New(Options{ICE: p})
 	var z vault.Zeroizer = f
 	z.Zeroize()
 	if len(p.creds) != 0 || p.stun != nil || p.turn != nil || len(p.given) != 0 {
 		t.Fatal("the pool kept something at lock")
+	}
+	if p.lastFetch != "" || !p.lastAt.IsZero() {
+		t.Fatalf("the pool kept its last fetch at lock: %q %v", p.lastFetch, p.lastAt)
+	}
+	if len(p.sent) != 0 || p.failures != 0 || !p.next.IsZero() {
+		t.Fatalf("the pool kept its request count or backoff at lock: %d %d %v", len(p.sent), p.failures, p.next)
+	}
+	if st, ok := p.Status(nil, t0); ok {
+		t.Fatalf("a locked pool gave a status: %+v", st)
+	}
+
+	// A pool whose fetch failed before the lock: its failure count and backoff are set, and the lock clears them.
+	failing := poolWith(&fakeIssuer{exp: t0.Add(6 * time.Hour), err: errors.New("unreachable")})
+	prime(failing, t0)
+	if failing.failures == 0 || failing.next.IsZero() || failing.lastFetch != FetchFailed {
+		t.Fatalf("no failure before the lock: %d %v %q", failing.failures, failing.next, failing.lastFetch)
+	}
+	failing.Zeroize()
+	if len(failing.sent) != 0 || failing.failures != 0 || !failing.next.IsZero() || failing.lastFetch != "" {
+		t.Fatalf("a failed fetch's state kept at lock: %d %d %v %q", len(failing.sent), failing.failures, failing.next, failing.lastFetch)
 	}
 	prime(p, t0.Add(time.Hour))
 	if len(is.asked()) != 1 {

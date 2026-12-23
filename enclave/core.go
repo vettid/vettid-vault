@@ -166,6 +166,8 @@ func (c *Core) vaultOptions(sealer vault.Sealer) vault.Options {
 	o.RecoveryWaitUnit, o.RecoveryQuiet = c.cfg.Recovery.WaitUnit, c.cfg.Recovery.Quiet
 	o.RecoveryCounterLock = c.cfg.Recovery.CounterLock
 	o.RecoveryNotOffered = !c.cfg.Recovery.Offered
+	// VAULT-MESSAGING 0.100.24 (§10.10, §11.10.8): the STUN URLs while no issuer answer since the unlock has listed any.
+	o.CallsSTUN = c.cfg.CallsSTUN
 	// 0.43.0 (STAGING-TIME-SCALE): the time scale, 1 in production.
 	o.TimeScale = TimeScaleOf(c.cfg)
 	pol := c.cfg.DeviceAttest

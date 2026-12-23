@@ -188,7 +188,7 @@ func cmdCall(ctx context.Context, g *globals, args []string) error {
 	hold := fs.Duration("hold", 2*time.Second, "how long to stay in the call before hanging up (dial)")
 	wait := fs.Duration("wait", 60*time.Second, "how long to wait for an offer (answer) or its end")
 	id := fs.String("id", "", "call id")
-	reason := fs.String("reason", "hangup", "hangup|decline|busy|timeout")
+	reason := fs.String("reason", "hangup", "hangup|decline|busy|timeout|answered_elsewhere|unavailable|failed|not_encrypted")
 	_ = fs.Parse(rest)
 	return withDevice(ctx, g, func(d *client.Device) (any, error) {
 		switch op {

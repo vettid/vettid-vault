@@ -117,7 +117,13 @@ type Options struct {
 	// ICE gives each call's ICE configuration its servers; nil: a Pool over the session's issuer
 	// (vault.Options.Calls), an empty server list without one.
 	ICE ICESource
+	// StartWait bounds a call.start's wait for the pool's request in flight (0: StartWait).
+	StartWait time.Duration
 }
+
+// StartWait is how long a call.start waits for the pool's request in flight when the pool has no usable
+// credential (§10.10 "Never waiting, almost": up to 2 s, 0.100.29).
+const StartWait = 2 * time.Second
 
 // Feature implements vault.Feature and vault.ConnectionRemovedObserver.
 type Feature struct {
@@ -150,6 +156,12 @@ type Feature struct {
 	// peer drops were last audited (coalescing).
 	updRate  map[string][]time.Time
 	updAudit map[string]time.Time
+	// (0.100.29) The call.start requests waiting for the pool (memory only): their call id → the device; and the
+	// call ids their device ended during the wait (DEK state, newest last, at most MaxHistory), never placed and
+	// never used again.
+	startWait time.Duration
+	waiting   map[string]string
+	withdrawn []string
 }
 
 // New returns the feature.
@@ -157,9 +169,13 @@ func New(o Options) *Feature {
 	if o.ICE == nil {
 		o.ICE = &Pool{}
 	}
+	if o.StartWait <= 0 {
+		o.StartWait = StartWait
+	}
 	return &Feature{iceSrc: o.ICE, calls: map[string]*Call{}, alive: map[string]time.Time{}, heard: map[string]time.Time{},
 		off: map[string]bool{}, unanswered: map[string][]time.Time{}, limitedSent: map[string]bool{},
-		updRate: map[string][]time.Time{}, updAudit: map[string]time.Time{}}
+		updRate: map[string][]time.Time{}, updAudit: map[string]time.Time{}, startWait: o.StartWait,
+		waiting: map[string]string{}}
 }
 
 var (
@@ -260,6 +276,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 	// (0.98.0) The update rate counts are gone at lock and unlock, as is the
 	// audit coalescing.
 	f.updRate, f.updAudit = map[string][]time.Time{}, map[string]time.Time{}
+	f.waiting, f.withdrawn = map[string]string{}, st.Withdrawn
 	return nil
 }
 
@@ -267,7 +284,8 @@ func (f *Feature) Load(data json.RawMessage) error {
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return json.Marshal(&state{V: stateVersion, Calls: f.calls, Off: f.off, Unanswered: f.unanswered, Limited: f.limitedSent})
+	return json.Marshal(&state{V: stateVersion, Calls: f.calls, Off: f.off, Unanswered: f.unanswered, Limited: f.limitedSent,
+		Withdrawn: f.withdrawn})
 }
 
 func orEmpty(m map[string]bool) map[string]bool {
@@ -283,6 +301,7 @@ var (
 	errBusy     = vault.NewError("busy", "")
 	errConn     = vault.NewError("connection_unavailable", "")
 	errInternal = vault.NewError("internal", "")
+	errExists   = vault.NewError("exists", "")
 )
 
 // Handle implements vault.Handler.
@@ -292,7 +311,11 @@ func (f *Feature) Handle(ctx context.Context, s *vault.Session, in *envelope.Inn
 	fromConn := s.From().Kind == vault.KindConnection
 	switch in.Type {
 	case "call.start":
-		return f.start(ctx, s, in.Body)
+		st, err := ParseStart(in.Body)
+		if err != nil {
+			return nil, err
+		}
+		return f.start(ctx, s, st, true)
 	case "call.list":
 		return f.list(s, in.Body)
 	case "call.offer":
@@ -322,6 +345,17 @@ func (f *Feature) Handle(ctx context.Context, s *vault.Session, in *envelope.Inn
 		return f.listPermissions(s, in.Body)
 	}
 	return nil, vault.NewError("unsupported_type", "")
+}
+
+// withdraw records id as ended during its call.start's wait (0.100.29): newest last, at most MaxHistory.
+func (f *Feature) withdraw(id string) {
+	if slices.Contains(f.withdrawn, id) {
+		return
+	}
+	f.withdrawn = append(f.withdrawn, id)
+	if n := len(f.withdrawn) - MaxHistory; n > 0 {
+		f.withdrawn = slices.Delete(f.withdrawn, 0, n)
+	}
 }
 
 func (f *Feature) busy(now time.Time) bool {
@@ -667,12 +701,11 @@ func ParseStart(body []byte) (*Start, error) {
 
 // start: a device places a call (D→V request). The vault sends the offer
 // to the connection and answers with the call id and its ICE
-// configuration.
-func (f *Feature) start(ctx context.Context, s *vault.Session, body []byte) (json.RawMessage, error) {
-	st, err := ParseStart(body)
-	if err != nil {
-		return nil, err
-	}
+// configuration. mayWait: (0.100.29) with no usable credential in the
+// pool and a request in flight, it answers once that request has ended or
+// StartWait has passed (§10.10 "Never waiting, almost"), checking it all
+// again then; st is a parsed copy, kept for that.
+func (f *Feature) start(ctx context.Context, s *vault.Session, st *Start, mayWait bool) (json.RawMessage, error) {
 	if p, ok := s.Connection(st.ConnectionID); !ok || p.State != vault.PeerActive {
 		return nil, errNotFound
 	}
@@ -684,8 +717,10 @@ func (f *Feature) start(ctx context.Context, s *vault.Session, body []byte) (jso
 		return nil, errBusy
 	}
 	id := st.CallID
-	if _, dup := f.calls[id]; dup {
-		return nil, vault.NewError("exists", "")
+	// (0.100.29) A call id is used once it is a call, while a call.start with it waits, and once its device ended
+	// it during that wait.
+	if _, dup := f.calls[id]; dup || f.waiting[id] != "" || slices.Contains(f.withdrawn, id) {
+		return nil, errExists
 	}
 	v, err := vouch(s, callwire.ShareMessage(callwire.RoleOffer, id, st.Media, st.EK), st.EKSig)
 	if err != nil {
@@ -700,6 +735,25 @@ func (f *Feature) start(ctx context.Context, s *vault.Session, body []byte) (jso
 		}
 		if v2, err = vouch(s, callwire.OfferMessage2(id, st.Media, st.Suites, pp, st.EK), st.EKSig2); err != nil {
 			return nil, err
+		}
+	}
+	if mayWait {
+		if w, ok := f.iceSrc.(ICEWaiter); ok {
+			if ch := w.Wait(s, id, now); ch != nil {
+				err := s.DeferWait(ch, f.startWait, func(s *vault.Session) (json.RawMessage, error) {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					delete(f.waiting, id)
+					return f.start(context.Background(), s, st, false)
+				})
+				switch {
+				case err == nil:
+					f.waiting[id] = s.From().ID
+					return nil, vault.ErrDeferred
+				case !errors.Is(err, vault.ErrNoWait):
+					return nil, err
+				}
+			}
 		}
 	}
 	exp := now.Add(OfferTTL).UTC().Truncate(time.Millisecond)
@@ -1234,7 +1288,18 @@ func (f *Feature) end(s *vault.Session, body []byte, fromConn bool) error {
 		return err
 	}
 	c := f.calls[e.CallID]
-	if c == nil || c.State == StateEnded {
+	if c == nil {
+		// (0.100.29) Its device ends a call whose call.start waits: the call is never placed (no offer, no
+		// record) and its id is never used again; the call.start is answered exists.
+		if dev := f.waiting[e.CallID]; dev != "" && !fromConn && dev == s.From().ID {
+			if e.Reason == "not_encrypted" {
+				return errBad // as for its own outgoing call that rings
+			}
+			f.withdraw(e.CallID)
+		}
+		return nil
+	}
+	if c.State == StateEnded {
 		return nil
 	}
 	ringing := c.State == StateRinging

@@ -1,0 +1,188 @@
+package vault
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
+)
+
+// waitStub is an app request whose handler waits (DeferWait) on the stub's channel, then answers {"n":runs}; it
+// keeps the cached form apart (CacheResponseAs) to show the continuation's session forms are kept.
+type waitStub struct {
+	mu    sync.Mutex
+	ch    chan struct{}
+	bound time.Duration
+	runs  int
+	// then runs under the vault's lock when the wait has ended, before the vault judges the request again.
+	then func()
+}
+
+func (g *waitStub) Name() string                   { return "waitstub" }
+func (g *waitStub) Load(json.RawMessage) error     { return nil }
+func (g *waitStub) Save() (json.RawMessage, error) { return nil, nil }
+func (g *waitStub) Types() []TypeSpec {
+	return []TypeSpec{{Type: "test.wait", Request: true, From: []string{KindApp, KindDesktop}}}
+}
+func (g *waitStub) Handle(_ context.Context, s *Session, _ *envelope.Inner) (json.RawMessage, error) {
+	g.mu.Lock()
+	ch, bound := g.ch, g.bound
+	g.mu.Unlock()
+	if err := s.DeferWait(ch, bound, func(s *Session) (json.RawMessage, error) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.runs++
+		s.CacheResponseAs(json.RawMessage(`{"cached":true}`))
+		return json.RawMessage(`{"n":` + string(rune('0'+g.runs)) + `}`), nil
+	}); err != nil {
+		return nil, err
+	}
+	return nil, ErrDeferred
+}
+
+func (g *waitStub) count() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.runs
+}
+
+// awaitReply polls td's inbox for the answer to reqID for up to d.
+func awaitReply(f *ocFixture, td *tdev, reqID string, d time.Duration) *envelope.Inner {
+	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if r := find(f.inbox(td)[td.peer.ID], reply(reqID)); r != nil {
+			return r
+		}
+	}
+	return nil
+}
+
+// VAULT-MESSAGING 0.100.29: a request that waits is answered when its channel closes, with the continuation's
+// answer and cached form; a second request from the device meanwhile is busy, one from another device waits too.
+func TestDeferWaitAnswersWhenTheWaitEnds(t *testing.T) {
+	f := newOCFixture(t)
+	g := &waitStub{ch: make(chan struct{}), bound: time.Minute}
+	f.m.addFeature(g)
+	first := f.sendAs(f.app, "test.wait", `{}`)
+	if r := awaitReply(f, f.app, first, 100*time.Millisecond); r != nil {
+		t.Fatalf("answered before the wait ended: %+v", r)
+	}
+	if r := f.req(t, f.app, "test.wait", `{}`); errCode(r) != "busy" {
+		t.Fatalf("a second request from the device during the wait: %q", errCode(r))
+	}
+	desk := f.sendAs(f.desk, "test.wait", `{}`)
+	close(g.ch)
+	var r, rd *envelope.Inner
+	for end := time.Now().Add(5 * time.Second); (r == nil || rd == nil) && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		in := f.inbox(f.app, f.desk) // one read: it clears every device's deposits
+		if x := find(in[f.app.peer.ID], reply(first)); x != nil {
+			r = x
+		}
+		if x := find(in[f.desk.peer.ID], reply(desk)); x != nil {
+			rd = x
+		}
+	}
+	if r == nil || r.Status != envelope.StatusOK || !strings.Contains(string(r.Body), `"n":`) {
+		t.Fatalf("answer after the wait: %+v", r)
+	}
+	if rd == nil || rd.Status != envelope.StatusOK {
+		t.Fatalf("the other device's request: %+v", rd)
+	}
+	f.m.mu.Lock()
+	cr, ok := f.m.st.Responses[f.app.peer.ID+"|"+first]
+	busy := len(f.m.waitBusy)
+	f.m.mu.Unlock()
+	if !ok {
+		t.Fatal("the answer is not cached for retransmissions")
+	}
+	if busy != 0 {
+		t.Fatalf("waits left marked: %d", busy)
+	}
+	// The cached copy is the continuation's cached form: a retransmission gets it.
+	f.m.mu.Lock()
+	in, err := envelope.ParseInner(cr.Inner, envelope.ModeSealed)
+	f.m.mu.Unlock()
+	if err != nil || !strings.Contains(string(in.Body), `"cached":true`) {
+		t.Fatalf("cached form: %v %s", err, in.Body)
+	}
+	if g.count() != 2 {
+		t.Fatalf("%d runs", g.count())
+	}
+}
+
+// The wait is bounded: a channel that never closes ends it at the bound.
+func TestDeferWaitBounded(t *testing.T) {
+	f := newOCFixture(t)
+	g := &waitStub{ch: make(chan struct{}), bound: 30 * time.Millisecond}
+	f.m.addFeature(g)
+	id := f.sendAs(f.app, "test.wait", `{}`)
+	if r := awaitReply(f, f.app, id, 5*time.Second); r == nil || r.Status != envelope.StatusOK {
+		t.Fatalf("not answered at the bound: %+v", r)
+	}
+}
+
+// After the wait the request is judged again as dispatch judges it: the holder gone is credential_required with the
+// no_holder body, the owner check's deadline passed is owner_check_required, the desktop's session ended is
+// session_required, and the continuation does not run; the control runs it.
+func TestDeferWaitJudgedAgain(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		desktop bool
+		then    func(f *ocFixture)
+		code    string
+	}{
+		{"the holder gone", false, func(f *ocFixture) { f.oc.noHolder = true }, "credential_required"},
+		{"the deadline passed", false, func(f *ocFixture) { f.pastDeadline() }, "owner_check_required"},
+		{"the session ended", true, func(f *ocFixture) { f.desk.peer.Access.Expires = time.Now().Add(-time.Second) }, "session_required"},
+		{"nothing (control)", false, func(*ocFixture) {}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newOCFixture(t)
+			ch := make(chan struct{})
+			g := &waitStub{ch: ch, bound: time.Minute}
+			f.m.addFeature(g)
+			td := f.app
+			if c.desktop {
+				td = f.desk
+			}
+			id := f.sendAs(td, "test.wait", `{}`)
+			f.m.mu.Lock()
+			c.then(f)
+			f.m.mu.Unlock()
+			close(ch)
+			r := awaitReply(f, td, id, 5*time.Second)
+			if r == nil {
+				t.Fatal("not answered")
+			}
+			if errCode(r) != c.code {
+				t.Fatalf("answered %q, want %q (%s)", errCode(r), c.code, r.Body)
+			}
+			if want := map[bool]int{true: 0, false: 1}[c.code != ""]; g.count() != want {
+				t.Fatalf("the continuation ran %d times, want %d", g.count(), want)
+			}
+		})
+	}
+}
+
+// A vault locked during the wait answers nothing and runs nothing.
+func TestDeferWaitLockedNoAnswer(t *testing.T) {
+	f := newOCFixture(t)
+	ch := make(chan struct{})
+	g := &waitStub{ch: ch, bound: time.Minute}
+	f.m.addFeature(g)
+	id := f.sendAs(f.app, "test.wait", `{}`)
+	if err := f.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	close(ch)
+	time.Sleep(200 * time.Millisecond)
+	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
+		t.Fatalf("a locked vault answered: %+v", r)
+	}
+	if g.count() != 0 {
+		t.Fatal("the continuation ran after the lock")
+	}
+}

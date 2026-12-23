@@ -33,6 +33,9 @@ type state struct {
 	Off        map[string]bool        `json:"off,omitempty"`
 	Unanswered map[string][]time.Time `json:"unanswered,omitempty"`
 	Limited    map[string]bool        `json:"limited,omitempty"`
+	// (0.100.29) The call ids ended during their call.start's wait. A release before it ignores them (chosen: they
+	// only keep a device from using an ended id again, which a device does not do), so the version stays.
+	Withdrawn []string `json:"withdrawn,omitempty"`
 }
 
 // stateVersion 3 (0.98.0): a call's record keeps its form, the peer's device_ik

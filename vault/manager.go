@@ -624,6 +624,8 @@ type Manager struct {
 	// blobBusy is the request id of the blob call in flight, by device
 	// (vote.site.sync's blob form): at most one per device.
 	blobBusy map[string]string
+	// waitBusy is the request id of the request waiting (DeferWait), by device: at most one per device.
+	waitBusy map[string]string
 	// attWrites counts the runner's store writes in flight (finishDelete
 	// waits for them before it erases).
 	attWrites sync.WaitGroup

@@ -26,8 +26,8 @@ type ICESource interface {
 	// Drop takes the credential callID was given out of use because the configuration it went into could not be
 	// made (it would have been too large to sign): it is not offered again.
 	Drop(callID string)
-	// Prime asks the issuer for credentials when the pool is short and the limits allow: at unlock, at each
-	// tick, and before a configuration is made.
+	// Prime asks the issuer for credentials when the pool is short and the limits allow: at unlock and at each
+	// tick (Servers asks on its own before a configuration is made).
 	Prime(s *vault.Session, now time.Time)
 }
 
@@ -176,11 +176,8 @@ func (p *Pool) usable(now time.Time) {
 	p.creds = slices.DeleteFunc(p.creds, func(c callswire.Credential) bool { return c.Exp.Sub(now) <= UsableFor })
 }
 
-// allowed reports whether a request may go now (the backoff and the hour's and day's limits); under mu.
-func (p *Pool) allowed(now time.Time) bool {
-	if now.Before(p.next) {
-		return false
-	}
+// withinLimits reports whether the hour's and the day's limits let a request go now; under mu.
+func (p *Pool) withinLimits(now time.Time) bool {
 	p.sent = slices.DeleteFunc(p.sent, func(t time.Time) bool { return now.Sub(t) >= 24*time.Hour })
 	hour := 0
 	for _, t := range p.sent {
@@ -191,8 +188,15 @@ func (p *Pool) allowed(now time.Time) bool {
 	return hour < RequestsPerHour && len(p.sent) < RequestsPerDay
 }
 
-// Prime implements ICESource.
-func (p *Pool) Prime(s *vault.Session, now time.Time) {
+// Prime implements ICESource: a refill the vault makes on its own, held back by the waits after a failed
+// attempt as well as by the limits.
+func (p *Pool) Prime(s *vault.Session, now time.Time) { p.prime(s, now, false) }
+
+// prime starts a request when the pool is short and it may go. forCall: a configuration is being made (Servers);
+// with no usable credential in the pool it asks at once, past the waits after a failed attempt, within the hour's
+// and the day's limits only (0.100.28 "Never waiting, almost"). That attempt counts as any other: toward the
+// limits, and, if it fails, toward the waits.
+func (p *Pool) prime(s *vault.Session, now time.Time, forCall bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// While the vault is held for the owner check it may skip (§3.6.3): a held vault makes no calls.
@@ -204,7 +208,10 @@ func (p *Pool) Prime(s *vault.Session, now time.Time) {
 		return
 	}
 	p.usable(now)
-	if len(p.creds) >= PoolLow || !p.allowed(now) {
+	if len(p.creds) >= PoolLow || !p.withinLimits(now) {
+		return
+	}
+	if now.Before(p.next) && !(forCall && len(p.creds) == 0) {
 		return
 	}
 	p.inFlight = true
@@ -298,7 +305,7 @@ func jittered(w time.Duration, jitter func() float64) time.Duration {
 // URLs, one entry with the TURN URLs and that credential. The configuration's exp is the credential's, or
 // now + ICETTL without one.
 func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwire.ICEServer, time.Time, error) {
-	p.Prime(s, now)
+	p.prime(s, now, true)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	exp := now.Add(ICETTL)

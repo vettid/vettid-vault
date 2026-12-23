@@ -1,11 +1,14 @@
 package calls
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-vault/internal/featuretest"
+	"github.com/vettid/vettid-vault/vault"
 	"github.com/vettid/vettid-vault/vms/callswire"
 )
 
@@ -30,9 +33,9 @@ func serve(t *testing.T, p *Pool, n *int, now time.Time) bool {
 
 // VAULT-MESSAGING 0.100.28 "Never waiting, almost": a configuration needed while the pool has no usable credential
 // asks the issuer at once, even while the vault waits after a failed attempt. This vault does not wait for the
-// answer (it answers under its lock), so the call that found the pool empty goes without TURN, and the next call has
-// it. The refills the vault makes on its own still wait.
-func TestPoolEmptyPoolCallAsksAtOnceGoesWithoutTURNAndTheNextCallHasIt(t *testing.T) {
+// answer (it answers under its lock), so the call that found the pool empty goes without TURN, and a later call has
+// it once that request has succeeded with TURN URLs. The refills the vault makes on its own still wait.
+func TestPoolEmptyPoolCallAsksAtOnceGoesWithoutTURNAndALaterCallHasIt(t *testing.T) {
 	is := &fakeIssuer{}
 	is.set(time.Time{}, errors.New("refused"))
 	p := poolWith(is)
@@ -177,5 +180,97 @@ func TestPoolCallInsideAWaitInFlightAndClosed(t *testing.T) {
 	serve(t, c, &calls, t0)
 	if n := len(is.asked()); n != 1 {
 		t.Fatalf("a closed pool asked at a call: %d requests in all", n)
+	}
+}
+
+// A call that makes the pool forget its oldest call, retiring the last usable credential, finds the pool empty: it
+// asks at once inside a wait, and goes without TURN.
+func TestPoolCallThatForgetsTheLastCredentialAsks(t *testing.T) {
+	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+	p := poolWith(is)
+	p.turn = []string{"turn:calls.example.org:3478?transport=udp"}
+	p.creds = []callswire.Credential{{Username: "u0", Credential: "c", Exp: t0.Add(6 * time.Hour)}}
+	p.give("old-0", "u0")
+	for i := 1; i < MaxGiven; i++ {
+		p.give("old-"+strconv.Itoa(i), "gone")
+	}
+	p.failures, p.next = 3, t0.Add(30*time.Minute)
+	var calls int
+	if serve(t, p, &calls, t0.Add(10*time.Second)) {
+		t.Fatal("a retired credential was given")
+	}
+	if a := is.asked(); len(a) != 1 || a[0] != PoolSize {
+		t.Fatalf("the call that emptied the pool did not ask at once: %v", a)
+	}
+}
+
+// noTURNIssuer answers as fakeIssuer does, but lists no TURN URLs.
+type noTURNIssuer struct{ *fakeIssuer }
+
+func (f noTURNIssuer) Credentials(ctx context.Context, count int) (*callswire.Answer, error) {
+	a, err := f.fakeIssuer.Credentials(ctx, count)
+	if a != nil {
+		a.TURN = nil
+	}
+	return a, err
+}
+
+// Credentials with no TURN URLs are no usable credential: call.list's ice_pool says 0, the refills on their own
+// see a full pool, and a call asks at once (a full pool's worth) inside a wait.
+func TestPoolCallWithCredentialsButNoTURNURLsAsks(t *testing.T) {
+	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+	p := poolWith(noTURNIssuer{is})
+	prime(p, t0)
+	if len(p.creds) != PoolSize || len(p.turn) != 0 {
+		t.Fatalf("set-up: %d credentials, turn %v", len(p.creds), p.turn)
+	}
+	if st, _ := p.Status(nil, t0); st.Usable != 0 {
+		t.Fatalf("ice_pool usable %d with no TURN URLs", st.Usable)
+	}
+	p.failures, p.next = 1, t0.Add(time.Hour)
+	prime(p, t0.Add(time.Minute))
+	if n := len(is.asked()); n != 1 {
+		t.Fatalf("a refill on its own asked with a full pool: %d requests", n)
+	}
+	var calls int
+	if serve(t, p, &calls, t0.Add(2*time.Minute)) {
+		t.Fatal("a TURN entry with no TURN URLs")
+	}
+	if a := is.asked(); len(a) != 2 || a[1] != PoolSize {
+		t.Fatalf("the call did not ask at once: %v", a)
+	}
+}
+
+// A held vault makes no calls (§3.6.3): a configuration with an empty pool inside a wait asks nothing while it is
+// held, and asks once the hold ends.
+func TestPoolCallWhileHeldAsksNothing(t *testing.T) {
+	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+	p := poolWith(is)
+	p.failures, p.next = 3, t0.Add(30*time.Minute)
+	h := featuretest.NewHost()
+	h.Hold = vault.OwnerCheckHeld
+	at := t0.Add(time.Minute)
+	if _, _, err := p.Servers(vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil), "held", at); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	asked := p.inFlight || len(p.sent) != 0
+	p.mu.Unlock()
+	if asked || len(is.asked()) != 0 {
+		t.Fatal("a held vault's call asked")
+	}
+	h.Hold = ""
+	if _, _, err := p.Servers(vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil), "free", at); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	d := p.done
+	p.mu.Unlock()
+	if d == nil {
+		t.Fatal("no request once the hold ended")
+	}
+	<-d
+	if n := len(is.asked()); n != 1 {
+		t.Fatalf("%d requests once the hold ended", n)
 	}
 }

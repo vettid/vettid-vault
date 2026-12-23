@@ -26,8 +26,9 @@ type ICESource interface {
 	// Drop takes the credential callID was given out of use because the configuration it went into could not be
 	// made (it would have been too large to sign): it is not offered again.
 	Drop(callID string)
-	// Prime asks the issuer for credentials when the pool is short and the limits allow: at unlock and at each
-	// tick (Servers asks on its own before a configuration is made).
+	// Prime asks the issuer for credentials when the pool is short and the limits and the waits after a failed
+	// attempt allow: at unlock and at each tick. (Servers also asks, before it picks, and with no usable credential
+	// past those waits; the answer goes to a later configuration.)
 	Prime(s *vault.Session, now time.Time)
 }
 
@@ -119,11 +120,7 @@ func (p *Pool) Status(s *vault.Session, now time.Time) (PoolStatus, bool) {
 		return PoolStatus{}, false
 	}
 	p.usable(now)
-	usable := len(p.creds)
-	if len(p.turn) == 0 {
-		usable = 0 // no TURN URLs known: no TURN entry can be given (0.100.24)
-	}
-	return PoolStatus{Usable: usable, LastFetch: p.lastFetch, LastAt: p.lastAt}, true
+	return PoolStatus{Usable: p.usableCount(), LastFetch: p.lastFetch, LastAt: p.lastAt}, true
 }
 
 // fallbackSTUN is calls_stun (or the STUN hook's); under mu.
@@ -176,6 +173,15 @@ func (p *Pool) usable(now time.Time) {
 	p.creds = slices.DeleteFunc(p.creds, func(c callswire.Credential) bool { return c.Exp.Sub(now) <= UsableFor })
 }
 
+// usableCount is how many credentials could go into a TURN entry now: those usable (after usable(now)), and none
+// while no accepted answer has listed TURN URLs (0.100.24); under mu.
+func (p *Pool) usableCount() int {
+	if len(p.turn) == 0 {
+		return 0
+	}
+	return len(p.creds)
+}
+
 // withinLimits reports whether the hour's and the day's limits let a request go now; under mu.
 func (p *Pool) withinLimits(now time.Time) bool {
 	p.sent = slices.DeleteFunc(p.sent, func(t time.Time) bool { return now.Sub(t) >= 24*time.Hour })
@@ -190,15 +196,18 @@ func (p *Pool) withinLimits(now time.Time) bool {
 
 // Prime implements ICESource: a refill the vault makes on its own, held back by the waits after a failed
 // attempt as well as by the limits.
-func (p *Pool) Prime(s *vault.Session, now time.Time) { p.prime(s, now, false) }
-
-// prime starts a request when the pool is short and it may go. forCall: a configuration is being made (Servers);
-// with no usable credential in the pool it asks at once, past the waits after a failed attempt, within the hour's
-// and the day's limits only (0.100.28 "Never waiting, almost"). That attempt counts as any other: toward the
-// limits, and, if it fails, toward the waits.
-func (p *Pool) prime(s *vault.Session, now time.Time, forCall bool) {
+func (p *Pool) Prime(s *vault.Session, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.primeLocked(s, now, false)
+}
+
+// primeLocked starts a request when the pool is short and it may go; under mu. forCall: a configuration is being
+// made (Servers); with no usable credential in the pool it asks at once, past the waits after a failed attempt and
+// whatever the pool's size, within the hour's and the day's limits only (0.100.28 "Never waiting, almost"). That
+// attempt counts as any other: toward the limits, and, if it fails, toward the waits. The answer is taken under mu
+// once the request ends, so a configuration made in the same hold of mu never carries it.
+func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall bool) {
 	// While the vault is held for the owner check it may skip (§3.6.3): a held vault makes no calls.
 	if p.closed || p.inFlight || (s != nil && s.OwnerHeld()) {
 		return
@@ -208,18 +217,23 @@ func (p *Pool) prime(s *vault.Session, now time.Time, forCall bool) {
 		return
 	}
 	p.usable(now)
-	if len(p.creds) >= PoolLow || !p.withinLimits(now) {
+	callAsks := forCall && p.usableCount() == 0
+	if !p.withinLimits(now) || (len(p.creds) >= PoolLow && !callAsks) {
 		return
 	}
-	if now.Before(p.next) && !(forCall && len(p.creds) == 0) {
+	if now.Before(p.next) && !callAsks {
 		return
+	}
+	n := PoolSize - len(p.creds)
+	if callAsks {
+		n = PoolSize // none of the pool's credentials can be given: a full pool's worth
 	}
 	p.inFlight = true
 	p.done = make(chan struct{})
 	p.sent = append(p.sent, now)
 	ctx, cancel := context.WithTimeout(context.Background(), RequestTime)
 	p.cancel = cancel
-	n, done := PoolSize-len(p.creds), p.done
+	done := p.done
 	run := func() { p.fetch(ctx, cancel, is, n, now, done) }
 	if s != nil {
 		s.Go(run) // one of the vault's goroutines (Manager.Go)
@@ -305,7 +319,6 @@ func jittered(w time.Duration, jitter func() float64) time.Duration {
 // URLs, one entry with the TURN URLs and that credential. The configuration's exp is the credential's, or
 // now + ICETTL without one.
 func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwire.ICEServer, time.Time, error) {
-	p.prime(s, now, true)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	exp := now.Add(ICETTL)
@@ -322,16 +335,16 @@ func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwi
 		out = append(out, callwire.ICEServer{URLs: slices.Clone(stun)})
 	}
 	p.usable(now)
-	if len(p.turn) == 0 || len(p.creds) == 0 {
-		return out, exp, nil
-	}
 	// (0.100.25) A new call that would make the pool remember more than MaxGiven calls makes it forget the
 	// oldest first, retiring that call's credential, so this configuration never carries a retired credential.
-	if _, again := p.given[callID]; !again && len(p.givenOrder) >= MaxGiven {
+	// Before the pool primes: a retire that empties it is an empty pool to this call.
+	if _, again := p.given[callID]; !again && p.usableCount() > 0 && len(p.givenOrder) >= MaxGiven {
 		p.forgetOldest()
-		if len(p.creds) == 0 {
-			return out, exp, nil
-		}
+	}
+	// (0.100.28) The request this may start is answered after mu is released: this configuration never has it.
+	p.primeLocked(s, now, true)
+	if p.usableCount() == 0 {
+		return out, exp, nil
 	}
 	// The first usable credential: credentials are only appended and taken out, so a call made again gets the
 	// one it had while that is still in the pool.

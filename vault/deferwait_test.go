@@ -20,8 +20,6 @@ type waitStub struct {
 	bound time.Duration
 	runs  int
 	ended int // the waits ended, on every path
-	// then runs under the vault's lock when the wait has ended, before the vault judges the request again.
-	then func()
 }
 
 func (g *waitStub) Name() string                   { return "waitstub" }

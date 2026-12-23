@@ -505,6 +505,25 @@ func TestPoolForgetEmptiesThePool(t *testing.T) {
 	}
 }
 
+// A call the pool already remembers, asked for again at capacity, forgets nothing: it gets the credential it had,
+// and no other call's credential is retired.
+func TestPoolRepeatAtCapacityForgetsNothing(t *testing.T) {
+	p := poolWith(&fakeIssuer{exp: t0.Add(6 * time.Hour)})
+	prime(p, t0)
+	for i := range MaxGiven {
+		_, _, _ = p.Servers(nil, "call-"+strconv.Itoa(i), t0)
+	}
+	before, order := len(p.creds), slices.Clone(p.givenOrder)
+	had := p.given["call-0"]
+	servers, _, _ := p.Servers(nil, "call-0", t0)
+	if c, ok := turnOf(servers); !ok || c.Username != had {
+		t.Fatalf("the repeat did not get its own credential: %+v", servers)
+	}
+	if len(p.creds) != before || !slices.Equal(p.givenOrder, order) {
+		t.Fatalf("a repeat at capacity forgot a call: %d credentials (was %d), %v", len(p.creds), before, p.givenOrder)
+	}
+}
+
 // The default jitter stays within ±20 %, and an injected one is held to it.
 func TestJitterRange(t *testing.T) {
 	w := 10 * time.Minute
@@ -707,6 +726,17 @@ func TestPoolZeroizedAtLock(t *testing.T) {
 	}
 	if st, ok := p.Status(nil, t0); ok {
 		t.Fatalf("a locked pool gave a status: %+v", st)
+	}
+
+	// A pool whose fetch failed before the lock: its failure count and backoff are set, and the lock clears them.
+	failing := poolWith(&fakeIssuer{exp: t0.Add(6 * time.Hour), err: errors.New("unreachable")})
+	prime(failing, t0)
+	if failing.failures == 0 || failing.next.IsZero() || failing.lastFetch != FetchFailed {
+		t.Fatalf("no failure before the lock: %d %v %q", failing.failures, failing.next, failing.lastFetch)
+	}
+	failing.Zeroize()
+	if len(failing.sent) != 0 || failing.failures != 0 || !failing.next.IsZero() || failing.lastFetch != "" {
+		t.Fatalf("a failed fetch's state kept at lock: %d %d %v %q", len(failing.sent), failing.failures, failing.next, failing.lastFetch)
 	}
 	prime(p, t0.Add(time.Hour))
 	if len(is.asked()) != 1 {

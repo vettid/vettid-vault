@@ -96,7 +96,7 @@ type Pool struct {
 	done       chan struct{}      // closed when the request in flight ends (tests)
 	closed     bool               // zeroized at lock: nothing is asked for or taken any more
 	lastFetch  string             // how the last request ended: FetchOK, FetchFailed or FetchRefused; "" before one
-	askedFor   string             // the call whose configuration last asked past the waits (0.100.29: once per call)
+	askedFor   []string           // the calls whose configurations asked past the waits, newest last (0.100.29: once per call)
 	lastAt     time.Time          // when, by the vault's clock
 }
 
@@ -161,7 +161,7 @@ func (p *Pool) Zeroize() {
 	clear(p.creds)
 	p.creds, p.stun, p.turn, p.given, p.givenOrder = nil, nil, nil, nil, nil
 	p.sent, p.failures, p.next = nil, 0, time.Time{}
-	p.lastFetch, p.lastAt, p.askedFor = "", time.Time{}, ""
+	p.lastFetch, p.lastAt, p.askedFor = "", time.Time{}, nil
 }
 
 func (p *Pool) issuerFor(s *vault.Session) vault.CallsIssuer {
@@ -227,7 +227,7 @@ func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall string) {
 		return
 	}
 	p.usable(now)
-	callAsks := forCall != "" && forCall != p.askedFor && p.usableCount() == 0
+	callAsks := forCall != "" && !slices.Contains(p.askedFor, forCall) && p.usableCount() == 0
 	if !p.withinLimits(now) || (len(p.creds) >= PoolLow && !callAsks) {
 		return
 	}
@@ -237,7 +237,10 @@ func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall string) {
 	n := PoolSize - len(p.creds)
 	if callAsks {
 		n = PoolSize // none of the pool's credentials can be given: a full pool's worth
-		p.askedFor = forCall
+		// Remembered for as many calls as the pool remembers given credentials: far more than wait at once.
+		if p.askedFor = append(p.askedFor, forCall); len(p.askedFor) > MaxGiven {
+			p.askedFor = slices.Delete(p.askedFor, 0, len(p.askedFor)-MaxGiven)
+		}
 	}
 	p.inFlight = true
 	p.done = make(chan struct{})

@@ -739,12 +739,25 @@ func (f *Feature) start(ctx context.Context, s *vault.Session, st *Start, mayWai
 	}
 	if mayWait {
 		if w, ok := f.iceSrc.(ICEWaiter); ok {
+			// One wait per device (0.100.29): its second call.start meanwhile is busy before the pool is asked.
+			for _, dev := range f.waiting {
+				if dev == s.From().ID {
+					return nil, errBusy
+				}
+			}
 			if ch := w.Wait(s, id, now); ch != nil {
+				dev := s.From().ID
 				err := s.DeferWait(ch, f.startWait, func(s *vault.Session) (json.RawMessage, error) {
 					f.mu.Lock()
 					defer f.mu.Unlock()
-					delete(f.waiting, id)
 					return f.start(context.Background(), s, st, false)
+				}, func() {
+					// On every path once the wait has ended, refused or answered: the id waits no more.
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					if f.waiting[id] == dev {
+						delete(f.waiting, id)
+					}
 				})
 				switch {
 				case err == nil:

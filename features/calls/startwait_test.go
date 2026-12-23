@@ -2,6 +2,7 @@ package calls
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,7 +88,7 @@ func TestStartWaitsForTheRequestAndHasTURN(t *testing.T) {
 func TestStartWaitEndsWhenTheRequestFailsOneRequestPerCall(t *testing.T) {
 	is := &fakeIssuer{}
 	is.set(time.Time{}, errors.New("down"))
-	w := newWaitSide(is, time.Hour)
+	w := newWaitSide(is, 5*time.Second)
 	for i := range 3 {
 		at := t0.Add(time.Duration(i) * time.Minute)
 		id, r := w.start(at)
@@ -96,7 +97,7 @@ func TestStartWaitEndsWhenTheRequestFailsOneRequestPerCall(t *testing.T) {
 		}
 		begun := time.Now()
 		out := w.h.RunWaits(at, false)
-		if d := time.Since(begun); d > 30*time.Second {
+		if d := time.Since(begun); d > 3*time.Second {
 			t.Fatalf("a failed request did not end the wait: %v", d)
 		}
 		if len(out) != 1 || !out[0].OK() {
@@ -253,6 +254,12 @@ func TestStartWaitOnePerDevice(t *testing.T) {
 	if _, r := w.start(t0); r.Code != "busy" {
 		t.Fatalf("a second call.start from the device during the wait: %q", r.Code)
 	}
+	w.p.mu.Lock()
+	sent := len(w.p.sent)
+	w.p.mu.Unlock()
+	if sent != 1 {
+		t.Fatalf("the refused call.start asked the pool: %d requests", sent)
+	}
 	w.h.AddDevice("dev-desktop", "desktop")
 	if r := featuretest.Call(w.f, w.h, t0, "desktop", "call.start", startBodyID("c1", id, w.ek)); r.Code != "exists" {
 		t.Fatalf("the waiting call's id from another device: %q", r.Code)
@@ -325,5 +332,71 @@ func TestPoolWaitAsksOncePerCall(t *testing.T) {
 	serve(t, p, &n, t0.Add(2*time.Second))
 	if len(is.asked()) != 2 {
 		t.Fatalf("another call did not ask at once: %d requests", len(is.asked()))
+	}
+}
+
+// A call.start refused when the wait ends (the vault judging it again: a hold begun meanwhile, say) leaves its call id
+// free: the same call.start once the check has passed is not exists.
+func TestStartWaitRefusedLeavesTheIDFree(t *testing.T) {
+	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+	b := &blockingIssuer{fakeIssuer: is, release: make(chan struct{})}
+	w := newWaitSide(b, time.Minute)
+	id, _ := w.start(t0)
+	close(b.release)
+	w.h.RefuseWaits = "owner_check_required"
+	if out := w.h.RunWaits(t0.Add(time.Second), false); len(out) != 1 || out[0].Code != "owner_check_required" {
+		t.Fatalf("%+v", out)
+	}
+	w.h.RefuseWaits = ""
+	if r := featuretest.Call(w.f, w.h, t0.Add(time.Minute), "app", "call.start", startBodyID("c1", id, w.ek)); !r.OK() {
+		t.Fatalf("the call id after a refused wait: %q", r.Code)
+	}
+	if len(w.f.withdrawn) != 0 || len(w.f.waiting) != 0 {
+		t.Fatalf("waiting %v, withdrawn %v", w.f.waiting, w.f.withdrawn)
+	}
+}
+
+// Two calls wait on one request, which fails; the call that did not start it asks once after its wait, and the one
+// that started it asks nothing more, whichever goes first: one request per call.
+func TestStartWaitTwoCallsOneRequestEach(t *testing.T) {
+	is := &fakeIssuer{}
+	is.set(time.Time{}, errors.New("down"))
+	b := &blockingIssuer{fakeIssuer: is, release: make(chan struct{})}
+	w := newWaitSide(b, time.Minute)
+	w.h.AddDevice("dev-desktop", "desktop")
+	x, _ := w.start(t0)
+	y := newCallID("c1")
+	sig, _ := callwire.SignShare(featuretest.DeviceKey("dev-desktop"), callwire.ShareMessage(callwire.RoleOffer, y, "video", w.ek))
+	body := `{"connection_id":"c1","call_id":"` + y + `","media":"video","sdp":"` + strings.ReplaceAll(sdpOffer, "\r\n", `\r\n`) +
+		`","ek":"` + b64(w.ek) + `","ek_sig":"` + b64(sig) + `"}`
+	if r := featuretest.Call(w.f, w.h, t0, "desktop", "call.start", body); r.Code != "deferred" {
+		t.Fatalf("the second call did not wait: %q", r.Code)
+	}
+	if len(w.h.Waits) != 2 {
+		t.Fatalf("%d waits", len(w.h.Waits))
+	}
+	waitX, waitY := w.h.Waits[0], w.h.Waits[1]
+	close(b.release)
+	// The second call's wait ends first; its own request fails before the first call's wait ends.
+	w.h.Waits = []*featuretest.Wait{waitY}
+	if out := w.h.RunWaits(t0.Add(time.Second), false); len(out) != 1 || !out[0].OK() {
+		t.Fatalf("second call: %+v", out)
+	}
+	w.p.mu.Lock()
+	d := w.p.done
+	w.p.mu.Unlock()
+	<-d
+	// Ended, so the first call's configuration is made after its wait.
+	featuretest.Call(w.f, w.h, t0.Add(time.Second), "desktop", "call.end", `{"call_id":"`+y+`","reason":"hangup"}`)
+	w.h.Waits = []*featuretest.Wait{waitX}
+	out := w.h.RunWaits(t0.Add(2*time.Second), false)
+	if len(out) != 1 || !out[0].OK() {
+		t.Fatalf("first call: %+v", out)
+	}
+	if _, ok := w.f.Get(x); !ok {
+		t.Fatal("the first call was not placed")
+	}
+	if n := len(is.asked()); n != 2 {
+		t.Fatalf("%d requests for two calls, want 2", n)
 	}
 }

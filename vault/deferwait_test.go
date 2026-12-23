@@ -18,6 +18,7 @@ type waitStub struct {
 	ch    chan struct{}
 	bound time.Duration
 	runs  int
+	ended int // the waits ended, on every path
 	// then runs under the vault's lock when the wait has ended, before the vault judges the request again.
 	then func()
 }
@@ -38,6 +39,10 @@ func (g *waitStub) Handle(_ context.Context, s *Session, _ *envelope.Inner) (jso
 		g.runs++
 		s.CacheResponseAs(json.RawMessage(`{"cached":true}`))
 		return json.RawMessage(`{"n":` + string(rune('0'+g.runs)) + `}`), nil
+	}, func() {
+		g.mu.Lock()
+		g.ended++
+		g.mu.Unlock()
 	}); err != nil {
 		return nil, err
 	}
@@ -48,6 +53,12 @@ func (g *waitStub) count() int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.runs
+}
+
+func (g *waitStub) endedCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.ended
 }
 
 // awaitReply polls td's inbox for the answer to reqID for up to d.
@@ -163,6 +174,9 @@ func TestDeferWaitJudgedAgain(t *testing.T) {
 			if want := map[bool]int{true: 0, false: 1}[c.code != ""]; g.count() != want {
 				t.Fatalf("the continuation ran %d times, want %d", g.count(), want)
 			}
+			if g.endedCount() != 1 {
+				t.Fatalf("the wait's end ran %d times, want 1 (refused or not)", g.endedCount())
+			}
 		})
 	}
 }
@@ -184,5 +198,8 @@ func TestDeferWaitLockedNoAnswer(t *testing.T) {
 	}
 	if g.count() != 0 {
 		t.Fatal("the continuation ran after the lock")
+	}
+	if g.endedCount() != 1 {
+		t.Fatalf("the wait's end ran %d times after the lock, want 1", g.endedCount())
 	}
 }

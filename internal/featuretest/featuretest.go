@@ -145,9 +145,11 @@ type Host struct {
 	BlobMax     int
 	BlobResults []BlobResult
 	// Waits are the requests waiting (vault.WaitHost), in order; RunWaits ends them. NoWaits: DeferWait answers
-	// vault.ErrNoWait (a host that cannot wait).
-	Waits   []*Wait
-	NoWaits bool
+	// vault.ErrNoWait (a host that cannot wait). RefuseWaits, if set, is the code the vault answers once a wait
+	// has ended, judging the request again (the hold begun meanwhile, say): the continuation does not run.
+	Waits       []*Wait
+	NoWaits     bool
+	RefuseWaits string
 	// Credential key rotation statements a transfer's approval holds
 	// (vault.KeyRotationHost, §11.14.10), the error HoldKeyRotation answers,
 	// and the error ApproveTransfer answers.
@@ -663,11 +665,13 @@ type Wait struct {
 	Ch    <-chan struct{}
 	Bound time.Duration
 	Call  vault.WaitCall
+	Ended vault.WaitEnded
 }
 
 // DeferWait implements vault.WaitHost: the wait is kept in Waits until RunWaits; a second request from a device
 // with one waiting is refused busy, as the Manager does.
-func (h *Host) DeferWait(s *vault.Session, wait <-chan struct{}, bound time.Duration, call vault.WaitCall) error {
+func (h *Host) DeferWait(s *vault.Session, wait <-chan struct{}, bound time.Duration, call vault.WaitCall,
+	ended vault.WaitEnded) error {
 	if h.NoWaits {
 		return vault.ErrNoWait
 	}
@@ -676,12 +680,13 @@ func (h *Host) DeferWait(s *vault.Session, wait <-chan struct{}, bound time.Dura
 			return vault.NewError("busy", "")
 		}
 	}
-	h.Waits = append(h.Waits, &Wait{From: s.From(), ID: s.InnerID(), Ch: wait, Bound: bound, Call: call})
+	h.Waits = append(h.Waits, &Wait{From: s.From(), ID: s.InnerID(), Ch: wait, Bound: bound, Call: call, Ended: ended})
 	return nil
 }
 
-// RunWaits ends every wait in order: each waits for its channel or its bound (expired: it does not wait), then
-// its continuation runs as the request's handler at now. It returns their answers.
+// RunWaits ends every wait in order: each waits for its channel or its bound (expired: it does not wait), its end
+// runs, then its continuation as the request's handler at now (RefuseWaits: that refusal instead). It returns their
+// answers.
 func (h *Host) RunWaits(now time.Time, expired bool) []Result {
 	ws := h.Waits
 	h.Waits = nil
@@ -694,6 +699,13 @@ func (h *Host) RunWaits(now time.Time, expired bool) []Result {
 			case <-t.C:
 			}
 			t.Stop()
+		}
+		if w.Ended != nil {
+			w.Ended()
+		}
+		if h.RefuseWaits != "" {
+			out = append(out, Result{Code: h.RefuseWaits})
+			continue
 		}
 		s := vault.NewSession(context.Background(), h, w.From, now, &envelope.Inner{ID: w.ID, TS: now})
 		body, err := w.Call(s)

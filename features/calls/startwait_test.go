@@ -106,7 +106,7 @@ func TestStartWaitEndsWhenTheRequestFailsOneRequestPerCall(t *testing.T) {
 		if _, turn := turnOf(cfgServers(t, out[0].Body)); turn {
 			t.Fatal("a TURN entry with no credential")
 		}
-		if n := len(is.asked()); n != i+1 {
+		if n := sentCount(w.p); n != i+1 {
 			t.Fatalf("call %d: %d requests, want one per call", i, n)
 		}
 		// Ended, so the next call is not busy.
@@ -396,7 +396,42 @@ func TestStartWaitTwoCallsOneRequestEach(t *testing.T) {
 	if _, ok := w.f.Get(x); !ok {
 		t.Fatal("the first call was not placed")
 	}
-	if n := len(is.asked()); n != 2 {
+	// Counted as the pool starts them (the issuer records a request only once it has run).
+	w.p.mu.Lock()
+	n := len(w.p.sent)
+	w.p.mu.Unlock()
+	if n != 2 {
 		t.Fatalf("%d requests for two calls, want 2", n)
+	}
+}
+
+// sentCount is the requests the pool has started (the issuer records one only once it has run).
+func sentCount(p *Pool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.sent)
+}
+
+// A device's second call.start while its first waits is busy before the pool is asked: also once the first's
+// request has ended (a credential in the pool) and before its wait's end has run.
+func TestStartWaitBusyBeforeThePool(t *testing.T) {
+	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+	b := &blockingIssuer{fakeIssuer: is, release: make(chan struct{})}
+	w := newWaitSide(b, time.Minute)
+	w.start(t0)
+	w.p.mu.Lock()
+	d := w.p.done
+	w.p.mu.Unlock()
+	close(b.release)
+	<-d
+	id2, r := w.start(t0.Add(time.Second))
+	if r.Code != "busy" {
+		t.Fatalf("the device's second call.start: %q", r.Code)
+	}
+	if _, ok := w.f.Get(id2); ok || w.offers() != 0 {
+		t.Fatal("the second call was placed while the first waits")
+	}
+	if out := w.h.RunWaits(t0.Add(2*time.Second), false); len(out) != 1 || !out[0].OK() || w.offers() != 1 {
+		t.Fatalf("the first call: %+v", out)
 	}
 }

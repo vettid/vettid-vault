@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -201,5 +202,37 @@ func TestDeferWaitLockedNoAnswer(t *testing.T) {
 	}
 	if g.endedCount() != 1 {
 		t.Fatalf("the wait's end ran %d times after the lock, want 1", g.endedCount())
+	}
+}
+
+// waitVolatile is a volatile request whose handler tries to wait and, refused (ErrNoWait), answers at once.
+type waitVolatile struct{}
+
+func (waitVolatile) Name() string                   { return "waitvolatile" }
+func (waitVolatile) Load(json.RawMessage) error     { return nil }
+func (waitVolatile) Save() (json.RawMessage, error) { return nil, nil }
+func (waitVolatile) Types() []TypeSpec {
+	return []TypeSpec{{Type: "test.waitvol", Request: true, Volatile: true, From: []string{KindApp}}}
+}
+func (waitVolatile) Handle(_ context.Context, s *Session, _ *envelope.Inner) (json.RawMessage, error) {
+	err := s.DeferWait(make(chan struct{}), time.Minute, func(*Session) (json.RawMessage, error) {
+		return json.RawMessage(`{"later":true}`), nil
+	}, nil)
+	if errors.Is(err, ErrNoWait) {
+		return json.RawMessage(`{"now":true}`), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, ErrDeferred
+}
+
+// A volatile request does not wait (its answer is never cached under its id): DeferWait refuses it with ErrNoWait.
+func TestDeferWaitNotForVolatile(t *testing.T) {
+	f := newOCFixture(t)
+	f.m.addFeature(waitVolatile{})
+	r := f.req(t, f.app, "test.waitvol", `{}`)
+	if r.Status != envelope.StatusOK || !strings.Contains(string(r.Body), `"now":true`) {
+		t.Fatalf("a volatile request waited: %+v %s", r, r.Body)
 	}
 }

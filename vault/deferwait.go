@@ -56,7 +56,11 @@ func (h managerHost) DeferWait(s *Session, wait <-chan struct{}, bound time.Dura
 	}
 	p, req := s.peer, *s.inner
 	req.Body = nil // the wait outlives the request's handling, which wipes the body
-	if cur, ok := m.waitBusy[p.ID]; ok && cur != req.ID {
+	// The same request again (should it be handled twice) reuses the wait running.
+	if cur, ok := m.waitBusy[p.ID]; ok {
+		if cur == req.ID {
+			return nil
+		}
 		return NewError("busy", "")
 	}
 	if m.waitBusy == nil {

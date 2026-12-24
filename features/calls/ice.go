@@ -207,17 +207,17 @@ func (p *Pool) withinLimits(now time.Time) bool {
 func (p *Pool) Prime(s *vault.Session, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.primeLocked(s, now, "")
+	p.primeLocked(s, now, "", false)
 }
 
 // primeLocked starts a request when the pool is short and it may go; under mu. forCall: the call whose
 // configuration is being made (Servers, Wait), "" for a refill on the vault's own; with no usable credential in the
 // pool it asks at once, past the waits after a failed attempt and whatever the pool's size, within the hour's and
 // the day's limits only (0.100.28 "Never waiting, almost"), and (0.100.29) once per call: a configuration made after
-// its call waited does not ask past the waits again. That attempt counts as any other: toward the limits, and, if it
+// its call waited does not ask past the waits again. record: the call waits (Wait), so its ask is remembered. That attempt counts as any other: toward the limits, and, if it
 // fails, toward the waits. The answer is taken under mu once the request ends, so a configuration made in the same
 // hold of mu never carries it.
-func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall string) {
+func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall string, record bool) {
 	// While the vault is held for the owner check it may skip (§3.6.3): a held vault makes no calls.
 	if p.closed || p.inFlight || (s != nil && s.OwnerHeld()) {
 		return
@@ -237,7 +237,11 @@ func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall string) {
 	n := PoolSize - len(p.creds)
 	if callAsks {
 		n = PoolSize // none of the pool's credentials can be given: a full pool's worth
-		// Remembered for as many calls as the pool remembers given credentials: far more than wait at once.
+	}
+	if callAsks && record {
+		// Remembered for as many calls as the pool remembers given credentials: far more than wait at once. Only
+		// a call that waits (Wait) is remembered, so other calls' configurations (an incoming call's) never push
+		// a waiting call out.
 		if p.askedFor = append(p.askedFor, forCall); len(p.askedFor) > MaxGiven {
 			p.askedFor = slices.Delete(p.askedFor, 0, len(p.askedFor)-MaxGiven)
 		}
@@ -348,7 +352,7 @@ func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwi
 	if len(stun) > 0 {
 		out = append(out, callwire.ICEServer{URLs: slices.Clone(stun)})
 	}
-	p.beforePick(s, callID, now)
+	p.beforePick(s, callID, now, false)
 	if p.usableCount() == 0 {
 		return out, exp, nil
 	}
@@ -365,12 +369,12 @@ func (p *Pool) Servers(s *vault.Session, callID string, now time.Time) ([]callwi
 // credential, so the configuration never carries a retired credential; before the pool primes, so a retire that
 // empties it is an empty pool to this call. (0.100.28) The request it may start is answered after mu is released:
 // this configuration never has it.
-func (p *Pool) beforePick(s *vault.Session, callID string, now time.Time) {
+func (p *Pool) beforePick(s *vault.Session, callID string, now time.Time, record bool) {
 	p.usable(now)
 	if _, again := p.given[callID]; !again && p.usableCount() > 0 && len(p.givenOrder) >= MaxGiven {
 		p.forgetOldest()
 	}
-	p.primeLocked(s, now, callID)
+	p.primeLocked(s, now, callID, record)
 }
 
 // Wait implements ICEWaiter: it does for callID what Servers does before it picks (forgetting the oldest call, a
@@ -382,7 +386,7 @@ func (p *Pool) Wait(s *vault.Session, callID string, now time.Time) <-chan struc
 	if p.closed {
 		return nil
 	}
-	p.beforePick(s, callID, now)
+	p.beforePick(s, callID, now, true)
 	if p.usableCount() > 0 || !p.inFlight {
 		return nil
 	}

@@ -750,6 +750,10 @@ func (f *Feature) start(ctx context.Context, s *vault.Session, st *Start, mayWai
 				err := s.DeferWait(ch, f.startWait, func(s *vault.Session) (json.RawMessage, error) {
 					f.mu.Lock()
 					defer f.mu.Unlock()
+					// Ended by its device during the wait: exists, whatever else changed meanwhile.
+					if slices.Contains(f.withdrawn, id) {
+						return nil, errExists
+					}
 					return f.start(context.Background(), s, st, false)
 				}, func() {
 					// On every path once the wait has ended, refused or answered: the id waits no more.

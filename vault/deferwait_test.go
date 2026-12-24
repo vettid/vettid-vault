@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
 // waitStub is an app request whose handler waits (DeferWait) on the stub's channel, then answers {"n":runs}; it
@@ -191,7 +194,9 @@ func TestDeferWaitLockedNoAnswer(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(ch)
-	time.Sleep(200 * time.Millisecond)
+	for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 		t.Fatalf("a locked vault answered: %+v", r)
 	}
@@ -232,5 +237,42 @@ func TestDeferWaitNotForVolatile(t *testing.T) {
 	r := f.req(t, f.app, "test.waitvol", `{}`)
 	if r.Status != envelope.StatusOK || !strings.Contains(string(r.Body), `"now":true`) {
 		t.Fatalf("a volatile request waited: %+v %s", r, r.Body)
+	}
+}
+
+// resend sends the request id from td again, sealed anew: a device's retransmission.
+func resend(f *ocFixture, td *tdev, id, typ, body string) {
+	f.seq++
+	raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: testNow(), Body: []byte(body), Features: []string{handshake.CapConfirm}})
+	if err != nil {
+		panic(err)
+	}
+	msg := Message{MsgID: fmt.Sprintf("r%d", f.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), Payload: raw}
+	_ = f.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg})
+}
+
+// A retransmission of the waiting request, during the wait and after its answer, runs nothing more: during the wait
+// it is dropped (seen, no answer yet), after it gets the cached answer; the continuation runs once.
+func TestDeferWaitRetransmittedRunsOnce(t *testing.T) {
+	f := newOCFixture(t)
+	g := &waitStub{ch: make(chan struct{}), bound: time.Minute}
+	f.m.addFeature(g)
+	id := f.sendAs(f.app, "test.wait", `{}`)
+	resend(f, f.app, id, "test.wait", `{}`)
+	if r := awaitReply(f, f.app, id, 100*time.Millisecond); r != nil {
+		t.Fatalf("a retransmission during the wait was answered: %+v", r)
+	}
+	close(g.ch)
+	r := awaitReply(f, f.app, id, 5*time.Second)
+	if r == nil || r.Status != envelope.StatusOK {
+		t.Fatalf("answer after the wait: %+v", r)
+	}
+	resend(f, f.app, id, "test.wait", `{}`)
+	again := awaitReply(f, f.app, id, 5*time.Second)
+	if again == nil || again.Status != envelope.StatusOK || !strings.Contains(string(again.Body), `"cached":true`) {
+		t.Fatalf("a retransmission after the answer: %+v", again)
+	}
+	if g.count() != 1 || g.endedCount() != 1 {
+		t.Fatalf("the continuation ran %d times, the wait ended %d times; want 1 and 1", g.count(), g.endedCount())
 	}
 }

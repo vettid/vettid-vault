@@ -2,6 +2,7 @@ package calls
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -433,5 +434,102 @@ func TestStartWaitBusyBeforeThePool(t *testing.T) {
 	}
 	if out := w.h.RunWaits(t0.Add(2*time.Second), false); len(out) != 1 || !out[0].OK() || w.offers() != 1 {
 		t.Fatalf("the first call: %+v", out)
+	}
+}
+
+// A call its device ended during the wait is exists after it, whatever else changed meanwhile: calls turned off for
+// the connection, or the connection gone. Nothing is placed.
+func TestStartWaitWithdrawnIsExistsFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(w *waitSide)
+	}{
+		{"calls off", func(w *waitSide) {
+			w.f.mu.Lock()
+			w.f.off["c1"] = true
+			w.f.mu.Unlock()
+		}},
+		{"connection gone", func(w *waitSide) { delete(w.h.Conns, "c1") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+			b := &blockingIssuer{fakeIssuer: is, release: make(chan struct{})}
+			w := newWaitSide(b, time.Minute)
+			id, r := w.start(t0)
+			if r.Code != "deferred" {
+				t.Fatal(r.Code)
+			}
+			if r := featuretest.Call(w.f, w.h, t0, "app", "call.end", `{"call_id":"`+id+`","reason":"hangup"}`); !r.OK() {
+				t.Fatal(r.Code)
+			}
+			tc.change(w)
+			close(b.release)
+			if out := w.h.RunWaits(t0.Add(time.Second), false); len(out) != 1 || out[0].Code != "exists" || w.offers() != 0 {
+				t.Fatalf("after the wait: %+v, %d offers", out, w.offers())
+			}
+		})
+	}
+}
+
+// (0.100.29) Only a call that waits is remembered as having asked: other calls' configurations (incoming calls'),
+// however many, never push it out, so its configuration after the wait asks nothing more.
+func TestPoolOtherCallsDoNotForgetAWaitingCall(t *testing.T) {
+	is := &fakeIssuer{}
+	is.set(time.Time{}, errors.New("down"))
+	p := poolWith(is)
+	d := p.Wait(nil, "call-a", t0)
+	if d == nil {
+		t.Fatal("no request in flight to wait on")
+	}
+	<-d
+	at := t0
+	for i := range MaxGiven + 1 {
+		at = at.Add(5 * time.Minute)
+		if _, _, err := p.Servers(nil, "in-"+strconv.Itoa(i), at); err != nil {
+			t.Fatal(err)
+		}
+		p.mu.Lock()
+		dn, asked := p.done, p.inFlight
+		p.mu.Unlock()
+		if !asked {
+			t.Fatalf("incoming call %d did not ask", i)
+		}
+		<-dn
+	}
+	before := sentCount(p)
+	if _, _, err := p.Servers(nil, "call-a", at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	again := p.inFlight
+	p.mu.Unlock()
+	if again || sentCount(p) != before {
+		t.Fatalf("the waiting call's configuration asked again after %d other calls", MaxGiven+1)
+	}
+}
+
+// The current behavior with an issuer that answers no TURN URLs: the pool never has a usable credential, so each
+// call.start waits for its own request (one per call) and is placed without TURN once it ends.
+func TestStartWaitIssuerWithNoTURNURLs(t *testing.T) {
+	is := &fakeIssuer{exp: t0.Add(6 * time.Hour)}
+	w := newWaitSide(noTURNIssuer{is}, 5*time.Second)
+	for i := range 3 {
+		at := t0.Add(time.Duration(i) * time.Minute)
+		id, r := w.start(at)
+		if r.Code != "deferred" {
+			t.Fatalf("call %d did not wait: %q", i, r.Code)
+		}
+		out := w.h.RunWaits(at, false)
+		if len(out) != 1 || !out[0].OK() {
+			t.Fatalf("call %d: %+v", i, out)
+		}
+		if _, turn := turnOf(cfgServers(t, out[0].Body)); turn {
+			t.Fatal("a TURN entry with no TURN URLs")
+		}
+		if n := sentCount(w.p); n != i+1 {
+			t.Fatalf("call %d: %d requests, want one per call", i, n)
+		}
+		w.h.Reset()
+		featuretest.Call(w.f, w.h, at.Add(time.Second), "app", "call.end", `{"call_id":"`+id+`","reason":"hangup"}`)
 	}
 }

@@ -19,14 +19,7 @@ func TestDeferWaitStoppingNoAnswer(t *testing.T) {
 	id := f.sendAs(f.app, "test.wait", `{}`)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := f.runAsync(ctx)
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
-		f.m.mu.Lock()
-		started := f.m.runCtx != nil
-		f.m.mu.Unlock()
-		if started {
-			break
-		}
-	}
+	runStarted(t, f.m)
 	cancel()
 	select {
 	case <-done:
@@ -80,14 +73,7 @@ func TestBlobCallStoppingNoAnswer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- d.m.Run(ctx) }()
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
-		d.m.mu.Lock()
-		started := d.m.runCtx != nil
-		d.m.mu.Unlock()
-		if started {
-			break
-		}
-	}
+	runStarted(t, d.m)
 	cancel()
 	select {
 	case <-done:
@@ -117,5 +103,49 @@ func TestBlobCallStoppingNoAnswer(t *testing.T) {
 	st.mu.Unlock()
 	if runs != 0 {
 		t.Fatal("the blob call ran after Run was cancelled")
+	}
+}
+
+// runStarted waits until Run has recorded its context; it fails the test if Run does not start.
+func runStarted(t *testing.T, m *Manager) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		m.mu.Lock()
+		started := m.runCtx != nil
+		m.mu.Unlock()
+		if started {
+			return
+		}
+	}
+	t.Fatal("Run did not start")
+}
+
+// A wait that ends the moment Run is cancelled, before Run has returned, answers nothing either: stopping holds
+// from the cancellation itself, not from Run's return.
+func TestDeferWaitStoppingBeforeRunReturns(t *testing.T) {
+	f := newOCFixture(t)
+	ch := make(chan struct{})
+	g := &waitStub{ch: ch, bound: time.Minute}
+	f.m.addFeature(g)
+	id := f.sendAs(f.app, "test.wait", `{}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := f.runAsync(ctx)
+	runStarted(t, f.m)
+	cancel()
+	close(ch) // at once: Run may not have returned yet
+	for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after its cancellation")
+	}
+	settle(f.m)
+	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
+		t.Fatalf("a cancelled vault answered: %+v", r)
+	}
+	if g.count() != 0 || g.endedCount() != 1 {
+		t.Fatalf("continuation ran %d times, end ran %d times; want 0 and 1", g.count(), g.endedCount())
 	}
 }

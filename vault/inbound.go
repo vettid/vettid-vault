@@ -153,6 +153,9 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	// write, a lock, a closed relay) ends it too.
 	ctx, endRun := context.WithCancel(ctx)
 	defer endRun()
+	// Run's own context, not the caller's: endRun also ends it when Run
+	// returns on its own, so a deferred request whose wait ends after that
+	// answers nothing either (stopping).
 	m.mu.Lock()
 	m.runCtx = ctx
 	m.mu.Unlock()

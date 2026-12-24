@@ -18,10 +18,13 @@ import (
 var (
 	// specHeading is a numbered heading of the spec: "### 3.4 Rotation".
 	specHeading = regexp.MustCompile(`^#{2,6} (\d+(?:\.\d+)*)[ .]`)
-	// specCite is a section citation: "§3.4.1", "§ 3.4.1", or a range
-	// "§6.1-6.7" ("§6.1–6.7", "§6.1–§6.7", "§6.1-7"), whose end is the
-	// second group.
-	specCite = regexp.MustCompile(`§\s?(\d+(?:\.\d+)*)(?:\s?[-–]\s?§?\s?(\d+(?:\.\d+)*))?`)
+	// specCite is a section citation: "§3.4.1", "§ 3.4.1" (a space or a
+	// no-break space), or a range "§6.1-6.7" ("§6.1–6.7", "§6.1—6.7",
+	// "§6.1–§6.7", "§6.1-7"), whose end is the second group. Not read: a
+	// list without its own § ("§3.4, 3.5", "§3 and 4", "§3.4/3.5"), which
+	// the code writes for versions ("§6.7, 0.10.5"); each section is cited
+	// with its own §.
+	specCite = regexp.MustCompile(`§[\s\x{00A0}]?(\d+(?:\.\d+)*)(?:[\s\x{00A0}]?[-–—][\s\x{00A0}]?§?[\s\x{00A0}]?(\d+(?:\.\d+)*))?`)
 	// docName is another document, as comments name one before its
 	// sections: a VettID document (RELAY-PROTOCOL, VAULT-HOST-PROTOCOL,
 	// AGENT-PLAN: hyphenated capitals ending in a document word, so that
@@ -143,23 +146,35 @@ func expandRange(from, to string) []string {
 	return out
 }
 
-// specFile is the spec file VAULT_MESSAGING_SPEC names, and whether this is
-// CI (CI set), where its absence fails the check instead of skipping it.
-func specFile(getenv func(string) string) (path string, inCI bool) {
-	return getenv("VAULT_MESSAGING_SPEC"), getenv("CI") != ""
+// specFile is the spec file VAULT_MESSAGING_SPEC names, and whether the
+// check is required to run (VAULT_MESSAGING_REQUIRED set, by the jobs that
+// fetch the spec), where its absence fails instead of skipping. CI alone
+// does not require it: the test job runs `go test ./...` without the spec.
+func specFile(getenv func(string) string) (path string, required bool) {
+	return getenv("VAULT_MESSAGING_SPEC"), getenv("VAULT_MESSAGING_REQUIRED") != ""
 }
 
-// TestSpecFile: CI is told apart, so that a spec not fetched there fails.
+// TestSpecFile: only VAULT_MESSAGING_REQUIRED makes a missing spec fail.
 func TestSpecFile(t *testing.T) {
-	env := map[string]string{"CI": "true"}
-	if p, ci := specFile(func(k string) string { return env[k] }); p != "" || !ci {
-		t.Errorf("CI without the spec: %q %v", p, ci)
-	}
-	env = map[string]string{"VAULT_MESSAGING_SPEC": "/x"}
-	if p, ci := specFile(func(k string) string { return env[k] }); p != "/x" || ci {
-		t.Errorf("outside CI: %q %v", p, ci)
+	for _, c := range []struct {
+		env      map[string]string
+		path     string
+		required bool
+	}{
+		{map[string]string{"VAULT_MESSAGING_REQUIRED": "1"}, "", true},
+		{map[string]string{"CI": "true"}, "", false},
+		{map[string]string{"VAULT_MESSAGING_SPEC": "/x"}, "/x", false},
+	} {
+		if p, r := specFile(func(k string) string { return c.env[k] }); p != c.path || r != c.required {
+			t.Errorf("%v: %q %v, want %q %v", c.env, p, r, c.path, c.required)
+		}
 	}
 }
+
+// minCites is fewer citations than the code has (3,142 at 0.100.29): fewer
+// read means the scan is broken (no files, or a pattern that matches
+// nothing), not that the code stopped citing.
+const minCites = 2500
 
 // readLock reads KEY=VALUE lines (comments with #).
 func readLock(t *testing.T, path string) map[string]string {
@@ -196,6 +211,10 @@ func goCites(t *testing.T, root string) map[string]bool {
 			// This file's cites are TestCitesIn's examples.
 			continue
 		}
+		// Read, but two generated vector descriptions keep a "§16" after
+		// another document's name (vms/vectors/releaser_gen.go,
+		// appkey_gen.go): editing them would change the vectors, and their
+		// §16 is filed under that document, so nothing fails.
 		src, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatal(err)
@@ -219,9 +238,9 @@ func TestVaultMessagingCitations(t *testing.T) {
 	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(lock["commit"]) || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(lock["sha256"]) {
 		t.Fatalf("vault-messaging.lock: commit %q, sha256 %q", lock["commit"], lock["sha256"])
 	}
-	path, inCI := specFile(os.Getenv)
-	if path == "" && inCI {
-		t.Fatalf("VAULT_MESSAGING_SPEC unset in CI: the spec at %s was not fetched", lock["commit"])
+	path, required := specFile(os.Getenv)
+	if path == "" && required {
+		t.Fatalf("VAULT_MESSAGING_SPEC unset with VAULT_MESSAGING_REQUIRED: the spec at %s was not fetched", lock["commit"])
 	}
 	if path == "" {
 		t.Skipf("VAULT_MESSAGING_SPEC unset: fetch vettid.org's docs/VAULT-MESSAGING.md at %s (CI does)", lock["commit"])
@@ -257,6 +276,9 @@ func TestVaultMessagingCitations(t *testing.T) {
 	var missing, gone []string
 	cited := goCites(t, "..")
 	t.Logf("%d distinct (file, section) citations of VAULT-MESSAGING", len(cited))
+	if len(cited) < minCites {
+		t.Fatalf("%d citations read, fewer than %d: the scan is broken", len(cited), minCites)
+	}
 	for c := range cited {
 		sec := c[strings.LastIndex(c, "§")+len("§"):]
 		if !heads[sec] && !base[c] {
@@ -304,6 +326,9 @@ func TestCitesIn(t *testing.T) {
 		{"not past a sentence", "package p\n// RELAY-PROTOCOL §4. Then §3.6\n", []string{"3.6"}},
 		{"VAULT-MESSAGING named", "package p\n// VAULT-MESSAGING §3.6\n", []string{"3.6"}},
 		{"range with two §", "package p\n// §10.6–§10.8\n", []string{"10.6", "10.7", "10.8"}},
+		{"em-dash range", "package p\n// §10.6—10.7\n", []string{"10.6", "10.7"}},
+		{"no-break space", "package p\n// §\u00a03.4\n", []string{"3.4"}},
+		{"a version after a comma is no section", "package p\n// (§6.7, 0.10.5)\n", []string{"6.7"}},
 		{"the LEASH spec", "package p\n// (LEASH §3.5): iss\n", nil},
 		{"the LEASH feature", "package p\n// LEASH grants (§10.11)\n", []string{"10.11"}},
 	} {

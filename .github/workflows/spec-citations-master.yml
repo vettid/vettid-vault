@@ -28,4 +28,4 @@ jobs:
       - name: VAULT-MESSAGING section citations (vettid.org master)
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/VAULT-MESSAGING.md" "https://raw.githubusercontent.com/vettid/vettid.org/master/docs/VAULT-MESSAGING.md"
-          VAULT_MESSAGING_UNPINNED=1 VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestVaultMessagingCitations$' -v ./scripts
+          VAULT_MESSAGING_REQUIRED=1 VAULT_MESSAGING_UNPINNED=1 VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestVaultMessagingCitations$' -v ./scripts

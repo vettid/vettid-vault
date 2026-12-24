@@ -20,7 +20,7 @@ import (
 // rotates (RELAY-PROTOCOL §6.7): one queue per mailbox; a rotate makes the
 // successor and ends the old mailbox's grace 14 days later; a mailbox past
 // its grace, or deleted, is gone (mailbox_unknown to its collects and to
-// deposits) and leaves a tombstone (§6.10: a mailbox made again at its id
+// deposits) and leaves a tombstone (RELAY-PROTOCOL §6.10: a mailbox made again at its id
 // refuses tokens with iat before its removal plus 90 s); revocations are
 // the issuing mailbox's. Each side collects through its vault's own Step
 // (beforeCollect, the rotation collector over the current mailbox and the
@@ -31,7 +31,7 @@ import (
 // days for a relay that serves VettID vaults).
 const rrGrace = 14 * 24 * time.Hour
 
-// rrTombstone is §6.10's 90 seconds after a removal before which a mailbox
+// rrTombstone is RELAY-PROTOCOL §6.10's 90 seconds after a removal before which a mailbox
 // made again refuses a token's iat.
 const rrTombstone = 90 * time.Second
 

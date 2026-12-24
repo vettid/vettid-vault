@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// Rule coverage (R29 rule list §9.4): N random runs of the configuration
-// the environment selects (the oracle config by default); every release-29
+// Rule coverage (the approved R29 rule list, vettid.org #549, its part
+// 9.4): N random runs of the configuration the environment selects (the oracle config by default); every release-29
 // rule of VAULT-MESSAGING 0.87.1 §6.3.2, and with TRUSTMODEL_COVRUNS set
 // every branch listed below, must be hit at least TRUSTMODEL_MINHITS
 // times (default 3; once per rule in the default quick run of 300). The hits are

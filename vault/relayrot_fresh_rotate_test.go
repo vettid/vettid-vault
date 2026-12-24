@@ -107,7 +107,7 @@ func TestRelayRotFreshWaitNotAuditedAtUnlock(t *testing.T) {
 // on every path that mints a token on the new mailbox (the held tokens
 // minted again, and mintStanding, which the unlock tokens of the answer
 // that completes the key use), with the vault's clock behind the relay's
-// by up to §4.1's 90 seconds; and no token's iat is after the relay's now
+// by up to RELAY-PROTOCOL §4.1's 90 seconds; and no token's iat is after the relay's now
 // with the vault's clock ahead by up to §5.2's 60 seconds. The iat is
 // compared as minted, a number the relay reads on its own clock.
 func TestRelayRotFreshMailboxWaitCoversTheSkew(t *testing.T) {
@@ -236,8 +236,8 @@ func TestRelayRotFreshWaitUnstoredFailsClosed(t *testing.T) {
 // The wait runs from when the answer came, not from when the call began:
 // a deletion during the call (a slow rotate, the successor gone again
 // before the registration), with the relay's clock ahead of the vault's
-// by all of §4.1's 90 seconds, still lies §6.10's 90 seconds before every
-// held token's iat.
+// by all of RELAY-PROTOCOL §4.1's 90 seconds, still lies RELAY-PROTOCOL
+// §6.10's 90 seconds before every held token's iat.
 func TestRelayRotFreshWaitCountsFromTheAnswer(t *testing.T) {
 	fx := newRotFx(t)
 	fx.w.rotate = []error{relayErr(503, "")}

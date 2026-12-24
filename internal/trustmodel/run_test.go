@@ -868,7 +868,7 @@ func (w *World) checkEnd(liveness bool) {
 		a, b := w.party(k[0]).st.peer(k[1]), w.party(k[1]).st.peer(k[0])
 		endsStale := (a != nil && a.Status == stStale) || (b != nil && b.Status == stStale)
 		if cause := w.staleAt[k]; cause != "" && endsStale && !w.dead(k[0], k[1]) {
-			w.stat("I7: stale after a split (visible)") // was the model's I1-stale-split; R29 §10: a split ending stale is visible
+			w.stat("I7: stale after a split (visible)") // was the model's I1-stale-split; R29 rule list part 10: a split ending stale is visible
 		}
 	}
 	for _, id := range pids {

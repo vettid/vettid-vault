@@ -89,6 +89,9 @@ func (m *Manager) runWait(deviceID string, req envelope.Inner, rkey string, wait
 	t.Stop()
 	m.mu.Lock()
 	defer m.unlockOnPanic()
+	if h := m.opt.Hooks.WaitEnded; h != nil {
+		defer h(deviceID, req.ID)
+	}
 	if m.waitBusy[deviceID] == req.ID {
 		delete(m.waitBusy, deviceID)
 	}

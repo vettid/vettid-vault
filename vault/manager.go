@@ -313,6 +313,11 @@ type Hooks struct {
 	// with it (fault injection, card GC #6875: an entry that can't be sealed
 	// again).
 	RestampFail func(e *OutboxEntry) error
+	// WaitEnded, if set, is called with the vault's lock held once a
+	// deferred request's wait (DeferWait) has ended and the vault has
+	// answered it or not (a lock, a stop, a device gone): a test sees the
+	// moment the answer would have gone.
+	WaitEnded func(deviceID, requestID string)
 }
 
 // Manager is one unlocked vault.

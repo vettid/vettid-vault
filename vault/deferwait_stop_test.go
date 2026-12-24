@@ -100,8 +100,13 @@ func TestBlobCallStoppingNoAnswer(t *testing.T) {
 	if !finished {
 		t.Fatal("the blob call did not end")
 	}
-	d.m.mu.Lock() // the call's decision is made under the lock: taking it once more waits it out
+	// The call's decision is made under the lock: taking it once more waits it out (its busy mark is gone).
+	d.m.mu.Lock()
+	busy := len(d.m.blobBusy)
 	d.m.mu.Unlock()
+	if busy != 0 {
+		t.Fatalf("%d blob calls still marked busy", busy)
+	}
 	settle(d.m)
 	for _, x := range d.appInbox() {
 		if x.Re == req {
@@ -161,8 +166,13 @@ func TestDeferWaitStoppingBeforeRunReturns(t *testing.T) {
 		t.Fatal("Run returned before the check: the order was not held")
 	default:
 	}
-	f.m.mu.Lock() // the wait's decision is made under the lock: taking it once more waits it out
+	// The wait's decision is made under the lock: taking it once more waits it out (its busy mark is gone).
+	f.m.mu.Lock()
+	busy := len(f.m.waitBusy)
 	f.m.mu.Unlock()
+	if busy != 0 {
+		t.Fatalf("%d waits still marked busy", busy)
+	}
 	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 		t.Fatalf("a cancelled vault answered: %+v", r)
 	}
@@ -210,8 +220,13 @@ func TestDeferWaitStoppingAfterRunReturnsOnItsOwn(t *testing.T) {
 	for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
 		time.Sleep(5 * time.Millisecond)
 	}
+	// The wait's decision is made under the lock: taking it once more waits it out (its busy mark is gone).
 	f.m.mu.Lock()
+	busy := len(f.m.waitBusy)
 	f.m.mu.Unlock()
+	if busy != 0 {
+		t.Fatalf("%d waits still marked busy", busy)
+	}
 	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 		t.Fatalf("a vault whose Run returned answered: %+v", r)
 	}

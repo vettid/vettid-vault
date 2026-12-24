@@ -276,3 +276,35 @@ func TestDeferWaitRetransmittedRunsOnce(t *testing.T) {
 		t.Fatalf("the continuation ran %d times, the wait ended %d times; want 1 and 1", g.count(), g.endedCount())
 	}
 }
+
+// A device that is no longer active when the wait ends (removed, or stale) is answered nothing, and the
+// continuation does not run; the wait's end still runs.
+func TestDeferWaitDeviceGoneNoAnswer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gone func(m *Manager, id string)
+	}{
+		{"removed", func(m *Manager, id string) { delete(m.st.Devices, id) }},
+		{"stale", func(m *Manager, id string) { m.st.Devices[id].State = PeerStale }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOCFixture(t)
+			g := &waitStub{ch: make(chan struct{}), bound: time.Minute}
+			f.m.addFeature(g)
+			id := f.sendAs(f.app, "test.wait", `{}`)
+			f.m.mu.Lock()
+			tc.gone(f.m, f.app.peer.ID)
+			f.m.mu.Unlock()
+			close(g.ch)
+			for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
+				t.Fatalf("a device gone during the wait was answered: %+v", r)
+			}
+			if g.count() != 0 || g.endedCount() != 1 {
+				t.Fatalf("continuation ran %d times, the wait ended %d times; want 0 and 1", g.count(), g.endedCount())
+			}
+		})
+	}
+}

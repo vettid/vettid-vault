@@ -2,8 +2,11 @@ package vault
 
 import (
 	"context"
+	"encoding/base64"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 // A wait that ends once Run has been cancelled answers nothing, as for a lock: the continuation does not run, and
@@ -56,5 +59,63 @@ func TestDeferWaitAnswersBeforeRun(t *testing.T) {
 	close(ch)
 	if r := awaitReply(f, f.app, id, 5*time.Second); r == nil {
 		t.Fatal("no answer before Run")
+	}
+}
+
+// A blob call (DeferBlob) whose fetch ends once Run has been cancelled answers nothing either, and its call does
+// not run.
+func TestBlobCallStoppingNoAnswer(t *testing.T) {
+	d := newDevFixture(t)
+	st := &blobStub{}
+	d.m.addFeature(st)
+	max, ttl := int64(1<<24), int64(3600)
+	d.m.limits.MaxBlobBytes, d.m.limits.BlobTTLSeconds = &max, &ttl
+	data, k, sum, err := envelope.SealBlob([]byte("hello blob"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.relay.blobs = &stubBlobs{byID: map[string]stubBlob{}}
+	id := "01JB2Z6V9K3M4N5P6Q7R8S0009"
+	d.relay.blobs.byID[id] = stubBlob{mailbox: mailboxOf(d.relay.key), data: data}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.m.Run(ctx) }()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		d.m.mu.Lock()
+		started := d.m.runCtx != nil
+		d.m.mu.Unlock()
+		if started {
+			break
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after its cancellation")
+	}
+	body := `{"id":"` + id + `","key":"` + base64.StdEncoding.EncodeToString(k) + `","sha256":"` + base64.StdEncoding.EncodeToString(sum[:]) + `","size":10}`
+	req := d.sendAs(d.self(), "test.blobcall", body)
+	// The fetch runs and the blob is deleted; then the vault, stopping, answers nothing.
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		d.relay.blobs.mu.Lock()
+		left := len(d.relay.blobs.byID)
+		d.relay.blobs.mu.Unlock()
+		if left == 0 {
+			break
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	settle(d.m)
+	for _, x := range d.appInbox() {
+		if x.Re == req {
+			t.Fatalf("a stopping vault answered a blob call: %+v", x)
+		}
+	}
+	st.mu.Lock()
+	runs := st.runs
+	st.mu.Unlock()
+	if runs != 0 {
+		t.Fatal("the blob call ran after Run was cancelled")
 	}
 }

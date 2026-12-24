@@ -193,9 +193,9 @@ func TestRRModelAckToAGoneMailbox(t *testing.T) {
 	}
 }
 
-// The signer check (§5.3 step 7): a deposit signed by a key other than
-// the one its token names is refused signature_invalid, except for a
-// token whose sub is "*" (an open token names no key).
+// The signer check (RELAY-PROTOCOL §5.3 step 7): a deposit signed by a key
+// other than the one its token names is refused signature_invalid, except
+// for a token whose sub is "*" (an open token names no key).
 func TestRRModelSignerCheck(t *testing.T) {
 	w, _ := rrModelWorld(t)
 	peer := &rrRelay{stubRelay: w.f.d[1].relay, key: w.f.m(1).keys.relay, side: 1, w: w}

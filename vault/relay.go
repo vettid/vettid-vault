@@ -130,7 +130,8 @@ type Collector interface {
 	Close() error
 }
 
-// Relay error codes the runtime acts on (RELAY-PROTOCOL §7.1, §8.6).
+// Relay error codes the runtime acts on (RELAY-PROTOCOL §7.1, VAULT-MESSAGING
+// §8.6).
 const (
 	CodeTokenExpired   = "token_expired"
 	CodeTokenRevoked   = "token_revoked"

@@ -186,7 +186,7 @@ func (m *Manager) endInvite(inv *Invite, now time.Time) {
 
 // queueDeleteInviteClaim queues the deletion of an invite's claim: a code
 // claim's by its own route (RELAY-PROTOCOL §6.9.1), a link's as a claim
-// (§6.9). Every place that deletes an invite's claim goes through here.
+// (RELAY-PROTOCOL §6.9). Every place that deletes an invite's claim goes through here.
 func (m *Manager) queueDeleteInviteClaim(inv *Invite, now time.Time) {
 	if inv.ClaimID == "" {
 		return

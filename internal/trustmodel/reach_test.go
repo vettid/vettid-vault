@@ -1,7 +1,7 @@
 package trustmodel
 
-// Action generators for reach (R29 rule list §9.4): an old copy that
-// answers and confirms a handshake as responder, one that makes a
+// Action generators for reach (the approved R29 rule list, vettid.org
+// #549, its part 9.4): an old copy that answers and confirms a handshake as responder, one that makes a
 // handshake as initiator, and hs.fin loss around a rotation. They drive
 // the paths that rarely occur by chance (demotion by position, strict F1,
 // rule E's fork evidence, F1 by rekey).

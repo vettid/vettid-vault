@@ -1,13 +1,6 @@
 # VAULT-MESSAGING section citations in Go comments that the pinned spec
 # (vault-messaging.lock) does not have, as of this file: "path §N".
 # TestVaultMessagingCitations fails on any other, and on an entry here that
-# is no longer cited and missing. These cite another document (RELAY-PROTOCOL,
-# the R29 rule list, a version of VAULT-HOST-PROTOCOL) named a line or more
-# before, or not at all: card #28272 names it next to them.
-internal/trustmodel/coverage_test.go §9.4
-internal/trustmodel/reach_test.go §9.4
-internal/trustmodel/relay_test.go §6.10
-parent/parent.go §5.6
-vault/paircode.go §6.9
-vault/r29_relayrot_test.go §6.10
-vault/relayrot_fresh_rotate_test.go §6.10
+# is no longer cited and missing. Empty. A citation of another document
+# names it before the § (citeDoc); one that does not is checked as
+# VAULT-MESSAGING's.

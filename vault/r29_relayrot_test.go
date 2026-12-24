@@ -20,7 +20,7 @@ import (
 // rotates (RELAY-PROTOCOL §6.7): one queue per mailbox; a rotate makes the
 // successor and ends the old mailbox's grace 14 days later; a mailbox past
 // its grace, or deleted, is gone (mailbox_unknown to its collects and to
-// deposits) and leaves a tombstone (§6.10: a mailbox made again at its id
+// deposits) and leaves a tombstone (RELAY-PROTOCOL §6.10: a mailbox made again at its id
 // refuses tokens with iat before its removal plus 90 s); revocations are
 // the issuing mailbox's. Each side collects through its vault's own Step
 // (beforeCollect, the rotation collector over the current mailbox and the
@@ -31,7 +31,7 @@ import (
 // days for a relay that serves VettID vaults).
 const rrGrace = 14 * 24 * time.Hour
 
-// rrTombstone is §6.10's 90 seconds after a removal before which a mailbox
+// rrTombstone is RELAY-PROTOCOL §6.10's 90 seconds after a removal before which a mailbox
 // made again refuses a token's iat.
 const rrTombstone = 90 * time.Second
 
@@ -42,8 +42,8 @@ type rrMailbox struct {
 	removeAt  time.Time // the end of its grace after a rotate away from it (zero: none)
 	removed   bool
 	notBefore time.Time // a tombstone's bound, for a mailbox made again at the id
-	deny      []string  // "jti:<jti>", "sub:<sub>" (§5.5)
-	succ      string    // the successor its last rotate made (§6.7: deleting it ends this one's grace too)
+	deny      []string  // "jti:<jti>", "sub:<sub>" (RELAY-PROTOCOL §5.5)
+	succ      string    // the successor its last rotate made (RELAY-PROTOCOL §6.7: deleting it ends this one's grace too)
 }
 
 // rrState is the relay of a R29RP_RELAYROT run.
@@ -58,7 +58,7 @@ type rrState struct {
 	rotates, removals, collects, unknown int
 	removedNotes                         map[string]bool // a copy dropped with a removed mailbox
 	// depSigner is the key of the deposit being made (its X-VettID-Key),
-	// for §5.3 step 7 in check.
+	// for RELAY-PROTOCOL §5.3 step 7 in check.
 	depSigner ed25519.PublicKey
 	// signers[s] are the keys side s's recorded deposits were made with,
 	// in the order of its stub's deposits (the collect's sender).
@@ -72,7 +72,7 @@ func newRRState() *rrState {
 // rrTotals sums what the mode did over a search (the summary).
 var rrTotals struct {
 	rotates, rotRuns, removals, unknown int
-	sigInvalid, sigRuns                 int // §5.3 step 7 refusals: none expected (the vault deposits with the key its token names)
+	sigInvalid, sigRuns                 int // RELAY-PROTOCOL §5.3 step 7 refusals: none expected (the vault deposits with the key its token names)
 }
 
 // live is the live mailbox mb at now, or nil when it is unknown or gone:
@@ -156,7 +156,7 @@ func (r *rrRelay) Rotate(_ context.Context, newKey ed25519.PrivateKey) (RotateAn
 	nw := relayauth.MailboxID(pubOf(newKey))
 	rr.make(nw, r.side, pubOf(newKey), now)
 	old.succ = nw
-	// The old mailbox's deletion time is never moved later (§6.7).
+	// The old mailbox's deletion time is never moved later (RELAY-PROTOCOL §6.7).
 	if end := now.Add(rrGrace); old.removeAt.IsZero() || end.Before(old.removeAt) {
 		old.removeAt = end
 	}

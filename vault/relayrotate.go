@@ -777,14 +777,14 @@ func (m *Manager) relayKeyCall(ctx context.Context) (out relayOutcome, created, 
 		if pr := m.st.Relay.Pending; pr != nil && !ans.TokensNotBefore.IsZero() {
 			at := m.now()
 			if ans.TokensNotBefore.After(at.Add(tombstoneBound)) {
-				// A time no honest relay reports (RELAY-PROTOCOL 0.14.2: later
-				// than the answer plus 240 s) is unreadable: the no-report rule
-				// (§6.1's no-flag rule, the 241 s wait from the answer),
-				// never stored (a far time would hold the key for good, or
-				// make the state unwritable), and audited with the relay's
-				// value.
-				// The wait runs once: the rotate repeated after it reports the
-				// same time again, and a mark already there stands (as a stored
+				// A time no honest relay reports (RELAY-PROTOCOL 0.14.2:
+				// later than the answer plus 240 s) is unreadable: the
+				// no-report rule (RELAY-PROTOCOL §6.1's no-flag rule, the
+				// 241 s wait from the answer), never stored (a far time
+				// would hold the key for good, or make the state
+				// unwritable), and audited with the relay's value. The wait
+				// runs once: the rotate repeated after it reports the same
+				// time again, and a mark already there stands (as a stored
 				// wait does), or the key would wait for good.
 				m.auditRef(at, "relay_tombstone_unreadable", "", ans.TokensNotBefore.UTC().Format(time.RFC3339Nano))
 				if pr.Unconfirmed.IsZero() {
@@ -907,16 +907,17 @@ func roundUpSecond(t time.Time) time.Time {
 
 // tombstoneSkew is how long after a reported tombstone's time T the vault
 // waits before it mints tokens for the mailbox (RELAY-PROTOCOL §6.1 "Field
-// present", §6.7): the skew RELAY-PROTOCOL §4.1 allows, so that an iat at
-// or after T is not ahead of the relay's clock; the tokens' backdate then
-// keeps every iat at or after T (T + 90 s - 60 s, in whole seconds).
+// present", RELAY-PROTOCOL §6.7): the skew RELAY-PROTOCOL §4.1 allows, so
+// that an iat at or after T is not ahead of the relay's clock; the tokens'
+// backdate then keeps every iat at or after T (T + 90 s - 60 s, in whole
+// seconds).
 const tombstoneSkew = collectedToWindow
 
 // tombstoneBound is how far after its answer a reported tombstone time may
 // be (RELAY-PROTOCOL 0.14.2): an honest relay reports at most its removal
-// plus 90 s, after the vault's clock by up to §4.1's skew, plus a second for
-// rounding up, and a relay on several servers a little more; 240 s covers
-// that. A later one is unreadable.
+// plus 90 s, after the vault's clock by up to RELAY-PROTOCOL §4.1's skew,
+// plus a second for rounding up, and a relay on several servers a little
+// more; 240 s covers that. A later one is unreadable.
 const tombstoneBound = 240 * time.Second
 
 // mayBeFresh reports whether the pending key's held tokens must be minted

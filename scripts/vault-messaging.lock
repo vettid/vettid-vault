@@ -1,5 +1,9 @@
 # The VAULT-MESSAGING spec the code's § citations are checked against
 # (TestVaultMessagingCitations): vettid.org's docs/VAULT-MESSAGING.md at
-# commit, whose SHA-256 is sha256. Bumped by pull request when the spec moves.
-commit=831c91c1f71611c36899508e65f694241c7f6335
-sha256=8c9647b9346ef28e239dfdcaecd04f0f15969c65ed6ff68d1d57442951ad2a32
+# commit, whose SHA-256 is sha256. Bumped by pull request when the spec moves
+# (the weekly spec-citations-master workflow fails when it has moved under a
+# citation). To bump, in
+# a vettid.org checkout at the new commit C:
+#   echo "commit=$(git rev-parse C)"; git show C:docs/VAULT-MESSAGING.md | sha256sum
+commit=9f60b9d432d9069fb9197ba3b390f3b5622d6267
+sha256=cf82b27f4d2865069caea224d1daa4ebbe4509e989a2fb878494cf199782e437

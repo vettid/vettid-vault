@@ -84,8 +84,8 @@ func citesIn(src []byte) []string {
 	fset := token.NewFileSet()
 	file := fset.AddFile("", fset.Base(), len(src))
 	var sc scanner.Scanner
-	// Errors are ignored: the file is Go that builds; a scan error only
-	// ends what is read of it.
+	// Errors are ignored: the file is Go that builds, and the scanner goes
+	// on past one.
 	sc.Init(file, src, nil, scanner.ScanComments)
 	prev, prevLine := "", -1
 	for {

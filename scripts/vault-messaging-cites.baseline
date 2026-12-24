@@ -1,5 +1,6 @@
 # VAULT-MESSAGING section citations in Go comments that the pinned spec
 # (vault-messaging.lock) does not have, as of this file: "path §N".
 # TestVaultMessagingCitations fails on any other, and on an entry here that
-# is no longer cited and missing. Empty: every citation is checked. A
-# citation of another document names it before the § (citeDoc).
+# is no longer cited and missing. Empty. A citation of another document
+# names it before the § (citeDoc); one that does not is checked as
+# VAULT-MESSAGING's.

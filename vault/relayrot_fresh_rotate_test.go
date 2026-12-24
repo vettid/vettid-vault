@@ -103,13 +103,14 @@ func TestRelayRotFreshWaitNotAuditedAtUnlock(t *testing.T) {
 	}
 }
 
-// The wait covers RELAY-PROTOCOL §6.10's 90 seconds after the deletion,
-// on every path that mints a token on the new mailbox (the held tokens
-// minted again, and mintStanding, which the unlock tokens of the answer
-// that completes the key use), with the vault's clock behind the relay's
-// by up to RELAY-PROTOCOL §4.1's 90 seconds; and no token's iat is after the relay's now
-// with the vault's clock ahead by up to §5.2's 60 seconds. The iat is
-// compared as minted, a number the relay reads on its own clock.
+// The wait covers RELAY-PROTOCOL §6.10's 90 seconds after the deletion, on
+// every path that mints a token on the new mailbox (the held tokens minted
+// again, and mintStanding, which the unlock tokens of the answer that
+// completes the key use), with the vault's clock behind the relay's by up to
+// RELAY-PROTOCOL §4.1's 90 seconds; and no token's iat is after the relay's
+// now with the vault's clock ahead by up to RELAY-PROTOCOL §5.2's 60
+// seconds. The iat is compared as minted, a number the relay reads on its
+// own clock.
 func TestRelayRotFreshMailboxWaitCoversTheSkew(t *testing.T) {
 	if freshMailboxWait != 241*time.Second {
 		t.Fatalf("freshMailboxWait %v", freshMailboxWait)

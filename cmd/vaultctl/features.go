@@ -22,7 +22,7 @@ func init() {
 	commands["credential"] = command{"credential create|fetch|version|unlock|lock|rotate|password|recover|reset | credential confirm ALARM_ID mine|not-mine", cmdCredential}
 	commands["delete-vault"] = command{"delete-vault CONFIRMATION   (CONFIRMATION must be \"delete my vault\"; reads VAULTCTL_PIN and VAULTCTL_PASSWORD, the password empty when the credential is lost)", cmdDeleteVault}
 	commands["transfer"] = command{"transfer create | transfer approve ID [SIGNER] | transfer reject ID   (move the app to a new phone; approve reads VAULTCTL_PIN and VAULTCTL_PASSWORD; SIGNER is the new app's signer class, needed when it changes)", cmdTransfer}
-	commands["owner-check"] = command{"owner-check [-hold on|off] [-until RFC3339] | owner-check status   (the daily owner check, §3.6; reads VAULTCTL_PIN and VAULTCTL_PASSWORD)", cmdOwnerCheck}
+	commands["owner-check"] = command{"owner-check [-hold on|off] [-until RFC3339] | owner-check status   (the daily owner check, VAULT-MESSAGING §3.6; reads VAULTCTL_PIN and VAULTCTL_PASSWORD)", cmdOwnerCheck}
 	commands["profile"] = command{"profile get | profile set JSON   (the display name and photo; @profile items are items)", cmdProfile}
 	commands["settings"] = command{"settings get | settings set VERSION JSON", cmdSettings}
 	commands["audit"] = command{"audit [-connection ID] [-kinds a,b] [-q TEXT] [-since RFC3339] [-until RFC3339] [-before N | -after N] [-limit N] [-all] | " +

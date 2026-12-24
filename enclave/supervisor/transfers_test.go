@@ -51,12 +51,12 @@ func (m *memModel) set(id int, u uint64) {
 	m.mu.Unlock()
 }
 
-// MUST-COVERAGE (§10.5.1 "A test"): an instance with many unlocked idle
-// vaults and as many 8 MiB transfers queued as the admission allows, plus
-// more waiting, never reaches the memory-pressure threshold, and every
-// queued transfer completes. The model's transfer peaks at 60 MiB (6 to
-// 8 copies of 8 MiB plus headroom, under the 64 MiB budget), reached in
-// steps after admission.
+// MUST-COVERAGE (VAULT-MESSAGING §10.5.1 "A test"): an instance with many
+// unlocked idle vaults and as many 8 MiB transfers queued as the admission
+// allows, plus more waiting, never reaches the memory-pressure threshold,
+// and every queued transfer completes. The model's transfer peaks at 60 MiB
+// (6 to 8 copies of 8 MiB plus headroom, under the 64 MiB budget), reached
+// in steps after admission.
 func TestTransferAdmissionKeepsReserve(t *testing.T) {
 	const (
 		mib     = uint64(1 << 20)

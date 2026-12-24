@@ -197,8 +197,7 @@ func TestDeferWaitLockedNoAnswer(t *testing.T) {
 	for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
 		time.Sleep(5 * time.Millisecond)
 	}
-	f.m.mu.Lock() // the wait's end runs in the same hold of the lock as any answer: past it, the answer is out
-	f.m.mu.Unlock()
+	settle(f.m)
 	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 		t.Fatalf("a locked vault answered: %+v", r)
 	}
@@ -302,8 +301,7 @@ func TestDeferWaitDeviceGoneNoAnswer(t *testing.T) {
 			for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
 				time.Sleep(5 * time.Millisecond)
 			}
-			f.m.mu.Lock()
-			f.m.mu.Unlock()
+			settle(f.m)
 			if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 				t.Fatalf("a device gone during the wait was answered: %+v", r)
 			}
@@ -339,9 +337,16 @@ func TestDeferWaitSameRequestReusesTheWait(t *testing.T) {
 		t.Fatal("no answer")
 	}
 	time.Sleep(100 * time.Millisecond) // a second wait, had one started, would have run by now
-	f.m.mu.Lock()
-	f.m.mu.Unlock()
+	settle(f.m)
 	if g.count() != 1 {
 		t.Fatalf("the continuation ran %d times, want 1", g.count())
 	}
+}
+
+// settle takes and releases the vault's lock: the wait's end runs in the same hold of the lock as any answer, so
+// past it the answer, if any, is out.
+func settle(m *Manager) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_ = m.waitBusy
 }

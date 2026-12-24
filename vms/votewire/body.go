@@ -77,8 +77,8 @@ func (r *RecordProof) JSON() []byte {
 
 // Verify checks that tag is the leaf at Index of the tree of proposal's
 // record_root: tree_size equal to `eligible`, index below it, at most 32
-// path entries of 32 bytes, and the RFC 9162 §2.1.3.2 check (§10.19.4
-// step 4).
+// path entries of 32 bytes, and the RFC 9162 §2.1.3.2 check (VAULT-MESSAGING
+// §10.19.4 step 4).
 func (r *RecordProof) Verify(p *Proposal, tag []byte) error {
 	if p.Eligible < 1 || r.TreeSize != uint64(p.Eligible) || r.Index >= r.TreeSize || len(r.Path) > MaxRecordPath ||
 		len(tag) != HashLen || !VerifyProof(p.RecordRoot, tag, r.Index, r.TreeSize, r.Path) {

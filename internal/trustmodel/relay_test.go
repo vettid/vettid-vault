@@ -16,11 +16,11 @@ const (
 	day    = 24 * hour
 
 	visTimeout    = minute    // visibility_timeout_seconds
-	graceLen      = 7 * day   // rotation grace (RELAY §6.7)
+	graceLen      = 7 * day   // rotation grace (RELAY-PROTOCOL §6.7)
 	msgTTL        = 14 * day  // message_ttl_seconds
 	standingLife  = 30 * day  // §7.1
 	reconnectLife = 365 * day // §6.6
-	freshWindow   = 90        // RELAY §4.1
+	freshWindow   = 90        // RELAY-PROTOCOL §4.1
 	hsLife        = 7 * day   // model: an initiator's open handshake expires (spec silent)
 	ansLife       = 8 * day   // model: a responder's answer outlives it (spec silent)
 	reconnectFail = 7 * day   // §6.6: a reconnect not completed within 7 days fails
@@ -103,7 +103,7 @@ func (r *Relay) register(k Key) relayErr {
 	return okRes
 }
 
-// rotate: signed by old, creates the successor (RELAY §6.7, "Repeating a rotation").
+// rotate: signed by old, creates the successor (RELAY-PROTOCOL §6.7, "Repeating a rotation").
 func (r *Relay) rotate(old, nw Key) relayErr {
 	if r.w.inject429() || r.w.holdRotate {
 		return rateLimited
@@ -133,7 +133,7 @@ func (r *Relay) remove(k Key, at int64) {
 	}
 	delete(r.boxes, k)
 	r.tomb[k] = at + freshWindow
-	for ok, b := range r.boxes { // predecessors in grace go with it (§6.10)
+	for ok, b := range r.boxes { // predecessors in grace go with it (RELAY-PROTOCOL §6.10)
 		if b.succ == k && b.deleteAt != 0 {
 			r.remove(ok, at)
 		}

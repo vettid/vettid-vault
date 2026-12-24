@@ -1,5 +1,5 @@
 // Package leashwire is the signed LEASH delegation and status statement
-// of VAULT-MESSAGING §10.11 (0.12.0): the LEASH paper's §3.5 format,
+// of VAULT-MESSAGING §10.11 (0.12.0): the LEASH paper's format (LEASH §3.5),
 // version 1, byte for byte. A delegation is RFC 8785 (JCS) JSON signed by
 // the member's credential key; a status statement is JCS JSON signed by the
 // member's vault (the delegation's status issuer). Both are verifiable

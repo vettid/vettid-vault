@@ -1,0 +1,31 @@
+name: spec-citations-master
+
+# Weekly: do the code's VAULT-MESSAGING section citations all exist in the
+# spec on vettid.org's master, not only at the commit
+# scripts/vault-messaging.lock pins? A failure here means the spec moved
+# under a citation: bump the lock (its comment has the command) and fix the
+# comment. Not a required check; ci.yml's spec-citations job checks the pin.
+
+on:
+  schedule:
+    - cron: '41 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: VAULT-MESSAGING section citations (vettid.org master)
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/VAULT-MESSAGING.md" "https://raw.githubusercontent.com/vettid/vettid.org/master/docs/VAULT-MESSAGING.md"
+          VAULT_MESSAGING_REQUIRED=1 VAULT_MESSAGING_UNPINNED=1 VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestVaultMessagingCitations$' -v ./scripts

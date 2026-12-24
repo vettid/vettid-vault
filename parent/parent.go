@@ -471,7 +471,7 @@ func (p *Parent) handle(ctx context.Context, s *session, f *hostproto.Frame) [][
 		// is gone; error for any other failure, which the enclave retries.
 		return p.confirmAppKey(ctx, f.Fields)
 	case hostproto.KindMarkDeleting:
-		// 0.1.14 §5.6: ok once deleting_at is written or its condition
+		// VAULT-HOST-PROTOCOL 0.1.14 §5.6: ok once deleting_at is written or its condition
 		// refused (marked already, deleted, or no row: nothing is left to
 		// record); error for any other failure, which the enclave retries.
 		if len(f.Fields) != 1 || !vaultIDOK(string(f.Fields[0])) {

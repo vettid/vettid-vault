@@ -82,15 +82,15 @@ func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth
 // signature by the principal's relay key, iss = its mailbox, sub = the
 // vault's relay key, aud = its relay URL, and a deposit scope
 // (peerwire.VerifyHeldToken); and, as the relay refuses a deposit under it
-// otherwise (RELAY-PROTOCOL §5.3), a lifetime exp - iat within §7.1's cap
-// for its kind (a reconnect token 365 days, any other token the vault
-// holds 30 days; on the vault's own relay, at most that relay's
-// max_token_lifetime_seconds), an exp later than its iat, and an iat not later than now
-// plus the clock skew a message's ts may have (envelope.MaxClockSkewFuture). Without the cap, a
-// token with a far exp (an old copy holding the peer's relay key can mint
-// one) would win every "later exp" comparison and pin the held token to
-// one the relay refuses. With relay-key rotation also rule T's "has not
-// expired" (heldTokenFrom).
+// otherwise (RELAY-PROTOCOL §5.3), a lifetime exp - iat within
+// VAULT-MESSAGING §7.1's cap for its kind (a reconnect token 365 days, any
+// other token the vault holds 30 days; on the vault's own relay, at most
+// that relay's max_token_lifetime_seconds), an exp later than its iat, and
+// an iat not later than now plus the clock skew a message's ts may have
+// (envelope.MaxClockSkewFuture). Without the cap, a token with a far exp (an
+// old copy holding the peer's relay key can mint one) would win every "later
+// exp" comparison and pin the held token to one the relay refuses. With
+// relay-key rotation also rule T's "has not expired" (heldTokenFrom).
 func (m *Manager) heldToken(tok string, p *Peer, kind string) (HeldToken, error) {
 	return m.heldTokenFrom(tok, p, p.Relay, kind)
 }

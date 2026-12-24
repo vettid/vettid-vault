@@ -46,6 +46,10 @@ func (s *Session) DeferWait(wait <-chan struct{}, bound time.Duration, call Wait
 	return h.DeferWait(s, wait, bound, call, ended)
 }
 
+// stopping reports whether Run has been cancelled or has returned (m.mu held): a deferred request then answers
+// nothing, as for a lock. False before Run starts.
+func (m *Manager) stopping() bool { return m.runCtx != nil && m.runCtx.Err() != nil }
+
 func (h managerHost) DeferWait(s *Session, wait <-chan struct{}, bound time.Duration, call WaitCall, ended WaitEnded) error {
 	m := h.m
 	if s.peer == nil || s.inner == nil || s.inner.Re != "" || s.approved {
@@ -73,7 +77,8 @@ func (h managerHost) DeferWait(s *Session, wait <-chan struct{}, bound time.Dura
 }
 
 // runWait waits without the vault's lock, then takes it to run the continuation and answer. A vault locked
-// meanwhile answers nothing (this Manager's opening has ended), nor does one whose device is gone.
+// meanwhile answers nothing (this Manager's opening has ended), nor does one stopping (Run cancelled or returned)
+// or one whose device is gone.
 func (m *Manager) runWait(deviceID string, req envelope.Inner, rkey string, wait <-chan struct{}, bound time.Duration,
 	call WaitCall, ended WaitEnded) {
 	t := time.NewTimer(bound)
@@ -84,13 +89,16 @@ func (m *Manager) runWait(deviceID string, req envelope.Inner, rkey string, wait
 	t.Stop()
 	m.mu.Lock()
 	defer m.unlockOnPanic()
+	if h := m.opt.Hooks.WaitEnded; h != nil {
+		defer h(deviceID, req.ID)
+	}
 	if m.waitBusy[deviceID] == req.ID {
 		delete(m.waitBusy, deviceID)
 	}
 	if ended != nil {
 		ended()
 	}
-	if m.locked || m.st == nil {
+	if m.locked || m.st == nil || m.stopping() {
 		return
 	}
 	p := m.st.Devices[deviceID]

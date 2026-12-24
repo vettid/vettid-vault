@@ -75,6 +75,30 @@ func waitingCalls(is vault.CallsIssuer, bound time.Duration) func(*all.Set, []va
 	}
 }
 
+// waitEnds is a vault option that reports each deferred wait's end (vault.Hooks.WaitEnded) on the channel it
+// returns, once the vault has answered the request or not.
+func waitEnds() (func(*vault.Options), <-chan struct{}) {
+	ch := make(chan struct{}, 8)
+	return func(o *vault.Options) {
+		o.Hooks.WaitEnded = func(string, string) {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}, ch
+}
+
+// waitEnded waits for a deferred wait to end (waitEnds); none within d fails the test.
+func waitEnded(t *testing.T, ch <-chan struct{}, d time.Duration) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(d):
+		t.Fatal("the wait did not end")
+	}
+}
+
 // startWaitVaults is A, whose pool asks is, connected to B, with a desktop that has a session; A's pool has failed
 // its first request, so it is empty with nothing in flight: the next call.start asks and waits.
 func startWaitVaults(t *testing.T, tweak func(*vault.Options)) (a, b *testVault, desk *client.Device, aConn string, is *gatedIssuer) {
@@ -144,8 +168,9 @@ func TestCallStartWaitsThroughTheManager(t *testing.T) {
 // A lock during the wait answers nothing and places nothing: the request then ends, the wait with it, and the
 // device's call.start times out.
 func TestCallStartWaitThenLocked(t *testing.T) {
-	a, b, _, aConn, is := startWaitVaults(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	tweak, ended := waitEnds()
+	a, b, _, aConn, is := startWaitVaults(t, tweak)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res := startAsync(ctx, a.app, aConn)
 	is.asking(t, 2)
@@ -156,11 +181,19 @@ func TestCallStartWaitThenLocked(t *testing.T) {
 		t.Fatalf("lock: %v", err)
 	}
 	is.say(t, false)
+	// The wait ends now, and the vault has decided by then: from here the device waits 8 s more for an answer.
+	waitEnded(t, ended, 10*time.Second)
+	select {
+	case got := <-res:
+		t.Fatalf("the call.start ended as the wait did: %v", got.err)
+	case <-time.After(8 * time.Second):
+	}
+	cancel()
 	got := <-res
 	if got.err == nil {
 		got.call.Destroy()
 	}
-	if !errors.Is(got.err, context.DeadlineExceeded) || client.Code(got.err) != "" {
+	if !errors.Is(got.err, context.Canceled) || client.Code(got.err) != "" {
 		t.Fatalf("a vault locked during the wait answered the call.start: %v", got.err)
 	}
 	noOffer(t, b)
@@ -186,18 +219,26 @@ func TestCallStartWaitThenHeld(t *testing.T) {
 // A device unlinked during its wait gets no answer once the request ends, and nothing is placed: its call.start
 // times out.
 func TestCallStartWaitThenDeviceGone(t *testing.T) {
-	a, b, desk, aConn, is := startWaitVaults(t, nil)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	tweak, ended := waitEnds()
+	a, b, desk, aConn, is := startWaitVaults(t, tweak)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res := startAsync(ctx, desk, aConn)
 	is.asking(t, 2)
 	mustOK(t, a.request(a.app, "device.unlink", `{"device_id":"`+desk.DeviceID()+`"}`))
 	is.say(t, true)
+	waitEnded(t, ended, 10*time.Second)
+	select {
+	case got := <-res:
+		t.Fatalf("the call.start ended as the wait did: %v", got.err)
+	case <-time.After(8 * time.Second):
+	}
+	cancel()
 	got := <-res
 	if got.err == nil {
 		got.call.Destroy()
 	}
-	if !errors.Is(got.err, context.DeadlineExceeded) || client.Code(got.err) != "" {
+	if !errors.Is(got.err, context.Canceled) || client.Code(got.err) != "" {
 		t.Fatalf("an unlinked device's call.start was answered: %v", got.err)
 	}
 	noOffer(t, b)

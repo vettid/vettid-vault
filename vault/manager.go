@@ -313,6 +313,11 @@ type Hooks struct {
 	// with it (fault injection, card GC #6875: an entry that can't be sealed
 	// again).
 	RestampFail func(e *OutboxEntry) error
+	// WaitEnded, if set, is called with the vault's lock held once a
+	// deferred request's wait (DeferWait) has ended and the vault has
+	// answered it or not (a lock, a stop, a device gone): a test sees the
+	// moment the answer would have gone.
+	WaitEnded func(deviceID, requestID string)
 }
 
 // Manager is one unlocked vault.
@@ -626,6 +631,9 @@ type Manager struct {
 	blobBusy map[string]string
 	// waitBusy is the request id of the request waiting (DeferWait), by device: at most one per device.
 	waitBusy map[string]string
+	// runCtx is Run's own context, ended once Run is cancelled or returns (stopping): a deferred request (DeferWait,
+	// DeferBlob) whose wait ends after that answers nothing. Nil until Run starts.
+	runCtx context.Context
 	// attWrites counts the runner's store writes in flight (finishDelete
 	// waits for them before it erases).
 	attWrites sync.WaitGroup

@@ -168,7 +168,7 @@ func (m *Manager) runBlobCall(r *attRunner, deviceID string, req envelope.Inner,
 	if m.blobBusy[deviceID] == req.ID {
 		delete(m.blobBusy, deviceID)
 	}
-	if m.locked || m.st == nil {
+	if m.locked || m.st == nil || m.stopping() {
 		return
 	}
 	p := m.st.Devices[deviceID]

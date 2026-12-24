@@ -214,8 +214,8 @@ func (p *Pool) Prime(s *vault.Session, now time.Time) {
 // configuration is being made (Servers, Wait), "" for a refill on the vault's own; with no usable credential in the
 // pool it asks at once, past the waits after a failed attempt and whatever the pool's size, within the hour's and
 // the day's limits only (0.100.28 "Never waiting, almost"), and (0.100.29) once per call: a configuration made after
-// its call waited does not ask past the waits again. record: the call waits (Wait), so its ask is remembered. That attempt counts as any other: toward the limits, and, if it
-// fails, toward the waits. The answer is taken under mu once the request ends, so a configuration made in the same
+// its call waited does not ask past the waits again. record: the call waits (Wait), so its ask is remembered. That
+// attempt counts as any other: toward the limits, and, if it fails, toward the waits. The answer is taken under mu once the request ends, so a configuration made in the same
 // hold of mu never carries it.
 func (p *Pool) primeLocked(s *vault.Session, now time.Time, forCall string, record bool) {
 	// While the vault is held for the owner check it may skip (§3.6.3): a held vault makes no calls.

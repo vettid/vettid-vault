@@ -489,25 +489,24 @@ func TestPoolOtherCallsDoNotForgetAWaitingCall(t *testing.T) {
 	at := t0
 	for i := range MaxGiven + 1 {
 		at = at.Add(5 * time.Minute)
+		n := sentCount(p)
 		if _, _, err := p.Servers(nil, "in-"+strconv.Itoa(i), at); err != nil {
 			t.Fatal(err)
 		}
-		p.mu.Lock()
-		dn, asked := p.done, p.inFlight
-		p.mu.Unlock()
-		if !asked {
+		// Counted as it starts, so a request that has already ended is still seen.
+		if sentCount(p) != n+1 {
 			t.Fatalf("incoming call %d did not ask", i)
 		}
+		p.mu.Lock()
+		dn := p.done
+		p.mu.Unlock()
 		<-dn
 	}
 	before := sentCount(p)
 	if _, _, err := p.Servers(nil, "call-a", at.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	p.mu.Lock()
-	again := p.inFlight
-	p.mu.Unlock()
-	if again || sentCount(p) != before {
+	if sentCount(p) != before {
 		t.Fatalf("the waiting call's configuration asked again after %d other calls", MaxGiven+1)
 	}
 }
@@ -523,7 +522,11 @@ func TestStartWaitIssuerWithNoTURNURLs(t *testing.T) {
 		if r.Code != "deferred" {
 			t.Fatalf("call %d did not wait: %q", i, r.Code)
 		}
+		began := time.Now()
 		out := w.h.RunWaits(at, false)
+		if el := time.Since(began); el > 3*time.Second {
+			t.Fatalf("call %d: the wait ran %v, not ended by its request", i, el)
+		}
 		if len(out) != 1 || !out[0].OK() {
 			t.Fatalf("call %d: %+v", i, out)
 		}
@@ -535,5 +538,12 @@ func TestStartWaitIssuerWithNoTURNURLs(t *testing.T) {
 		}
 		w.h.Reset()
 		featuretest.Call(w.f, w.h, at.Add(time.Second), "app", "call.end", `{"call_id":"`+id+`","reason":"hangup"}`)
+	}
+}
+
+// (0.100.29) Unset, the wait's bound is §10.10's 2 s.
+func TestStartWaitDefaultBound(t *testing.T) {
+	if f := New(Options{}); f.startWait != 2*time.Second || StartWait != 2*time.Second {
+		t.Fatalf("bound %v (StartWait %v), want 2s", f.startWait, StartWait)
 	}
 }

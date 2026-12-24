@@ -50,11 +50,13 @@ func (g *gatedIssuer) asking(t *testing.T, n int32) {
 	}
 }
 
-// say gives the request waiting at the issuer its answer; none waiting for a while: nothing.
-func (g *gatedIssuer) say(ok bool) {
+// say gives the request waiting at the issuer its answer; none waiting within a few seconds fails the test.
+func (g *gatedIssuer) say(t *testing.T, ok bool) {
+	t.Helper()
 	select {
 	case g.word <- ok:
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
+		t.Fatal("no request waiting at the issuer")
 	}
 }
 
@@ -85,7 +87,7 @@ func startWaitVaults(t *testing.T, tweak func(*vault.Options)) (a, b *testVault,
 	desk = pairDesktop(t, a, r.URL)
 	aConn, _ = connect(t, a, b, 600)
 	is.asking(t, 1)
-	is.say(false)
+	is.say(t, false)
 	return a, b, desk, aConn, is
 }
 
@@ -124,7 +126,7 @@ func TestCallStartWaitsThroughTheManager(t *testing.T) {
 	is.asking(t, 2)
 	// The vault answers others meanwhile: the wait holds no lock.
 	mustOK(t, a.request(a.app, "call.list", `{}`))
-	is.say(true)
+	is.say(t, true)
 	got := <-res
 	if got.err != nil {
 		t.Fatal(got.err)
@@ -139,7 +141,8 @@ func TestCallStartWaitsThroughTheManager(t *testing.T) {
 	}
 }
 
-// A lock during the wait answers nothing and places nothing.
+// A lock during the wait answers nothing and places nothing: the request then ends, the wait with it, and the
+// device's call.start times out.
 func TestCallStartWaitThenLocked(t *testing.T) {
 	a, b, _, aConn, is := startWaitVaults(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -152,9 +155,13 @@ func TestCallStartWaitThenLocked(t *testing.T) {
 	if err := a.manager().Lock(ctxT(t, 30*time.Second)); err != nil {
 		t.Fatalf("lock: %v", err)
 	}
-	if got := <-res; got.err == nil {
+	is.say(t, false)
+	got := <-res
+	if got.err == nil {
 		got.call.Destroy()
-		t.Fatal("a vault locked during the wait answered the call.start")
+	}
+	if !errors.Is(got.err, context.DeadlineExceeded) || client.Code(got.err) != "" {
+		t.Fatalf("a vault locked during the wait answered the call.start: %v", got.err)
 	}
 	noOffer(t, b)
 }
@@ -168,7 +175,7 @@ func TestCallStartWaitThenHeld(t *testing.T) {
 	is.asking(t, 2)
 	clk.add(25 * time.Hour)
 	waitEvent(t, a.app, "vault.held", nil)
-	is.say(true)
+	is.say(t, true)
 	got := <-res
 	if client.Code(got.err) != "owner_check_required" {
 		t.Fatalf("a call.start whose wait ended in a hold: %v", got.err)
@@ -176,7 +183,8 @@ func TestCallStartWaitThenHeld(t *testing.T) {
 	noOffer(t, b)
 }
 
-// A device unlinked during its wait gets no answer, and nothing is placed.
+// A device unlinked during its wait gets no answer once the request ends, and nothing is placed: its call.start
+// times out.
 func TestCallStartWaitThenDeviceGone(t *testing.T) {
 	a, b, desk, aConn, is := startWaitVaults(t, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -184,10 +192,13 @@ func TestCallStartWaitThenDeviceGone(t *testing.T) {
 	res := startAsync(ctx, desk, aConn)
 	is.asking(t, 2)
 	mustOK(t, a.request(a.app, "device.unlink", `{"device_id":"`+desk.DeviceID()+`"}`))
-	is.say(true)
-	if got := <-res; got.err == nil {
+	is.say(t, true)
+	got := <-res
+	if got.err == nil {
 		got.call.Destroy()
-		t.Fatal("an unlinked device's call.start was answered")
+	}
+	if !errors.Is(got.err, context.DeadlineExceeded) || client.Code(got.err) != "" {
+		t.Fatalf("an unlinked device's call.start was answered: %v", got.err)
 	}
 	noOffer(t, b)
 }

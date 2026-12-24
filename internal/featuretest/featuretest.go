@@ -144,6 +144,12 @@ type Host struct {
 	Blobs       map[string][]byte
 	BlobMax     int
 	BlobResults []BlobResult
+	// Waits are the requests waiting (vault.WaitHost), in order; RunWaits ends them. NoWaits: DeferWait answers
+	// vault.ErrNoWait (a host that cannot wait). RefuseWaits, if set, is the code the vault answers once a wait
+	// has ended, judging the request again (the hold begun meanwhile, say): the continuation does not run.
+	Waits       []*Wait
+	NoWaits     bool
+	RefuseWaits string
 	// Credential key rotation statements a transfer's approval holds
 	// (vault.KeyRotationHost, §11.14.10), the error HoldKeyRotation answers,
 	// and the error ApproveTransfer answers.
@@ -649,6 +655,71 @@ func (h *Host) DeferBlob(s *vault.Session, id string, key, sum []byte, size int,
 		h.BlobResults = append(h.BlobResults, BlobResult{Code: "internal"})
 	}
 	return nil
+}
+
+// Wait is a request waiting (DeferWait): its device, inner id, the channel and bound it waits on, and its
+// continuation.
+type Wait struct {
+	From  vault.PeerInfo
+	ID    string
+	Ch    <-chan struct{}
+	Bound time.Duration
+	Call  vault.WaitCall
+	Ended vault.WaitEnded
+}
+
+// DeferWait implements vault.WaitHost: the wait is kept in Waits until RunWaits; a second request from a device
+// with one waiting is refused busy, as the Manager does.
+func (h *Host) DeferWait(s *vault.Session, wait <-chan struct{}, bound time.Duration, call vault.WaitCall,
+	ended vault.WaitEnded) error {
+	if h.NoWaits {
+		return vault.ErrNoWait
+	}
+	for _, w := range h.Waits {
+		if w.From.ID == s.From().ID && w.ID != s.InnerID() {
+			return vault.NewError("busy", "")
+		}
+	}
+	h.Waits = append(h.Waits, &Wait{From: s.From(), ID: s.InnerID(), Ch: wait, Bound: bound, Call: call, Ended: ended})
+	return nil
+}
+
+// RunWaits ends every wait in order: each waits for its channel or its bound (expired: it does not wait), its end
+// runs, then its continuation as the request's handler at now (RefuseWaits: that refusal instead). It returns their
+// answers.
+func (h *Host) RunWaits(now time.Time, expired bool) []Result {
+	ws := h.Waits
+	h.Waits = nil
+	var out []Result
+	for _, w := range ws {
+		if !expired {
+			t := time.NewTimer(w.Bound)
+			select {
+			case <-w.Ch:
+			case <-t.C:
+			}
+			t.Stop()
+		}
+		if w.Ended != nil {
+			w.Ended()
+		}
+		if h.RefuseWaits != "" {
+			out = append(out, Result{Code: h.RefuseWaits})
+			continue
+		}
+		s := vault.NewSession(context.Background(), h, w.From, now, &envelope.Inner{ID: w.ID, TS: now})
+		body, err := w.Call(s)
+		var he *vault.HandlerError
+		switch {
+		case err == nil:
+			out = append(out, Result{Body: body, Cached: s.CachedResponseBody(), SentOnce: s.SentOnce(), HeldForCall: s.HeldForCall()})
+		case errors.As(err, &he):
+			out = append(out, Result{Code: he.Code, Body: he.Body, Message: he.Message})
+		default:
+			out = append(out, Result{Code: "internal"})
+		}
+	}
+	return out
 }
 
 // OwnIdentityKeys implements vault.Host: the identity key, then OwnPrior.

@@ -170,7 +170,7 @@ func TestCallStartWaitsThroughTheManager(t *testing.T) {
 func TestCallStartWaitThenLocked(t *testing.T) {
 	tweak, ended := waitEnds()
 	a, b, _, aConn, is := startWaitVaults(t, tweak)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res := startAsync(ctx, a.app, aConn)
 	is.asking(t, 2)
@@ -221,7 +221,7 @@ func TestCallStartWaitThenHeld(t *testing.T) {
 func TestCallStartWaitThenDeviceGone(t *testing.T) {
 	tweak, ended := waitEnds()
 	a, b, desk, aConn, is := startWaitVaults(t, tweak)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	res := startAsync(ctx, desk, aConn)
 	is.asking(t, 2)

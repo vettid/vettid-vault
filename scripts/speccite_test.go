@@ -143,6 +143,24 @@ func expandRange(from, to string) []string {
 	return out
 }
 
+// specFile is the spec file VAULT_MESSAGING_SPEC names, and whether this is
+// CI (CI set), where its absence fails the check instead of skipping it.
+func specFile(getenv func(string) string) (path string, inCI bool) {
+	return getenv("VAULT_MESSAGING_SPEC"), getenv("CI") != ""
+}
+
+// TestSpecFile: CI is told apart, so that a spec not fetched there fails.
+func TestSpecFile(t *testing.T) {
+	env := map[string]string{"CI": "true"}
+	if p, ci := specFile(func(k string) string { return env[k] }); p != "" || !ci {
+		t.Errorf("CI without the spec: %q %v", p, ci)
+	}
+	env = map[string]string{"VAULT_MESSAGING_SPEC": "/x"}
+	if p, ci := specFile(func(k string) string { return env[k] }); p != "/x" || ci {
+		t.Errorf("outside CI: %q %v", p, ci)
+	}
+}
+
 // readLock reads KEY=VALUE lines (comments with #).
 func readLock(t *testing.T, path string) map[string]string {
 	t.Helper()
@@ -201,8 +219,8 @@ func TestVaultMessagingCitations(t *testing.T) {
 	if !regexp.MustCompile(`^[0-9a-f]{40}$`).MatchString(lock["commit"]) || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(lock["sha256"]) {
 		t.Fatalf("vault-messaging.lock: commit %q, sha256 %q", lock["commit"], lock["sha256"])
 	}
-	path := os.Getenv("VAULT_MESSAGING_SPEC")
-	if path == "" && os.Getenv("CI") != "" {
+	path, inCI := specFile(os.Getenv)
+	if path == "" && inCI {
 		t.Fatalf("VAULT_MESSAGING_SPEC unset in CI: the spec at %s was not fetched", lock["commit"])
 	}
 	if path == "" {

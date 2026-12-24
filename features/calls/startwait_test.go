@@ -205,6 +205,10 @@ func TestStartWaitEndedByItsDevice(t *testing.T) {
 	if r := featuretest.Call(w.f, w.h, t0, "app", "call.end", `{"call_id":"`+id+`","reason":"hangup"}`); !r.OK() {
 		t.Fatal(r.Code)
 	}
+	// The device stays busy until the wait ends: a redial meanwhile starts no second wait.
+	if _, r := w.start(t0); r.Code != "busy" {
+		t.Fatalf("a redial during the ended call's wait: %q", r.Code)
+	}
 	close(b.release)
 	out := w.h.RunWaits(t0.Add(time.Second), false)
 	if len(out) != 1 || out[0].Code != "exists" {

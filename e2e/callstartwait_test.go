@@ -17,11 +17,13 @@ import (
 	"github.com/vettid/vettid-vault/vms/callswire"
 )
 
-// gatedIssuer is a calling service whose every request waits for the test's word: true answers with TURN
-// credentials, false fails.
+// gatedIssuer is a calling service whose every request waits for the test's word, whatever the request's own
+// time limit (so a slow hold cannot end the wait first): true answers with TURN credentials, false fails. done
+// releases any request left at the test's end.
 type gatedIssuer struct {
 	turnIssuer
 	word  chan bool
+	done  chan struct{}
 	calls atomic.Int32
 }
 
@@ -33,8 +35,8 @@ func (g *gatedIssuer) Credentials(ctx context.Context, count int) (*callswire.An
 			return nil, errors.New("down")
 		}
 		return g.turnIssuer.Credentials(ctx, count)
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	case <-g.done:
+		return nil, errors.New("test over")
 	}
 }
 
@@ -48,7 +50,7 @@ func (g *gatedIssuer) asking(t *testing.T, n int32) {
 	}
 }
 
-// say gives the request waiting at the issuer its answer; none waiting for a while (one ended by its context): nothing.
+// say gives the request waiting at the issuer its answer; none waiting for a while: nothing.
 func (g *gatedIssuer) say(ok bool) {
 	select {
 	case g.word <- ok:
@@ -76,7 +78,8 @@ func waitingCalls(is vault.CallsIssuer, bound time.Duration) func(*all.Set, []va
 func startWaitVaults(t *testing.T, tweak func(*vault.Options)) (a, b *testVault, desk *client.Device, aConn string, is *gatedIssuer) {
 	t.Helper()
 	r := relaytest.Start(t, nil)
-	is = &gatedIssuer{turnIssuer: turnIssuer{name: "a"}, word: make(chan bool)}
+	is = &gatedIssuer{turnIssuer: turnIssuer{name: "a"}, word: make(chan bool), done: make(chan struct{})}
+	t.Cleanup(func() { close(is.done) })
 	a = newTestVaultWrapped(t, r.URL, "a", nil, tweak, waitingCalls(is, time.Minute))
 	b = newTestVault(t, r.URL, "b", nil)
 	desk = pairDesktop(t, a, r.URL)

@@ -197,6 +197,8 @@ func TestDeferWaitLockedNoAnswer(t *testing.T) {
 	for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
 		time.Sleep(5 * time.Millisecond)
 	}
+	f.m.mu.Lock() // the wait's end runs in the same hold of the lock as any answer: past it, the answer is out
+	f.m.mu.Unlock()
 	if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 		t.Fatalf("a locked vault answered: %+v", r)
 	}
@@ -252,7 +254,8 @@ func resend(f *ocFixture, td *tdev, id, typ, body string) {
 }
 
 // A retransmission of the waiting request, during the wait and after its answer, runs nothing more: during the wait
-// it is dropped (seen, no answer yet), after it gets the cached answer; the continuation runs once.
+// it is dropped (seen, no answer yet; dispatch's dedupe, before any handler), after it gets the cached answer; the
+// continuation runs once.
 func TestDeferWaitRetransmittedRunsOnce(t *testing.T) {
 	f := newOCFixture(t)
 	g := &waitStub{ch: make(chan struct{}), bound: time.Minute}
@@ -299,6 +302,8 @@ func TestDeferWaitDeviceGoneNoAnswer(t *testing.T) {
 			for end := time.Now().Add(5 * time.Second); g.endedCount() == 0 && time.Now().Before(end); {
 				time.Sleep(5 * time.Millisecond)
 			}
+			f.m.mu.Lock()
+			f.m.mu.Unlock()
 			if r := find(f.inbox(f.app)[f.app.peer.ID], reply(id)); r != nil {
 				t.Fatalf("a device gone during the wait was answered: %+v", r)
 			}
@@ -306,5 +311,37 @@ func TestDeferWaitDeviceGoneNoAnswer(t *testing.T) {
 				t.Fatalf("continuation ran %d times, the wait ended %d times; want 0 and 1", g.count(), g.endedCount())
 			}
 		})
+	}
+}
+
+// DeferWait for the request already waiting reuses its wait (should a handler see it twice): no second wait runs.
+func TestDeferWaitSameRequestReusesTheWait(t *testing.T) {
+	f := newOCFixture(t)
+	g := &waitStub{ch: make(chan struct{}), bound: time.Minute}
+	f.m.addFeature(g)
+	id := f.sendAs(f.app, "test.wait", `{}`)
+	f.m.mu.Lock()
+	p := f.m.st.Devices[f.app.peer.ID]
+	s := &Session{m: f.m, peer: p, host: managerHost{f.m}, from: info(p), ctx: context.Background(), now: f.m.now(),
+		inner: &envelope.Inner{ID: id, Type: "test.wait", TS: testNow()}}
+	err := s.DeferWait(g.ch, time.Minute, func(*Session) (json.RawMessage, error) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.runs++
+		return json.RawMessage(`{}`), nil
+	}, nil)
+	f.m.mu.Unlock()
+	if err != nil {
+		t.Fatalf("the same request again: %v", err)
+	}
+	close(g.ch)
+	if r := awaitReply(f, f.app, id, 5*time.Second); r == nil {
+		t.Fatal("no answer")
+	}
+	time.Sleep(100 * time.Millisecond) // a second wait, had one started, would have run by now
+	f.m.mu.Lock()
+	f.m.mu.Unlock()
+	if g.count() != 1 {
+		t.Fatalf("the continuation ran %d times, want 1", g.count())
 	}
 }

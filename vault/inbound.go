@@ -153,6 +153,9 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 	// write, a lock, a closed relay) ends it too.
 	ctx, endRun := context.WithCancel(ctx)
 	defer endRun()
+	m.mu.Lock()
+	m.runCtx = ctx
+	m.mu.Unlock()
 	if err := m.Start(ctx); err != nil {
 		return err
 	}

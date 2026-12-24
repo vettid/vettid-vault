@@ -626,6 +626,9 @@ type Manager struct {
 	blobBusy map[string]string
 	// waitBusy is the request id of the request waiting (DeferWait), by device: at most one per device.
 	waitBusy map[string]string
+	// runCtx is Run's own context, ended once Run is cancelled or returns (stopping): a deferred request (DeferWait,
+	// DeferBlob) whose wait ends after that answers nothing. Nil until Run starts.
+	runCtx context.Context
 	// attWrites counts the runner's store writes in flight (finishDelete
 	// waits for them before it erases).
 	attWrites sync.WaitGroup

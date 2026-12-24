@@ -34,7 +34,7 @@ var (
 	// sentenceBreak ends a sentence, or a clause after a semicolon: a
 	// document named before it does not own the sections after it ("RELAY-
 	// PROTOCOL §4; see §3.6" cites VAULT-MESSAGING's §3.6).
-	sentenceBreak = regexp.MustCompile(`\.\)?\s+[A-Z(]|;\)?\s+\S`)
+	sentenceBreak = regexp.MustCompile(`\.\)?\s+(?:[A-Z(]|$)|;\)?\s+`)
 	// leashDoc is the LEASH spec named right before a section ("LEASH
 	// §3.5"); elsewhere LEASH is the feature, whose sections are
 	// VAULT-MESSAGING's ("LEASH grants (§10.11)").
@@ -324,6 +324,9 @@ func TestCitesIn(t *testing.T) {
 		{"not past a code line", "package p\n// as RELAY-PROTOCOL\nvar x = 1\n// §6.10 says\n", []string{"6.10"}},
 		{"not past a semicolon", "package p\n// RELAY-PROTOCOL §4; see §3.6\n", []string{"3.6"}},
 		{"not past a sentence", "package p\n// RELAY-PROTOCOL §4. Then §3.6\n", []string{"3.6"}},
+		{"§ right after a semicolon", "package p\n// RELAY-PROTOCOL §4.1; §3.6\n", []string{"3.6"}},
+		{"§ right after a full stop", "package p\n// RELAY-PROTOCOL §4.1. §3.6\n", []string{"3.6"}},
+		{"a version's dots are no full stop", "package p\n// RELAY-PROTOCOL 0.14.0 §6.9.1\n", nil},
 		{"VAULT-MESSAGING named", "package p\n// VAULT-MESSAGING §3.6\n", []string{"3.6"}},
 		{"range with two §", "package p\n// §10.6–§10.8\n", []string{"10.6", "10.7", "10.8"}},
 		{"em-dash range", "package p\n// §10.6—10.7\n", []string{"10.6", "10.7"}},

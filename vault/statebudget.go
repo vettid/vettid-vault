@@ -105,17 +105,26 @@ func responseEntrySize(k string, r CachedResponse) int {
 	return len(k) + 4 + base64.StdEncoding.EncodedLen(len(r.Inner)) + len(`{"inner":"","expires":}`) + 37
 }
 
-// stateRoom reports whether n more bytes fit: the uncapped parts under
-// the limit and, for a connection (peer not ""), its part under a quarter
-// of it (convFull: that quarter is what refused). Taken, they count until
-// the next write measures the state.
+// stateRoom reports whether n more bytes fit: the state under the limit
+// and, for a connection or an agent (peer not ""), its part under a
+// quarter of it (convFull: that quarter is what refused). Taken, they
+// count until the next write measures the state. later: only what was
+// taken in since the last write refuses, not the measured size; the
+// caller then leaves the message for after the batch's write (noAck)
+// instead of dropping it (§7.5: never drop on the estimate).
 func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
+	ok, convFull, _ = m.stateRoomLater(peer, n)
+	return ok, convFull
+}
+
+func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) {
 	lim := m.stateLimit()
+	measured := m.size.used+n <= lim
 	if m.size.used+m.size.grown+n > lim {
-		return false, false
+		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
 	}
 	if peer != "" && m.size.conn[peer]+m.size.connGrown[peer]+n > lim/4 {
-		return false, true
+		return false, true, m.size.conn[peer]+n <= lim/4
 	}
 	m.size.grown += n
 	if peer != "" {
@@ -124,7 +133,7 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 		}
 		m.size.connGrown[peer] += n
 	}
-	return true, false
+	return true, false, false
 }
 
 // stateInCost bounds what an input itself adds to the state, as stored,
@@ -147,6 +156,18 @@ func (m *Manager) outboxCost(payload int) int {
 // them if so.
 func (m *Manager) stateFits(n int) bool {
 	ok, _ := m.stateRoom("", n)
+	return ok
+}
+
+// stateFitsMeasured is stateFits for what cannot wait for a later batch
+// (an approval that runs a held request): refused only on the measured
+// size, counted either way.
+func (m *Manager) stateFitsMeasured(n int) bool {
+	ok, _, later := m.stateRoomLater("", n)
+	if !ok && later {
+		m.stateCharge(n)
+		return true
+	}
 	return ok
 }
 
@@ -314,24 +335,25 @@ func (m *Manager) unsavedWait() time.Duration {
 // only if it fits. An agent's own part (its marks, kept answers and
 // record) is bounded as a connection's is, by a quarter of the limit, and
 // past either only a pure read of its goes through.
-func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) bool {
+func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) (ok, later bool) {
 	n := m.stateInCost(raw)
 	if p.Kind == KindAgent {
 		if stateReadOnly[typ] {
 			m.stateCharge(n)
-			return true
+			return true, false
 		}
-		ok, _ := m.stateRoom(p.ID, n)
-		return ok
+		ok, _, later = m.stateRoomLater(p.ID, n)
+		return ok, later
 	}
 	if StateLimitPasses(typ) {
 		if !m.stateFits(n) {
 			m.stateCharge(n)
 			m.stateNoCache = true
 		}
-		return true
+		return true, false
 	}
-	return m.stateFits(n)
+	ok, _, later = m.stateRoomLater("", n)
+	return ok, later
 }
 
 // StateLimitPasses reports whether a request of type typ goes through

@@ -38,6 +38,72 @@ func sbSend(t *testing.T, a, b *devFixture, n int, tag string) (*fakeCollector, 
 	return c, b.m.ProcessBatch(context.Background(), c, msgs)
 }
 
+// sbSendAll is sbSend with the relay's redelivery: what the batch left
+// unacked (held back on the estimate, §7.5) comes again in the next, until
+// every message is acked, handled or dropped.
+func sbSendAll(t *testing.T, a, b *devFixture, n int, tag string) error {
+	return sbSendText(t, a, b, n, 0, tag)
+}
+
+// sbSendText is sbSendAll with stored text: text bytes a message, sent as
+// x.deliver to the deliverSink (added on b's first use), or x.budget when
+// text is 0.
+func sbSendText(t *testing.T, a, b *devFixture, n, text int, tag string) error {
+	t.Helper()
+	typ, body := "x.budget", []byte(`{}`)
+	if text > 0 {
+		b.m.mu.Lock()
+		if b.m.registry["x.deliver"] == nil {
+			b.m.addFeature(&connSink{})
+		}
+		b.m.mu.Unlock()
+		typ = "x.deliver"
+		body, _ = json.Marshal(map[string]string{"text": strings.Repeat("a", text)})
+	}
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		for range n {
+			a.m.sendTo(p, typ, body, a.m.now())
+		}
+	}
+	a.m.mu.Unlock()
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	pending := srTake(t, a, b)
+	for round := 0; len(pending) > 0; round++ {
+		if round > 50 {
+			t.Fatalf("%d messages never acked", len(pending))
+		}
+		var msgs []Message
+		for i, d := range pending {
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("%s-%d-%d", tag, round, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+		}
+		c := &fakeCollector{}
+		if err := b.m.ProcessBatch(context.Background(), c, msgs); err != nil {
+			return err
+		}
+		acked := map[string]bool{}
+		for _, id := range c.acked {
+			acked[id] = true
+		}
+		var left []srDep
+		for i, d := range pending {
+			if !acked[msgs[i].MsgID] {
+				left = append(left, d)
+			}
+		}
+		pending = left
+	}
+	return nil
+}
+
+// sbMinute moves b's clock a minute on (round minutes from now), so that
+// main's per-peer rate limit (60 a minute) lets each round's messages in.
+func sbMinute(b *devFixture, round int) {
+	b.m.mu.Lock()
+	b.m.now = func() time.Time { return time.Now().Add(time.Duration(round+1) * time.Minute) }
+	b.m.mu.Unlock()
+}
+
 // sbPair is a connected pair whose b stores through a store that refuses
 // a state past max (0: no limit), with b's state limit set to limit.
 func sbPair(t *testing.T, limit int) (a, b *devFixture, ss *sizeStore) {
@@ -84,7 +150,8 @@ func TestStateLimitConnectionQuarter(t *testing.T) {
 	ss.max = ss.last() + b.m.opt.StateLimit
 	handled := 0
 	for round := range 40 {
-		if _, err := sbSend(t, a, b, 10, fmt.Sprintf("q%d", round)); err != nil {
+		sbMinute(b, round)
+		if err := sbSendText(t, a, b, 10, 2000, fmt.Sprintf("q%d", round)); err != nil {
 			t.Fatalf("a write refused: %v", err)
 		}
 		handled += 10
@@ -113,24 +180,14 @@ func TestStateLimitConnectionQuarter(t *testing.T) {
 func TestStateLimitWhole(t *testing.T) {
 	a, b, ss := sbPair(t, 0)
 	b.m.mu.Lock()
-	used := b.m.size.used
-	conn := b.m.size.conn[firstConn0(b.m)]
-	lim := used + 24<<10
-	if 4*(conn+32<<10) > lim { // the quarter must not be what refuses
-		lim = 4 * (conn + 32<<10)
-		used = lim - 24<<10
-	}
+	b.m.addFeature(&deliverSink{}) // stored text counted in the whole state, not in a connection's part
+	lim := b.m.size.used + 96<<10
 	b.m.opt.StateLimit = lim
-	b.m.size.used = used // as if the rest of the state held the difference
 	b.m.mu.Unlock()
 	ss.max = ss.last() + 2*lim
-	for round := range 40 {
-		b.m.mu.Lock()
-		if b.m.size.used < used {
-			b.m.size.used = used // keep the stand-in after each write's measure
-		}
-		b.m.mu.Unlock()
-		if _, err := sbSend(t, a, b, 10, fmt.Sprintf("w%d", round)); err != nil {
+	for round := range 20 {
+		sbMinute(b, round)
+		if err := sbSendText(t, a, b, 10, 2000, fmt.Sprintf("w%d", round)); err != nil {
 			t.Fatalf("a write refused: %v", err)
 		}
 		srTake(t, b, a)
@@ -138,10 +195,11 @@ func TestStateLimitWhole(t *testing.T) {
 	if sbAudits(b, "full") == 0 || !b.hasActivity("storage.full") {
 		t.Fatal("nothing dropped past the limit, or the member not told")
 	}
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused", len(ss.refused))
+	}
 }
 
-// §7.5 "Deleting": a removed connection's dedupe marks and kept answers go
-// with it.
 func TestStateRemovalForgetsMarks(t *testing.T) {
 	a, b, _ := sbPair(t, 0)
 	if _, err := sbSend(t, a, b, 3, "r"); err != nil {
@@ -331,16 +389,19 @@ func TestStateAdmit(t *testing.T) {
 	d.m.opt.StateLimit = 1_000_000
 	raw := make([]byte, 1000)
 	d.m.size = stateSize{used: 1_000_000 - d.m.stateInCost(raw) - 10}
-	if !d.m.stateAdmit(d.devPeer, "message.send", raw) || d.m.stateNoCache {
+	if ok, _ := d.m.stateAdmit(d.devPeer, "message.send", raw); !ok || d.m.stateNoCache {
 		t.Fatal("refused with room")
 	}
-	if d.m.stateAdmit(d.devPeer, "message.send", raw) || d.m.stateAdmit(d.devPeer, "item.put", raw) {
+	if ok1, _ := d.m.stateAdmit(d.devPeer, "message.send", raw); ok1 {
+		t.Fatal("past the limit, a send went through")
+	}
+	if ok2, _ := d.m.stateAdmit(d.devPeer, "item.put", raw); ok2 {
 		t.Fatal("past the limit, a request that adds went through")
 	}
 	before := d.m.size.grown
 	for _, typ := range []string{"message.delete", "connection.remove", "vault.lock", "pin.change", "device.unlink", "leash.grant.revoke", "feed.list", "push.register"} {
 		d.m.stateNoCache = false
-		if !d.m.stateAdmit(d.devPeer, typ, raw) || !d.m.stateNoCache {
+		if ok, _ := d.m.stateAdmit(d.devPeer, typ, raw); !ok || !d.m.stateNoCache {
 			t.Fatalf("%s refused past the limit, or its answer kept", typ)
 		}
 	}
@@ -383,7 +444,17 @@ func TestStateLimitConnectionRemovedPasses(t *testing.T) {
 // deliverSink stores what a connection sends it and notifies every
 // device of it, as messaging stores a message.deliver and sends
 // message.new (§7.5's estimate must bound both).
-type deliverSink struct{ got []string }
+type deliverSink struct {
+	got    []string
+	byConn bool           // report each connection's stored size (ConnSizes)
+	sizes  map[string]int // by connection, as stored
+}
+
+// connSink is a deliverSink that reports its sizes per connection, so that
+// its stored text counts in a connection's quarter (as messaging's does).
+type connSink struct{ deliverSink }
+
+func (f *connSink) ConnSizes() map[string]int { return f.sizes }
 
 func (f *deliverSink) Name() string { return "deliversink" }
 func (f *deliverSink) Types() []TypeSpec {
@@ -401,6 +472,11 @@ func (f *deliverSink) Handle(_ context.Context, s *Session, in *envelope.Inner) 
 		return nil, err
 	}
 	f.got = append(f.got, b.Text)
+	if f.sizes == nil {
+		f.sizes = map[string]int{}
+	}
+	one, _ := json.Marshal(b.Text)
+	f.sizes[s.From().ID] += len(one) + 1
 	// The copy to each device is longer than the input (as message.new
 	// carries more than message.deliver), so that it can pad to a larger
 	// bucket.
@@ -482,7 +558,8 @@ func TestStateAtTheLimitUnlocksAgain(t *testing.T) {
 	b.m.mu.Unlock()
 	ss.max = lim + lim/7
 	for round := range 40 { // fill to the limit: messages past it are dropped
-		if _, err := sbSend(t, a, b, 10, fmt.Sprintf("f%d", round)); err != nil {
+		sbMinute(b, round)
+		if err := sbSendText(t, a, b, 10, 2000, fmt.Sprintf("f%d", round)); err != nil {
 			t.Fatalf("a write refused while filling: %v", err)
 		}
 		srTake(t, b, a)
@@ -729,4 +806,54 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 		t.Fatalf("the unlock's write: %v", err)
 	}
 	t.Logf("limit %d, largest stored %d", lim, ss.last())
+}
+
+// §7.5: never drop on the estimate. 32 large messages in one batch from
+// one connection to a nearly empty vault: none is dropped; those the
+// estimate holds back come again after the batch's write (left unacked).
+func TestStateNeverDropsOnTheEstimate(t *testing.T) {
+	for _, size := range []int{1000, 16000, 60000, 150000, 230000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			a, b, _ := sbPair(t, 0)
+			b.m.mu.Lock()
+			b.m.addFeature(&deliverSink{})
+			b.m.opt.StateLimit = 56 << 20
+			b.m.mu.Unlock()
+			pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+			a.m.mu.Lock()
+			for _, p := range a.m.st.Connections {
+				for range 32 {
+					body, _ := json.Marshal(map[string]string{"text": strings.Repeat("a", size)})
+					a.m.sendTo(p, "x.deliver", body, a.m.now())
+				}
+			}
+			a.m.mu.Unlock()
+			pending := srTake(t, a, b)
+			for round := 0; len(pending) > 0 && round < 40; round++ {
+				var msgs []Message
+				for i, d := range pending {
+					msgs = append(msgs, Message{MsgID: fmt.Sprintf("n%d-%d", round, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+				}
+				c := &fakeCollector{}
+				if err := b.m.ProcessBatch(context.Background(), c, msgs); err != nil {
+					t.Fatal(err)
+				}
+				acked := map[string]bool{}
+				for _, id := range c.acked {
+					acked[id] = true
+				}
+				var left []srDep
+				for i, d := range pending {
+					if !acked[msgs[i].MsgID] {
+						left = append(left, d) // the relay delivers it again
+					}
+				}
+				pending = left
+				srTake(t, b, a)
+			}
+			if n := sbAudits(b, "full"); n != 0 || len(pending) != 0 {
+				t.Fatalf("%d dropped, %d never taken in", n, len(pending))
+			}
+		})
+	}
 }

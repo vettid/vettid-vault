@@ -1231,7 +1231,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// one is; call signalling, which stores nothing past its capped
 		// history, passes.
 		if p.Kind == KindConnection && !strings.HasPrefix(in.Type, "call.") {
-			if ok, conv := m.stateRoom(p.ID, m.stateInCost(raw)); !ok {
+			if ok, conv, later := m.stateRoomLater(p.ID, m.stateInCost(raw)); !ok {
+				if later {
+					return noAck // §7.5: never dropped on the estimate alone
+				}
 				m.stateFull(p, in.ID, in.TS, conv, now)
 				return ackNow
 			}
@@ -1264,7 +1267,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).
 		if p.Kind == KindConnection && in.Type != "connection.removed" && in.Type != TypeConnReceiving {
-			if ok, conv := m.stateRoom(p.ID, m.stateInCost(raw)); !ok {
+			if ok, conv, later := m.stateRoomLater(p.ID, m.stateInCost(raw)); !ok {
+				if later {
+					return noAck // §7.5: never dropped on the estimate alone
+				}
 				m.stateFull(p, in.ID, in.TS, conv, now)
 				return ackAfterFlush
 			}
@@ -1275,7 +1281,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// leaves nothing behind; one on the list is counted, and its
 		// answer is not kept for copies (stateNoCache).
 		if p.Kind != KindConnection && te != nil && in.Re == "" && te.request(p.Kind) {
-			if !m.stateAdmit(p, in.Type, raw) {
+			if ok, later := m.stateAdmit(p, in.Type, raw); !ok {
+				if later {
+					return noAck // §7.5: never refused on the estimate alone
+				}
 				m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
 				return ackAfterFlush
 			}

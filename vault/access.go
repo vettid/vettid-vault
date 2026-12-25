@@ -508,7 +508,7 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 		code = "session_required"
 	case !m.credentialReady():
 		code = "credential_required"
-	case !StateLimitPasses(in.Type) && !m.stateFits(m.stateInCostN(len(h.Inner))):
+	case !StateLimitPasses(in.Type) && !m.stateFitsMeasured(m.stateInCostN(len(h.Inner))):
 		// §7.5: an approved request is checked against the state's limit
 		// when it runs, as one sent at once is.
 		code = "limit"

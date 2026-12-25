@@ -91,7 +91,7 @@ func TestMetrics(t *testing.T) {
 		}
 		declared[name], _ = m["Unit"].(string)
 	}
-	if len(declared) != 13 || declared[parent.MetricRelayWaitMax] != "Milliseconds" || declared[parent.MetricUnlockedVaults] != "Count" ||
+	if len(declared) != 14 || declared[parent.MetricStateUnsaved] != "Count" || declared[parent.MetricRelayWaitMax] != "Milliseconds" || declared[parent.MetricUnlockedVaults] != "Count" ||
 		declared[parent.MetricEgressOpened+"Relay"] != "Count" {
 		t.Errorf("declared metrics: %v", declared)
 	}

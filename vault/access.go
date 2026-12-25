@@ -523,7 +523,7 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 	if code != "" {
 		var body json.RawMessage
 		if code == "credential_required" && m.credentialExists() {
-			body = NoHolderBody // a credential without a live holder (§3.5.9, 0.52.0)
+			body = json.RawMessage(NoHolderBody) // a credential without a live holder (§3.5.9, 0.52.0)
 		}
 		if code == "limit" {
 			body = limitBody("storage", m.stateLimit(), -1)

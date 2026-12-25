@@ -1345,7 +1345,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if req {
 			var body json.RawMessage
 			if m.credentialExists() {
-				body = NoHolderBody
+				body = json.RawMessage(NoHolderBody)
 			}
 			m.respondErrorBody(p, in, rkey, "credential_required", "", body, now)
 		} else {

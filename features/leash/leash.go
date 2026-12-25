@@ -1453,7 +1453,7 @@ func cacheNoValue(s *vault.Session, op string) {
 	}
 	cached := s.CachedResponseBody()
 	if cached == nil {
-		cached = withheldOnly
+		cached = withheldOnly()
 	}
 	s.CacheResponseAsSentOnce(cached)
 }

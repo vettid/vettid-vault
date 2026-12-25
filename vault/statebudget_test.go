@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // sbSend has a send b n messages of a type b does not know (each answered
@@ -614,5 +616,23 @@ func TestStateConversationWarnEachTime(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("%d warnings for the conversation, want 2", n)
+	}
+}
+
+// §7.5: an answer sent from memory has its body wiped once sealed. The
+// no-holder body is a copy each time, so a later answer still carries it.
+func TestNoHolderBodyIsACopy(t *testing.T) {
+	a := json.RawMessage(NoHolderBody)
+	suite.Wipe(a)
+	if b := json.RawMessage(NoHolderBody); string(b) != `{"reason":"no_holder"}` {
+		t.Fatalf("the body after a wipe: %q", b)
+	}
+	var he *HandlerError
+	if !errors.As(NoHolderError(), &he) {
+		t.Fatal("setup")
+	}
+	suite.Wipe(he.Body)
+	if !errors.As(NoHolderError(), &he) || string(he.Body) != NoHolderBody {
+		t.Fatalf("a later no-holder answer: %q", he.Body)
 	}
 }

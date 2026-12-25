@@ -84,6 +84,11 @@ type State struct {
 	// StorageConvWarned: the connections past 80% of their quarter (the
 	// warning came; §7.5).
 	StorageConvWarned map[string]bool `json:"storage_conv_warned,omitempty"`
+	// ReceivingTold: the connections told "not receiving", and when;
+	// ReceivingCleared: when each was last told "all clear" (§7.5).
+	ReceivingTold    map[string]time.Time `json:"receiving_told,omitempty"`
+	ReceivingSince   map[string]time.Time `json:"receiving_since,omitempty"` // the first dropped message's ts
+	ReceivingCleared map[string]time.Time `json:"receiving_cleared,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,
 	// vote.status), the relay's times of its deposits: the msg_id the relay
 	// returned for each, as milliseconds, kept across retries and restarts
@@ -678,6 +683,12 @@ type Peer struct {
 	// RelayHold is §3.4.2 RK14's hold episode toward the peer (relays7.go):
 	// since the first mailbox_unknown; nil when none.
 	RelayHold *RelayHold `json:"relay_hold,omitempty"`
+	// NotReceiving: since when the peer's vault can't receive new messages
+	// (§7.5, connection.receiving: the first dropped message's own ts);
+	// nil once it can. NotReceived: the last periods it couldn't, ended,
+	// so that a message lost in one still shows not confirmed.
+	NotReceiving *time.Time        `json:"not_receiving,omitempty"`
+	NotReceived  []NotReceivedSpan `json:"not_received,omitempty"`
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`

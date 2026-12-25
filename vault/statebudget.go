@@ -152,12 +152,13 @@ func (m *Manager) stateCharge(n int) { m.size.grown += n }
 // without a dedupe mark (its msg_id mark is taken back too), audited
 // drop.full; the member is told at most once a day, for the vault or for
 // that connection.
-func (m *Manager) stateFull(p *Peer, innerID string, convFull bool, now time.Time) {
+func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull bool, now time.Time) {
 	if m.msgID != "" {
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-	if convFull { // the connection's quarter, not the vault, is full
+	m.receivingTell(p, dropped, now) // §7.5: the sender's vault is told once
+	if convFull {                    // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
 		}
@@ -185,6 +186,7 @@ func (m *Manager) stateWarn(now time.Time) {
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
+	m.receivingClear(now)
 	// And for each connection, at 80% of its quarter.
 	quarter := m.stateLimit() / 4
 	for _, id := range sortedKeys(m.st.Connections) {
@@ -240,6 +242,9 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.size.connGrown, id)
 	delete(m.st.StorageConvFed, id)
 	delete(m.st.StorageConvWarned, id)
+	delete(m.st.ReceivingTold, id)
+	delete(m.st.ReceivingSince, id)
+	delete(m.st.ReceivingCleared, id)
 }
 
 // unsavedWait is the wait after a refused write (§7.5): 1 s, twice as long

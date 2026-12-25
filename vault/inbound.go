@@ -1231,7 +1231,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// history, passes.
 		if p.Kind == KindConnection && !strings.HasPrefix(in.Type, "call.") {
 			if ok, conv := m.stateRoom(p.ID, m.stateInCost(raw)); !ok {
-				m.stateFull(p, in.ID, conv, now)
+				m.stateFull(p, in.ID, in.TS, conv, now)
 				return ackNow
 			}
 		}
@@ -1259,9 +1259,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// connection's quarter of it, a connection's message is dropped
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).
-		if p.Kind == KindConnection && in.Type != "connection.removed" {
+		if p.Kind == KindConnection && in.Type != "connection.removed" && in.Type != TypeConnReceiving {
 			if ok, conv := m.stateRoom(p.ID, m.stateInCost(raw)); !ok {
-				m.stateFull(p, in.ID, conv, now)
+				m.stateFull(p, in.ID, in.TS, conv, now)
 				return ackAfterFlush
 			}
 		}

@@ -702,7 +702,10 @@ type Manager struct {
 	size         stateSize
 	stateNoCache bool // §7.5: this request's answer is not kept for copies
 	gateCharge   int  // §7.5: what the gate took for this message
-	hkFromMemory bool // §7.5: housekeeping past the limit: its notices to devices from memory
+	// gateChargeGrownOnly: the gate took it in the whole estimate only,
+	// not in the sender's part (a read, a keep past its quarter).
+	gateChargeGrownOnly bool
+	hkFromMemory        bool // §7.5: housekeeping past the limit: its notices to devices from memory
 	// innerMarkKept: the message being handled, from a device or an agent,
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool

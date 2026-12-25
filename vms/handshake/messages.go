@@ -67,12 +67,12 @@ const SASNonceSize = 32
 
 // Field limits. The spec leaves these open; they bound what a parser keeps.
 const (
-	MaxCtxLen     = 128
-	// MaxTokenLen: a relay's deposit token is about 450 bytes, and at most
-	// about 900 with a relay URL of MaxURLLen and every claim
+	MaxCtxLen = 128
+	// MaxTokenLen: a relay's deposit token is about 450 bytes, and 850 with
+	// a relay URL of MaxURLLen and every claim
 	// (TestMaxTokenLenHoldsARelayToken); 1 KiB leaves room. It bounds what a
 	// stranger's request keeps (VAULT-MESSAGING §7.5).
-	MaxTokenLen = 1024
+	MaxTokenLen   = 1024
 	MaxURLLen     = 256
 	MaxRotations  = 32
 	MaxOpaqueJSON = 16 * 1024 // profile

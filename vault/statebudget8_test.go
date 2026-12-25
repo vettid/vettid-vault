@@ -31,7 +31,9 @@ func TestStateHoldNotCountedTwice(t *testing.T) {
 	desk.peer.Access = &AccessSession{ID: "s", Expires: time.Now().Add(time.Hour)}
 	d.m.opt.StateLimit = 1 << 20
 	held := d.m.stateInCostN(len(body)) + stateMarkCost
-	d.m.size = stateSize{used: 1<<20 + stateAllReserve - held - 100, conn: map[string]int{}}
+	// Room for the held copy and the batch's own housekeeping (its token
+	// upkeep, about 2.4 KB), not for the gate's charge (about 4.5 KB) again.
+	d.m.size = stateSize{used: 1<<20 + stateAllReserve - held - 4196, conn: map[string]int{}}
 	d.m.mu.Unlock()
 	d.sendFrom(t, desk, &envelope.Inner{Type: "block.add", Body: []byte(body)})
 	d.m.mu.Lock()
@@ -104,4 +106,23 @@ func TestStateDeviceRelayMarksOnEarlyReturns(t *testing.T) {
 	if got := len(d.m.st.SeenMsgIDs) - before; got != 0 {
 		t.Fatalf("%d relay marks left by stale messages from a desktop", got)
 	}
+}
+
+// N2: past the limit, housekeeping's notices go from memory; its token
+// upkeep to a device is still queued.
+func TestStateHousekeepingUpkeepStaysQueued(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.hkFromMemory = true
+	before := len(d.m.st.Outbox)
+	d.m.sendTo(d.devPeer, "relay.token.issued", []byte(`{}`), d.m.now())
+	if len(d.m.st.Outbox) != before+1 {
+		t.Fatal("a token upkeep past the limit was not queued")
+	}
+	d.m.sendTo(d.devPeer, "sync.event", []byte(`{}`), d.m.now())
+	if len(d.m.st.Outbox) != before+1 {
+		t.Fatal("a housekeeping notice past the limit was queued")
+	}
+	d.m.hkFromMemory = false
 }

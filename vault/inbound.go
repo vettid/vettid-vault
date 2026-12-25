@@ -1097,8 +1097,8 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
-	defer func() { m.stateNoCache, m.gateKeepPast, m.gateCharge = false, false, 0 }() // §7.5: set for this message only
-	keepMark := false                                                                 // §7.5: the request was held or handed to its handler
+	defer func() { m.stateNoCache, m.gateKeepPast, m.gateCharge, m.gateChargeGrownOnly = false, false, 0, false }() // §7.5: set for this message only
+	keepMark := false                                                                                               // §7.5: the request was held or handed to its handler
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {

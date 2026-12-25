@@ -219,6 +219,9 @@ type Feature struct {
 	keys  KeyUser
 	items AgentItems
 	d     data
+	// referCounted: per agent, the grants its last referral counted
+	// (memory only; ReferralNotHeld gives them back).
+	referCounted map[string]referCount
 	// answerFor, when set (by this package's tests only), answers in place
 	// of answer, so a test can answer a value op without a cached copy
 	// and see request's backstop cache {}.
@@ -731,9 +734,29 @@ func (f *Feature) refuse(s *vault.Session, id string, st *AgentState, kind, scop
 func (f *Feature) ReferralNotHeld(s *vault.Session) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if st := f.d.Agents[s.From().ID]; st != nil && st.Referred > 0 {
+	agent := s.From().ID
+	if st := f.d.Agents[agent]; st != nil && st.Referred > 0 {
 		st.Referred--
 	}
+	// The grants' windows it counted, too.
+	if rc, ok := f.referCounted[agent]; ok && rc.inner == s.InnerID() {
+		for _, g := range rc.grants {
+			if g.HourN > 0 {
+				g.HourN--
+			}
+			if g.DayN > 0 {
+				g.DayN--
+			}
+		}
+		delete(f.referCounted, agent)
+	}
+}
+
+// referCount: the grants whose windows an agent's last referral counted,
+// in memory, for ReferralNotHeld.
+type referCount struct {
+	inner  string
+	grants []*Grant
 }
 
 func (f *Feature) AgentDecision(s *vault.Session, typ string, body json.RawMessage) vault.AgentDecision {
@@ -845,6 +868,14 @@ func (f *Feature) AgentDecision(s *vault.Session, typ string, body json.RawMessa
 			for _, g := range gs {
 				g.HourN++
 				g.DayN++
+			}
+			if refer {
+				// Kept until the vault holds the request or gives the
+				// referral back (ReferralNotHeld).
+				if f.referCounted == nil {
+					f.referCounted = map[string]referCount{}
+				}
+				f.referCounted[agent] = referCount{inner: s.InnerID(), grants: append([]*Grant(nil), gs...)}
 			}
 			if !refer {
 				f.note(s, agent, st, vault.Activity{Kind: KindAllowed, Ref: gs[0].ID})

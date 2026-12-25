@@ -363,13 +363,14 @@ func (m *Manager) holdRoom(p *Peer, in *envelope.Inner) int {
 	// comes again after the write is judged as the first was), and only
 	// the held copy's cost beyond it is taken.
 	held := m.stateInCostN(len(in.Body)) + stateMarkCost
+	inPart := m.size.connGrown != nil && !m.gateChargeGrownOnly // the gate charged its part too
 	m.size.grown -= m.gateCharge
-	if m.size.connGrown != nil {
+	if inPart {
 		m.size.connGrown[p.ID] -= m.gateCharge
 	}
 	ok, _, later := m.stateRoomReservePeek(p.ID, held)
 	m.size.grown += m.gateCharge
-	if m.size.connGrown != nil {
+	if inPart {
 		m.size.connGrown[p.ID] += m.gateCharge
 	}
 	if extra := max(held-m.gateCharge, 0); ok && extra > 0 {

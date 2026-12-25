@@ -175,6 +175,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 	switch class {
 	case gateRead:
 		m.stateCharge(n)
+		m.gateChargeGrownOnly = true
 		if !m.stateFits(0) {
 			m.stateNoCache = true
 		}
@@ -185,6 +186,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		// never in the reserve: its mark is one of the bounded keep marks.
 		if ok, _, _ := m.stateRoomLater(p.ID, n); !ok {
 			m.stateCharge(n)
+			m.gateChargeGrownOnly = true
 			m.gateKeepPast = true // its mark is one of the bounded keep marks
 			m.stateNoCache = true
 		}

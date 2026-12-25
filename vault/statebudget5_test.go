@@ -132,7 +132,7 @@ func TestStateSmallBookkeeping(t *testing.T) {
 // A stranger's pending connection request, as stored, fits in
 // stateRequestCost at its worst (the headroom counts MaxRequests of them):
 // names of 64 characters that escape to six bytes each, a token of
-// MaxTokenLen, at both stages (waiting for hs.fin, with its queued hs.resp;
+// MaxTokenLen, the most features of the longest names, at both stages (waiting for hs.fin, with its queued hs.resp;
 // then a request).
 func TestStateRequestCost(t *testing.T) {
 	a, b := newVaultPair(t)
@@ -152,6 +152,10 @@ func TestStateRequestCost(t *testing.T) {
 		}
 		p.Name = profileName(p.Profile)
 		p.Standing.Token = "v4.public." + strings.Repeat("A", handshake.MaxTokenLen-len("v4.public."))
+		p.PeerFeatures = nil
+		for i := 0; i < envelope.MaxFeatures; i++ {
+			p.PeerFeatures = append(p.PeerFeatures, fmt.Sprintf("f%02d", i)+strings.Repeat("x", maxFeatureNameTest-3))
+		}
 	}
 	a.m.mu.Lock()
 	n := 0
@@ -270,3 +274,6 @@ func TestStateHousekeepingExpiriesPastTheLimit(t *testing.T) {
 		t.Fatalf("housekeeping past the limit grew the state by %d bytes", after-before)
 	}
 }
+
+// maxFeatureNameTest: the longest feature name an inner may carry.
+const maxFeatureNameTest = 32

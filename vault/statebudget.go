@@ -159,7 +159,7 @@ func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) 
 	if over := m.size.used + n - lim; over > 0 {
 		m.stateEvictAnswers(over, "") // §7.5: kept answers go before anything is refused, on the measured size
 	}
-	m.stateEvictOwn(peer, n, lim/4)
+	m.stateEvictOwn(peer, n, lim/4, lim)
 	measured := m.size.used+n <= lim
 	if m.size.used+grown+n > lim {
 		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
@@ -237,13 +237,13 @@ func (m *Manager) stateEvictAnswers(need int, peer string) {
 // stateEvictOwn: before a sender is refused at its quarter q (raised by
 // its reserve, for stateRoomReservePeek), its own kept answers go,
 // oldest first (§7.5: a device's large reads would fill its part).
-func (m *Manager) stateEvictOwn(peer string, n, q int) {
+func (m *Manager) stateEvictOwn(peer string, n, q, wholeLim int) {
 	if peer == "" {
 		return
 	}
 	// Only when the quarter, on the measured size, is what refuses: not on
 	// the estimate, not when the whole limit refuses anyway.
-	if over := m.size.conn[peer] + n - q; over > 0 && m.size.used+n <= m.stateLimit()+stateAllReserve {
+	if over := m.size.conn[peer] + n - q; over > 0 && m.size.used+n <= wholeLim {
 		m.stateEvictAnswers(over, peer)
 	}
 }
@@ -454,10 +454,11 @@ const (
 	stateAppReserve = 256 << 10
 	// stateRequestCost bounds a stranger's pending connection request as
 	// stored, at its worst (its names cut to 64 characters, a token of
-	// MaxTokenLen): 5,165 bytes measured while it waits for hs.fin, its
-	// queued hs.resp included, and 4,793 as a request; of which MaxRequests
-	// come in by themselves, at any fill (TestStateRequestCost).
-	stateRequestCost = 5632
+	// MaxTokenLen, 32 features of 32 bytes): 6,272 bytes measured while it
+	// waits for hs.fin, its queued hs.resp included, and 5,900 as a
+	// request; of which MaxRequests come in by themselves, at any fill
+	// (TestStateRequestCost).
+	stateRequestCost = 6656
 	// stateHousekeepingHeadroom: one housekeeping run's notices (feed
 	// items, audit rows, the limit's flags) past the limit.
 	stateHousekeepingHeadroom = 64 << 10
@@ -470,10 +471,10 @@ const (
 //     inner of 245,760 bytes, sealed, in base64, and its entry's fields:
 //     16 × 328,536 bytes);
 //   - the room the unlock's own write needs (256 KiB);
-//   - strangers' pending connection requests (192 × 5.5 KiB);
+//   - strangers' pending connection requests (192 × 6.5 KiB);
 //   - one housekeeping run's notices (64 KiB).
 //
-// The parent's object holds StateLimit and this, with about 412 KB to
+// The parent's object holds StateLimit and this, with about 215 KB to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {
@@ -505,7 +506,7 @@ func (m *Manager) stateRoomReservePeek(peer string, n int) (ok, convFull, later 
 		lim += stateAppReserve // the member's own app: a reserve no other sender can use
 	}
 	q := m.stateLimit()/4 + stateConnReserve
-	m.stateEvictOwn(peer, n, q)
+	m.stateEvictOwn(peer, n, q, lim)
 	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark
 	measured := m.size.used+n <= lim && m.size.conn[peer]+n <= q
 	if m.size.used+grown+n > lim {

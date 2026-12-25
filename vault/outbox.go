@@ -120,8 +120,8 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
 	}
-	if m.hkFromMemory && (p.Kind == KindApp || p.Kind == KindDesktop) {
-		o.MemoryOnly = true // §7.5: a housekeeping notice past the limit
+	if m.hkFromMemory && (p.Kind == KindApp || p.Kind == KindDesktop) && hkNotice[typ] {
+		o.MemoryOnly = true // §7.5: a housekeeping notice past the limit (not its token upkeep)
 	}
 	if !m.holdDelivers(p, typ, body) {
 		return "" // the owner check's hold (§3.6.3): no fan-out
@@ -1155,6 +1155,10 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
+// hkNotice: what housekeeping tells the devices about (§7.5): these go
+// from memory past the limit; its token upkeep and answers do not.
+var hkNotice = map[string]bool{"sync.event": true, "connection.event": true}
+
 func (m *Manager) housekeeping(now time.Time) {
 	// §7.5: past the limit, housekeeping's notices to devices go from
 	// memory, never queued (a device reads its lists again at its next

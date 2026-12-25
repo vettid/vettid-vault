@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -357,7 +358,27 @@ func (m *Manager) holdRoom(p *Peer, in *envelope.Inner) int {
 	if n >= MaxHeldPerDevice {
 		return holdTooMany
 	}
-	ok, _, later := m.stateRoomReserve(p.ID, m.stateInCostN(len(in.Body))+stateMarkCost)
+	// The gate has taken this message's own cost already: the hold is
+	// judged without it (so it is never counted twice, and a copy that
+	// comes again after the write is judged as the first was), and only
+	// the held copy's cost beyond it is taken.
+	held := m.stateInCostN(len(in.Body)) + stateMarkCost
+	m.size.grown -= m.gateCharge
+	if m.size.connGrown != nil {
+		m.size.connGrown[p.ID] -= m.gateCharge
+	}
+	ok, _, later := m.stateRoomReservePeek(p.ID, held)
+	m.size.grown += m.gateCharge
+	if m.size.connGrown != nil {
+		m.size.connGrown[p.ID] += m.gateCharge
+	}
+	if extra := max(held-m.gateCharge, 0); ok && extra > 0 {
+		m.stateCharge(extra)
+		if m.size.connGrown == nil {
+			m.size.connGrown = map[string]int{}
+		}
+		m.size.connGrown[p.ID] += extra
+	}
 	switch {
 	case ok:
 		return holdOK
@@ -368,20 +389,27 @@ func (m *Manager) holdRoom(p *Peer, in *envelope.Inner) int {
 }
 
 // gateMeasured is the gate for what an approval starts (§7.5): its class,
-// its sender, on the measured size, the held copy counted as released (so
-// only its mark is new). Only the estimate refusing does not stop it.
-func (m *Manager) gateMeasured(p *Peer, in *envelope.Inner) bool {
+// its sender, its own size (its body as stored, at most, and its mark),
+// less the held copy it releases (held: its stored bytes), at least a
+// mark; taken when it fits. Only the estimate refusing does not stop it.
+// Past the limit its answer goes from memory.
+func (m *Manager) gateMeasured(p *Peer, in *envelope.Inner, held int) bool {
+	if !m.stateFits(0) {
+		m.stateNoCache = true
+	}
+	n := max(m.stateInCostN(len(in.Body))+stateMarkCost-(base64.StdEncoding.EncodedLen(held)+256), stateMarkCost)
 	var ok, later bool
 	switch gateClassIn(p.Kind, in, false, true) {
 	case gateKeep, gateRead:
+		m.stateCharge(n)
 		return true
 	case gateReserve:
-		ok, _, later = m.stateRoomReserve(p.ID, stateMarkCost)
+		ok, _, later = m.stateRoomReserve(p.ID, n)
 	default:
-		ok, _, later = m.stateRoomLater(p.ID, stateMarkCost)
+		ok, _, later = m.stateRoomLater(p.ID, n)
 	}
 	if !ok && later {
-		m.stateCharge(stateMarkCost)
+		m.stateCharge(n)
 		return true
 	}
 	return ok
@@ -558,7 +586,7 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 		code = "session_required"
 	case !m.credentialReady():
 		code = "credential_required"
-	case !m.gateMeasured(p, in):
+	case !m.gateMeasured(p, in, len(h.Inner)):
 		// §7.5: what an approval starts goes through the gate anew.
 		code = "limit"
 	}

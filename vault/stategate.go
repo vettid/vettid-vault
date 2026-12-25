@@ -178,6 +178,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		if !m.stateFits(0) {
 			m.stateNoCache = true
 		}
+		m.gateCharge = n // what the gate took for it (holdRoom counts only the rest)
 		return gateAdmit, class, false
 	case gateKeep:
 		// Within the quarter and the limit as any request; past them,
@@ -188,6 +189,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 			m.stateNoCache = true
 		}
 		m.tryWriteFor(p) // a delete, a lock, the owner check, PIN, recovery: the write is tried at once
+		m.gateCharge = n // what the gate took for it (holdRoom counts only the rest)
 		return gateAdmit, class, false
 	case gateReserve:
 		ok, conv, later := m.stateRoomReserve(p.ID, n)
@@ -199,6 +201,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 			if gateStateFrees(in.Type) {
 				m.tryWriteFor(p)
 			}
+			m.gateCharge = n // what the gate took for it (holdRoom counts only the rest)
 			return gateAdmit, class, false
 		case later:
 			return gateLater, class, conv
@@ -208,6 +211,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 	ok, conv, later := m.stateRoomLater(p.ID, n)
 	switch {
 	case ok:
+		m.gateCharge = n // what the gate took for it (holdRoom counts only the rest)
 		return gateAdmit, class, false
 	case later:
 		return gateLater, class, conv
@@ -379,7 +383,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if p.Kind == KindConnection && !eph {
 			m.rateRefund(p.ID) // it comes again; its token was not used
 		}
-		m.heldBackMark(p, in, now)
+		if !eph {
+			m.heldBackMark(p, in, now) // a durable one: the later ones wait behind it
+		}
 		return noAck, true
 	}
 	if m.stateBehind {

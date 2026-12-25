@@ -724,6 +724,18 @@ func (f *Feature) refuse(s *vault.Session, id string, st *AgentState, kind, scop
 
 // AgentDecision implements vault.AgentPolicy (§6.8, §10.11): suspension,
 // the scope's cooldown, the grants, the rate limits and the referral cap.
+// ReferralNotHeld implements vault.ReferralReturner: a referral this
+// policy counted for a request the vault then did not hold (no room for
+// it, VAULT-MESSAGING §7.5) is given back, so that a copy coming again
+// does not use up the agent's referrals.
+func (f *Feature) ReferralNotHeld(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st := f.d.Agents[s.From().ID]; st != nil && st.Referred > 0 {
+		st.Referred--
+	}
+}
+
 func (f *Feature) AgentDecision(s *vault.Session, typ string, body json.RawMessage) vault.AgentDecision {
 	f.mu.Lock()
 	defer f.mu.Unlock()

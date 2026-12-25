@@ -83,7 +83,7 @@ func (m *Manager) issuedKind(jti string) string {
 }
 
 // countRequests counts connection requests in one direction, including
-// those whose handshake is still running (§10.4: at most 256 each).
+// those whose handshake is still running (§10.4: at most MaxRequests each).
 func (m *Manager) countRequests(dir string) int {
 	n := 0
 	for _, sortedK := range sortedKeys(m.st.Requests) {

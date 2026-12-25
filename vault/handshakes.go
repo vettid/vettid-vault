@@ -28,7 +28,7 @@ const (
 	EnrollWindow       = 24 * time.Hour      // provisional window (§11.3)
 	// MaxRequests bounds incoming and outgoing connection requests, each
 	// (§10.4).
-	MaxRequests = 256
+	MaxRequests = 192
 )
 
 func policyFor(kind string) handshake.Policy {
@@ -214,7 +214,7 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		return ackAfterFlush
 	}
 	if inv.Kind == KindConnection && m.countRequests(ReqIn) >= MaxRequests {
-		m.audit(now, "request_limit", "") // §10.4: at most 256 incoming requests
+		m.audit(now, "request_limit", "") // §10.4: at most MaxRequests (192) incoming requests
 		return ackAfterFlush
 	}
 	inv.Used = true
@@ -226,6 +226,28 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 	return ackAfterFlush
 }
 
+// strangerNameChars: a stranger's name, as kept with its request, at most
+// this many characters (§7.5).
+const strangerNameChars = 64
+
+// strangerNames is a stranger's hs.init profile reduced to its names, each
+// cut to strangerNameChars characters (§7.5).
+func strangerNames(raw json.RawMessage) json.RawMessage {
+	o, err := strictjson.ParseObject(raw)
+	if err != nil {
+		return nil
+	}
+	b := strictjson.NewBuilder()
+	for _, k := range []string{"first_name", "last_name"} {
+		v, _, _ := o.OptString(k)
+		if r := []rune(v); len(r) > strangerNameChars {
+			v = string(r[:strangerNameChars])
+		}
+		b.String(k, v)
+	}
+	return b.Bytes()
+}
+
 // respondFirst answers a first-contact hs.init at once (§6.4, §6.7,
 // 0.10.3): the SAS exists only after hs.fin, so the handshake runs before
 // anyone approves. hs.resp carries a request token, except for the
@@ -235,8 +257,15 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 	body := pi.Init()
 	direct := inv.EnrollIK != nil
 	p := peerFromPrincipal(m.newID(now), inv.Kind, body.From, now)
-	p.Name = profileName(body.Profile)
 	p.Profile = body.Profile
+	if inv.Kind == KindConnection {
+		// §7.5: a stranger's request keeps only the names of its profile,
+		// each its first 64 characters (at most 384 bytes as stored,
+		// escaped); the full profile comes with the first profile.update
+		// once the connection stands.
+		p.Profile = strangerNames(body.Profile)
+	}
+	p.Name = profileName(p.Profile)
 	p.Attestation = binding
 	p.APIKey = append([]byte(nil), body.APIKey...) // a transfer's new app (0.15.0); the parsed one is wiped
 	if inv.CreatedBy == inviteByRecovery {

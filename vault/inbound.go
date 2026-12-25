@@ -928,6 +928,28 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 		return ackAfterFlush
 	}
 	p := m.peerByRelayKey(sender)
+	if _, marked := m.st.SeenMsgIDs[msg.MsgID]; marked && p != nil && p.Kind != KindConnection {
+		// §7.5: a device's or an agent's relay mark stays only with an
+		// inner mark of the message (whatever path it took: an early
+		// refusal, a stale ts, a handshake, a decryption that failed), and
+		// is kept with its sender, counted in its part, removed with it.
+		m.innerMarkKept = false
+		mid, pid := msg.MsgID, p.ID
+		defer func() {
+			if !m.innerMarkKept {
+				delete(m.st.SeenMsgIDs, mid)
+				delete(m.st.MsgIDPeer, mid)
+				return
+			}
+			if _, ok := m.st.SeenMsgIDs[mid]; ok {
+				if m.st.MsgIDPeer == nil {
+					m.st.MsgIDPeer = map[string]string{}
+				}
+				m.st.MsgIDPeer[mid] = pid
+			}
+			m.innerMarkKept = false
+		}()
+	}
 	// §7.1 (0.10.3): a request token covers only the rest of a handshake
 	// that awaits approval and connection.approved.
 	if m.issuedKind(msg.JTI) == TokRequest {
@@ -1075,8 +1097,8 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
-	defer func() { m.stateNoCache, m.gateKeepPast = false, false }() // §7.5: set for this message only
-	keepMark := false                                                // §7.5: the request was held or handed to its handler
+	defer func() { m.stateNoCache, m.gateKeepPast, m.gateCharge = false, false, 0 }() // §7.5: set for this message only
+	keepMark := false                                                                 // §7.5: the request was held or handed to its handler
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
@@ -1251,22 +1273,12 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush
 	}
 	key := p.ID + "|" + in.ID
-	if p.Kind != KindConnection && m.msgID != "" {
-		// §7.5: a device's or an agent's message that leaves no inner mark
-		// leaves no relay mark either; one that does, its relay mark is
-		// kept with its sender (counted in its part, removed with it).
-		mid := m.msgID
+	if p.Kind != KindConnection {
+		// §7.5: tells handleMessage whether the message's inner mark
+		// stays (its relay mark stays only then).
 		defer func() {
-			if _, marked := m.st.SeenInner[key]; !marked || eph {
-				delete(m.st.SeenMsgIDs, mid)
-				return
-			}
-			if _, ok := m.st.SeenMsgIDs[mid]; ok {
-				if m.st.MsgIDPeer == nil {
-					m.st.MsgIDPeer = map[string]string{}
-				}
-				m.st.MsgIDPeer[mid] = p.ID
-			}
+			_, marked := m.st.SeenInner[key]
+			m.innerMarkKept = marked && !eph
 		}()
 	}
 	// Volatile responses (§8.2) also to an agent whose grant covers the
@@ -1481,7 +1493,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// §7.5: a request to be held is admitted on the reserve at its
 			// held size, whatever its type's class; no room, or 8 held:
 			// limit, and nothing is left.
-			switch m.holdRoom(p, in) {
+			v := m.holdRoom(p, in)
+			if v != holdOK && p.Kind == KindAgent {
+				for _, f := range m.features {
+					if r, ok := f.(ReferralReturner); ok {
+						r.ReferralNotHeld(s)
+					}
+				}
+			}
+			switch v {
 			case holdLater:
 				m.heldBackMark(p, in, now)
 				return noAck
@@ -1514,7 +1534,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	body, herr := te.handler.Handle(ctx, s, in)
 	var lim *HandlerError
 	if errors.As(herr, &lim) && lim.Code == "limit" && strings.Contains(string(lim.Body), `"storage"`) {
-		keepMark = false // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
+		keepMark = false      // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
 		m.stateNoCache = true // and its answer is not kept
 	}
 	if herr != nil && !errors.Is(herr, ErrDeferred) {

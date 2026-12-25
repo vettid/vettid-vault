@@ -701,7 +701,12 @@ type Manager struct {
 	nextWriteTry time.Time // §7.5: a batch's write is not tried before
 	size         stateSize
 	stateNoCache bool // §7.5: this request's answer is not kept for copies
-	gateKeepPast bool // §7.5: a keep request admitted past its sender's reserve
+	gateCharge   int  // §7.5: what the gate took for this message
+	hkFromMemory bool // §7.5: housekeeping past the limit: its notices to devices from memory
+	// innerMarkKept: the message being handled, from a device or an agent,
+	// left an inner mark (§7.5: its relay mark stays only then).
+	innerMarkKept bool
+	gateKeepPast  bool // §7.5: a keep request admitted past its sender's reserve
 	// heldBack: the senders a message of which was held back (§7.5), in
 	// memory: their later ones wait behind it, across batches, until it
 	// gets in or its lease and a margin have passed.

@@ -1,8 +1,12 @@
 package vault
 
 import (
+	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
+	"github.com/vettid/vettid-vault/vms/handshake"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,32 +130,143 @@ func TestStateSmallBookkeeping(t *testing.T) {
 }
 
 // A stranger's pending connection request, as stored, fits in
-// stateRequestCost (the headroom counts MaxRequests of them).
+// stateRequestCost at its worst (the headroom counts MaxRequests of them):
+// names of 64 characters that escape to six bytes each, a token of
+// MaxTokenLen, at both stages (waiting for hs.fin, with its queued hs.resp;
+// then a request).
 func TestStateRequestCost(t *testing.T) {
+	a, b := newVaultPair(t)
+	_, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a) // hs.init: a waits for hs.fin
+	worst := func(p *Peer) {
+		name := strings.Repeat("<", strangerNameChars)
+		p.Profile = strangerNames(json.RawMessage(`{"first_name":"` + strings.Repeat("<", 100) + `","last_name":"` + strings.Repeat("<", 100) + `"}`))
+		if !strings.Contains(string(p.Profile), `"`+name+`"`) {
+			// the builder escapes: compare by decoding
+			var v map[string]string
+			_ = json.Unmarshal(p.Profile, &v)
+			if v["first_name"] != name {
+				t.Fatalf("names not cut to %d characters: %s", strangerNameChars, p.Profile)
+			}
+		}
+		p.Name = profileName(p.Profile)
+		p.Standing.Token = "v4.public." + strings.Repeat("A", handshake.MaxTokenLen-len("v4.public."))
+	}
+	a.m.mu.Lock()
+	n := 0
+	for id, aw := range a.m.st.Awaiting {
+		if aw.New == nil || aw.New.Kind != KindConnection {
+			continue
+		}
+		worst(aw.New)
+		raw, _ := json.Marshal(aw)
+		size := len(raw) + len(id)
+		for _, e := range a.m.st.Outbox {
+			if !e.Done && e.PeerID == aw.New.ID {
+				size += a.m.outboxCost(len(e.Payload) + len(e.Held))
+			}
+		}
+		n++
+		t.Logf("waiting for hs.fin, at worst: %d bytes", size)
+		if size > stateRequestCost {
+			t.Errorf("a waiting stranger is %d bytes, more than %d", size, stateRequestCost)
+		}
+	}
+	a.m.mu.Unlock()
+	pump(t, a, b)
+	pump(t, b, a) // hs.fin: now a request
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	for id, r := range a.m.st.Requests {
+		if r.Dir != ReqIn {
+			continue
+		}
+		worst(r.Peer)
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+		t.Logf("a pending request, at worst: %d bytes", len(raw)+len(id))
+		if len(raw)+len(id) > stateRequestCost {
+			t.Errorf("a pending request is %d bytes, more than %d", len(raw)+len(id), stateRequestCost)
+		}
+	}
+	if n < 2 {
+		t.Fatal("not both stages measured")
+	}
+}
+
+// MaxTokenLen holds a relay's deposit token with a relay URL of MaxURLLen
+// and every claim.
+func TestMaxTokenLenHoldsARelayToken(t *testing.T) {
+	_, priv, _ := ed25519.GenerateKey(nil)
+	pub, _, _ := ed25519.GenerateKey(nil)
+	big := int64(1) << 53
+	tok, err := relayauth.MintToken(priv, relayauth.Claims{
+		Iss: strings.Repeat("m", 43), Sub: relayauth.EncodeKey(pub), Aud: "https://" + strings.Repeat("r", handshake.MaxURLLen-len("https://")),
+		Iat: time.Now(), Exp: time.Now().Add(14 * 24 * time.Hour), Jti: strings.Repeat("j", 26), Scope: relayauth.ScopeDepositOpen,
+		Quota: &relayauth.Quota{Msgs: &big, Bytes: &big}, OwnerDevice: true, SubKey: pub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("a worst relay token: %d bytes", len(tok))
+	if len(tok) > handshake.MaxTokenLen {
+		t.Fatalf("a relay token of %d bytes, past MaxTokenLen %d", len(tok), handshake.MaxTokenLen)
+	}
+}
+
+// 2a: past the limit, housekeeping's notices to devices go from memory: a
+// run with the strangers' requests all expiring at once, 16 devices
+// paired, leaves the state smaller, not larger.
+func TestStateHousekeepingExpiriesPastTheLimit(t *testing.T) {
 	a, b := newVaultPair(t)
 	_, link := a.linkFor(t, time.Hour)
 	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
 	pump(t, b, a)
 	pump(t, a, b)
 	pump(t, b, a)
+	for i := 0; i < MaxCopyDevices-1; i++ {
+		d := a.addDevice(t, fmt.Sprintf("desk%02d", i), KindDesktop, byte(0xb0+i))
+		a.m.mu.Lock()
+		d.peer.Access = &AccessSession{ID: "s", Expires: time.Now().Add(time.Hour)}
+		a.m.mu.Unlock()
+	}
 	a.m.mu.Lock()
 	defer a.m.mu.Unlock()
-	n := 0
+	var proto *Request
 	for _, r := range a.m.st.Requests {
-		if r.Dir != ReqIn {
-			continue
+		if r.Dir == ReqIn {
+			proto = r
 		}
-		raw, err := json.Marshal(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		n++
-		if len(raw) > stateRequestCost {
-			t.Fatalf("a pending request is %d bytes, more than %d", len(raw), stateRequestCost)
-		}
-		t.Logf("a pending request: %d bytes", len(raw))
 	}
-	if n == 0 {
-		t.Fatal("no pending request: the test measured nothing")
+	if proto == nil {
+		t.Fatal("setup: no request")
+	}
+	raw, _ := json.Marshal(proto)
+	past := a.m.now().Add(-time.Minute)
+	for i := 0; i < 192; i++ {
+		var r Request
+		_ = json.Unmarshal(raw, &r)
+		r.ID = fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R%06d", i)
+		r.Expires = past
+		a.m.st.Requests[r.ID] = &r
+	}
+	a.m.opt.StateLimit = 1 // past the limit
+	size := func() int {
+		b, _ := json.Marshal(a.m.st)
+		return len(b)
+	}
+	if err := a.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	before := size()
+	a.m.housekeeping(a.m.now())
+	after := size()
+	t.Logf("192 expiries past the limit: %d -> %d bytes", before, after)
+	if after > before {
+		t.Fatalf("housekeeping past the limit grew the state by %d bytes", after-before)
 	}
 }

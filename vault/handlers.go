@@ -983,6 +983,13 @@ type ResponseObserver interface {
 	Response(s *Session, in *envelope.Inner) bool
 }
 
+// ReferralReturner is a policy feature that counts an agent's referrals:
+// ReferralNotHeld gives one back when the vault did not hold the request
+// it referred (§7.5: no room).
+type ReferralReturner interface {
+	ReferralNotHeld(s *Session)
+}
+
 // WithdrawMatcher is a feature that takes a contact's withdrawals (a grant
 // revoked, a share stopped, a challenge withdrawn, an introduction closed):
 // Withdraws reports whether typ is one of them and, if so, whether its body

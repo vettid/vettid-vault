@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -1060,6 +1061,7 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
+	defer func() { m.stateNoCache = false }() // §7.5: set for this request only
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
@@ -1223,6 +1225,16 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if _, dup := m.ephemeralSeen[key]; dup {
 			return ackNow
 		}
+		// §7.5: a connection's ephemeral message that can store something
+		// (a location update with history, say) is checked as a durable
+		// one is; call signalling, which stores nothing past its capped
+		// history, passes.
+		if p.Kind == KindConnection && !strings.HasPrefix(in.Type, "call.") {
+			if ok, conv := m.stateRoom(p.ID, m.stateInCost(raw)); !ok {
+				m.stateFull(p, in.ID, conv, now)
+				return ackNow
+			}
+		}
 		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp, m.relayRotation())
 	}
 	if !eph && p.Kind == KindConnection && !m.rateAllow(p.ID, now) {
@@ -1248,8 +1260,19 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).
 		if p.Kind == KindConnection && in.Type != "connection.removed" {
-			if ok, conv := m.stateRoom(p.ID, stateInCost(raw)); !ok {
+			if ok, conv := m.stateRoom(p.ID, m.stateInCost(raw)); !ok {
 				m.stateFull(p, in.ID, conv, now)
+				return ackAfterFlush
+			}
+		}
+		// §7.5: a device's or an agent's request is checked here too,
+		// before it is recorded: past the limit, one not on the list of
+		// what still goes through is answered limit, from memory, and
+		// leaves nothing behind; one on the list is counted, and its
+		// answer is not kept for copies (stateNoCache).
+		if p.Kind != KindConnection && te != nil && in.Re == "" && te.request(p.Kind) {
+			if !m.stateAdmit(in.Type, raw) {
+				m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
 				return ackAfterFlush
 			}
 		}
@@ -1434,16 +1457,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	handled = true
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
-	var body json.RawMessage
-	var herr error
-	if req && p.Kind != KindConnection && !m.stateAdmits(in.Type, raw) {
-		// §7.5: past the state's limit, a device's or an agent's request
-		// is refused unless it is on the list of what still goes through
-		// (reads, deletes and removals, the security steps).
-		herr = LimitError("storage", m.stateLimit())
-	} else {
-		body, herr = te.handler.Handle(ctx, s, in)
-	}
+	body, herr := te.handler.Handle(ctx, s, in)
 	if herr != nil && !errors.Is(herr, ErrDeferred) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
 		// DEK replacement changes nothing more: the `next` part is dropped
@@ -1582,7 +1596,10 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 		c.Body = cached
 		keep = &c
 	}
-	if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
+	if m.stateNoCache {
+		// §7.5: past the state's limit, a request on the list of what
+		// still goes through is answered, its answer not kept for copies.
+	} else if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
 		if old, ok := m.st.Responses[key]; ok {
 			suite.Wipe(old.Inner) // replaced: the older answer's plaintext goes
 		}

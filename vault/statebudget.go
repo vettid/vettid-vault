@@ -1,9 +1,12 @@
 package vault
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"time"
+
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // §7.5 (0.100.34): the state's limit, a stopgap until conversations move
@@ -63,30 +66,37 @@ func (m *Manager) measureState(pt []byte) {
 			}
 		}
 	}
-	for k, t := range m.st.SeenInner {
+	for k := range m.st.SeenInner {
 		if c, _, ok := strings.Cut(k, "|"); ok {
-			conn[c] += seenEntrySize(k, t)
+			if _, isConn := m.st.Connections[c]; isConn {
+				conn[c] += seenEntrySize(k)
+			}
 		}
 	}
 	for k, r := range m.st.Responses {
 		if c, _, ok := strings.Cut(k, "|"); ok {
-			if b, err := json.Marshal(r); err == nil {
-				conn[c] += len(k) + len(b) + 4
+			if _, isConn := m.st.Connections[c]; isConn {
+				conn[c] += responseEntrySize(k, r)
 			}
 		}
 	}
 	for id, p := range m.st.Connections {
 		if b, err := json.Marshal(p); err == nil {
 			conn[id] += len(b)
+			suite.Wipe(b) // a record holds its epochs' keys
 		}
 	}
 	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown}
 }
 
-// seenEntrySize is a dedupe mark's stored size: "key":"time", in a map.
-func seenEntrySize(k string, t time.Time) int {
-	b, _ := json.Marshal(t)
-	return len(k) + len(b) + 4
+// seenEntrySize bounds a dedupe mark's stored size: "key":"time", in a
+// map (a time is at most 37 bytes as JSON, RFC 3339 with nanoseconds).
+func seenEntrySize(k string) int { return len(k) + 37 + 4 }
+
+// responseEntrySize bounds a kept answer's stored size, without encoding
+// its plaintext: "key":{"inner":"base64","expires":"time"}.
+func responseEntrySize(k string, r CachedResponse) int {
+	return len(k) + 4 + base64.StdEncoding.EncodedLen(len(r.Inner)) + len(`{"inner":"","expires":}`) + 37
 }
 
 // stateRoom reports whether n more bytes fit: the uncapped parts under
@@ -111,12 +121,26 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 	return true, false
 }
 
-// stateInCost bounds what a message of inner plaintext raw adds to the
-// state, as stored: its text escaped (at most six bytes a byte) and its
-// marks and kept answer.
-func stateInCost(raw []byte) int {
-	return 6*len(raw) + stateMarkCost
+// stateInCost bounds what a message adds to the state, as stored, from
+// raw, its sealed envelope (longer than its plaintext): its text escaped
+// (at most six bytes a byte), a copy for each device (message.new, sealed
+// and in base64: at most two bytes a byte), and its marks and kept answer.
+func (m *Manager) stateInCost(raw []byte) int { return m.stateInCostN(len(raw)) }
+
+func (m *Manager) stateInCostN(n int) int {
+	return (6+2*len(m.st.Devices))*n + stateMarkCost
 }
+
+// stateFits reports whether n more bytes fit under the limit, and takes
+// them if so.
+func (m *Manager) stateFits(n int) bool {
+	ok, _ := m.stateRoom("", n)
+	return ok
+}
+
+// stateCharge counts n bytes taken in whatever the limit (what still goes
+// through past it).
+func (m *Manager) stateCharge(n int) { m.size.grown += n }
 
 // stateFull drops a connection's message past the limit (§7.5): acked,
 // without a dedupe mark (its msg_id mark is taken back too), audited
@@ -168,6 +192,7 @@ func (m *Manager) stateTrimAtUnlock() {
 		return
 	}
 	m.measureState(pt)
+	suite.Wipe(pt) // the state's plaintext: wiped as persistState wipes its copy
 	if m.size.used > m.stateLimit() && len(m.st.Responses) > 0 {
 		m.st.Responses = map[string]CachedResponse{}
 		m.dirty = true
@@ -206,16 +231,21 @@ func (m *Manager) unsavedWait() time.Duration {
 	return min(time.Second<<min(n-1, 10), 10*time.Minute)
 }
 
-// stateAdmits reports whether a device's or an agent's request of type
-// typ, of inner plaintext raw, goes through (§7.5): one on the list of
-// what still goes through at the limit always does; any other only if
-// it fits.
-func (m *Manager) stateAdmits(typ string, raw []byte) bool {
+// stateAdmit reports whether a device's or an agent's request of type typ
+// goes through (§7.5), raw being its sealed envelope: one on the list of
+// what still goes through always does, and is counted; past the limit its
+// answer is not kept for copies (stateNoCache). Any other goes through
+// only if it fits.
+func (m *Manager) stateAdmit(typ string, raw []byte) bool {
+	n := m.stateInCost(raw)
 	if StateLimitPasses(typ) {
+		if !m.stateFits(n) {
+			m.stateCharge(n)
+			m.stateNoCache = true
+		}
 		return true
 	}
-	ok, _ := m.stateRoom("", stateInCost(raw))
-	return ok
+	return m.stateFits(n)
 }
 
 // StateLimitPasses reports whether a request of type typ goes through
@@ -269,20 +299,25 @@ var stateLimitList = map[string]bool{
 	"credential.alarm.confirm": true, "approval.decide": true, "connection.rotation.resolve": true,
 	"relay.token.refresh": true, "device.transfer.create": true, "device.transfer.approve": true,
 	"device.session.request": true, "device.session.approve": true,
+	// A replaced push registration (capped), so the member still hears;
+	// decisions on what a peer asked (declines free room); settings, so
+	// that the member can turn off what fills the state.
+	"push.register": true, "push.confirm": true, "share.decide": true, "grant.decide": true,
+	"action.respond": true, "settings.set": true,
 	// Refused at the limit: everything that adds.
-	"account.name.set": false, "action.configure": false, "action.invoke": false, "action.respond": false,
+	"account.name.set": false, "action.configure": false, "action.invoke": false,
 	"agent.request": false, "call.permission.set": false, "call.start": false,
 	"connection.approve": false, "connection.asks.resume": false,
 	"connection.authenticate.approve": false, "connection.authenticate.request": false,
 	"connection.invite.accept": false, "connection.invite.create": false, "connection.update": false,
 	"credential.create": false, "critical-secret-use.approve": false, "critical-secret-use.request": false,
 	"device.pair.approve": false, "device.pair.create": false, "grant.catalog": false,
-	"grant.decide": false, "grant.fetch": false, "grant.request": false, "guide.sync": false,
+	"grant.fetch": false, "grant.request": false, "guide.sync": false,
 	"intro.accept": false, "intro.create": false, "item.put": false, "item.sensitivity": false,
 	"item.tag": false, "leash.agent.resume": false, "leash.grant.issue": false, "leash.item.set": false,
 	"location.history.share": false, "location.request": false, "location.share.start": false,
 	"message.send": false, "presence.query": false, "presence.set": false, "profile.set": false,
-	"push.confirm": false, "push.register": false, "settings.set": false, "share.decide": false,
+
 	"share.rule.set": false, "tag.merge": false, "tag.set": false, "vote.cast": false,
 	"vote.check": false, "vote.closed": false, "vote.confirm": false, "vote.evidence": false,
 	"vote.extended": false, "vote.proposal": false, "vote.results.submit": false,

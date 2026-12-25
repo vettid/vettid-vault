@@ -333,6 +333,7 @@ func (m *Manager) endAccess(ctx context.Context, p *Peer, notify bool, reason, e
 // approval's id, or the error code the request was answered with instead
 // (limit, internal).
 func (m *Manager) hold(p *Peer, in *envelope.Inner, key string, volatile bool, a Approval, now time.Time) (id, code string) {
+	m.stateCharge(m.stateInCostN(len(in.Body))) // §7.5: the held copy counts
 	return m.holdAs(p, in, nil, key, volatile, a, now)
 }
 
@@ -507,6 +508,10 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 		code = "session_required"
 	case !m.credentialReady():
 		code = "credential_required"
+	case !StateLimitPasses(in.Type) && !m.stateFits(m.stateInCostN(len(h.Inner))):
+		// §7.5: an approved request is checked against the state's limit
+		// when it runs, as one sent at once is.
+		code = "limit"
 	}
 	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, approved: true}
 	if p.Kind == KindAgent {
@@ -519,6 +524,9 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 		var body json.RawMessage
 		if code == "credential_required" && m.credentialExists() {
 			body = NoHolderBody // a credential without a live holder (§3.5.9, 0.52.0)
+		}
+		if code == "limit" {
+			body = limitBody("storage", m.stateLimit(), -1)
 		}
 		m.respondErrorBody(p, in, key, code, "", body, now)
 		return code

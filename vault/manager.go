@@ -699,6 +699,7 @@ type Manager struct {
 	// grows with it); size is the state's measure.
 	unsavedFails int
 	size         stateSize
+	stateNoCache bool // §7.5: this request's answer is not kept for copies
 }
 
 // unlocked counts the managers in this process that hold a DEK.

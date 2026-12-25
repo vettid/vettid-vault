@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 // sbSend has a send b n messages of a type b does not know (each answered
@@ -318,25 +319,30 @@ func firstConn0(m *Manager) string {
 }
 
 // §7.5: past the limit, a device's request is refused unless its type is
-// on the list of what still goes through; a listed one passes, and a
-// request that fits counts until the next write.
-func TestStateAdmits(t *testing.T) {
+// on the list of what still goes through; a listed one passes, is
+// counted, and past the limit its answer is not kept for copies.
+func TestStateAdmit(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
-	d.m.opt.StateLimit = 100_000
+	d.m.opt.StateLimit = 1_000_000
 	raw := make([]byte, 1000)
-	d.m.size = stateSize{used: 100_000 - stateInCost(raw) - 10}
-	if !d.m.stateAdmits("message.send", raw) {
+	d.m.size = stateSize{used: 1_000_000 - d.m.stateInCost(raw) - 10}
+	if !d.m.stateAdmit("message.send", raw) || d.m.stateNoCache {
 		t.Fatal("refused with room")
 	}
-	if d.m.stateAdmits("message.send", raw) || d.m.stateAdmits("item.put", raw) {
+	if d.m.stateAdmit("message.send", raw) || d.m.stateAdmit("item.put", raw) {
 		t.Fatal("past the limit, a request that adds went through")
 	}
-	for _, typ := range []string{"message.delete", "connection.remove", "vault.lock", "pin.change", "device.unlink", "leash.grant.revoke", "message.list"} {
-		if !d.m.stateAdmits(typ, raw) {
-			t.Fatalf("%s refused past the limit", typ)
+	before := d.m.size.grown
+	for _, typ := range []string{"message.delete", "connection.remove", "vault.lock", "pin.change", "device.unlink", "leash.grant.revoke", "feed.list", "push.register"} {
+		d.m.stateNoCache = false
+		if !d.m.stateAdmit(typ, raw) || !d.m.stateNoCache {
+			t.Fatalf("%s refused past the limit, or its answer kept", typ)
 		}
+	}
+	if d.m.size.grown <= before {
+		t.Fatal("what passed past the limit was not counted")
 	}
 }
 
@@ -371,12 +377,44 @@ func TestStateLimitConnectionRemovedPasses(t *testing.T) {
 	}
 }
 
+// deliverSink stores what a connection sends it and notifies every
+// device of it, as messaging stores a message.deliver and sends
+// message.new (§7.5's estimate must bound both).
+type deliverSink struct{ got []string }
+
+func (f *deliverSink) Name() string { return "deliversink" }
+func (f *deliverSink) Types() []TypeSpec {
+	return []TypeSpec{{Type: "x.deliver", From: []string{KindConnection}}}
+}
+func (f *deliverSink) Load(json.RawMessage) error { return nil }
+func (f *deliverSink) Save() (json.RawMessage, error) {
+	return json.Marshal(f.got)
+}
+func (f *deliverSink) Handle(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
+	var b struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(in.Body, &b); err != nil {
+		return nil, err
+	}
+	f.got = append(f.got, b.Text)
+	s.NotifyDevices("x.new", in.Body)
+	return nil, nil
+}
+
 // §7.5: the estimate between two writes is an upper bound. After a batch
-// of random inputs (texts with escapes, of random sizes), the state's
-// real growth, as the next write encodes it, never exceeds what the
-// inputs were estimated at.
+// of random inputs (texts with escapes, of random sizes) that are stored
+// and sent to each device, the state's real growth, as the next write
+// encodes it, never exceeds what the inputs were estimated at.
 func TestStateEstimateBoundsGrowth(t *testing.T) {
 	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	b.m.addFeature(&deliverSink{})
+	devices := len(b.m.st.Devices)
+	b.m.mu.Unlock()
+	if devices == 0 {
+		t.Fatal("setup: no device to notify")
+	}
 	r := rand.New(rand.NewPCG(3, 5))
 	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
 	for round := range 12 {
@@ -387,9 +425,9 @@ func TestStateEstimateBoundsGrowth(t *testing.T) {
 		a.m.mu.Lock()
 		for _, p := range a.m.st.Connections {
 			for range n {
-				text := strings.Repeat(string("<a\x01 "[r.IntN(4)]), r.IntN(3000))
+				text := strings.Repeat(string("<a\x01\u2028"[r.IntN(4)]), r.IntN(3000))
 				body, _ := json.Marshal(map[string]string{"text": text})
-				a.m.sendTo(p, "x.budget", body, a.m.now())
+				a.m.sendTo(p, "x.deliver", body, a.m.now())
 			}
 		}
 		a.m.mu.Unlock()
@@ -406,6 +444,7 @@ func TestStateEstimateBoundsGrowth(t *testing.T) {
 		if grown == 0 || after-before > grown {
 			t.Fatalf("round %d: %d inputs grew the state by %d, estimated %d", round, n, after-before, grown)
 		}
+		t.Logf("round %d: %d inputs, %d devices: grew %d, estimated %d", round, n, devices, after-before, grown)
 		srTake(t, b, a)
 	}
 }
@@ -446,7 +485,33 @@ func TestStateAtTheLimitUnlocksAgain(t *testing.T) {
 			t.Fatalf("unlock %d's write: %v (last stored %d, object limit %d)", i, err, ss.last(), ss.max)
 		}
 	}
+	// Once more with the state past the limit (the limit lowered below it,
+	// as an estimate's error could leave it): the unlock drops the kept
+	// answers, and its write is stored.
+	if err := m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	opts.StateLimit = ss.last() / 2
+	m, _, err := Unlock(context.Background(), UnlockParams{Options: opts, VaultID: b.vid, PIN: testPIN, UnlockSecret: testSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer m.Crash()
+	m.mu.Lock()
+	answers := len(m.st.Responses)
+	m.mu.Unlock()
+	if answers == 0 {
+		t.Fatal("setup: no kept answers to drop")
+	}
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("the unlock's write past the limit: %v", err)
+	}
+	m.mu.Lock()
+	left := len(m.st.Responses)
+	m.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("past the limit, %d of %d kept answers stayed at the unlock", left, answers)
+	}
 	if len(ss.refused) != 0 {
 		t.Fatalf("%d writes refused", len(ss.refused))
 	}

@@ -309,9 +309,12 @@ type rpWorld struct {
 	// (sent[s], by inner id) must be handled exactly once by the other side
 	// (r29Fx.gotIDs): note-lost@s, note-duplicate@s.
 	sent      [2][]string
-	noteBytes map[string]string    // a note's bytes as queued -> its inner id
-	epochAt   [2]rpEpochSeen       // side s's current epoch and since when (seen at each pull)
-	ttlNote   map[string]bool      // a copy the relay dropped at T
+	noteBytes map[string]string // a note's bytes as queued -> its inner id
+	epochAt   [2]rpEpochSeen    // side s's current epoch and since when (seen at each pull)
+	ttlNote   map[string]bool   // a copy the relay dropped at T
+	// ttlAt is where each such copy was dropped: its mailbox and msg_id,
+	// so the oracle can tell whether a telling covered it (rk14Covers).
+	ttlAt     map[string][]rpDropped
 	quotaNote map[string]bool      // a deposit of it refused for the standing quota (R29RP_REFRESH)
 	quotaLast map[string]time.Time // when it was last refused for it
 	sealed    map[string]rpSeal    // what each note deposit's bytes carried, seen at the relay (the sender live)
@@ -790,6 +793,7 @@ func (w *rpWorld) expire() {
 				w.expired++
 				if x.note != "" {
 					w.ttlNote[x.note] = true
+					w.ttlAt[x.note] = append(w.ttlAt[x.note], rpDropped{mb: x.mb, id: x.m.MsgID})
 				}
 				d := fmt.Sprintf("%s %s from %d (deposited %s) dropped at T", x.m.MsgID, x.typ, x.from, x.at.Format("01-02 15:04"))
 				w.drops = append(w.drops, w.f.clk.Format("01-02 15:04 ")+d)
@@ -1396,6 +1400,51 @@ const rpToldResidual = "residual:told-after-5xx (#6875)"
 // run it twice). Counted apart, accepted.
 const rpCrashToldResidual = "residual:told-after-crash (#6875)"
 
+// rpDropped is a copy the relay dropped at T: its mailbox and msg_id.
+type rpDropped struct{ mb, id string }
+
+// rk14Covers reports whether a telling covers a copy of side s's note id
+// that the relay dropped at T: the receiver told s, and the relay
+// accepted the telling (§3.4.2 RK14 step 2), that it stopped collecting
+// that mailbox with a last_msg_id below the copy's; or s recorded such a
+// telling (step 4). RK14's re-deposit, not the lock, then decides whether
+// the note arrives, so it is never excused as dropped at T. The
+// receiver's side counts too, so that a sender that ignores tellings
+// fails.
+func (w *rpWorld) rk14Covers(s int, id string) bool {
+	below := func(last, msg string) bool {
+		return last == "" || msgIDBefore(strings.ToUpper(last), strings.ToUpper(msg))
+	}
+	for _, d := range w.ttlAt[id] {
+		if st := w.f.m(1 - s).st; st != nil {
+			for _, p := range st.Connections {
+				for _, h := range p.TellDedupe {
+					if h.Mailbox == d.mb && !h.Until.IsZero() && below(h.LastMsgID, d.id) {
+						return true
+					}
+				}
+			}
+		}
+		if st := w.f.m(s).st; st != nil {
+			for _, p := range st.Connections {
+				if p.Keep == nil {
+					continue
+				}
+				if t, ok := p.Keep.Told[d.mb]; ok && below(t.LastMsgID, d.id) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ttlExcused: a note the relay dropped at T in a run with a lock longer
+// than T, and that no telling covers (rk14Covers): the lock residual.
+func (w *rpWorld) ttlExcused(s int, id string, over, single bool) bool {
+	return w.ttlNote[id] && (over || single) && !w.rk14Covers(s, id)
+}
+
 // notesUnaccounted is the note oracle for a run that ends stale: a note
 // not handled must still wait in its sender's outbox or have been told
 // (drop.undelivered_* with its id), unless excused as notesLost excuses.
@@ -1409,9 +1458,9 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 		o := 1 - s
 		got := w.f.handledIDs(o)
 		m := w.f.m(s)
-		bad := false
+		bad, toldBad := false, false
 		for _, id := range w.sent[s] {
-			if got[id] > 0 || w.ttlNote[id] && (over || single) {
+			if got[id] > 0 || w.ttlExcused(s, id, over, single) {
 				continue
 			}
 			waiting, told := false, false
@@ -1425,13 +1474,24 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 					told = true
 				}
 			}
-			if !waiting && !told {
+			switch {
+			case waiting || told:
+			case w.toldHow(s, id) == rpToldFallback:
+				// Told by an RK14 fallback (keep_unconfirmed and the like):
+				// counted as note-told, as notesLost counts it, still a
+				// failure.
+				toldBad = true
+				w.logf("note %s from %d told by a fallback end, at a stale end", id, s)
+			default:
 				bad = true
 				w.logf("note %s from %d unaccounted at a stale end", id, s)
 			}
 		}
 		if bad {
 			why = append(why, fmt.Sprintf("note-lost@%d", s))
+		}
+		if toldBad {
+			why = append(why, fmt.Sprintf("note-told@%d", s))
 		}
 	}
 	for _, x := range lost {
@@ -1461,7 +1521,7 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 			case n > 1:
 				dup = true
 			case n == 1:
-			case w.ttlNote[id] && (over || single):
+			case w.ttlExcused(s, id, over, single):
 			// The quota-wait and lock-wait residuals are no longer excused:
 			// card GC #6875's re-stamp at deposit closes both (a note that
 			// waited past 16 days with no key change and no attempt is
@@ -1587,7 +1647,7 @@ func rpNewWorld(t *testing.T, rs uint64, verbose bool, md rpModes) *rpWorld {
 	fx = f
 	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: md,
 		noteBytes: map[string]string{}, noteAhead: map[string]string{},
-		ttlNote: map[string]bool{}, quotaNote: map[string]bool{}, staleNote: map[string]bool{}, fiveNote: map[string]bool{},
+		ttlNote: map[string]bool{}, ttlAt: map[string][]rpDropped{}, quotaNote: map[string]bool{}, staleNote: map[string]bool{}, fiveNote: map[string]bool{},
 		crashNote: map[string]bool{},
 		quotaLast: map[string]time.Time{}, sealed: map[string]rpSeal{}, lockNote: map[string]bool{},
 		srng: rand.New(rand.NewPCG(rs, 11))}

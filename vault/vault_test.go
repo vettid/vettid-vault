@@ -760,32 +760,39 @@ func TestPeerRateBucket(t *testing.T) {
 	now := time.Now()
 	n := 0
 	for range PeerBucketSize + 100 {
-		if m.bucketTake("p", "message.deliver", now) {
+		if m.bucketTake("p", "message.deliver", false, now) {
 			n++
 		}
 	}
 	if n != PeerBucketSize {
 		t.Fatalf("a full bucket took %d", n)
 	}
-	if !m.bucketTake("p", "message.receipt", now) || !m.bucketTake("p", TypeAttStatus, now) {
+	if !m.bucketTake("p", "message.receipt", false, now) || !m.bucketTake("p", TypeAttStatus, false, now) {
 		t.Fatal("receipts used up by messages")
 	}
-	if m.bucketTake("p", "message.deliver", now.Add(500*time.Millisecond)) {
+	if m.bucketTake("p", "message.deliver", false, now.Add(500*time.Millisecond)) {
 		t.Fatal("refilled within a second")
 	}
 	took := 0
 	for range 100 {
-		if m.bucketTake("p", "message.deliver", now.Add(time.Minute)) {
+		if m.bucketTake("p", "message.deliver", false, now.Add(time.Minute)) {
 			took++
 		}
 	}
 	if took != PeerBucketRefill {
 		t.Fatalf("a minute refilled %d, want %d", took, PeerBucketRefill)
 	}
-	if !m.bucketTake("q", "message.deliver", now) {
+	if !m.bucketTake("q", "message.deliver", false, now) {
 		t.Fatal("another connection's bucket is shared")
 	}
-	if m2 := (&Manager{}); m2.rateBucket("p", now).msg != PeerBucketSize {
+	if !m.bucketTake("p", "identity.rotate", true, now) {
+		t.Fatal("upkeep used up by messages")
+	}
+	if inboundUpkeep("relay.unknown", false) || !inboundUpkeep("relay.token.issued", true) || !inboundUpkeep("profile.update", true) ||
+		inboundUpkeep("message.deliver", true) || inboundUpkeep("att.x", true) {
+		t.Fatal("inboundUpkeep")
+	}
+	if m2 := (&Manager{}); m2.rateBucket("p", now).msg != PeerBucketSize || m2.rateBucket("p", now).upk != PeerBucketSize {
 		t.Fatal("a new start's bucket is not full")
 	}
 }

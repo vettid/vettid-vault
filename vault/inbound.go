@@ -1229,14 +1229,14 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
-		// §7.3 (0.100.33): a connection's member messages, receipts and
-		// statuses take from its buckets, after the dedupe check and the ts
-		// window (a copy, or a message refused for its ts, takes nothing)
-		// and before the inner id is recorded, so that a later copy is not
-		// taken for one already handled. Upkeep takes from neither: the
-		// token's quota bounds it. Past the bucket: acked, dropped and
-		// audited; neither member is told (§8.3 Residuals).
-		if p.Kind == KindConnection && !inboundUpkeep(in.Type) && !m.bucketTake(p.ID, in.Type, now) {
+		// §7.3 (0.100.33): a connection's durable messages take from its
+		// buckets (member messages, receipts and statuses, upkeep), after
+		// the dedupe check and the ts window (a copy, or a message refused
+		// for its ts, takes nothing) and before the inner id is recorded,
+		// so that a later copy is not taken for one already handled. Past
+		// the bucket: acked, dropped and audited; neither member is told
+		// (§8.3 Residuals).
+		if p.Kind == KindConnection && !m.bucketTake(p.ID, in.Type, inboundUpkeep(in.Type, te != nil), now) {
 			m.auditRef(now, "rate_limited", p.ID, in.ID)
 			return ackAfterFlush
 		}

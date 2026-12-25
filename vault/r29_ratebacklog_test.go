@@ -63,21 +63,19 @@ func TestRateLimitBacklogFromTheSenderAway(t *testing.T) {
 	}
 }
 
-// A flood is cut once the bucket is empty, and refills at 60 a minute; a
-// copy of a message already handled takes nothing from the bucket.
+// A flood is cut once the bucket is empty, and refills at 60 a minute.
 func TestRateLimitFloodBounded(t *testing.T) {
 	w := rpNewWorld(t, 34107, false, rpModes{})
 	const p, q = 0, 1
 	pid := ""
 	w.do(p, func(m *Manager, peer *Peer) {
 		pid = peer.ID
-		m.buckets = map[string]*peerBucket{pid: {msg: 3, rcpt: PeerBucketSize, at: w.f.clk}}
+		m.buckets = map[string]*peerBucket{pid: {msg: 3, rcpt: PeerBucketSize, upk: PeerBucketSize, at: w.f.clk}}
 	})
 	for i := 0; i < 5; i++ {
 		w.exec(rpAction{Op: rpSend, A: q}, nil)
 	}
 	w.pullBoth()
-	w.collect(p, 1, true, false, nil) // the first, leased: given again below
 	w.collect(p, 32, false, false, nil)
 	got := w.f.handledIDs(p)
 	n := 0
@@ -85,7 +83,7 @@ func TestRateLimitFloodBounded(t *testing.T) {
 		n += got[id]
 	}
 	if n != 3 {
-		t.Fatalf("handled %d of 5 with a bucket of 3 (a copy must take nothing)", n)
+		t.Fatalf("handled %d of 5 with a bucket of 3", n)
 	}
 	rl := 0
 	for _, a := range w.f.m(p).st.Audit {
@@ -112,5 +110,43 @@ func TestRateLimitFloodBounded(t *testing.T) {
 	}
 	if n != PeerBucketRefill {
 		t.Fatalf("handled %d of 70 a minute later, want %d", n, PeerBucketRefill)
+	}
+}
+
+// A copy takes nothing from the bucket: Q's deposit of X is stored as mA
+// but its answer is lost, and Q's retry lands as mB, a fresh msg_id with
+// the same inner id (§8.2 layer 2). With room for 2, X (mA), its copy
+// (mB) and Y are all accounted for: X and Y handled once, nothing dropped.
+func TestRateLimitCopyTakesNothing(t *testing.T) {
+	w := rpNewWorld(t, 34108, false, rpModes{lost: true})
+	const p, q = 0, 1
+	w.do(p, func(m *Manager, peer *Peer) {
+		m.buckets = map[string]*peerBucket{peer.ID: {msg: 2, rcpt: PeerBucketSize, upk: PeerBucketSize, at: w.f.clk.Add(time.Hour)}}
+	})
+	w.fail[q] = 1 // X: stored, its answer lost
+	w.exec(rpAction{Op: rpSend, A: q}, nil)
+	w.pullBoth()
+	for i := 0; i < 48*60 && len(w.q[p]) < 2; i++ { // Q's retry of X lands
+		w.f.advance(time.Minute)
+		w.pull(q)
+	}
+	if len(w.q[p]) != 2 {
+		t.Fatalf("setup: %d deposits of X waiting, want 2", len(w.q[p]))
+	}
+	w.exec(rpAction{Op: rpSend, A: q}, nil) // Y
+	w.pullBoth()
+	for i := 0; i < 3; i++ {
+		w.collect(p, 32, false, false, nil)
+	}
+	got := w.f.handledIDs(p)
+	for _, id := range w.sent[q] {
+		if got[id] != 1 {
+			t.Fatalf("%s handled %d times (a copy took from the bucket?)", id, got[id])
+		}
+	}
+	for _, a := range w.f.m(p).st.Audit {
+		if a.Event == "rate_limited" {
+			t.Fatal("a message dropped: the copy took from the bucket")
+		}
 	}
 }

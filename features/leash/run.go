@@ -165,8 +165,33 @@ func (f *Feature) itemRun(s *vault.Session, agent string, rules []itemspec.Agent
 		return nil, errNotFound
 	}
 	f.note(s, agent, f.agent(s, agent), vault.Activity{Kind: KindRun, Ref: r.ItemID, Feed: true})
-	s.CacheResponseAs(runCached(r.ItemID, r.FieldID)) // no value in the response cache (#14595)
-	return strictjson.NewBuilder().String("item_id", r.ItemID).String("field_id", r.FieldID).String("value", value).Bytes(), nil
+	s.CacheResponseAs(runCached(r.ItemID, r.FieldID)) // no value or folders in the response cache (#14595)
+	b := strictjson.NewBuilder().String("item_id", r.ItemID).String("field_id", r.FieldID).String("value", value)
+	if j.Folders {
+		b = b.Raw("folders", answerFolders(j))
+	}
+	return b.Bytes(), nil
+}
+
+// answerFolders is an item.run answer's folders (§10.11, 0.100.31): the
+// folders entries the run's cwd and output matched, {path, write} each,
+// from the judgment the answer is given on; an approved run's are those
+// its approval showed (showsFolders). {} for a run with inputs only. The
+// connector decides on it where the program runs and whether it may
+// write, not on its catalog, which can be older than the approval, or
+// lack an item whose last use this run spent.
+func answerFolders(j itemspec.RunJudgement) json.RawMessage {
+	entry := func(f *itemspec.Folder) json.RawMessage {
+		return strictjson.NewBuilder().String("path", f.Path).Bool("write", f.Write).Bytes()
+	}
+	b := strictjson.NewBuilder()
+	if j.CwdFolder != nil {
+		b = b.Raw("cwd", entry(j.CwdFolder))
+	}
+	if j.OutputFolder != nil {
+		b = b.Raw("output", entry(j.OutputFolder))
+	}
+	return b.Bytes()
 }
 
 // recordPin records the approved run's sha256 and program as the matched

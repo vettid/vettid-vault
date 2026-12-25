@@ -1260,6 +1260,9 @@ func (m *Manager) housekeeping(now time.Time) {
 	// all (not per run), the contacts heard from most recently first (they
 	// answer and free their place soonest), among equals the longest
 	// overdue; the rest keep their current key and wait for a place.
+	// Reconnects first (a contact whose token ended cannot be reached; one
+	// waiting for a rekey still can), then the rekeys.
+	m.refreshHeld(now)
 	sort.SliceStable(rekeys, func(i, j int) bool {
 		a, b := rekeys[i], rekeys[j]
 		if !a.LastActiveAt.Equal(b.LastActiveAt) {
@@ -1268,14 +1271,11 @@ func (m *Manager) housekeeping(now time.Time) {
 		return m.sessions[a.ID].Current().Created().Before(m.sessions[b.ID].Current().Created())
 	})
 	for _, p := range rekeys {
-		if p.Kind == KindConnection && !m.stateFits(0) && m.rekeysOutstanding() >= stateUpkeepPerRun {
-			break
+		if p.Kind == KindConnection && (!m.upkeepRoom() || p.Standing.Token == "" || !now.Before(p.Standing.Exp)) {
+			continue // past the limit, no place now; or its reconnect makes the new epoch
 		}
-		if !m.upkeepDo(p, func() { m.startRekey(p, now) }) {
-			break
-		}
+		m.upkeepDo(p, func() { m.startRekey(p, now) }) // devices are never held back here
 	}
-	m.refreshHeld(now)
 	if !m.holdAnswers {
 		m.sendHeldAnswers(now) // §10.4.1: the neutral answers that are due
 	}

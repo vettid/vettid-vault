@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -216,14 +217,18 @@ func (m *Manager) issueToMarked(p *Peer, kind string, prompt bool, now time.Time
 // refreshHeld asks peers for fresh standing tokens when ours have < 3 days
 // left (§7.2), and starts reconnects for connections whose token expired.
 func (m *Manager) refreshHeld(now time.Time) {
-	for _, p := range m.allPeers() {
+	// §7.5: the contacts heard from most recently first (past the limit
+	// they take the places first).
+	peers := m.allPeers()
+	sort.SliceStable(peers, func(i, j int) bool { return peers[i].LastActiveAt.After(peers[j].LastActiveAt) })
+	for _, p := range peers {
 		if p.State != PeerActive || p.Standing.Token == "" && p.Kind != KindConnection || m.bWaitsFor(p, now) {
 			continue // B waits for the batch's messages (tickPendingB) and decides first
 		}
 		if p.Standing.Token == "" || !now.Before(p.Standing.Exp) {
 			// Expired, or (0.88.2 §8.6) none held after a token_revoked;
 			// not while carried tokens wait (0.88.2 §6.3.1).
-			if p.Kind == KindConnection { // §7.5: past the limit, 8 a run
+			if p.Kind == KindConnection && m.upkeepRoom() { // §7.5: past the limit, 8 outstanding
 				m.upkeepDo(p, func() { m.noStandingReconnect(p, now) })
 			}
 			continue

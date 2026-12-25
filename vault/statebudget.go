@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"sort"
 	"strings"
 	"time"
@@ -301,19 +302,28 @@ func (m *Manager) upkeepFor(p *Peer) bool {
 	return true
 }
 
-// rekeysOutstanding counts the rekeys of existing connections started and
-// not yet answered (each holds its record until hs.resp, up to
-// HandshakeTTL): past the limit, at most stateUpkeepPerRun in all (§7.5).
-func (m *Manager) rekeysOutstanding() int {
+// upkeepOutstanding counts the rekeys and reconnects of existing
+// connections started and not yet answered (each holds its record until
+// the contact answers, up to HandshakeTTL): past the limit, housekeeping
+// starts one only while fewer than stateUpkeepPerRun are outstanding in
+// all (§7.5); those a member's own step starts count, but do not wait.
+func (m *Manager) upkeepOutstanding() int {
 	n := 0
 	for _, og := range m.st.Outgoing {
-		if og.New == nil {
+		if og.New == nil && (og.Purpose == handshake.PurposeRekey || og.Purpose == handshake.PurposeReconnect) {
 			if p := m.st.Connections[og.PeerID]; p != nil {
 				n++
 			}
 		}
 	}
 	return n
+}
+
+// upkeepRoom reports whether housekeeping may start a contact's rekey or
+// reconnect now (§7.5): below the limit always; past it, while fewer than
+// stateUpkeepPerRun are outstanding.
+func (m *Manager) upkeepRoom() bool {
+	return m.stateFits(0) || m.upkeepOutstanding() < stateUpkeepPerRun
 }
 
 // upkeepDo runs one upkeep step for p within this run's places (§7.5): it
@@ -324,6 +334,9 @@ func (m *Manager) upkeepDo(p *Peer, step func()) bool {
 	had := m.upkeepDone[p.ID]
 	if !m.upkeepFor(p) {
 		return false
+	}
+	if had && p.Kind == KindConnection && !m.stateOutsideTake(stateUpkeepCost) {
+		return false // a further step in this run pays its own share
 	}
 	before := len(m.st.Outgoing) + len(m.st.Outbox) + len(m.st.Issued)
 	step()
@@ -574,11 +587,11 @@ const (
 	// upkeep (its rekey, its re-minted tokens) for at most this many
 	// contacts a run, the longest overdue first; the rest in later runs.
 	stateUpkeepPerRun = 8
-	// stateUpkeepCost bounds one contact's upkeep as stored: a rekey's
-	// queued hs.init and its pending epoch, and the re-minted tokens'
-	// records and relay.token.issued: 20,993 bytes measured
-	// (TestStateUpkeepCost).
-	stateUpkeepCost = 22 << 10
+	// stateUpkeepCost bounds one contact's upkeep as stored: a rekey (its
+	// queued hs.init and pending epoch) and the re-minted tokens (their
+	// records and relay.token.issued), 20,993 bytes measured
+	// (TestStateUpkeepCost), or a reconnect, 22,866 (TestStateReconnectCost).
+	stateUpkeepCost = 24 << 10
 	// stateOutsideBudget: past the limit, what one write may store outside
 	// a member's own step (stateOutsideTake): upkeep for stateUpkeepPerRun
 	// contacts, and answers, notices, feed items and what keep requests
@@ -597,10 +610,10 @@ const (
 //   - the room the unlock's own write needs (256 KiB);
 //   - strangers' pending connection requests (128 × 8.5 KiB);
 //   - what one write may store outside a member's own step past the
-//     limit (stateOutsideBudget: 8 contacts' upkeep, 22 KiB each, and
+//     limit (stateOutsideBudget: 8 contacts' upkeep, 24 KiB each, and
 //     32 KiB of answers, notices and feed items).
 //
-// The parent's object holds StateLimit and this, with about 232 KB to
+// The parent's object holds StateLimit and this, with about 215 KB to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {

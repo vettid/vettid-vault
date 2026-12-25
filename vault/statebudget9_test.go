@@ -58,6 +58,9 @@ func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
 	m.st.Connections[id] = p
 	m.sessions[id] = &handshake.Keyring{}
 	m.sessions[id].Activate(vfr.Epoch, now)
+	p.Reconnect = HeldToken{Token: "v4.public.VEVTVA", Exp: now.Add(365 * 24 * time.Hour)}
+	eid := vfr.Epoch.ID()
+	p.LastEpochID = append([]byte(nil), eid[:]...)
 	m.mu.Unlock()
 	return p
 }
@@ -78,7 +81,7 @@ func TestStateUpkeepBoundedPastTheLimit(t *testing.T) {
 	}
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
-	later := time.Now().Add(400 * 24 * time.Hour)
+	later := time.Now().Add(18 * 24 * time.Hour) // epochs and tokens due, the held ones not yet ended
 	d.m.now = func() time.Time { return later }
 	d.m.opt.StateLimit = 1 // past the limit
 	size := func() int {
@@ -93,10 +96,11 @@ func TestStateUpkeepBoundedPastTheLimit(t *testing.T) {
 		d.m.housekeeping(later)
 		grew := size() - before
 		now := map[string]bool{}
-		for _, it := range d.m.st.Issued[issued:] {
-			now[it.PeerID] = true
-			served[it.PeerID] = true
+		for id := range d.m.upkeepDone {
+			now[id] = true
+			served[id] = true
 		}
+		_ = issued
 		t.Logf("run %d: %d bytes stored, upkeep for %d contacts", run, grew, len(now))
 		if grew > stateOutsideBudget {
 			t.Fatalf("run %d stored %d bytes past the limit, more than its budget %d", run, grew, stateOutsideBudget)
@@ -412,7 +416,7 @@ func TestStateRekeyPlacesSilentAndActive(t *testing.T) {
 	d.m.outsideArmed = false
 	d.m.housekeeping(at)
 	if !d.m.hasOutgoing(active.ID, handshake.PurposeRekey) {
-		t.Fatalf("the active contact did not get a freed place (%d outstanding)", d.m.rekeysOutstanding())
+		t.Fatalf("the active contact did not get a freed place (%d outstanding)", d.m.upkeepOutstanding())
 	}
 	sendsWork("after")
 }
@@ -448,7 +452,7 @@ func TestStateRekeysNoneAnswering16Days(t *testing.T) {
 		d.m.now = func() time.Time { return at }
 		d.m.outsideArmed = false
 		d.m.housekeeping(at)
-		if o := d.m.rekeysOutstanding(); o > stateUpkeepPerRun {
+		if o := d.m.upkeepOutstanding(); o > stateUpkeepPerRun {
 			t.Fatalf("day %d: %d rekeys outstanding", day, o)
 		}
 		if g := size() - base; g > maxGrew {
@@ -458,5 +462,118 @@ func TestStateRekeysNoneAnswering16Days(t *testing.T) {
 	t.Logf("17 days, none answering: at most %d bytes over the start", maxGrew)
 	if maxGrew > stateUpkeepPerRun*stateUpkeepCost {
 		t.Fatalf("the state grew by %d bytes over 17 days, past eight outstanding rekeys' %d", maxGrew, stateUpkeepPerRun*stateUpkeepCost)
+	}
+}
+
+// H-a: housekeeping's reconnects (a contact's token ended) share the 8
+// places outstanding past the limit: 200 such contacts, one run a minute
+// for 30 runs, never more than 8 outstanding, and their records never more
+// than 8 reconnects'. (Re-minted tokens' records are another matter, left
+// open with the lead: they are logged here.)
+func TestStateReconnectsOutstandingBounded(t *testing.T) {
+	d := newDevFixture(t)
+	for i := 0; i < 200; i++ {
+		d.addSessionConn(t, i)
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	start := time.Now()
+	for _, p := range d.m.st.Connections { // their tokens fresh: the reconnects are measured
+		d.m.issueTo(p, TokStanding, start)
+		d.m.issueTo(p, TokReconnect, start)
+	}
+	d.m.opt.StateLimit = 1
+	size := func() int { // the reconnects' own records and queued hs.init
+		n := 0
+		for _, og := range d.m.st.Outgoing {
+			if _, isConn := d.m.st.Connections[og.PeerID]; !isConn {
+				continue // the member's own devices are not in the pool
+			}
+			raw, _ := json.Marshal(og)
+			n += len(raw)
+			for _, e := range d.m.st.Outbox {
+				if e.ID == og.InitOutbox && !e.Done {
+					n += d.m.outboxCost(len(e.Payload) + len(e.Held))
+				}
+			}
+		}
+		return n
+	}
+	base, maxGrew, started := size(), 0, false
+	for run := 0; run < 30; run++ {
+		at := start.Add(21*24*time.Hour + time.Duration(run)*time.Minute) // every standing token ended
+		d.m.now = func() time.Time { return at }
+		d.m.outsideArmed = false
+		d.m.housekeeping(at)
+		o := d.m.upkeepOutstanding()
+		if o > stateUpkeepPerRun {
+			t.Fatalf("run %d: %d rekeys and reconnects outstanding", run, o)
+		}
+		if o > 0 {
+			started = true
+		}
+		if g := size() - base; g > maxGrew {
+			maxGrew = g
+		}
+	}
+	if !started {
+		t.Fatal("no reconnect started: the test measured nothing")
+	}
+	t.Logf("30 runs: the reconnects' records at most %d bytes over the start; %d token records", maxGrew, len(d.m.st.Issued))
+
+	if maxGrew > stateUpkeepPerRun*stateUpkeepCost {
+		t.Fatalf("grew %d bytes", maxGrew)
+	}
+}
+
+// M-c: past the limit with 8 contacts' rekeys outstanding, a device's
+// rekey still starts.
+func TestStateDeviceRekeyNotHeldBack(t *testing.T) {
+	d := newDevFixture(t)
+	for i := 0; i < stateUpkeepPerRun; i++ {
+		d.addSessionConn(t, i)
+	}
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x9e)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 1
+	at := time.Now().Add(8 * 24 * time.Hour) // the device's 7 days and every contact's 24 hours passed
+	d.m.now = func() time.Time { return at }
+	for _, p := range d.m.st.Connections {
+		p.Standing.Exp = at.Add(30 * 24 * time.Hour)
+		d.m.startRekey(p, at)
+	}
+	if d.m.upkeepOutstanding() < stateUpkeepPerRun {
+		t.Fatalf("setup: %d outstanding", d.m.upkeepOutstanding())
+	}
+	d.m.outsideArmed = false
+	d.m.housekeeping(at)
+	if !d.m.hasOutgoing(desk.peer.ID, handshake.PurposeRekey) {
+		t.Fatal("the device's rekey was held back behind the contacts'")
+	}
+}
+
+// One contact's reconnect, as stored (its outgoing record, its queued
+// hs.init, what it revokes), within stateUpkeepCost.
+func TestStateReconnectCost(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addSessionConn(t, 1)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	size := func() int {
+		raw, _ := json.Marshal(d.m.st)
+		return len(raw)
+	}
+	at := time.Now().Add(21 * 24 * time.Hour) // its standing token ended
+	d.m.now = func() time.Time { return at }
+	before := size()
+	d.m.noStandingReconnect(p, at)
+	if !d.m.hasOutgoing(p.ID, handshake.PurposeReconnect) {
+		t.Fatal("setup: no reconnect started")
+	}
+	grew := size() - before
+	t.Logf("one contact's reconnect: %d bytes", grew)
+	if grew > stateUpkeepCost {
+		t.Fatalf("one contact's reconnect is %d bytes, more than %d", grew, stateUpkeepCost)
 	}
 }

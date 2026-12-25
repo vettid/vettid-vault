@@ -226,6 +226,29 @@ func TestLowS(t *testing.T) {
 	}
 }
 
+// The edges: n/2 is low, n/2 + 1 is not, and an s outside the group order
+// is left alone.
+func TestLowSEdges(t *testing.T) {
+	n := elliptic.P256().Params().N
+	add := func(a *big.Int, d int64) *big.Int { return new(big.Int).Add(a, big.NewInt(d)) }
+	top := add(new(big.Int).Lsh(big.NewInt(1), 256), -1)
+	for name, c := range map[string]struct{ s, want *big.Int }{
+		"0":       {new(big.Int), new(big.Int)},
+		"n/2":     {halfN, halfN},
+		"n/2 + 1": {add(halfN, 1), halfN},
+		"n - 1":   {add(n, -1), big.NewInt(1)},
+		"n":       {n, n},
+		"n + 1":   {add(n, 1), add(n, 1)},
+		"2^256-1": {top, top},
+	} {
+		raw := append(bytes.Repeat([]byte{7}, 32), c.s.FillBytes(make([]byte, 32))...)
+		want := append(bytes.Repeat([]byte{7}, 32), c.want.FillBytes(make([]byte, 32))...)
+		if got := lowS(raw); !bytes.Equal(got, want) {
+			t.Errorf("s = %s: %x, want %x", name, got[32:], want[32:])
+		}
+	}
+}
+
 // Neither signature is taken for the other, and neither message can be
 // read as the other.
 func TestSigAndEnvelopeApart(t *testing.T) {

@@ -224,6 +224,9 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 { // the flags after it would be ignored
+		return fmt.Errorf("manifest %s takes no argument %q, only flags", sub, fs.Arg(0))
+	}
 	pinned := func() ([]*ecdsa.PublicKey, error) {
 		var keys []*ecdsa.PublicKey
 		if *channel != "" || *cfgPath != "" {
@@ -383,17 +386,14 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 		if served {
 			return errServedInput
 		}
+		var envFile *newFile
 		if envelope {
 			// Before signing: a second envelope signature for a serial is
 			// one the log's monitor alarms on, so none is made for nothing.
-			if *out == "" {
-				return errors.New("-out is required")
-			}
-			if _, err := os.Lstat(*out); err == nil {
-				return fmt.Errorf("%s exists; an envelope is never overwritten", *out)
-			} else if !errors.Is(err, os.ErrNotExist) {
+			if envFile, err = createNew(*out); err != nil {
 				return err
 			}
+			defer envFile.discard()
 		}
 		var s *manifest.Served
 		var env []byte
@@ -454,7 +454,7 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 			}
 		}
 		if envelope {
-			if err := writeNew(*out, env); err != nil {
+			if err := envFile.publish(env); err != nil {
 				return err
 			}
 			printJSON(map[string]any{"key_id": keyID, "summary": manifesttool.Summarize(m)})
@@ -470,19 +470,6 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 }
 
 var errServedInput = errors.New("-in is already a served document; pass the manifest bytes")
-
-// writeNew writes a file that must not exist yet.
-func writeNew(path string, b []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(b)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return errors.Join(err, os.Remove(path)) // no half-written envelope
-	}
-	return nil
-}
 
 func manifestUsageErr() error {
 	fmt.Fprintln(os.Stderr, manifestUsage)

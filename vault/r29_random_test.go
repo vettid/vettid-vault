@@ -169,6 +169,11 @@ var rpTotals struct {
 	refreshes, refreshRuns, quotaed int // refreshes asked; runs with any; standing-quota refusals
 	granted                         int // refreshes the issuer granted
 	refusedRuns, spentRecs, recRuns int // R29RP_SPENT: runs with a refused quota refresh; reconnects after one; runs with any
+	// Notes not handled whatever the run's label (#435 review, R2): told as
+	// specified (an accepted end, the member told), and excused by a long
+	// lock, split by whether the sender's member was told in the end.
+	specRuns, specNotes                                   int
+	excusedRuns, excusedNotes, excusedTold, excusedUntold int
 }
 var rpJumps = [...]time.Duration{61 * time.Second, 10 * time.Minute, time.Hour + time.Second, 24*time.Hour + time.Second,
 	7*24*time.Hour + time.Second, 14*24*time.Hour + time.Second, 30*24*time.Hour + time.Second}
@@ -317,20 +322,22 @@ type rpWorld struct {
 	ttlAt map[string][]rpDropped
 	// rcvCovered and sndCovered latch rk14Covers per dropped copy during
 	// the run: the records it reads are pruned before the end (Keep.Told
-	// at 60 days, a hold at its 76). tellLost marks a side to which a
-	// relay.mailbox.closed was dropped at T, unseen: the other side's
-	// hold then does not count.
-	rcvCovered, sndCovered map[string]bool // by note|copy msg_id
-	tellLost               [2]bool
-	quotaNote              map[string]bool      // a deposit of it refused for the standing quota (R29RP_REFRESH)
-	quotaLast              map[string]time.Time // when it was last refused for it
-	sealed                 map[string]rpSeal    // what each note deposit's bytes carried, seen at the relay (the sender live)
-	lockNote               map[string]bool      // a copy accepted with no key change since its ts, after a lock of the sender's over 16 days since that ts
-	staleNote              map[string]bool      // a copy accepted with a ts over 16 days old, under an epoch current since that ts (no key change), after a standing-quota refusal of the sender's since that ts
-	noteAhead              map[string]string    // the note queued by the same side just before it (the entry ahead in the outbox, of the notes)
-	fiveNote               map[string]bool      // a deposit of it answered an injected 5xx (possibly stored, to the vault)
-	crashNote              map[string]bool      // waiting in its sender's outbox when the sender crashed (#6875: possibly tried)
-	lastRef                [2]time.Time
+	// at 60 days, a hold at its 76).
+	rcvCovered map[string]time.Time // by note|copy msg_id: the covering telling's 201
+	sndCovered map[string]bool
+	// tellDropped are the deposit times of the tellings to side s the
+	// relay dropped at T, unseen: a receiver's hold for one of them does
+	// not cover.
+	tellDropped [2][]time.Time
+	quotaNote   map[string]bool      // a deposit of it refused for the standing quota (R29RP_REFRESH)
+	quotaLast   map[string]time.Time // when it was last refused for it
+	sealed      map[string]rpSeal    // what each note deposit's bytes carried, seen at the relay (the sender live)
+	lockNote    map[string]bool      // a copy accepted with no key change since its ts, after a lock of the sender's over 16 days since that ts
+	staleNote   map[string]bool      // a copy accepted with a ts over 16 days old, under an epoch current since that ts (no key change), after a standing-quota refusal of the sender's since that ts
+	noteAhead   map[string]string    // the note queued by the same side just before it (the entry ahead in the outbox, of the notes)
+	fiveNote    map[string]bool      // a deposit of it answered an injected 5xx (possibly stored, to the vault)
+	crashNote   map[string]bool      // waiting in its sender's outbox when the sender crashed (#6875: possibly tried)
+	lastRef     [2]time.Time
 	// R29RP_RELAYROT: the relay's mailboxes (r29_relayrot_test.go)
 	rr *rrState
 }
@@ -804,7 +811,7 @@ func (w *rpWorld) expire() {
 					w.ttlAt[x.note] = append(w.ttlAt[x.note], rpDropped{mb: x.mb, id: x.m.MsgID})
 				}
 				if x.typ == peerwire.TypeRelayMailboxClosed {
-					w.tellLost[s] = true
+					w.tellDropped[s] = append(w.tellDropped[s], x.at)
 				}
 				d := fmt.Sprintf("%s %s from %d (deposited %s) dropped at T", x.m.MsgID, x.typ, x.from, x.at.Format("01-02 15:04"))
 				w.drops = append(w.drops, w.f.clk.Format("01-02 15:04 ")+d)
@@ -1431,7 +1438,22 @@ func (w *rpWorld) rk14Covers(s int, id string) bool {
 	d := w.ttlAt[id][n-1] // the newest dropped copy decides (an older one's telling does not cover a re-deposit)
 	k := id + "|" + d.id
 	w.latchCopy(s, id, d)
-	return w.sndCovered[k] || w.rcvCovered[k] && !w.tellLost[s]
+	if w.sndCovered[k] {
+		return true
+	}
+	t, ok := w.rcvCovered[k]
+	return ok && !w.tellingDropped(s, t)
+}
+
+// tellingDropped reports whether the telling to side s accepted at t was
+// itself dropped at T (deposit time and 201 are the same in the model).
+func (w *rpWorld) tellingDropped(s int, t time.Time) bool {
+	for _, d := range w.tellDropped[s] {
+		if d.Sub(t).Abs() < time.Minute {
+			return true
+		}
+	}
+	return false
 }
 
 // latchCovers records, for each copy of a note dropped at T so far,
@@ -1450,21 +1472,21 @@ func (w *rpWorld) latchCovers() {
 // latchCopy latches the two sides' records for one dropped copy apart:
 // the receiver's telling, accepted (a 201, not a deadline set after a
 // 5xx) with a last_msg_id below the copy's, and the sender's record of
-// such a telling. The receiver's counts only while no telling to the
-// sender was dropped at T unseen (tellLost, judged at the end). A telling
+// such a telling. The receiver's counts only if that telling was not
+// itself dropped at T unseen (tellDropped, judged at the end too). A telling
 // that comes after the sender's pin ended (RK14 step 6) still counts: the
 // note is then told by keep_unconfirmed, labelled note-told, as "A lock
 // across the end of a grace" (§3.4.1 Residuals) states.
 func (w *rpWorld) latchCopy(s int, id string, d rpDropped) {
 	k := id + "|" + d.id
 	below := func(last string) bool { return last == "" || msgIDBefore(last, d.id) }
-	if !w.rcvCovered[k] {
+	if _, ok := w.rcvCovered[k]; !ok {
 		if st := w.f.m(1 - s).st; st != nil {
 			for _, p := range st.Connections {
 				for _, h := range p.TellDedupe {
 					accepted := !h.Until.IsZero() && (h.TriedAt.IsZero() || !h.Until.Equal(h.TriedAt.Add(TellDedupeWindow)))
-					if h.Mailbox == d.mb && accepted && below(h.LastMsgID) {
-						w.rcvCovered[k] = true
+					if h.Mailbox == d.mb && accepted && below(h.LastMsgID) && !w.tellingDropped(s, h.Until.Add(-TellDedupeWindow)) {
+						w.rcvCovered[k] = h.Until.Add(-TellDedupeWindow)
 					}
 				}
 			}
@@ -1521,7 +1543,7 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 					told = true
 				}
 			}
-			told = told || w.toldRef(s, id)
+			told = told || w.toldRef(s, id) && w.noticed(s, id)
 			switch {
 			case w.toldHow(s, id) == rpToldFallback:
 				// Told by an RK14 fallback (keep_unconfirmed and the like):
@@ -1695,7 +1717,7 @@ func rpNewWorld(t *testing.T, rs uint64, verbose bool, md rpModes) *rpWorld {
 	fx = f
 	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: md,
 		noteBytes: map[string]string{}, noteAhead: map[string]string{},
-		ttlNote: map[string]bool{}, ttlAt: map[string][]rpDropped{}, rcvCovered: map[string]bool{}, sndCovered: map[string]bool{}, quotaNote: map[string]bool{}, staleNote: map[string]bool{}, fiveNote: map[string]bool{},
+		ttlNote: map[string]bool{}, ttlAt: map[string][]rpDropped{}, rcvCovered: map[string]time.Time{}, sndCovered: map[string]bool{}, quotaNote: map[string]bool{}, staleNote: map[string]bool{}, fiveNote: map[string]bool{},
 		crashNote: map[string]bool{},
 		quotaLast: map[string]time.Time{}, sealed: map[string]rpSeal{}, lockNote: map[string]bool{},
 		srng: rand.New(rand.NewPCG(rs, 11))}
@@ -1742,6 +1764,17 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	}
 	if w.f.audited(0, "quota_refresh_refused") || w.f.audited(1, "quota_refresh_refused") {
 		rpTotals.refusedRuns++
+	}
+	spec, exc, excTold := w.noteTally()
+	if spec > 0 {
+		rpTotals.specRuns++
+		rpTotals.specNotes += spec
+	}
+	if exc > 0 {
+		rpTotals.excusedRuns++
+		rpTotals.excusedNotes += exc
+		rpTotals.excusedTold += excTold
+		rpTotals.excusedUntold += exc - excTold
 	}
 	if w.shuffled > 0 {
 		rpTotals.shuffleRuns++
@@ -1863,6 +1896,9 @@ func TestR29RandomPair(t *testing.T) {
 		}
 		t.Logf("%-50s %5d  e.g. %s", k, len(seeds), strings.Join(ss, " "))
 	}
+	t.Logf("notes told as specified (not handled, the member told as the spec states), whatever the run's label: %d in %d runs", rpTotals.specNotes, rpTotals.specRuns)
+	t.Logf("notes excused by a long lock (not handled), whatever the run's label: %d in %d runs; the sender's member told %d, nobody told %d",
+		rpTotals.excusedNotes, rpTotals.excusedRuns, rpTotals.excusedTold, rpTotals.excusedUntold)
 	t.Logf("runs in which relay.token.issued delivered a token already revoked (follow-up, not R29-T1): %d", len(rpIssuedRevokedRuns))
 	t.Logf("RK17 (0.100.2): carried reconnect tokens for the key for the issuer adopted already revoked (RK9 meets them, not R29-T1): %d in %d runs",
 		rpRK17CarriedRevoked, len(rpRK17CarriedRevokedRuns))
@@ -1943,7 +1979,7 @@ func (w *rpWorld) toldHow(s int, id string) int {
 		"undelivered_removed":         {NoticeNotDelivered, rpToldNotice},
 		"keep_unconfirmed":            {NoticeUnconfirmed, rpToldFallback},
 		"undelivered_cutoff":          {NoticeUnconfirmed, rpToldFallback},
-		"undelivered_mailbox_unknown": {NoticeNotDelivered, rpToldNotice},
+		"undelivered_mailbox_unknown": {NoticeNotDelivered, rpToldFallback}, // rpToldNotice at the hold's limit, below
 	}
 	if w.f.sink[s] == nil {
 		return rpToldNone
@@ -1951,6 +1987,9 @@ func (w *rpWorld) toldHow(s int, id string) int {
 	how := rpToldNone
 	for _, a := range w.f.m(s).st.Audit {
 		e, ok := ends[a.Event]
+		if ok && a.Event == "undelivered_mailbox_unknown" && w.heldToLimit(s, a.At) {
+			e.how = rpToldNotice
+		}
 		if !ok || a.Ref != id || e.how <= how {
 			continue
 		}
@@ -1962,6 +2001,51 @@ func (w *rpWorld) toldHow(s int, id string) int {
 		}
 	}
 	return how
+}
+
+// noteTally counts the notes not handled: told as specified (rpToldNotice),
+// and excused by a long lock (ttlExcused), and of those how many the
+// sender's member was told of in the end (any notice under its id).
+func (w *rpWorld) noteTally() (spec, excused, excusedTold int) {
+	over, single := w.lockShape()
+	for s := 0; s < 2; s++ {
+		if w.f.m(s).st == nil {
+			continue
+		}
+		got := w.f.handledIDs(1 - s)
+		for _, id := range w.sent[s] {
+			if got[id] > 0 {
+				continue
+			}
+			if w.toldHow(s, id) == rpToldNotice {
+				spec++
+			}
+			if w.ttlExcused(s, id, over, single) {
+				excused++
+				if w.noticed(s, id) {
+					excusedTold++
+				}
+			}
+		}
+	}
+	return spec, excused, excusedTold
+}
+
+// heldToLimit reports whether an undelivered_mailbox_unknown at time at,
+// on side s, is the end RK14 "The hold" states: side s ends stale, and
+// its hold began (deposit_held_mailbox_unknown) at least HoldLimit before
+// it. Any other such end (a deposit ended at its first refusal, or at a
+// follow instead of re-addressed) is a fallback, a failure.
+func (w *rpWorld) heldToLimit(s int, at time.Time) bool {
+	if p := w.f.p(s); p == nil || p.State != PeerStale {
+		return false
+	}
+	for _, a := range w.f.m(s).st.Audit {
+		if a.Event == "deposit_held_mailbox_unknown" && !a.At.After(at.Add(-HoldLimit)) {
+			return true
+		}
+	}
+	return false
 }
 
 // noticed reports whether side s's member got a notice under note id's

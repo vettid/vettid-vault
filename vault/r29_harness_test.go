@@ -123,7 +123,7 @@ func TestRPToldHow(t *testing.T) {
 		{"§8.3 removed", "undelivered_removed", id, notDel, id, rpToldNotice},
 		{"RK14 step 6: no telling came", "keep_unconfirmed", id, unconf, id, rpToldFallback},
 		{"RK14 step 5's cutoff", "undelivered_cutoff", id, unconf, id, rpToldFallback},
-		{"the hold's limit: told as RK14 states", "undelivered_mailbox_unknown", id, notDel, id, rpToldNotice},
+		{"mailbox_unknown not at the hold's limit", "undelivered_mailbox_unknown", id, notDel, id, rpToldFallback},
 		{"past 16 days: toldRef's alone", "undelivered_window", id, unconf, id, rpToldNone},
 		{"unreadable: a re-seal fault's end", "undelivered_unreadable", id, notDel, id, rpToldNone},
 		{"refused", "undelivered_refused", id, notDel, id, rpToldNone},
@@ -219,7 +219,7 @@ func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
 				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
 			})
 			w.latchCovers()
-			w.tellLost[0] = true
+			w.tellDropped[0] = []time.Time{w.f.clk.Add(time.Hour - TellDedupeWindow)}
 		}, false},
 		{"an older copy covered, the newest not", func(w *rpWorld) {
 			w.ttlAt[note] = []rpDropped{{mb: mb, id: "00000000000000000000000003"}, {mb: "newmailbox", id: copyID}}
@@ -227,12 +227,18 @@ func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
 				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {}}}
 			})
 		}, false},
-		{"the receiver's telling, but a telling to the sender dropped at T", func(w *rpWorld) {
-			w.tellLost[0] = true
+		{"the receiver's telling, itself dropped at T", func(w *rpWorld) {
+			w.tellDropped[0] = []time.Time{w.f.clk.Add(time.Hour - TellDedupeWindow)}
 			w.do(1, func(_ *Manager, p *Peer) {
 				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
 			})
 		}, false},
+		{"the receiver's telling, another telling dropped at T", func(w *rpWorld) {
+			w.tellDropped[0] = []time.Time{w.f.clk.Add(-48 * time.Hour)}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, true},
 		{"latched, then pruned", func(w *rpWorld) {
 			w.sent[0] = []string{note}
 			w.do(1, func(_ *Manager, p *Peer) {
@@ -265,7 +271,7 @@ func TestRPStaleEndNoteTold(t *testing.T) {
 	for _, c := range []struct{ name, event, notice, want string }{
 		{"told by keep_unconfirmed", "keep_unconfirmed", NoticeUnconfirmed, "note-told@0"},
 		{"told by undelivered_cutoff", "undelivered_cutoff", NoticeUnconfirmed, "note-told@0"},
-		{"told at the hold's limit, as RK14 states", "undelivered_mailbox_unknown", NoticeNotDelivered, ""},
+		{"mailbox_unknown not at the hold's limit", "undelivered_mailbox_unknown", NoticeNotDelivered, "note-told@0"},
 		{"undelivered_cutoff without its notice", "undelivered_cutoff", "", "note-lost@0"},
 		{"undelivered_stale without its notice", "undelivered_stale", "", "note-lost@0"},
 		{"told by §8.3", "undelivered_stale", NoticeNotDelivered, ""},
@@ -304,7 +310,7 @@ func TestRPExpireBooksDrops(t *testing.T) {
 	if !w.ttlNote[note] || len(w.ttlAt[note]) != 1 || w.ttlAt[note][0] != (rpDropped{mb: "mbx", id: "00000000000000000000000007"}) {
 		t.Fatalf("the drop not booked: %v %v", w.ttlNote[note], w.ttlAt[note])
 	}
-	if !w.tellLost[0] {
+	if len(w.tellDropped[0]) != 1 {
 		t.Fatal("a telling dropped at T unseen not marked")
 	}
 	if !w.sndCovered[note+"|00000000000000000000000007"] {
@@ -345,10 +351,76 @@ func TestRPStaleEndFallbackBeforeWaiting(t *testing.T) {
 	w.sent[0] = []string{id}
 	w.f.m(0).auditRef(w.f.clk, "keep_unconfirmed", w.f.id[0], id)
 	w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: id, Feed: true})
-	w.do(0, func(m *Manager, _ *Peer) {
-		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{InnerID: id})
-	})
+	w.f.m(0).st.Outbox = append(w.f.m(0).st.Outbox, &OutboxEntry{InnerID: id, Op: OpDeposit, NotBefore: w.f.clk.Add(time.Hour)})
+	waiting := false
+	for _, e := range w.f.m(0).st.Outbox {
+		waiting = waiting || !e.Done && e.InnerID == id
+	}
+	if !waiting {
+		t.Fatal("setup: the entry does not wait")
+	}
 	if got := strings.Join(w.notesUnaccounted(), ","); got != "note-told@0" {
 		t.Fatalf("notesUnaccounted = %q, want note-told@0", got)
+	}
+}
+
+// undelivered_mailbox_unknown is told as RK14 "The hold" states only at the
+// hold's limit: the side ends stale, and its hold began at least HoldLimit
+// before the end. Ended at the first refusal, or at a follow, it is a
+// fallback: note-told, a failure.
+func TestRPHeldToTheLimit(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	for _, c := range []struct {
+		name         string
+		stale        bool
+		heldBefore   time.Duration
+		want         int
+		wantVerdicts string
+	}{
+		{"at the hold's limit", true, HoldLimit, rpToldNotice, ""},
+		{"held less than the limit", true, HoldLimit - time.Hour, rpToldFallback, "note-told@0"},
+		{"not stale", false, HoldLimit, rpToldFallback, "note-told@0"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.sent[0] = []string{id}
+			w.do(0, func(m *Manager, p *Peer) {
+				m.auditRef(w.f.clk.Add(-c.heldBefore), "deposit_held_mailbox_unknown", p.ID, "")
+				m.auditRef(w.f.clk, "undelivered_mailbox_unknown", p.ID, id)
+				if c.stale {
+					p.State = PeerStale
+				}
+			})
+			w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeNotDelivered, Ref: id, Feed: true})
+			if got := w.toldHow(0, id); got != c.want {
+				t.Fatalf("toldHow = %d, want %d", got, c.want)
+			}
+			if got := strings.Join(w.notesUnaccounted(), ","); got != c.wantVerdicts {
+				t.Fatalf("notesUnaccounted = %q, want %q", got, c.wantVerdicts)
+			}
+		})
+	}
+}
+
+// rrDrop (the relay model's mailbox removal) books a copy dropped at T and a
+// telling dropped at T, as expire does.
+func TestRPRRDropBooksDrops(t *testing.T) {
+	w := rpNewWorld(t, 1, false, rpModes{relayrot: true})
+	const note = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	mb := w.mbox[0]
+	x := w.rr.mb[mb]
+	if x == nil {
+		t.Fatal("setup: no relay mailbox")
+	}
+	past := w.f.clk.Add(-time.Second)
+	w.q[x.side] = append(w.q[x.side],
+		rpMsg{m: Message{MsgID: "00000000000000000000000007"}, at: past, exp: past, from: 1 - x.side, typ: "test.note", note: note, mb: mb},
+		rpMsg{m: Message{MsgID: "00000000000000000000000008"}, at: past, exp: past, from: 1 - x.side, typ: peerwire.TypeRelayMailboxClosed, mb: mb})
+	w.rrDrop(mb, x, w.f.clk)
+	if len(w.ttlAt[note]) != 1 || w.ttlAt[note][0].mb != mb {
+		t.Fatalf("the copy not booked: %v", w.ttlAt[note])
+	}
+	if len(w.tellDropped[x.side]) != 1 {
+		t.Fatal("the telling not booked")
 	}
 }

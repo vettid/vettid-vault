@@ -1297,6 +1297,14 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
+		if p.Kind == KindConnection && in.Type == TypeConnReceiving && m.receivingRepeats(p, in.Body) {
+			// §7.5: a notice that repeats what the connection already
+			// says changes nothing: acked, without a mark.
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
+			return ackAfterFlush
+		}
 		// §7.5 (0.101.2): the one admission point, before anything is
 		// stored for the message (no mark, no hold, no handler).
 		if d, done := m.gateIn(p, in, te, raw, false, now); done {

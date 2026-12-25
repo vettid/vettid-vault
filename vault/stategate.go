@@ -50,7 +50,7 @@ var gateConn = map[string]gateClass{
 	// Calls, receipts and the connection's upkeep: within the reserve.
 	"call.answer": gateReserve, "call.end": gateReserve, "call.ice": gateReserve, "call.offer": gateReserve,
 	"call.ringing": gateReserve, "call.update": gateReserve, "message.receipt": gateReserve,
-	"identity.rotate": gateReserve, "connection.approved": gateReserve,
+	"identity.rotate": gateReserve, TypeConnReceiving: gateReserve, "connection.approved": gateReserve,
 	"relay.address.update": gateReserve, "relay.deposit.unopened": gateReserve, "relay.mailbox.closed": gateReserve,
 	"relay.token.issued": gateReserve, "relay.token.refresh": gateReserve,
 	"presence.ping": gateReserve, "presence.pong": gateReserve,

@@ -358,6 +358,54 @@ func TestStateDeletedCopyAfterReopen(t *testing.T) {
 	}
 }
 
+// H1: a flood of connection.receiving past the limit stays within the
+// reserve: its marks are counted and stop at it.
+func TestStateReceivingFloodBounded(t *testing.T) {
+	a, b, ss := sbPair(t, 1) // nothing fits
+	ss.max = ss.last() + stateConnReserve + 128<<10
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	for round := range 60 {
+		sbMinute(b, round)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			for i := range 60 { // alternating, so that none repeats the last (a repeat leaves no mark)
+				a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"receiving":%v}`, i%2 == 0)), a.m.now())
+			}
+		}
+		a.m.mu.Unlock()
+		pending := srTake(t, a, b)
+		for r := 0; len(pending) > 0 && r < 20; r++ { // the relay delivers again what was not acked
+			var msgs []Message
+			for i, d := range pending {
+				msgs = append(msgs, Message{MsgID: fmt.Sprintf("rf%d-%d-%d", round, r, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+			}
+			c := &fakeCollector{}
+			_ = b.m.ProcessBatch(context.Background(), c, msgs)
+			acked := map[string]bool{}
+			for _, id := range c.acked {
+				acked[id] = true
+			}
+			var left []srDep
+			for i, d := range pending {
+				if !acked[msgs[i].MsgID] {
+					left = append(left, d)
+				}
+			}
+			pending = left
+		}
+		srTake(t, b, a)
+	}
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused: the notices grew past the reserve", len(ss.refused))
+	}
+	b.m.mu.Lock()
+	part := b.m.size.conn[firstConn0(b.m)]
+	b.m.mu.Unlock()
+	if part > stateConnReserve+8<<10 {
+		t.Fatalf("the connection's part %d passed its reserve %d", part, stateConnReserve)
+	}
+}
+
 func TestStateNotHeldBackByItsOwnMark(t *testing.T) {
 	d := newDevFixture(t)
 	id, _ := envelope.NewULID(time.Now())
@@ -438,6 +486,33 @@ func TestStateAgentKeepsItsSession(t *testing.T) {
 	}
 	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "b", Type: "agent.request"}, raw, true, false); v == gateAdmit {
 		t.Fatal("an agent past the limit made a request")
+	}
+}
+
+// N4: a connection.receiving that repeats the current value leaves no
+// mark and counts nothing.
+func TestStateReceivingRepeatUnmarked(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	send := func(v bool) {
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"receiving":%v}`, v)), a.m.now())
+		}
+		a.m.mu.Unlock()
+		pump(t, a, b)
+	}
+	send(false)
+	b.m.mu.Lock()
+	marks := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	b.m.mu.Unlock()
+	for range 20 {
+		send(false)
+	}
+	b.m.mu.Lock()
+	after := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	b.m.mu.Unlock()
+	if after != marks {
+		t.Fatalf("repeats left marks: %d → %d", marks, after)
 	}
 }
 

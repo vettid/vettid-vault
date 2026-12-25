@@ -334,8 +334,8 @@ func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-
-	if convFull { // the connection's quarter, not the vault, is full
+	notice = m.receivingTell(p, dropped, now) // §7.5: the sender's vault is told once
+	if convFull {                             // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
 		}
@@ -366,6 +366,7 @@ func (m *Manager) stateWarn(now time.Time) {
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
+	m.receivingClear(now)
 	// And for each connection, at 80% of its quarter.
 	quarter := m.stateLimit() / 4
 	for _, id := range sortedKeys(m.st.Connections) {
@@ -549,6 +550,9 @@ func (m *Manager) forgetPeerMarks(id string) {
 			delete(m.st.MsgIDPeer, k)
 		}
 	}
+	delete(m.st.ReceivingTold, id)
+	delete(m.st.ReceivingSince, id)
+	delete(m.st.ReceivingCleared, id)
 }
 
 // unsavedWait is the write's backoff after a refused write (§7.5): none

@@ -251,9 +251,20 @@ func TestStateRefusedSendDeletesItsBlob(t *testing.T) {
 	body := fmt.Sprintf(`{"connection_id":"c1","attachment":{"blob":{"id":%q}}}`, blob)
 	d.sendFrom(t, d.self(), &envelope.Inner{Type: "message.send", Body: []byte(body)})
 	d.m.mu.Lock()
-	defer d.m.mu.Unlock()
 	if len(d.m.att.drops) != 1 || d.m.att.drops[0] != blob {
+		d.m.mu.Unlock()
 		t.Fatalf("the refused send's blob: drops %v", d.m.att.drops)
+	}
+	// Held back on the estimate only (it comes again): its blob is kept.
+	d.m.att.drops = nil
+	d.m.size = stateSize{used: 1000, grown: 1 << 20, conn: map[string]int{}}
+	d.m.mu.Unlock()
+	blob2, _ := envelope.NewULID(time.Now())
+	d.sendFrom(t, d.self(), &envelope.Inner{Type: "message.send", Body: []byte(fmt.Sprintf(`{"connection_id":"c1","attachment":{"blob":{"id":%q}}}`, blob2))})
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if len(d.m.att.drops) != 0 {
+		t.Fatalf("a send held back deleted its blob: %v", d.m.att.drops)
 	}
 }
 

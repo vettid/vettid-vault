@@ -2,6 +2,7 @@ package messaging
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -37,7 +38,8 @@ func TestDeleteConversationThrough(t *testing.T) {
 		t.Fatalf("first run left %v, want [unseen]", got)
 	}
 	f.convs["c1"] = append(f.convs["c1"], &Message{ID: "between", Dir: DirIn, SentAt: t0.Add(-time.Hour)})
-	if err := run(); err == nil || err.Error() == "" {
+	var he *vault.HandlerError
+	if err := run(); !errors.As(err, &he) || he.Code != "not_found" {
 		t.Fatalf("the copy run again: %v, want not_found", err)
 	}
 	if got := ids(f.convs["c1"]); len(got) != 2 {

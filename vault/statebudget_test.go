@@ -17,7 +17,7 @@ import (
 // sbSend has a send b n messages of a type b does not know (each answered
 // unsupported_type, its answer kept, §8.2) in one batch, and returns the
 // batch's error and its collector.
-func sbSend(t *testing.T, a, b *devFixture, n int, tag string) (error, *fakeCollector) {
+func sbSend(t *testing.T, a, b *devFixture, n int, tag string) (*fakeCollector, error) {
 	t.Helper()
 	a.m.mu.Lock()
 	for _, p := range a.m.st.Connections {
@@ -32,7 +32,7 @@ func sbSend(t *testing.T, a, b *devFixture, n int, tag string) (error, *fakeColl
 		msgs = append(msgs, Message{MsgID: fmt.Sprintf("%s-%d", tag, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
 	}
 	c := &fakeCollector{}
-	return b.m.ProcessBatch(context.Background(), c, msgs), c
+	return c, b.m.ProcessBatch(context.Background(), c, msgs)
 }
 
 // sbPair is a connected pair whose b stores through a store that refuses
@@ -81,7 +81,7 @@ func TestStateLimitConnectionQuarter(t *testing.T) {
 	ss.max = ss.last() + b.m.opt.StateLimit
 	handled := 0
 	for round := range 40 {
-		if err, _ := sbSend(t, a, b, 10, fmt.Sprintf("q%d", round)); err != nil {
+		if _, err := sbSend(t, a, b, 10, fmt.Sprintf("q%d", round)); err != nil {
 			t.Fatalf("a write refused: %v", err)
 		}
 		handled += 10
@@ -127,7 +127,7 @@ func TestStateLimitWhole(t *testing.T) {
 			b.m.size.used = used // keep the stand-in after each write's measure
 		}
 		b.m.mu.Unlock()
-		if err, _ := sbSend(t, a, b, 10, fmt.Sprintf("w%d", round)); err != nil {
+		if _, err := sbSend(t, a, b, 10, fmt.Sprintf("w%d", round)); err != nil {
 			t.Fatalf("a write refused: %v", err)
 		}
 		srTake(t, b, a)
@@ -141,7 +141,7 @@ func TestStateLimitWhole(t *testing.T) {
 // with it.
 func TestStateRemovalForgetsMarks(t *testing.T) {
 	a, b, _ := sbPair(t, 0)
-	if err, _ := sbSend(t, a, b, 3, "r"); err != nil {
+	if _, err := sbSend(t, a, b, 3, "r"); err != nil {
 		t.Fatal(err)
 	}
 	b.m.mu.Lock()
@@ -173,7 +173,7 @@ func TestStateRemovalForgetsMarks(t *testing.T) {
 // answers go; the dedupe marks stay.
 func TestStateTrimAtUnlock(t *testing.T) {
 	a, b, _ := sbPair(t, 0)
-	if err, _ := sbSend(t, a, b, 5, "u"); err != nil {
+	if _, err := sbSend(t, a, b, 5, "u"); err != nil {
 		t.Fatal(err)
 	}
 	b.m.mu.Lock()
@@ -267,7 +267,7 @@ func TestStateMeasureMatchesEncoder(t *testing.T) {
 	a, b, _ := sbPair(t, 0)
 	r := rand.New(rand.NewPCG(7, 11))
 	for round := range 8 {
-		if err, _ := sbSend(t, a, b, 1+r.IntN(8), fmt.Sprintf("m%d", round)); err != nil {
+		if _, err := sbSend(t, a, b, 1+r.IntN(8), fmt.Sprintf("m%d", round)); err != nil {
 			t.Fatal(err)
 		}
 		b.m.mu.Lock()
@@ -360,7 +360,7 @@ func TestStateLimitListCovers(t *testing.T) {
 // §7.5: connection.removed passes at the limit, and its connection goes.
 func TestStateLimitConnectionRemovedPasses(t *testing.T) {
 	a, b, _ := sbPair(t, 1) // nothing fits
-	if err, _ := sbSend(t, a, b, 1, "x"); err != nil || sbAudits(b, "full") != 1 {
+	if _, err := sbSend(t, a, b, 1, "x"); err != nil || sbAudits(b, "full") != 1 {
 		t.Fatalf("setup: %v, %d dropped", err, sbAudits(b, "full"))
 	}
 	a.m.mu.Lock()
@@ -479,7 +479,7 @@ func TestStateAtTheLimitUnlocksAgain(t *testing.T) {
 	b.m.mu.Unlock()
 	ss.max = lim + lim/7
 	for round := range 40 { // fill to the limit: messages past it are dropped
-		if err, _ := sbSend(t, a, b, 10, fmt.Sprintf("f%d", round)); err != nil {
+		if _, err := sbSend(t, a, b, 10, fmt.Sprintf("f%d", round)); err != nil {
 			t.Fatalf("a write refused while filling: %v", err)
 		}
 		srTake(t, b, a)

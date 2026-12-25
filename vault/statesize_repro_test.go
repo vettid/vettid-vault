@@ -67,7 +67,7 @@ func TestStateTooLargeReproduction(t *testing.T) {
 	// a sends b batches of 20 messages of a type b does not know: each is
 	// answered unsupported_type, its answer cached (§8.2), its inner id
 	// and msg_id kept for the dedupe; the state grows by each.
-	batch := func(n, round int) (error, *fakeCollector) {
+	batch := func(n, round int) (*fakeCollector, error) {
 		a.m.mu.Lock()
 		for _, p := range a.m.st.Connections {
 			for range n {
@@ -80,13 +80,13 @@ func TestStateTooLargeReproduction(t *testing.T) {
 			msgs = append(msgs, Message{MsgID: fmt.Sprintf("r%d-%d", round, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
 		}
 		c := &fakeCollector{}
-		return b.m.ProcessBatch(context.Background(), c, msgs), c
+		return c, b.m.ProcessBatch(context.Background(), c, msgs)
 	}
 	handled, round := 0, 0
 	var err error
 	var c *fakeCollector
 	for ; round < 500; round++ {
-		if err, c = batch(20, round); err != nil {
+		if c, err = batch(20, round); err != nil {
 			break
 		}
 		handled += 20
@@ -107,7 +107,7 @@ func TestStateTooLargeReproduction(t *testing.T) {
 
 	// Every later write is refused too: the state only grows.
 	for i := range 3 {
-		if err, c = batch(1, 1000+i); err == nil || len(c.acked) != 0 {
+		if c, err = batch(1, 1000+i); err == nil || len(c.acked) != 0 {
 			t.Fatalf("a later batch: %v, acked %d", err, len(c.acked))
 		}
 	}

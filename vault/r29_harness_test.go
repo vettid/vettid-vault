@@ -2,7 +2,9 @@ package vault
 
 import (
 	"math/rand/v2"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
@@ -121,7 +123,7 @@ func TestRPToldHow(t *testing.T) {
 		{"§8.3 removed", "undelivered_removed", id, notDel, id, rpToldNotice},
 		{"RK14 step 6: no telling came", "keep_unconfirmed", id, unconf, id, rpToldFallback},
 		{"RK14 step 5's cutoff", "undelivered_cutoff", id, unconf, id, rpToldFallback},
-		{"a mailbox the peer moved from", "undelivered_mailbox_unknown", id, notDel, id, rpToldFallback},
+		{"mailbox_unknown not at the hold's limit", "undelivered_mailbox_unknown", id, notDel, id, rpToldFallback},
 		{"past 16 days: toldRef's alone", "undelivered_window", id, unconf, id, rpToldNone},
 		{"unreadable: a re-seal fault's end", "undelivered_unreadable", id, notDel, id, rpToldNone},
 		{"refused", "undelivered_refused", id, notDel, id, rpToldNone},
@@ -145,6 +147,317 @@ func TestRPToldHow(t *testing.T) {
 			}
 			if w.toldHow(1, id) != rpToldNone {
 				t.Fatal("the other side's audit and notice count")
+			}
+		})
+	}
+}
+
+// A note the relay dropped at T is excused by a long lock only if no
+// telling covers the dropped copy: the receiver's telling with a
+// last_msg_id below it that the relay accepted, or one the sender
+// recorded. Otherwise RK14's re-deposit decides, and a sender that
+// ignores tellings fails.
+func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
+	const note, mb, copyID = "01MW2NP9PG7T6WNZN95AZ2KPJQ", "oldmailbox", "00000000000000000000000005"
+	for _, c := range []struct {
+		name    string
+		set     func(w *rpWorld)
+		covered bool
+	}{
+		{"no telling", func(w *rpWorld) {}, false},
+		{"the receiver's telling, accepted", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, LastMsgID: "00000000000000000000000004", Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, true},
+		{"the receiver's telling, null last_msg_id", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, true},
+		{"the receiver's telling, not yet accepted", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) { p.TellDedupe = []TellHold{{Mailbox: mb}} })
+		}, false},
+		{"the receiver's telling, past the copy", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, LastMsgID: copyID, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, false},
+		{"another mailbox's telling", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: "other", Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, false},
+		{"the sender's record", func(w *rpWorld) {
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {LastMsgID: "00000000000000000000000004"}}}
+			})
+		}, true},
+		{"the sender's record, past the copy", func(w *rpWorld) {
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {LastMsgID: copyID}}}
+			})
+		}, false},
+		{"the sender's record, another mailbox", func(w *rpWorld) {
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{"other": {}}}
+			})
+		}, false},
+		{"the receiver's telling, its deadline from a 5xx", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(TellDedupeWindow), TriedAt: w.f.clk}}
+			})
+		}, false},
+		{"the receiver's telling, a 503 and then a 201", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour + TellDedupeWindow), TriedAt: w.f.clk}}
+			})
+		}, true},
+		{"the receiver's telling latched, then a telling to the sender dropped at T", func(w *rpWorld) {
+			w.sent[0] = []string{note}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+			w.latchCovers()
+			w.tellDropped[0] = []time.Time{w.f.clk.Add(time.Hour - TellDedupeWindow)}
+		}, false},
+		{"an older copy covered, the newest not", func(w *rpWorld) {
+			w.ttlAt[note] = []rpDropped{{mb: mb, id: "00000000000000000000000003"}, {mb: "newmailbox", id: copyID}}
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {}}}
+			})
+		}, false},
+		{"the receiver's telling, itself dropped at T", func(w *rpWorld) {
+			w.tellDropped[0] = []time.Time{w.f.clk.Add(time.Hour - TellDedupeWindow)}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, false},
+		{"the receiver's telling, another telling dropped at T", func(w *rpWorld) {
+			w.tellDropped[0] = []time.Time{w.f.clk.Add(-48 * time.Hour)}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, true},
+		{"latched, then pruned", func(w *rpWorld) {
+			w.sent[0] = []string{note}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+			w.pullBoth()                                              // latches
+			w.do(1, func(_ *Manager, p *Peer) { p.TellDedupe = nil }) // the hold's 76 days over
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.ttlNote[note] = true
+			w.ttlAt[note] = []rpDropped{{mb: mb, id: copyID}}
+			c.set(w)
+			if got := w.rk14Covers(0, note); got != c.covered {
+				t.Fatalf("rk14Covers = %v, want %v", got, c.covered)
+			}
+			if got := w.ttlExcused(0, note, true, false); got == c.covered {
+				t.Fatalf("excused %v with a long lock", got)
+			}
+		})
+	}
+}
+
+// At a stale end a note told by an RK14 fallback is note-told, as
+// notesLost counts it, not note-lost; one told by §8.3 (undelivered_*)
+// is accounted for; one neither waiting nor told is note-lost.
+func TestRPStaleEndNoteTold(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	for _, c := range []struct{ name, event, notice, want string }{
+		{"told by keep_unconfirmed", "keep_unconfirmed", NoticeUnconfirmed, "note-told@0"},
+		{"told by undelivered_cutoff", "undelivered_cutoff", NoticeUnconfirmed, "note-told@0"},
+		{"mailbox_unknown not at the hold's limit", "undelivered_mailbox_unknown", NoticeNotDelivered, "note-told@0"},
+		{"undelivered_cutoff without its notice", "undelivered_cutoff", "", "note-lost@0"},
+		{"undelivered_stale without its notice", "undelivered_stale", "", "note-lost@0"},
+		{"told by §8.3", "undelivered_stale", NoticeNotDelivered, ""},
+		{"not told", "", "", "note-lost@0"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.sent[0] = []string{id}
+			if c.event != "" {
+				w.f.m(0).auditRef(w.f.clk, c.event, w.f.id[0], id)
+			}
+			if c.notice != "" {
+				w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: c.notice, Ref: id, Feed: true})
+			}
+			if got := strings.Join(w.notesUnaccounted(), ","); got != c.want {
+				t.Fatalf("notesUnaccounted = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// expire books a copy dropped at T (its mailbox and msg_id), a telling
+// dropped at T unseen, and latches coverage right away.
+func TestRPExpireBooksDrops(t *testing.T) {
+	w := rpNewWorld(t, 1, false, rpModes{})
+	const note = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	past := w.f.clk.Add(-time.Second)
+	w.q[0] = append(w.q[0],
+		rpMsg{m: Message{MsgID: "00000000000000000000000007"}, exp: past, from: 1, typ: "test.note", note: note, mb: "mbx"},
+		rpMsg{m: Message{MsgID: "00000000000000000000000008"}, exp: past, from: 1, typ: peerwire.TypeRelayMailboxClosed, mb: "mbx"})
+	w.do(1, func(_ *Manager, p *Peer) {
+		p.Keep = &RelayKeep{Told: map[string]ToldMailbox{"mbx": {}}}
+	})
+	w.sent[1] = []string{note}
+	w.expire()
+	if !w.ttlNote[note] || len(w.ttlAt[note]) != 1 || w.ttlAt[note][0] != (rpDropped{mb: "mbx", id: "00000000000000000000000007"}) {
+		t.Fatalf("the drop not booked: %v %v", w.ttlNote[note], w.ttlAt[note])
+	}
+	if len(w.tellDropped[0]) != 1 {
+		t.Fatal("a telling dropped at T unseen not marked")
+	}
+	if !w.sndCovered[note+"|00000000000000000000000007"] {
+		t.Fatal("coverage not latched at expire")
+	}
+}
+
+// Both oracles use the TTL excuse only for a copy no telling covers: with
+// a long lock, an uncovered note is excused; a covered one is not.
+func TestRPTTLExcuseAtBothOracles(t *testing.T) {
+	const note, mb, copyID = "01MW2NP9PG7T6WNZN95AZ2KPJQ", "mbx", "00000000000000000000000005"
+	for _, covered := range []bool{false, true} {
+		w := rpNewWorld(t, 1, false, rpModes{})
+		w.sent[0] = []string{note}
+		w.ttlNote[note] = true
+		w.ttlAt[note] = []rpDropped{{mb: mb, id: copyID}}
+		w.locks[1] = [][2]time.Time{{w.f.clk.Add(-20 * 24 * time.Hour), w.f.clk}}
+		if covered {
+			w.do(0, func(_ *Manager, p *Peer) { p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {}}} })
+		}
+		lost, _ := w.notesLost()
+		un := w.notesUnaccounted()
+		want := ""
+		if covered {
+			want = "note-lost@0"
+		}
+		if strings.Join(lost, ",") != want || strings.Join(un, ",") != want {
+			t.Fatalf("covered %v: notesLost %v, notesUnaccounted %v, want %q", covered, lost, un, want)
+		}
+	}
+}
+
+// At a stale end a note told by a fallback is note-told even while an
+// entry for it still waits in the outbox (the fallback is judged first).
+func TestRPStaleEndFallbackBeforeWaiting(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	w := rpNewWorld(t, 1, false, rpModes{})
+	w.sent[0] = []string{id}
+	w.f.m(0).auditRef(w.f.clk, "keep_unconfirmed", w.f.id[0], id)
+	w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: id, Feed: true})
+	w.f.m(0).st.Outbox = append(w.f.m(0).st.Outbox, &OutboxEntry{InnerID: id, Op: OpDeposit, NotBefore: w.f.clk.Add(time.Hour)})
+	waiting := false
+	for _, e := range w.f.m(0).st.Outbox {
+		waiting = waiting || !e.Done && e.InnerID == id
+	}
+	if !waiting {
+		t.Fatal("setup: the entry does not wait")
+	}
+	if got := strings.Join(w.notesUnaccounted(), ","); got != "note-told@0" {
+		t.Fatalf("notesUnaccounted = %q, want note-told@0", got)
+	}
+}
+
+// undelivered_mailbox_unknown is told as RK14 "The hold" states only at the
+// hold's limit: the side ends stale, and its hold began at least HoldLimit
+// before the end. Ended at the first refusal, or at a follow, it is a
+// fallback: note-told, a failure.
+func TestRPHeldToTheLimit(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	for _, c := range []struct {
+		name         string
+		stale, over  bool
+		since        time.Duration // this hold began this long before the end
+		oldHold      bool          // an earlier hold's audit, a limit ago
+		want         int
+		wantVerdicts string
+	}{
+		{"at the hold's limit", true, true, HoldLimit, false, rpToldNotice, ""},
+		{"a note held days after its hold began", true, true, HoldLimit + 10*24*time.Hour, false, rpToldNotice, ""},
+		{"held less than the limit", true, false, HoldLimit - time.Hour, false, rpToldFallback, "note-told@0"},
+		{"an older hold on record, this one not over", true, false, time.Hour, true, rpToldFallback, "note-told@0"},
+		{"over, but ended before the limit", true, true, HoldLimit - time.Hour, false, rpToldFallback, "note-told@0"},
+		{"not stale", false, true, HoldLimit, false, rpToldFallback, "note-told@0"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.sent[0] = []string{id}
+			w.do(0, func(m *Manager, p *Peer) {
+				if c.oldHold {
+					m.auditRef(w.f.clk.Add(-HoldLimit-24*time.Hour), "deposit_held_mailbox_unknown", p.ID, "")
+				}
+				m.auditRef(w.f.clk.Add(-time.Hour), "deposit_held_mailbox_unknown", p.ID, "")
+				m.auditRef(w.f.clk, "undelivered_mailbox_unknown", p.ID, id)
+				p.RelayHold = &RelayHold{Since: w.f.clk.Add(-c.since), Over: c.over}
+				if c.stale {
+					p.State = PeerStale
+				}
+			})
+			w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeNotDelivered, Ref: id, Feed: true})
+			if got := w.toldHow(0, id); got != c.want {
+				t.Fatalf("toldHow = %d, want %d", got, c.want)
+			}
+			if got := strings.Join(w.notesUnaccounted(), ","); got != c.wantVerdicts {
+				t.Fatalf("notesUnaccounted = %q, want %q", got, c.wantVerdicts)
+			}
+		})
+	}
+}
+
+// rrDrop (the relay model's mailbox removal) books a copy dropped at T and a
+// telling dropped at T, as expire does.
+func TestRPRRDropBooksDrops(t *testing.T) {
+	w := rpNewWorld(t, 1, false, rpModes{relayrot: true})
+	const note = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	mb := w.mbox[0]
+	x := w.rr.mb[mb]
+	if x == nil {
+		t.Fatal("setup: no relay mailbox")
+	}
+	past := w.f.clk.Add(-time.Second)
+	w.q[x.side] = append(w.q[x.side],
+		rpMsg{m: Message{MsgID: "00000000000000000000000007"}, at: past, exp: past, from: 1 - x.side, typ: "test.note", note: note, mb: mb},
+		rpMsg{m: Message{MsgID: "00000000000000000000000008"}, at: past, exp: past, from: 1 - x.side, typ: peerwire.TypeRelayMailboxClosed, mb: mb})
+	w.rrDrop(mb, x, w.f.clk)
+	if len(w.ttlAt[note]) != 1 || w.ttlAt[note][0].mb != mb {
+		t.Fatalf("the copy not booked: %v", w.ttlAt[note])
+	}
+	if len(w.tellDropped[x.side]) != 1 {
+		t.Fatal("the telling not booked")
+	}
+}
+
+// At a stale end, toldRef's window ends count as told only with the
+// member's notice under the note's id (R5).
+func TestRPStaleEndWindowNeedsNotice(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	for _, c := range []struct {
+		name   string
+		notice bool
+		want   string
+	}{{"undelivered_window with its notice", true, ""}, {"undelivered_window alone", false, "note-lost@0"}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.sent[0] = []string{id}
+			w.f.m(0).auditRef(w.f.clk, "undelivered_window", w.f.id[0], id)
+			if c.notice {
+				w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: id, Feed: true})
+			}
+			if got := strings.Join(w.notesUnaccounted(), ","); got != c.want {
+				t.Fatalf("notesUnaccounted = %q, want %q", got, c.want)
+			}
+			want := 0
+			if c.notice {
+				want = 1
+			}
+			if _, _, _, win := w.noteTally(); win != want {
+				t.Fatalf("window tally %d, want %d", win, want)
 			}
 		})
 	}

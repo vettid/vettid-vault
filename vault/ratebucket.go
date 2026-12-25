@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// §7.3 (0.100.33): a connection's durable messages are limited by three
+// §7.3 (0.101.1): a connection's durable messages are limited by three
 // buckets, not by 60 a minute: one for its member messages, one for its
 // receipts and attachment statuses, one for its vault's upkeep. Each
 // holds PeerBucketSize and refills continuously at PeerBucketRefill a

@@ -447,7 +447,7 @@ type Manager struct {
 	featureNames map[string]bool
 
 	ephemeralSeen map[string]time.Time
-	buckets       map[string]*peerBucket // §7.3 (0.100.33): in memory, full at each start
+	buckets       map[string]*peerBucket // §7.3 (0.101.1): in memory, full at each start
 	requests      map[string]string      // our outstanding request inner id -> peer id
 	requestTypes  map[string]string      // ... -> type
 	quotaAsk      map[string]*quotaAsk   // peer id -> its quota refreshes (memory: a restart asks again)

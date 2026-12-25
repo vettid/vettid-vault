@@ -130,7 +130,7 @@ func TestNoSpendWhenNeverHandled(t *testing.T) {
 	if len(sp.spends) != 0 {
 		t.Fatalf("an event spent: %q", sp.spends)
 	}
-	// The rate limit (§7.3, 0.100.33): a message past the bucket spends
+	// The rate limit (§7.3, 0.101.1): a message past the bucket spends
 	// nothing.
 	c := f.asConnection(t, "c1", 0x52)
 	f.m.buckets = map[string]*peerBucket{c.peer.ID: {msg: 3 * peerBucketCost, rcpt: 3 * peerBucketCost, at: time.Now()}} // the test runs in well under a second

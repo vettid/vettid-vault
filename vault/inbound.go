@@ -1236,7 +1236,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
-		// §7.3 (0.100.33): a connection's durable messages take from its
+		// §7.3 (0.101.1): a connection's durable messages take from its
 		// buckets (member messages, receipts and statuses, upkeep), after
 		// the dedupe check and the ts window (a copy, or a message refused
 		// for its ts, takes nothing) and before the inner id is recorded,

@@ -753,7 +753,7 @@ func TestEphemeralClass(t *testing.T) {
 	}
 }
 
-// §7.3 (0.100.33): a connection's bucket holds 2,000 and refills at 60 a
+// §7.3 (0.101.1): a connection's bucket holds 2,000 and refills at 60 a
 // minute; receipts and statuses take from a bucket of their own.
 func TestPeerRateBucket(t *testing.T) {
 	if PeerBucketSize != 2000 || PeerBucketRefill != 60 || peerBucketCost != time.Second {

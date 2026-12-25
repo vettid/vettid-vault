@@ -123,7 +123,7 @@ func TestRPToldHow(t *testing.T) {
 		{"§8.3 removed", "undelivered_removed", id, notDel, id, rpToldNotice},
 		{"RK14 step 6: no telling came", "keep_unconfirmed", id, unconf, id, rpToldFallback},
 		{"RK14 step 5's cutoff", "undelivered_cutoff", id, unconf, id, rpToldFallback},
-		{"a mailbox the peer moved from", "undelivered_mailbox_unknown", id, notDel, id, rpToldFallback},
+		{"the hold's limit: told as RK14 states", "undelivered_mailbox_unknown", id, notDel, id, rpToldNotice},
 		{"past 16 days: toldRef's alone", "undelivered_window", id, unconf, id, rpToldNone},
 		{"unreadable: a re-seal fault's end", "undelivered_unreadable", id, notDel, id, rpToldNone},
 		{"refused", "undelivered_refused", id, notDel, id, rpToldNone},
@@ -205,7 +205,26 @@ func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
 		}, false},
 		{"the receiver's telling, its deadline from a 5xx", func(w *rpWorld) {
 			w.do(1, func(_ *Manager, p *Peer) {
-				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour), TriedAt: w.f.clk}}
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(TellDedupeWindow), TriedAt: w.f.clk}}
+			})
+		}, false},
+		{"the receiver's telling, a 503 and then a 201", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour + TellDedupeWindow), TriedAt: w.f.clk}}
+			})
+		}, true},
+		{"the receiver's telling latched, then a telling to the sender dropped at T", func(w *rpWorld) {
+			w.sent[0] = []string{note}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+			w.latchCovers()
+			w.tellLost[0] = true
+		}, false},
+		{"an older copy covered, the newest not", func(w *rpWorld) {
+			w.ttlAt[note] = []rpDropped{{mb: mb, id: "00000000000000000000000003"}, {mb: "newmailbox", id: copyID}}
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {}}}
 			})
 		}, false},
 		{"the receiver's telling, but a telling to the sender dropped at T", func(w *rpWorld) {
@@ -219,7 +238,7 @@ func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
 			w.do(1, func(_ *Manager, p *Peer) {
 				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
 			})
-			w.latchCovers()
+			w.pullBoth()                                              // latches
 			w.do(1, func(_ *Manager, p *Peer) { p.TellDedupe = nil }) // the hold's 76 days over
 		}, true},
 	} {
@@ -246,7 +265,9 @@ func TestRPStaleEndNoteTold(t *testing.T) {
 	for _, c := range []struct{ name, event, notice, want string }{
 		{"told by keep_unconfirmed", "keep_unconfirmed", NoticeUnconfirmed, "note-told@0"},
 		{"told by undelivered_cutoff", "undelivered_cutoff", NoticeUnconfirmed, "note-told@0"},
-		{"told by undelivered_mailbox_unknown", "undelivered_mailbox_unknown", NoticeNotDelivered, "note-told@0"},
+		{"told at the hold's limit, as RK14 states", "undelivered_mailbox_unknown", NoticeNotDelivered, ""},
+		{"undelivered_cutoff without its notice", "undelivered_cutoff", "", "note-lost@0"},
+		{"undelivered_stale without its notice", "undelivered_stale", "", "note-lost@0"},
 		{"told by §8.3", "undelivered_stale", NoticeNotDelivered, ""},
 		{"not told", "", "", "note-lost@0"},
 	} {
@@ -255,11 +276,79 @@ func TestRPStaleEndNoteTold(t *testing.T) {
 			w.sent[0] = []string{id}
 			if c.event != "" {
 				w.f.m(0).auditRef(w.f.clk, c.event, w.f.id[0], id)
+			}
+			if c.notice != "" {
 				w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: c.notice, Ref: id, Feed: true})
 			}
 			if got := strings.Join(w.notesUnaccounted(), ","); got != c.want {
 				t.Fatalf("notesUnaccounted = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+// expire books a copy dropped at T (its mailbox and msg_id), a telling
+// dropped at T unseen, and latches coverage right away.
+func TestRPExpireBooksDrops(t *testing.T) {
+	w := rpNewWorld(t, 1, false, rpModes{})
+	const note = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	past := w.f.clk.Add(-time.Second)
+	w.q[0] = append(w.q[0],
+		rpMsg{m: Message{MsgID: "00000000000000000000000007"}, exp: past, from: 1, typ: "test.note", note: note, mb: "mbx"},
+		rpMsg{m: Message{MsgID: "00000000000000000000000008"}, exp: past, from: 1, typ: peerwire.TypeRelayMailboxClosed, mb: "mbx"})
+	w.do(1, func(_ *Manager, p *Peer) {
+		p.Keep = &RelayKeep{Told: map[string]ToldMailbox{"mbx": {}}}
+	})
+	w.sent[1] = []string{note}
+	w.expire()
+	if !w.ttlNote[note] || len(w.ttlAt[note]) != 1 || w.ttlAt[note][0] != (rpDropped{mb: "mbx", id: "00000000000000000000000007"}) {
+		t.Fatalf("the drop not booked: %v %v", w.ttlNote[note], w.ttlAt[note])
+	}
+	if !w.tellLost[0] {
+		t.Fatal("a telling dropped at T unseen not marked")
+	}
+	if !w.sndCovered[note+"|00000000000000000000000007"] {
+		t.Fatal("coverage not latched at expire")
+	}
+}
+
+// Both oracles use the TTL excuse only for a copy no telling covers: with
+// a long lock, an uncovered note is excused; a covered one is not.
+func TestRPTTLExcuseAtBothOracles(t *testing.T) {
+	const note, mb, copyID = "01MW2NP9PG7T6WNZN95AZ2KPJQ", "mbx", "00000000000000000000000005"
+	for _, covered := range []bool{false, true} {
+		w := rpNewWorld(t, 1, false, rpModes{})
+		w.sent[0] = []string{note}
+		w.ttlNote[note] = true
+		w.ttlAt[note] = []rpDropped{{mb: mb, id: copyID}}
+		w.locks[1] = [][2]time.Time{{w.f.clk.Add(-20 * 24 * time.Hour), w.f.clk}}
+		if covered {
+			w.do(0, func(_ *Manager, p *Peer) { p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {}}} })
+		}
+		lost, _ := w.notesLost()
+		un := w.notesUnaccounted()
+		want := ""
+		if covered {
+			want = "note-lost@0"
+		}
+		if strings.Join(lost, ",") != want || strings.Join(un, ",") != want {
+			t.Fatalf("covered %v: notesLost %v, notesUnaccounted %v, want %q", covered, lost, un, want)
+		}
+	}
+}
+
+// At a stale end a note told by a fallback is note-told even while an
+// entry for it still waits in the outbox (the fallback is judged first).
+func TestRPStaleEndFallbackBeforeWaiting(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	w := rpNewWorld(t, 1, false, rpModes{})
+	w.sent[0] = []string{id}
+	w.f.m(0).auditRef(w.f.clk, "keep_unconfirmed", w.f.id[0], id)
+	w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: id, Feed: true})
+	w.do(0, func(m *Manager, _ *Peer) {
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{InnerID: id})
+	})
+	if got := strings.Join(w.notesUnaccounted(), ","); got != "note-told@0" {
+		t.Fatalf("notesUnaccounted = %q, want note-told@0", got)
 	}
 }

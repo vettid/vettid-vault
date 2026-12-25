@@ -101,7 +101,11 @@ type stubDeposit struct {
 
 func (r *stubRelay) BaseURL() string { return r.base }
 func (r *stubRelay) Register(context.Context) (Limits, error) {
-	return Limits{MaxTokenLifetimeSeconds: 400 * 86400, OpenTokenMaxLifetimeSeconds: 7 * 86400, ClaimTTLSeconds: 7 * 86400}, nil
+	// VisibilityTimeoutSeconds as a relay always sends it (RELAY-PROTOCOL
+	// §6.1: 60): without it the vault never prunes the msg_ids a relay gave
+	// and no longer has (leaseBound), and RK14's last_msg_id stays low.
+	return Limits{MaxTokenLifetimeSeconds: 400 * 86400, OpenTokenMaxLifetimeSeconds: 7 * 86400, ClaimTTLSeconds: 7 * 86400,
+		VisibilityTimeoutSeconds: 60}, nil
 }
 func (r *stubRelay) Collector(context.Context, bool) (Collector, error) {
 	return nil, errors.New("no collect")

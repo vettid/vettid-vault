@@ -903,9 +903,33 @@ func TestR30NoteOracle(t *testing.T) {
 	if lost, res := w.notesLost(); len(lost) != 0 || res != rpCrashToldResidual {
 		t.Fatalf("told after a crash: %v %q, want the residual", lost, res)
 	}
-	// A lost note behind a long lock is not absorbed by the lock class.
+	// Told by its own id (§8.3): only the sender's audit and notice count.
 	w = newW()
-	w.sent[0] = []string{"a"}
+	w.sent[0] = []string{"f"}
+	f.do(1, func(m *Manager, p *Peer) { m.auditRef(f.clk, "undelivered_stale", p.ID, "f") })
+	if lost, res := w.notesLost(); len(lost) != 1 || res != "" {
+		t.Fatalf("the receiver's undelivered_stale: %v %q, want lost", lost, res)
+	}
+	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "undelivered_stale", p.ID, "f") })
+	if lost, res := w.notesLost(); len(lost) != 1 || res != "" {
+		t.Fatalf("undelivered_stale with no notice to the member: %v %q, want lost", lost, res)
+	}
+	f.sink[0].got = append(f.sink[0].got, Activity{Kind: NoticeNotDelivered, Ref: "f", Feed: true})
+	if lost, res := w.notesLost(); len(lost) != 0 || res != rpToldNoticeResidual {
+		t.Fatalf("told by undelivered_stale: %v %q, want the residual", lost, res)
+	}
+	// Told by RK14 step 6's fallback: counted apart, and still a failure.
+	w = newW()
+	w.sent[0] = []string{"g"}
+	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "keep_unconfirmed", p.ID, "g") })
+	f.sink[0].got = append(f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: "g", Feed: true})
+	if lost, res := w.notesLost(); strings.Join(lost, ",") != "note-told@0" || res != "" {
+		t.Fatalf("told by keep_unconfirmed: %v %q, want note-told@0", lost, res)
+	}
+	// A lost note behind a long lock is not absorbed by the lock class (a
+	// note of its own: "a" was told above, and a told note is a residual).
+	w = newW()
+	w.sent[0] = []string{"e"}
 	w.locks[1] = long
 	if v := w.verdict(); v != "diverged:note-lost@0" {
 		t.Fatalf("verdict %q, want diverged:note-lost@0 (no lock class)", v)

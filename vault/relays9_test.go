@@ -1176,7 +1176,11 @@ func TestTellReDepositKeptAgainKeepsFirstAndCutoff(t *testing.T) {
 // Item 6 (m04): noteAbove is reached from dispatch: a message collected above last_msg_id is recorded.
 func TestTellAboveFromDispatch(t *testing.T) {
 	d, td, _, k := rkConnU(t)
-	d.withLock(func(m *Manager) { m.st.Relay.Collect.Unprocessed = []string{"g000"} }) // a gap: last_msg_id cannot pass it
+	d.withLock(func(m *Manager) {
+		// A gap the relay gave just now (so no drain can show it gone): last_msg_id cannot pass it.
+		m.st.Relay.Collect.Unprocessed = []string{"g000"}
+		m.st.Relay.Collect.GivenAt = map[string]time.Time{"g000": m.now()}
+	})
 	id, _ := sendCFrom(d, td, rkPub(k), "message.receipt", `{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
 	d.withLock(func(m *Manager) {
 		if _, ok := m.st.Relay.Collect.Above[id]; !ok {

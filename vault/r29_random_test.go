@@ -54,8 +54,10 @@ import (
 // longer than T (with R29RP_RELAYROT, a copy whose recorded T had ended by
 // the time its mailbox was removed, a tie included, counts as dropped at T;
 // one with any of its T left then is a loss), and a note told rather than
-// delivered (rpToldResidual,
-// rpCrashToldResidual). The quota-wait and lock-wait residuals are closed
+// delivered (rpToldResidual, rpCrashToldResidual, and a note its sender
+// told by its own id with an end of §8.3, rpToldNoticeResidual; one told
+// by an end a faulty RK14 telling leads to is note-told@s, a failure). The
+// quota-wait and lock-wait residuals are closed
 // by card GC #6875's re-stamp at deposit. TestR29RandomPair fails when any
 // run ends outside them (rpAccepted).
 //
@@ -403,13 +405,19 @@ func (w *rpWorld) logf(format string, args ...any) {
 	}
 }
 
+// rpMsgID is the relay model's n-th msg_id: ULID-shaped (RELAY-PROTOCOL
+// §2), as relay.mailbox.closed's last_msg_id must be, and in the relay's
+// order. A 26-digit zero-padded counter is valid Crockford base32 (its
+// first symbol is 0, so it is below 7ZZ…) and sorts as the counter does.
+func rpMsgID(n uint64) string { return fmt.Sprintf("%026d", n) }
+
 // hook sets side s's relay stub to the simulated clock and relay checks.
 func (w *rpWorld) hook(s int) {
 	r := w.f.d[s].relay
 	r.mu.Lock()
 	r.now = func() time.Time { return w.f.clk }
 	r.checkPayload = func(mailbox, token string, payload []byte) error { return w.check(s, mailbox, token, payload) }
-	r.newID = func() string { return fmt.Sprintf("d%08d", w.dn.Add(1)) }
+	r.newID = func() string { return rpMsgID(uint64(w.dn.Add(1))) }
 	r.mu.Unlock()
 	w.f.m(s).opt.Hooks.Adopt = func(_, kind, tok, from string) { w.judgeAdoption(s, kind, tok, from) }
 	w.f.m(s).opt.Hooks.Revoke = func(_, jti, why string) {
@@ -1161,6 +1169,12 @@ func (w *rpWorld) quiesce() {
 			w.collect(0, 32, false, false, nil)
 			w.collect(1, 32, false, false, nil)
 		}
+		// One poll of each side whatever its queue holds: a vault's
+		// long-poll returns an empty batch, a real one, so a side with
+		// nothing queued still completes its unlock's drain (0.100.6
+		// §12.2) and S1's end is judged (RK13).
+		w.collect(0, 32, false, false, nil)
+		w.collect(1, 32, false, false, nil)
 		w.tick(0)
 		w.tick(1)
 		if w.md.refresh {
@@ -1436,11 +1450,11 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 // undelivered_window, or unconfirmed_late at its deposit (told:
 // rpToldResidual, rpCrashToldResidual).
 func (w *rpWorld) notesLost() (why []string, residual string) {
-	told, crashTold := false, false // quota-wait and lock-wait are no longer excused (#6875)
+	told, crashTold, toldAny := false, false, false // quota-wait and lock-wait are no longer excused (#6875)
 	over, single := w.lockShape()
 	for s := 0; s < 2; s++ {
 		o := 1 - s
-		lost, dup := false, false
+		lost, dup, fallback := false, false, false
 		got := w.f.handledIDs(o)
 		for _, id := range w.sent[s] {
 			switch n := got[id]; {
@@ -1456,6 +1470,11 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 				told = true
 			case w.crashNote[id] && w.toldRef(s, id):
 				crashTold = true
+			case w.toldHow(s, id) == rpToldNotice:
+				toldAny = true
+			case w.toldHow(s, id) == rpToldFallback:
+				fallback = true
+				w.logf("note %s from %d told by a fallback end", id, s)
 			default:
 				lost = true
 				w.logf("note %s from %d lost: ttl %v quota %v stale-copy %v dropped-with-a-mailbox %v", id, s, w.ttlNote[id], w.quotaNote[id], w.staleNote[id], w.rrRemovedNote(id))
@@ -1463,6 +1482,9 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 		}
 		if lost {
 			why = append(why, fmt.Sprintf("note-lost@%d", s))
+		}
+		if fallback {
+			why = append(why, fmt.Sprintf("note-told@%d", s))
 		}
 		if dup {
 			why = append(why, fmt.Sprintf("note-duplicate@%d", s))
@@ -1473,6 +1495,8 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 		residual = rpToldResidual
 	case crashTold:
 		residual = rpCrashToldResidual
+	case toldAny:
+		residual = rpToldNoticeResidual
 	}
 	return why, residual
 }
@@ -1766,6 +1790,69 @@ func (m *Manager) stOutbox() []*OutboxEntry {
 		return nil
 	}
 	return m.st.Outbox
+}
+
+// rpToldNoticeResidual: a run whose only fault is a test.note its sender's
+// member was told about, by the note's own id, with an end of §8.3 that no
+// fault of RK14's telling leads to (toldHow, rpToldNotice): not a silent
+// loss, so counted apart.
+const rpToldNoticeResidual = "residual:told (§8.3)"
+
+// How a sender's member was told, by the note's own id, that it may not
+// have been delivered (toldHow).
+const (
+	rpToldNone = iota
+	// rpToldNotice: §8.3's not delivered, for a message that cannot reach
+	// the peer now (the connection can no longer come back, its key or its
+	// record gone): an accepted residual.
+	rpToldNotice
+	// rpToldFallback: told, but by an end that is also what a faulty RK14
+	// telling leads to: RK14 step 6's keep_unconfirmed (no telling came),
+	// step 5's undelivered_cutoff, and §8.3's undelivered_mailbox_unknown
+	// (deposits to a mailbox the peer moved from, which a telling would
+	// have re-deposited). Counted apart (note-told@s), and still a failure.
+	rpToldFallback
+)
+
+// toldHow reports how side s's member was told, under note id's own ref,
+// that the note may not have been delivered: a feed notice and the audit
+// it comes with, each audit with its own notice. Not undelivered_window: a
+// note past §8.4's 16 days is excused only after a 5xx or a crash
+// (toldRef), so that a regression of the #6875 re-stamp stays a loss; nor
+// undelivered_unreadable or undelivered_refused, which a re-seal or key
+// fault would end notes with. A drop record's telling is shown under its
+// first message's id with a count: that message counts as told, the
+// record's other messages do not (they stay lost: the oracle errs that way).
+// The notice is matched by ref and kind, not to the audit's own telling.
+func (w *rpWorld) toldHow(s int, id string) int {
+	ends := map[string]struct {
+		notice string
+		how    int
+	}{
+		"undelivered_stale":           {NoticeNotDelivered, rpToldNotice},
+		"undelivered_key_gone":        {NoticeNotDelivered, rpToldNotice},
+		"undelivered_removed":         {NoticeNotDelivered, rpToldNotice},
+		"keep_unconfirmed":            {NoticeUnconfirmed, rpToldFallback},
+		"undelivered_cutoff":          {NoticeUnconfirmed, rpToldFallback},
+		"undelivered_mailbox_unknown": {NoticeNotDelivered, rpToldFallback},
+	}
+	if w.f.sink[s] == nil {
+		return rpToldNone
+	}
+	how := rpToldNone
+	for _, a := range w.f.m(s).st.Audit {
+		e, ok := ends[a.Event]
+		if !ok || a.Ref != id || e.how <= how {
+			continue
+		}
+		for _, n := range w.f.sink[s].got {
+			if n.Ref == id && n.Kind == e.notice {
+				how = e.how
+				break
+			}
+		}
+	}
+	return how
 }
 
 // toldRef reports whether side s told the member that note id may not have

@@ -416,7 +416,7 @@ func TestStateAdmit(t *testing.T) {
 func TestStateLimitListCovers(t *testing.T) {
 	d := newDevFixture(t)
 	for typ, te := range d.m.registry {
-		if te.spec.Request && !StateLimitListed(typ) && !strings.HasPrefix(typ, "test.") && !strings.HasPrefix(typ, "spend.") {
+		if (te.spec.Request || te.spec.DeviceRequest) && !StateLimitListed(typ) && !strings.HasPrefix(typ, "test.") && !strings.HasPrefix(typ, "spend.") {
 			t.Errorf("%s is not on the state limit's list", typ)
 		}
 	}

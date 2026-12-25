@@ -188,7 +188,7 @@ func TestStateCappedPartsAtTheirCaps(t *testing.T) {
 func TestStateLimitListCoversFeatures(t *testing.T) {
 	for _, f := range all.Dev() {
 		for _, ts := range f.Types() {
-			if ts.Request && !vault.StateLimitListed(ts.Type) {
+			if (ts.Request || ts.DeviceRequest) && !vault.StateLimitListed(ts.Type) {
 				t.Errorf("%s (%s) is not on the state limit's list", ts.Type, f.Name())
 			}
 		}

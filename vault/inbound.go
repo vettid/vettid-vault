@@ -1295,20 +1295,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 				return ackAfterFlush
 			}
 		}
-		// §7.5: a device's or an agent's request is checked here too,
-		// before it is recorded: past the limit, one not on the list of
-		// what still goes through is answered limit, from memory, and
-		// leaves nothing behind; one on the list is counted, and its
-		// answer is not kept for copies (stateNoCache).
-		if p.Kind != KindConnection && te != nil && in.Re == "" && te.request(p.Kind) {
-			if ok, later := m.stateAdmit(p, in.Type, raw); !ok {
-				if later {
-					return noAck // §7.5: never refused on the estimate alone
-				}
-				m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
-				return ackAfterFlush
-			}
-		}
 		if !volatile {
 			m.st.SeenInner[key] = now
 			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
@@ -1502,6 +1488,21 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			m.audit(now, "approval_required", p.ID)
 		}
 		return disp(eph)
+	}
+	// §7.5: a device's or an agent's request is checked against the
+	// state's limit last, after its session and right-to-send checks: past
+	// the limit, one not on the list of what still goes through is answered
+	// limit, from memory, and leaves nothing behind (its mark goes with the
+	// deferred unmark above); one on the list is counted, and its answer is
+	// not kept for copies (stateNoCache).
+	if p.Kind != KindConnection && req && in.Re == "" {
+		if ok, later := m.stateAdmit(p, in.Type, raw); !ok {
+			if later {
+				return noAck // §7.5: never refused on the estimate alone
+			}
+			m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
+			return disp(eph)
+		}
 	}
 	handled = true
 	keepMark = true

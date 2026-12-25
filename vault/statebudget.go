@@ -24,6 +24,9 @@ const (
 	StateLimit = 56 << 20
 
 	stateWarnPercent = 80
+	// stateRearmPercent: a warning comes again only after the state has
+	// fallen below this (hysteresis).
+	stateRearmPercent = 70
 	// stateMarkCost bounds what a handled message adds beside its body:
 	// its dedupe marks (msg_id and inner id) and the answer kept for it.
 	stateMarkCost = 1024
@@ -284,12 +287,12 @@ func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull
 // stateWarn tells the member each time the state passes 80% of the limit
 // (housekeeping): again once it has fallen below and risen past it.
 func (m *Manager) stateWarn(now time.Time) {
-	over := (m.size.used+m.size.grown)*100 >= m.stateLimit()*stateWarnPercent
+	pct := (m.size.used + m.size.grown) * 100 / max(m.stateLimit(), 1)
 	switch {
-	case over && !m.st.StorageWarned:
+	case pct >= stateWarnPercent && !m.st.StorageWarned:
 		m.st.StorageWarned = true
 		m.record(Activity{Kind: "storage.warning", Ref: "vault", Feed: true}, now)
-	case !over && m.st.StorageWarned:
+	case pct < stateRearmPercent && m.st.StorageWarned:
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
@@ -297,15 +300,15 @@ func (m *Manager) stateWarn(now time.Time) {
 	// And for each connection, at 80% of its quarter.
 	quarter := m.stateLimit() / 4
 	for _, id := range sortedKeys(m.st.Connections) {
-		over := (m.size.conn[id]+m.size.connGrown[id])*100 >= quarter*stateWarnPercent
+		cpct := (m.size.conn[id] + m.size.connGrown[id]) * 100 / max(quarter, 1)
 		switch {
-		case over && !m.st.StorageConvWarned[id]:
+		case cpct >= stateWarnPercent && !m.st.StorageConvWarned[id]:
 			if m.st.StorageConvWarned == nil {
 				m.st.StorageConvWarned = map[string]bool{}
 			}
 			m.st.StorageConvWarned[id] = true
 			m.record(Activity{Kind: "storage.conversation_warning", ConnectionID: id, Ref: id, Feed: true}, now)
-		case !over && m.st.StorageConvWarned[id]:
+		case cpct < stateRearmPercent && m.st.StorageConvWarned[id]:
 			delete(m.st.StorageConvWarned, id)
 			m.dirty = true
 		}
@@ -543,7 +546,7 @@ var stateLimitList = map[string]bool{
 	// A replaced push registration (capped), so the member still hears;
 	// decisions on what a peer asked (declines free room); settings, so
 	// that the member can turn off what fills the state.
-	"push.register": true, "push.confirm": true, "share.decide": true, "grant.decide": true,
+	"push.register": true, "push.confirm": true, "share.decide": true, "grant.decide": true, "call.update": true,
 	"action.respond": true, "settings.set": true,
 	// Refused at the limit: everything that adds.
 	"account.name.set": false, "action.configure": false, "action.invoke": false,

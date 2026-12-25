@@ -87,14 +87,12 @@ type State struct {
 	// StorageConvWarned: the connections past 80% of their quarter (the
 	// warning came; §7.5).
 	StorageConvWarned map[string]bool `json:"storage_conv_warned,omitempty"`
-	// ReceivingTold: the connections told "not receiving", and when;
-	// ReceivingCleared: when each was last told "all clear" (§7.5).
-	ReceivingTold map[string]time.Time `json:"receiving_told,omitempty"`
+	// Receiving: what this vault last told each connection it could not
+	// receive from (§7.5).
+	Receiving map[string]*ReceivingState `json:"receiving,omitempty"`
 	// KeepMarks: per sender, the marks of keep requests admitted past its
 	// reserve, oldest first, at most gateKeepMarks (§7.5).
-	KeepMarks        map[string][]string  `json:"keep_marks,omitempty"`
-	ReceivingSince   map[string]time.Time `json:"receiving_since,omitempty"` // the first dropped message's ts
-	ReceivingCleared map[string]time.Time `json:"receiving_cleared,omitempty"`
+	KeepMarks map[string][]string `json:"keep_marks,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,
 	// vote.status), the relay's times of its deposits: the msg_id the relay
 	// returned for each, as milliseconds, kept across retries and restarts
@@ -697,6 +695,8 @@ type Peer struct {
 	NotReceived  []NotReceivedSpan `json:"not_received,omitempty"`
 	// NotReceivingFed: when the member was last told (at most once a day).
 	NotReceivingFed time.Time `json:"not_receiving_fed,omitzero"`
+	// ReceivingN: the highest n of its connection.receiving taken (§7.5).
+	ReceivingN uint64 `json:"receiving_n,omitempty"`
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`

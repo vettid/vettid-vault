@@ -648,6 +648,7 @@ func (f *Feature) receipt(s *vault.Session, body []byte) error {
 		return nil
 	}
 	m.Delivered = true
+	s.PeerReceived(conn, m.SentAt) // VAULT-MESSAGING §7.5: it receives again
 	if r.Kind == "read" {
 		m.Read = true
 	}

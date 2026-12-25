@@ -1297,14 +1297,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
-		if p.Kind == KindConnection && in.Type == TypeConnReceiving && m.receivingRepeats(p, in.Body) {
-			// §7.5: a notice that repeats what the connection already
-			// says changes nothing: acked, without a mark.
-			if m.msgID != "" {
-				delete(m.st.SeenMsgIDs, m.msgID)
-			}
-			return ackAfterFlush
-		}
 		// §7.5 (0.101.2): the one admission point, before anything is
 		// stored for the message (no mark, no hold, no handler).
 		if d, done := m.gateIn(p, in, te, raw, false, now); done {
@@ -1797,6 +1789,10 @@ func (m *Manager) resendCached(p *Peer, raw []byte) {
 func (m *Manager) handleResponse(p *Peer, in *envelope.Inner, now time.Time) {
 	if p.Kind == KindConnection && m.attUnsupported(p, in, now) {
 		return // a peer without release A answered our attachment's deliver (§10.5.1)
+	}
+	if p.Kind == KindConnection && in.Type == TypeConnReceiving && m.receivingAwaits(p, in.Re) {
+		m.receivingAnswered(p, in) // §7.5: it confirms the state's n
+		return
 	}
 	if fr, ok := m.featureReqs[in.Re]; ok && fr.peer == p.ID {
 		delete(m.featureReqs, in.Re)

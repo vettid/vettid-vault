@@ -10,18 +10,22 @@ import (
 )
 
 // §7.5 (0.101.2) "The sender is told": a vault that drops a connection's
-// messages for want of room tells that connection's vault once, with
-// connection.receiving {receiving: false}, and {receiving: true} once it
-// has room again. The sender's vault marks the connection not_receiving,
-// so that its app shows every message without a delivered receipt as
-// not confirmed.
+// messages for want of room tells that connection's vault with the request
+// connection.receiving {n, full, since, until?}: a numbered state, the
+// highest n winning. "Full" goes at the first drop; the all-clear as soon
+// as one of that connection's messages is taken in again. The answer
+// ({n}) confirms n; until it comes, the latest state is sent again at most
+// once a day, one entry per connection, replaced by a newer one. Service
+// connections are not told. The sender's vault marks the connection
+// not_receiving from since, and keeps the ended periods, so that its app
+// shows every message without a delivered receipt in one of them as not
+// confirmed; a delivery receipt for a message sent after since ends the
+// period too.
 const (
 	TypeConnReceiving = "connection.receiving"
 
-	// receivingEvery: a "not receiving" is sent again after a day while
-	// messages are still dropped (one that was lost: expired at the
-	// relay, or a restart before the write); an "all clear" goes at most
-	// once a day.
+	// receivingEvery: an unconfirmed state is sent again after a day (one
+	// lost: expired at the relay, or the peer's vault away).
 	receivingEvery = 24 * time.Hour
 
 	// notReceivedKeep: the ended periods a connection keeps.
@@ -29,79 +33,155 @@ const (
 )
 
 // NotReceivedSpan is a period in which the peer's vault could not receive
-// new messages (§7.5): from the first dropped message's ts to the "all
-// clear".
+// new messages (§7.5): from the first dropped message's ts to the end.
 type NotReceivedSpan struct {
 	From time.Time `json:"from"`
 	To   time.Time `json:"to"`
 }
 
-// receivingTell tells p, at a message dropped past the limit, that this
-// vault can't receive its messages now: at once if p was last told "all
-// clear" (or nothing), again after a day while drops go on.
-func (m *Manager) receivingTell(p *Peer, dropped time.Time, now time.Time) (sent bool) {
-	if at, ok := m.st.ReceivingTold[p.ID]; ok && now.Sub(at) < receivingEvery {
+// ReceivingState is what this vault last told one connection (§7.5): one
+// per connection, gone once its all-clear is confirmed.
+type ReceivingState struct {
+	N         uint64    `json:"n"`
+	Full      bool      `json:"full"`
+	Since     time.Time `json:"since"`
+	Until     time.Time `json:"until,omitzero"`
+	Confirmed uint64    `json:"confirmed,omitempty"`
+	SentAt    time.Time `json:"sent_at"`
+	ReqID     string    `json:"req_id,omitempty"` // the request whose answer confirms N
+}
+
+// receivingSend sends rs to p, replacing an earlier one still queued.
+func (m *Manager) receivingSend(p *Peer, rs *ReceivingState, now time.Time) {
+	for _, e := range m.st.Outbox {
+		if !e.Done && e.PeerID == p.ID && e.Type == TypeConnReceiving {
+			e.Done = true // replaced by the newer state
+		}
+	}
+	b := strictjson.NewBuilder().Uint("n", rs.N).Bool("full", rs.Full).String("since", envelope.FormatTS(rs.Since))
+	if !rs.Full {
+		b.String("until", envelope.FormatTS(rs.Until))
+	}
+	rs.ReqID = m.sendTo(p, TypeConnReceiving, b.Bytes(), now)
+	rs.SentAt = now
+	m.dirty = true
+}
+
+// receivingFull tells p, at a message of its dropped past the limit, that
+// this vault can't receive its messages now. It reports whether a new
+// notice was made (the drop is then acked after the write that holds it).
+func (m *Manager) receivingFull(p *Peer, dropped time.Time, now time.Time) bool {
+	if p.isService() {
 		return false
 	}
-	if m.st.ReceivingTold == nil {
-		m.st.ReceivingTold = map[string]time.Time{}
-		m.st.ReceivingSince = map[string]time.Time{}
+	rs := m.st.Receiving[p.ID]
+	if rs != nil && rs.Full {
+		return false // told; sent again by receivingTick until confirmed
 	}
-	if _, ok := m.st.ReceivingSince[p.ID]; !ok {
-		m.st.ReceivingSince[p.ID] = dropped.UTC() // the episode's first drop, kept until the all clear
+	if m.st.Receiving == nil {
+		m.st.Receiving = map[string]*ReceivingState{}
 	}
-	m.st.ReceivingTold[p.ID] = now
-	m.sendTo(p, TypeConnReceiving, strictjson.NewBuilder().Bool("receiving", false).
-		String("since", envelope.FormatTS(m.st.ReceivingSince[p.ID])).Bytes(), now)
+	next := &ReceivingState{N: 1, Full: true, Since: dropped.UTC()}
+	if rs != nil {
+		next.N, next.Confirmed = rs.N+1, rs.Confirmed
+	}
+	m.st.Receiving[p.ID] = next
+	m.receivingSend(p, next, now)
 	return true
 }
 
-// receivingClear sends the "all clear" (housekeeping) to each connection
-// told "not receiving" that has real room again (below 80% of the limit
-// and of its quarter), at most once a day for each.
-func (m *Manager) receivingClear(now time.Time) {
-	lim := m.stateLimit()
-	if (m.size.used+m.size.grown)*100 >= lim*stateWarnPercent {
+// receivingTaken: a message of p's was taken in: if p was told "full",
+// the all-clear goes at once.
+func (m *Manager) receivingTaken(p *Peer, now time.Time) {
+	rs := m.st.Receiving[p.ID]
+	if rs == nil || !rs.Full {
 		return
 	}
-	for _, id := range sortedKeys(m.st.ReceivingTold) {
+	rs.N++
+	rs.Full, rs.Until = false, now.UTC()
+	m.receivingSend(p, rs, now)
+}
+
+// receivingTick (housekeeping) sends an unconfirmed state again after a
+// day, and forgets a confirmed all-clear.
+func (m *Manager) receivingTick(now time.Time) {
+	for _, id := range sortedKeys(m.st.Receiving) {
+		rs := m.st.Receiving[id]
 		p := m.st.Connections[id]
-		if p == nil {
-			delete(m.st.ReceivingTold, id)
-			continue
+		switch {
+		case p == nil:
+			delete(m.st.Receiving, id)
+			m.dirty = true
+		case rs.Confirmed >= rs.N && !rs.Full:
+			delete(m.st.Receiving, id)
+			m.dirty = true
+		case rs.Confirmed < rs.N && now.Sub(rs.SentAt) >= receivingEvery:
+			m.receivingSend(p, rs, now)
 		}
-		if (m.size.conn[id]+m.size.connGrown[id])*100 >= (lim/4)*stateWarnPercent {
-			continue
+	}
+}
+
+// receivingAwaits reports whether re names the request whose answer p
+// owes for this vault's notice (§7.5): such an answer is one of the
+// vault's own, bounded by it.
+func (m *Manager) receivingAwaits(p *Peer, re string) bool {
+	rs := m.st.Receiving[p.ID]
+	return rs != nil && re != "" && rs.ReqID == re
+}
+
+// receivingAnswered takes p's answer to the notice: it confirms its n. An
+// error answer (a vault without the notice) confirms it too: nothing more
+// can be told.
+func (m *Manager) receivingAnswered(p *Peer, in *envelope.Inner) {
+	rs := m.st.Receiving[p.ID]
+	if rs == nil || rs.ReqID != in.Re {
+		return
+	}
+	n := rs.N
+	if in.Error == nil {
+		if o, err := strictjson.ParseObject(in.Body); err == nil {
+			if v, err := o.Uint("n", 0, rs.N); err == nil {
+				n = v
+			}
 		}
-		if at, ok := m.st.ReceivingCleared[id]; ok && now.Sub(at) < receivingEvery {
-			continue
-		}
-		delete(m.st.ReceivingTold, id)
-		delete(m.st.ReceivingSince, id)
-		if m.st.ReceivingCleared == nil {
-			m.st.ReceivingCleared = map[string]time.Time{}
-		}
-		m.st.ReceivingCleared[id] = now
-		m.sendTo(p, TypeConnReceiving, strictjson.NewBuilder().Bool("receiving", true).Bytes(), now)
+	}
+	if n > rs.Confirmed {
+		rs.Confirmed = n
+		m.dirty = true
+	}
+	if rs.Confirmed >= rs.N && !rs.Full {
+		delete(m.st.Receiving, p.ID)
 	}
 }
 
 // hConnReceiving: the peer's vault says whether it can receive new
-// messages now. It passes this vault's own limit (it only sets a flag).
+// messages now. The highest n wins; the answer confirms the n taken.
 func (m *Manager) hConnReceiving(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	p := s.peer
 	o, err := strictjson.ParseObject(in.Body)
 	if err != nil || p == nil {
 		return nil, NewError("bad_request", "")
 	}
-	receiving, err := o.Bool("receiving")
-	if err != nil {
+	n, err1 := o.Uint("n", 1, 1<<53)
+	full, err2 := o.Bool("full")
+	if err1 != nil || err2 != nil {
 		return nil, NewError("bad_request", "")
 	}
+	answer := strictjson.NewBuilder().Uint("n", n).Bytes()
+	// The answer goes once from memory, never kept nor queued: a lost one
+	// is asked for again a day on, and a copy of the request is answered
+	// again the same (§7.5: what the notice leaves at the sender is its
+	// mark, within the reserve, and the connection's flag).
+	m.stateNoCache = true
+	if n <= p.ReceivingN {
+		return answer, nil // older than what it said last: changes nothing
+	}
+	p.ReceivingN = n
+	m.dirty = true
 	switch {
-	case !receiving && p.NotReceiving == nil:
+	case full && p.NotReceiving == nil:
 		// From the first dropped message's ts (its own sender's clock),
-		// never later than now; without it, from now.
+		// never later than now, never before the connection was made.
 		since := s.now.UTC()
 		if v, ok, err := o.OptString("since"); err == nil && ok {
 			if t, err := envelope.ParseTS(v); err == nil && t.Before(since) {
@@ -109,37 +189,41 @@ func (m *Manager) hConnReceiving(_ context.Context, s *Session, in *envelope.Inn
 			}
 		}
 		if !p.CreatedAt.IsZero() && since.Before(p.CreatedAt) {
-			since = p.CreatedAt.UTC() // never before the connection was made
+			since = p.CreatedAt.UTC()
 		}
 		p.NotReceiving = &since
 		if p.NotReceivingFed.IsZero() || s.now.Sub(p.NotReceivingFed) >= receivingEvery {
 			p.NotReceivingFed = s.now.UTC() // at most once a day, whatever the peer sends
 			m.record(Activity{Kind: "connection.not_receiving", ConnectionID: p.ID, Ref: p.ID, Feed: true}, s.now)
 		}
-	case receiving && p.NotReceiving != nil:
-		p.NotReceived = append(p.NotReceived, NotReceivedSpan{From: *p.NotReceiving, To: s.now.UTC()})
-		if n := len(p.NotReceived); n > notReceivedKeep {
-			p.NotReceived = append([]NotReceivedSpan(nil), p.NotReceived[n-notReceivedKeep:]...)
-		}
-		p.NotReceiving = nil
-	default:
-		return nil, nil
+		m.connChanged(p, s.now)
+	case !full && p.NotReceiving != nil:
+		m.receivingEnded(p, s.now)
 	}
-	m.dirty = true
-	m.connChanged(p, s.now)
-	return nil, nil
+	return answer, nil
 }
 
-// receivingRepeats reports whether a connection.receiving from p says what
-// p already says (§7.5): it is then dropped without a mark.
-func (m *Manager) receivingRepeats(p *Peer, body []byte) bool {
-	o, err := strictjson.ParseObject(body)
-	if err != nil {
-		return false
+// receivingEnded closes p's not-receiving period now.
+func (m *Manager) receivingEnded(p *Peer, now time.Time) {
+	p.NotReceived = append(p.NotReceived, NotReceivedSpan{From: *p.NotReceiving, To: now.UTC()})
+	if n := len(p.NotReceived); n > notReceivedKeep {
+		p.NotReceived = append([]NotReceivedSpan(nil), p.NotReceived[n-notReceivedKeep:]...)
 	}
-	receiving, err := o.Bool("receiving")
-	if err != nil {
-		return false
+	p.NotReceiving = nil
+	m.dirty = true
+	m.connChanged(p, now)
+}
+
+// PeerReceived tells the vault that conn's vault confirmed delivery of a
+// message sent at sent (messaging's delivery receipt): one sent after the
+// period's start shows that it receives again (§7.5).
+func (s *Session) PeerReceived(conn string, sent time.Time) {
+	if s == nil || s.m == nil {
+		return
 	}
-	return receiving == (p.NotReceiving == nil)
+	p := s.m.st.Connections[conn]
+	if p == nil || p.NotReceiving == nil || !sent.After(*p.NotReceiving) {
+		return
+	}
+	s.m.receivingEnded(p, s.now)
 }

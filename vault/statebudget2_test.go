@@ -368,8 +368,8 @@ func TestStateReceivingFloodBounded(t *testing.T) {
 		sbMinute(b, round)
 		a.m.mu.Lock()
 		for _, p := range a.m.st.Connections {
-			for i := range 60 { // alternating, so that none repeats the last (a repeat leaves no mark)
-				a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"receiving":%v}`, i%2 == 0)), a.m.now())
+			for i := range 60 { // each newer than the last, alternating
+				a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"n":%d,"full":%v}`, round*60+i+1, i%2 == 0)), a.m.now())
 			}
 		}
 		a.m.mu.Unlock()
@@ -398,12 +398,23 @@ func TestStateReceivingFloodBounded(t *testing.T) {
 	if len(ss.refused) != 0 {
 		t.Fatalf("%d writes refused: the notices grew past the reserve", len(ss.refused))
 	}
+	// Its part: the marks within the reserve, and the audit rows of the
+	// drops past it, which the audit's cap bounds (shared by all senders:
+	// card GC #34571).
 	b.m.mu.Lock()
-	part := b.m.size.conn[firstConn0(b.m)]
-	b.m.mu.Unlock()
-	if part > stateConnReserve+8<<10 {
-		t.Fatalf("the connection's part %d passed its reserve %d", part, stateConnReserve)
+	id := firstConn0(b.m)
+	part, rows, rowBytes := b.m.size.conn[id], 0, 0
+	for _, e := range b.m.st.Audit {
+		if e.PeerID == id {
+			rows++
+			rowBytes += len(e.Event) + len(e.PeerID) + len(e.Ref) + 80
+		}
 	}
+	b.m.mu.Unlock()
+	if part-rowBytes > stateConnReserve+8<<10 || rows > AuditMax {
+		t.Fatalf("the connection's part %d (audit rows %d, %d bytes) passed its reserve %d", part, rows, rowBytes, stateConnReserve)
+	}
+
 }
 
 func TestStateNotHeldBackByItsOwnMark(t *testing.T) {
@@ -486,33 +497,6 @@ func TestStateAgentKeepsItsSession(t *testing.T) {
 	}
 	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "b", Type: "agent.request"}, raw, true, false); v == gateAdmit {
 		t.Fatal("an agent past the limit made a request")
-	}
-}
-
-// N4: a connection.receiving that repeats the current value leaves no
-// mark and counts nothing.
-func TestStateReceivingRepeatUnmarked(t *testing.T) {
-	a, b, _ := sbPair(t, 0)
-	send := func(v bool) {
-		a.m.mu.Lock()
-		for _, p := range a.m.st.Connections {
-			a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"receiving":%v}`, v)), a.m.now())
-		}
-		a.m.mu.Unlock()
-		pump(t, a, b)
-	}
-	send(false)
-	b.m.mu.Lock()
-	marks := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
-	b.m.mu.Unlock()
-	for range 20 {
-		send(false)
-	}
-	b.m.mu.Lock()
-	after := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
-	b.m.mu.Unlock()
-	if after != marks {
-		t.Fatalf("repeats left marks: %d → %d", marks, after)
 	}
 }
 

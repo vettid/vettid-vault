@@ -310,6 +310,9 @@ func (m *Manager) answerExpected(p *Peer, re string) bool {
 	if peer, ok := m.requests[re]; ok && peer == p.ID {
 		return true
 	}
+	if p.Kind == KindConnection && m.receivingAwaits(p, re) {
+		return true // the answer to this vault's notice (§7.5)
+	}
 	return quotaRequest(p, re)
 }
 
@@ -380,6 +383,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	}
 	switch v {
 	case gateAdmit:
+		if p.Kind == KindConnection && !eph && class == gateNormal {
+			m.receivingTaken(p, now) // §7.5: taken in again: the all-clear goes
+		}
 		return 0, false
 	case gateLater:
 		if p.Kind == KindConnection && !eph {

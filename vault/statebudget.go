@@ -334,7 +334,7 @@ func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-	notice = m.receivingTell(p, dropped, now) // §7.5: the sender's vault is told once
+	notice = m.receivingFull(p, dropped, now) // §7.5: the sender's vault is told once
 	if convFull {                             // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
@@ -366,7 +366,7 @@ func (m *Manager) stateWarn(now time.Time) {
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
-	m.receivingClear(now)
+	m.receivingTick(now)
 	// And for each connection, at 80% of its quarter.
 	quarter := m.stateLimit() / 4
 	for _, id := range sortedKeys(m.st.Connections) {
@@ -550,9 +550,7 @@ func (m *Manager) forgetPeerMarks(id string) {
 			delete(m.st.MsgIDPeer, k)
 		}
 	}
-	delete(m.st.ReceivingTold, id)
-	delete(m.st.ReceivingSince, id)
-	delete(m.st.ReceivingCleared, id)
+	delete(m.st.Receiving, id)
 }
 
 // unsavedWait is the write's backoff after a refused write (§7.5): none
@@ -679,7 +677,8 @@ var stateLimitList = map[string]bool{
 	"message.send": false, "presence.query": false, "presence.set": false, "profile.set": false,
 
 	"share.rule.set": false, "tag.merge": false, "tag.set": false, "vote.cast": false,
-	"vote.check": false, "vote.closed": false, "vote.confirm": false, "vote.evidence": false,
+	"vote.check": false, "vote.closed": false, TypeConnReceiving: false, // a connection's: gateConn decides
+	"vote.confirm": false, "vote.evidence": false,
 	"vote.extended": false, "vote.proposal": false, "vote.results.submit": false,
 	"vote.site.sync": false, "wallet.address.new": false, "wallet.address.used": false,
 	"wallet.caps.raise": false, "wallet.caps.set": false, "wallet.create": false,

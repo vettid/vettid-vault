@@ -367,7 +367,7 @@ func TestDeleteWholeConversation(t *testing.T) {
 	f.convs["kept"] = []*Message{{ID: "k", Dir: DirIn}}
 	h := &keptHost{}
 	del := func(conn, kind string) error {
-		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"` + conn + `"}`)}
+		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"` + conn + `","through":"out-2"}`)}
 		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: kind}, time.Now(), in)
 		_, err := f.Handle(context.Background(), s, in)
 		return err
@@ -404,7 +404,7 @@ func TestDeleteWholeConversationErasesAttachments(t *testing.T) {
 	f := New()
 	f.convs["c1"] = []*Message{{ID: "m1", Dir: DirIn, AttID: "a1"}, {ID: "m2", Dir: DirOut}, {ID: "m3", Dir: DirOut, AttID: "a3"}}
 	h := &attHost{}
-	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"c1"}`)}
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"c1","through":"m3"}`)}
 	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, time.Now(), in)
 	if _, err := f.Handle(context.Background(), s, in); err != nil {
 		t.Fatal(err)

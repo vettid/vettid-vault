@@ -127,13 +127,16 @@ func TestStateAnswerFromMemoryNotInTheOutbox(t *testing.T) {
 	}
 }
 
-// A held request's copy counts when it is held.
+// A held request's copy counts when it is held (holdRoom takes its room).
 func TestStateHoldCounted(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	g := d.m.size.grown
 	in := mustInner(t, "settings.set", strings.Repeat("x", 3000))
+	if v := d.m.holdRoom(d.devPeer, in); v != holdOK {
+		t.Fatalf("no room to hold: %d", v)
+	}
 	d.m.hold(d.devPeer, in, d.devPeer.ID+"|"+in.ID, false, Approval{}, d.m.now())
 	if d.m.size.grown-g < 6*3000 {
 		t.Fatalf("a held copy counted %d", d.m.size.grown-g)

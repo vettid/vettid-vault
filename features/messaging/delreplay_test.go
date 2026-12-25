@@ -10,34 +10,43 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
-// VAULT-MESSAGING §7.5 keep requests: a whole-conversation delete reaches
-// only what was there by its own ts. A message that arrives between its
-// two runs (the second a copy whose mark is gone) stays, and so does one
-// that arrives between the request's ts and its first run.
-func TestDeleteConversationReplayKeepsNewer(t *testing.T) {
+// VAULT-MESSAGING §7.5 keep requests: a whole-conversation delete names
+// through, the newest message the member saw, and deletes up to it in the
+// vault's own order. A message that arrives between two runs (the second
+// a copy whose mark is gone) stays, whatever its sent_at; through gone:
+// nothing is deleted, not_found.
+func TestDeleteConversationThrough(t *testing.T) {
 	f := New()
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	f.convs["c1"] = []*Message{
-		{ID: "old", Dir: DirIn, SentAt: t0, Recv: t0},
-		{ID: "after-ts", Dir: DirIn, SentAt: t0.Add(2 * time.Minute), Recv: t0.Add(2 * time.Minute)}, // in before the request ran
+		{ID: "old", Dir: DirIn, SentAt: t0},
+		{ID: "seen", Dir: DirIn, SentAt: t0.Add(1000 * time.Hour)}, // a sent_at far ahead
+		{ID: "unseen", Dir: DirIn, SentAt: t0},                     // in after the member looked
 	}
 	h := &featuretest.Host{}
-	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: t0.Add(time.Minute), Body: []byte(`{"connection_id":"c1"}`)}
-	run := func(now time.Time) {
-		t.Helper()
-		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, now, in)
-		if _, err := f.Handle(context.Background(), s, in); err != nil {
-			t.Fatal(err)
-		}
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: t0, Body: []byte(`{"connection_id":"c1","through":"seen"}`)}
+	run := func() error {
+		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, t0.Add(time.Hour), in)
+		_, err := f.Handle(context.Background(), s, in)
+		return err
 	}
-	run(t0.Add(3 * time.Minute))
-	if ms := f.convs["c1"]; len(ms) != 1 || ms[0].ID != "after-ts" {
-		t.Fatalf("first run left %v", ids(f.convs["c1"]))
+	if err := run(); err != nil {
+		t.Fatal(err)
 	}
-	f.convs["c1"] = append(f.convs["c1"], &Message{ID: "between", Dir: DirIn, SentAt: t0.Add(10 * time.Minute), Recv: t0.Add(10 * time.Minute)})
-	run(t0.Add(20 * time.Minute)) // the copy, run again
-	if got := ids(f.convs["c1"]); len(got) != 2 || got[0] != "after-ts" || got[1] != "between" {
-		t.Fatalf("the replay deleted newer messages: left %v", got)
+	if got := ids(f.convs["c1"]); len(got) != 1 || got[0] != "unseen" {
+		t.Fatalf("first run left %v, want [unseen]", got)
+	}
+	f.convs["c1"] = append(f.convs["c1"], &Message{ID: "between", Dir: DirIn, SentAt: t0.Add(-time.Hour)})
+	if err := run(); err == nil || err.Error() == "" {
+		t.Fatalf("the copy run again: %v, want not_found", err)
+	}
+	if got := ids(f.convs["c1"]); len(got) != 2 {
+		t.Fatalf("the copy deleted something: left %v", got)
+	}
+	bad := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0W", Type: "message.delete", TS: t0, Body: []byte(`{"connection_id":"c1"}`)}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, t0, bad)
+	if _, err := f.Handle(context.Background(), s, bad); err == nil {
+		t.Fatal("a whole-conversation delete without through ran")
 	}
 }
 
@@ -47,26 +56,4 @@ func ids(ms []*Message) []string {
 		out = append(out, m.ID)
 	}
 	return out
-}
-
-// The bound is when the vault stored a message, not the peer's sent_at: a
-// message with a sent_at far ahead, stored before the delete, goes; one
-// sent before the delete's ts but stored after it stays.
-func TestDeleteConversationBoundByStoredTime(t *testing.T) {
-	f := New()
-	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	f.convs["c1"] = []*Message{
-		{ID: "future", Dir: DirIn, SentAt: t0.Add(1000 * time.Hour), Recv: t0},
-		{ID: "late", Dir: DirIn, SentAt: t0, Recv: t0.Add(5 * time.Minute)},
-		{ID: "mine", Dir: DirOut, SentAt: t0},
-	}
-	h := &featuretest.Host{}
-	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: t0.Add(time.Minute), Body: []byte(`{"connection_id":"c1"}`)}
-	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, t0.Add(10*time.Minute), in)
-	if _, err := f.Handle(context.Background(), s, in); err != nil {
-		t.Fatal(err)
-	}
-	if got := ids(f.convs["c1"]); len(got) != 1 || got[0] != "late" {
-		t.Fatalf("left %v, want [late]", got)
-	}
 }

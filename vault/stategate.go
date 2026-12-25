@@ -90,10 +90,10 @@ var gateDeviceEvent = map[string]gateClass{
 // no harm (§7.5: past the reserve, their marks are bounded, so a copy of
 // one long done may run again).
 var gateKeepWhy = map[string]string{
-	"message.delete":             "a message gone answers not_found; a conversation deletes only what was there by the request's ts",
+	"message.delete":             "a message gone answers not_found; a conversation deletes up to through, the newest message seen, and with it gone answers not_found",
 	"item.delete":                "deleting what is gone answers not_found",
 	"feed.delete":                "deleting what is gone answers not_found",
-	"location.history.delete":    "it deletes only points recorded by the request's ts",
+	"location.history.delete":    "it deletes only samples up to through, the newest one listed (a late one with an older time can go)",
 	"connection.remove":          "a removed connection answers not_found",
 	"device.unlink":              "an unlinked device answers not_found",
 	"leash.grant.revoke":         "a revoked grant answers not_found",
@@ -113,6 +113,11 @@ var gateKeepWhy = map[string]string{
 	"device.session.deny":        "a denied request is gone: a second run answers not_found",
 	"connection.decline":         "a declined request is gone: a second run answers not_found",
 	"approval.decide":            "a decided approval is gone: a second run answers not_found",
+	// The UTK steps (B1): so that the owner check, a PIN change and an
+	// unlock never depend on a reserve.
+	"credential.utk.get": "it tops the device's pool up to 20: a second run issues only what is missing; a resync at most once in its window",
+	"credential.get":     "it reads the stored credential: a second run reads it again",
+	"credential.ack":     "it acks a named version: a second run acks it again or answers stale",
 }
 
 // gateClassOf is the table's entry for a message of type typ from a sender
@@ -182,7 +187,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 			m.gateKeepPast = true // its mark is one of the bounded keep marks
 			m.stateNoCache = true
 		}
-		m.stateTryWrite = true // a delete, a lock, the owner check, PIN, recovery: the write is tried at once
+		m.tryWriteFor(p) // a delete, a lock, the owner check, PIN, recovery: the write is tried at once
 		return gateAdmit, class, false
 	case gateReserve:
 		ok, conv, later := m.stateRoomReserve(p.ID, n)
@@ -192,7 +197,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 				m.stateNoCache = true
 			}
 			if gateStateFrees(in.Type) {
-				m.stateTryWrite = true
+				m.tryWriteFor(p)
 			}
 			return gateAdmit, class, false
 		case later:
@@ -219,6 +224,57 @@ func gateClassIn(kind string, in *envelope.Inner, answer, req bool) gateClass {
 	}
 	c, _ := gateClassOf(kind, in.Type, answer, req)
 	return c
+}
+
+// tryWriteOthers: during the write's backoff, a write is tried at once for
+// the member's own app or desktop; for another sender (a contact, an
+// agent) at most this often (§7.5).
+const tryWriteOthers = 15 * time.Second
+
+// tryWriteFor asks for the batch's write to be tried at once, for p.
+func (m *Manager) tryWriteFor(p *Peer) {
+	if p.Kind == KindApp || p.Kind == KindDesktop {
+		m.stateTryWrite = true
+		return
+	}
+	if now := m.now(); m.lastOtherTry.IsZero() || now.Sub(m.lastOtherTry) >= tryWriteOthers {
+		m.stateTryWrite = true
+		m.lastOtherTry = now
+	}
+}
+
+// heldBackFor: how long a sender's later messages wait behind one held
+// back: the relay's lease (60 s), when it comes again, and a margin.
+const heldBackFor = 90 * time.Second
+
+// heldBackEntry is a sender's message held back (§7.5).
+type heldBackEntry struct {
+	id    string
+	until time.Time
+}
+
+// heldBackMark records in, of p, as held back.
+func (m *Manager) heldBackMark(p *Peer, in *envelope.Inner, now time.Time) {
+	if m.heldBack == nil {
+		m.heldBack = map[string]heldBackEntry{}
+	}
+	if e, ok := m.heldBack[p.ID]; ok && e.id != in.ID && now.Before(e.until) {
+		return // an earlier one still waits: it stays first
+	}
+	m.heldBack[p.ID] = heldBackEntry{id: in.ID, until: now.Add(heldBackFor)}
+}
+
+// heldBackActive reports whether in, of p, waits behind one held back.
+func (m *Manager) heldBackActive(p *Peer, in *envelope.Inner, now time.Time) bool {
+	e, ok := m.heldBack[p.ID]
+	if !ok {
+		return false
+	}
+	if !now.Before(e.until) {
+		delete(m.heldBack, p.ID)
+		return false
+	}
+	return e.id != in.ID
 }
 
 // withdrawMatches reports whether a contact's withdrawal names something a
@@ -286,7 +342,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		ack = ackNow
 	}
 	if class == gateWithdraw {
-		if !m.withdrawMatches(p, in, now) && m.batchHeldBack[p.ID] && !eph {
+		if !m.withdrawMatches(p, in, now) && m.heldBackActive(p, in, now) && !eph {
 			// What it withdraws may be the message held back before it:
 			// it waits behind it, in order.
 			if p.Kind == KindConnection {
@@ -304,15 +360,18 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		}
 		class = gateKeep
 	}
-	if m.batchHeldBack[p.ID] && !eph && class != gateKeep && class != gateRead {
-		// §7.5: a message of this sender was held back in this batch: the
-		// later ones wait behind it, in order.
+	if !eph && class != gateKeep && class != gateRead && m.heldBackActive(p, in, now) {
+		// §7.5: a message of this sender was held back: the later ones
+		// wait behind it, in order.
 		if p.Kind == KindConnection && !eph {
 			m.rateRefund(p.ID)
 		}
 		return noAck, true
 	}
 	v, _, conv := m.stateGate(p, in, raw, req, answer)
+	if e, ok := m.heldBack[p.ID]; ok && e.id == in.ID && v != gateLater {
+		delete(m.heldBack, p.ID) // the one held back is decided: in, or refused
+	}
 	switch v {
 	case gateAdmit:
 		return 0, false
@@ -320,10 +379,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if p.Kind == KindConnection && !eph {
 			m.rateRefund(p.ID) // it comes again; its token was not used
 		}
-		if m.batchHeldBack == nil {
-			m.batchHeldBack = map[string]bool{}
-		}
-		m.batchHeldBack[p.ID] = true
+		m.heldBackMark(p, in, now)
 		return noAck, true
 	}
 	if m.stateBehind {
@@ -339,6 +395,12 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	case req:
 		if m.msgID != "" {
 			delete(m.st.SeenMsgIDs, m.msgID) // refused: no mark
+		}
+		m.stateNoCache = true // its answer from memory, never kept (§7.5)
+		if in.Type == "message.send" {
+			// A final refusal deletes the send's uploaded blob, as any
+			// refused send does (§10.5.1); one held back keeps it.
+			m.attRefusedSendBody(in.Body)
 		}
 		m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
 	default:

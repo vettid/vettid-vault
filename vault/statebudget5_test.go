@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -65,11 +66,11 @@ func TestStateWithdrawalWaitsBehindHeldBack(t *testing.T) {
 	d.m.addFeature(rs)
 	p := d.m.st.Connections[td.peer.ID]
 	in := &envelope.Inner{ID: "w1", Type: "data.revoked", Body: []byte(`{"grant_id":"g-new"}`)}
-	d.m.batchHeldBack = map[string]bool{p.ID: true}
+	d.m.heldBack = map[string]heldBackEntry{p.ID: {id: "held", until: d.m.now().Add(time.Minute)}}
 	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp != noAck {
 		t.Fatalf("behind a held-back message: %v %v, want noAck", disp, done)
 	}
-	d.m.batchHeldBack = nil
+	d.m.heldBack = nil
 	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp == noAck {
 		t.Fatalf("with nothing held back: %v %v, want a drop", disp, done)
 	}
@@ -121,5 +122,36 @@ func TestStateSmallBookkeeping(t *testing.T) {
 	}
 	if parts[ag.peer.ID] < 50000 {
 		t.Fatalf("an agent's part misses its answers: %d", parts[ag.peer.ID])
+	}
+}
+
+// A stranger's pending connection request, as stored, fits in
+// stateRequestCost (the headroom counts MaxRequests of them).
+func TestStateRequestCost(t *testing.T) {
+	a, b := newVaultPair(t)
+	_, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	pump(t, a, b)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	n := 0
+	for _, r := range a.m.st.Requests {
+		if r.Dir != ReqIn {
+			continue
+		}
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+		if len(raw) > stateRequestCost {
+			t.Fatalf("a pending request is %d bytes, more than %d", len(raw), stateRequestCost)
+		}
+		t.Logf("a pending request: %d bytes", len(raw))
+	}
+	if n == 0 {
+		t.Fatal("no pending request: the test measured nothing")
 	}
 }

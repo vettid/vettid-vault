@@ -209,7 +209,7 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 	case "location.history.list":
 		return f.historyList(s, in.Body)
 	case "location.history.delete":
-		return f.historyDelete(s, in.Body, in.TS)
+		return f.historyDelete(s, in.Body)
 	case "location.history.share":
 		return f.historyShare(s, in.Body)
 	default:

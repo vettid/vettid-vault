@@ -25,18 +25,29 @@ func TestStateAgentQuarter(t *testing.T) {
 	}
 }
 
-// D: the whole reserve holds stateAllReserve, for all senders together.
+// D, B1: the shared reserve holds stateAllReserve for all senders but the
+// member's app, which has stateAppReserve of its own beyond it.
 func TestStateAllReserveBound(t *testing.T) {
 	d := newDevFixture(t)
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x71)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	d.m.opt.StateLimit = 1 << 20
-	d.m.size = stateSize{used: 1<<20 + stateAllReserve - 1000, conn: map[string]int{}}
-	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "r", Type: "settings.set"}, make([]byte, 600), true, false); v == gateAdmit {
-		t.Fatal("admitted past the whole reserve")
+	gate := func(p *Peer, used int) gateVerdict {
+		d.m.size = stateSize{used: used, conn: map[string]int{}}
+		v, _, _ := d.m.stateGate(p, &envelope.Inner{ID: "r", Type: "settings.set"}, make([]byte, 600), true, false)
+		return v
 	}
-	d.m.size = stateSize{used: 1 << 20, conn: map[string]int{}}
-	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "s", Type: "settings.set"}, make([]byte, 600), true, false); v != gateAdmit {
+	if gate(desk.peer, 1<<20+stateAllReserve-1000) == gateAdmit {
+		t.Fatal("a desktop admitted past the shared reserve")
+	}
+	if gate(d.devPeer, 1<<20+stateAllReserve-1000) != gateAdmit {
+		t.Fatal("the app refused within its own reserve")
+	}
+	if gate(d.devPeer, 1<<20+stateAllReserve+stateAppReserve-1000) == gateAdmit {
+		t.Fatal("the app admitted past its own reserve")
+	}
+	if gate(d.devPeer, 1<<20) != gateAdmit {
 		t.Fatal("refused at the limit with the reserve free")
 	}
 }

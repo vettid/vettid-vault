@@ -38,14 +38,10 @@ const (
 
 // Message is one stored message.
 type Message struct {
-	ID     string    `json:"id"`
-	Dir    string    `json:"dir"`
-	Text   string    `json:"text"`
-	SentAt time.Time `json:"sent_at"`
-	// Recv is when the vault stored an incoming message, by its own clock
-	// (§7.5: what a whole-conversation delete reaches; the peer's sent_at
-	// is the peer's to set).
-	Recv      time.Time `json:"recv,omitzero"`
+	ID        string    `json:"id"`
+	Dir       string    `json:"dir"`
+	Text      string    `json:"text"`
+	SentAt    time.Time `json:"sent_at"`
 	Delivered bool      `json:"delivered,omitempty"`
 	Read      bool      `json:"read,omitempty"`
 	// AttID names the message's attachment in the runtime's index
@@ -54,16 +50,6 @@ type Message struct {
 	// Refused is an incoming attachment refused on arrival, which has no
 	// index entry: its device view, failed with its reason.
 	Refused *RefusedAtt `json:"refused,omitempty"`
-}
-
-// storedAt is when the vault stored m by its own clock: an outgoing
-// message's sent_at is the vault's; an incoming one's is its Recv. One
-// stored before Recv existed counts as stored long ago.
-func (m *Message) storedAt() time.Time {
-	if m.Dir == DirIn {
-		return m.Recv
-	}
-	return m.SentAt
 }
 
 // RefusedAtt is what is kept of an attachment refused on arrival.
@@ -522,7 +508,7 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 		}
 		return nil // idempotent by message_id (§10)
 	}
-	m := &Message{ID: id, Dir: DirIn, Text: text, SentAt: sentAt, Recv: s.Now().UTC()}
+	m := &Message{ID: id, Dir: DirIn, Text: text, SentAt: sentAt}
 	var thumb []byte
 	if ah.AttachMaxContent() == 0 {
 		m.Refused = &RefusedAtt{AttID: s.NewID(), Kind: v.Kind, Size: v.Size, Width: v.Width, Height: v.Height, Reason: vault.ReasonFull}
@@ -608,7 +594,7 @@ func (f *Feature) deliver(s *vault.Session, body []byte) error {
 		return err
 	}
 	if f.find(conn, d.MessageID) == nil {
-		m := &Message{ID: d.MessageID, Dir: DirIn, Text: d.Text, SentAt: d.SentAt, Recv: s.Now().UTC()}
+		m := &Message{ID: d.MessageID, Dir: DirIn, Text: d.Text, SentAt: d.SentAt}
 		f.convs[conn] = append(f.convs[conn], m)
 		s.NotifyAllDevices("message.new", msgJSON(conn, m))
 		s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
@@ -803,7 +789,11 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 		return nil, errBad
 	}
 	if !o.Has("message_id") {
-		return f.delConversation(s, conn)
+		through, err := o.String("through")
+		if err != nil {
+			return nil, errBad
+		}
+		return f.delConversation(s, conn, through)
 	}
 	id, err2 := o.String("message_id")
 	if err2 != nil {
@@ -836,7 +826,11 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 // messages would be deleted: a sent one's kept copy stays (§8.3 "A local
 // delete"), a stored attachment is erased. Its dedupe marks stay, so
 // that a copy of a deleted message does not come back. Not for an agent.
-func (f *Feature) delConversation(s *vault.Session, conn string) (json.RawMessage, error) {
+// It deletes up to and including through, the newest message the member
+// saw, in the vault's own order: a copy run again later deletes nothing
+// newer, and nothing unseen goes. through gone: nothing is deleted,
+// not_found.
+func (f *Feature) delConversation(s *vault.Session, conn, through string) (json.RawMessage, error) {
 	if viewerOf(s) == viewAgent {
 		return nil, errBad
 	}
@@ -844,17 +838,17 @@ func (f *Feature) delConversation(s *vault.Session, conn string) (json.RawMessag
 	if !ok {
 		return nil, errNotFound
 	}
-	// Only what was there by the request's own ts (§7.5: a copy of it run
-	// again later deletes nothing newer).
-	upto := s.RequestTS()
-	var ms, kept []*Message
-	for _, m := range all {
-		if !upto.IsZero() && m.storedAt().After(upto) {
-			kept = append(kept, m)
-		} else {
-			ms = append(ms, m)
+	end := -1
+	for i, m := range all {
+		if m.ID == through {
+			end = i
 		}
 	}
+	if end < 0 {
+		return nil, errNotFound
+	}
+	ms := all[: end+1 : end+1]
+	kept := append([]*Message(nil), all[end+1:]...)
 	if len(kept) > 0 {
 		f.convs[conn] = kept
 	} else {

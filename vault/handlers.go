@@ -715,16 +715,6 @@ func (s *Session) SetHeldFrom(t time.Time) { s.heldFrom = t }
 // Now returns the processing time.
 func (s *Session) Now() time.Time { return s.now }
 
-// RequestTS is the request's own ts (zero without one): what a delete may
-// reach is bounded by it, so that a copy of the request run again later
-// deletes nothing newer (§7.5).
-func (s *Session) RequestTS() time.Time {
-	if s == nil || s.inner == nil {
-		return time.Time{}
-	}
-	return s.inner.TS
-}
-
 // HandledAt is the vault's clock read now, while this message is handled; Now is the batch's start. For a time a
 // feature compares with times taken the same way (a call's silence, from its answer and keep-alives), so a long
 // batch does not shorten it. A session no Manager built asks its host (HandlingClock), else has only Now.

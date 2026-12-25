@@ -333,8 +333,58 @@ func (m *Manager) endAccess(ctx context.Context, p *Peer, notify bool, reason, e
 // approval's id, or the error code the request was answered with instead
 // (limit, internal).
 func (m *Manager) hold(p *Peer, in *envelope.Inner, key string, volatile bool, a Approval, now time.Time) (id, code string) {
-	m.stateCharge(m.stateInCostN(len(in.Body))) // §7.5: the held copy counts
-	return m.holdAs(p, in, nil, key, volatile, a, now)
+	return m.holdAs(p, in, nil, key, volatile, a, now) // its room taken by holdRoom (§7.5)
+}
+
+// holdRoom's verdicts.
+const (
+	holdOK = iota
+	holdLater
+	holdFull
+	holdTooMany
+)
+
+// holdRoom admits a request about to be held on the sender's reserve, at
+// its held size (§7.5), and takes that room: holdLater when only the
+// estimate refuses (it comes again after the write).
+func (m *Manager) holdRoom(p *Peer, in *envelope.Inner) int {
+	n := 0
+	for _, h := range m.st.Held {
+		if h.DeviceID == p.ID {
+			n++
+		}
+	}
+	if n >= MaxHeldPerDevice {
+		return holdTooMany
+	}
+	ok, _, later := m.stateRoomReserve(p.ID, m.stateInCostN(len(in.Body))+stateMarkCost)
+	switch {
+	case ok:
+		return holdOK
+	case later:
+		return holdLater
+	}
+	return holdFull
+}
+
+// gateMeasured is the gate for what an approval starts (§7.5): its class,
+// its sender, on the measured size, the held copy counted as released (so
+// only its mark is new). Only the estimate refusing does not stop it.
+func (m *Manager) gateMeasured(p *Peer, in *envelope.Inner) bool {
+	var ok, later bool
+	switch gateClassIn(p.Kind, in, false, true) {
+	case gateKeep, gateRead:
+		return true
+	case gateReserve:
+		ok, _, later = m.stateRoomReserve(p.ID, stateMarkCost)
+	default:
+		ok, _, later = m.stateRoomLater(p.ID, stateMarkCost)
+	}
+	if !ok && later {
+		m.stateCharge(stateMarkCost)
+		return true
+	}
+	return ok
 }
 
 // holdAs is hold with the request's stored bytes given: [stored] when not
@@ -508,9 +558,8 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 		code = "session_required"
 	case !m.credentialReady():
 		code = "credential_required"
-	case !StateLimitPasses(in.Type) && !m.stateFitsMeasured(m.stateInCostN(len(h.Inner))):
-		// §7.5: an approved request is checked against the state's limit
-		// when it runs, as one sent at once is.
+	case !m.gateMeasured(p, in):
+		// §7.5: what an approval starts goes through the gate anew.
 		code = "limit"
 	}
 	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, approved: true}

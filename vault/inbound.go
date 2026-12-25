@@ -755,7 +755,6 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	defer func() {
 		m.notBatch, m.unpolled, m.horizon, m.msgGot, m.collectGap = false, false, time.Time{}, time.Time{}, 0
 	}()
-	m.batchHeldBack = nil // §7.5: per batch
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)
@@ -1252,6 +1251,24 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush
 	}
 	key := p.ID + "|" + in.ID
+	if p.Kind != KindConnection && m.msgID != "" {
+		// §7.5: a device's or an agent's message that leaves no inner mark
+		// leaves no relay mark either; one that does, its relay mark is
+		// kept with its sender (counted in its part, removed with it).
+		mid := m.msgID
+		defer func() {
+			if _, marked := m.st.SeenInner[key]; !marked || eph {
+				delete(m.st.SeenMsgIDs, mid)
+				return
+			}
+			if _, ok := m.st.SeenMsgIDs[mid]; ok {
+				if m.st.MsgIDPeer == nil {
+					m.st.MsgIDPeer = map[string]string{}
+				}
+				m.st.MsgIDPeer[mid] = p.ID
+			}
+		}()
+	}
 	// Volatile responses (§8.2) also to an agent whose grant covers the
 	// type (LEASH decides below): an agent's answer is never cached either.
 	volatile := te != nil && te.spec.Volatile && te.spec.Request && in.Re == "" && (te.allows(p.Kind) || p.Kind == KindAgent)
@@ -1461,6 +1478,22 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	if ask {
 		if req && !eph {
+			// §7.5: a request to be held is admitted on the reserve at its
+			// held size, whatever its type's class; no room, or 8 held:
+			// limit, and nothing is left.
+			switch m.holdRoom(p, in) {
+			case holdLater:
+				m.heldBackMark(p, in, now)
+				return noAck
+			case holdFull:
+				m.stateNoCache = true
+				m.respondErrorBody(p, in, rkey, "limit", "", limitBody("storage", m.stateLimit(), -1), now)
+				return disp(eph)
+			case holdTooMany:
+				m.stateNoCache = true
+				m.respondErrorBody(p, in, rkey, "limit", "", limitBody("held_approvals", MaxHeldPerDevice, -1), now)
+				return disp(eph)
+			}
 			keepMark = true // held: its mark is its dedupe while it waits
 			m.hold(p, in, key, volatile, held, now)
 		} else {
@@ -1479,6 +1512,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	var lim *HandlerError
 	if errors.As(herr, &lim) && lim.Code == "limit" && strings.Contains(string(lim.Body), `"storage"`) {
 		keepMark = false // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
+		m.stateNoCache = true // and its answer is not kept
 	}
 	if herr != nil && !errors.Is(herr, ErrDeferred) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
@@ -1837,6 +1871,11 @@ func (m *Manager) prune() {
 	for k, t := range m.st.SeenMsgIDs {
 		if now.Sub(t) > DedupeRetention {
 			delete(m.st.SeenMsgIDs, k)
+		}
+	}
+	for k := range m.st.MsgIDPeer {
+		if _, ok := m.st.SeenMsgIDs[k]; !ok {
+			delete(m.st.MsgIDPeer, k) // its mark gone (expired, or dropped at the unlock)
 		}
 	}
 	for k, d := range m.st.DepositTimes {

@@ -682,12 +682,22 @@ func TestRequestResponseAndDedupe(t *testing.T) {
 	if rs = d.responses(t); len(rs) != 0 {
 		t.Fatal("event type from wrong principal answered")
 	}
-	// Same relay msg_id again: deduped, no response.
+	// Same relay msg_id again: a read leaves no mark (§7.5), so it is
+	// answered again, which changes nothing.
 	id, _ := envelope.NewULID(time.Now())
 	raw, _ := d.ep.Seal(&envelope.Inner{ID: id, Type: "vault.status", TS: time.Now(), Body: []byte(`{}`)})
 	msg := Message{MsgID: "same", Sender: relayauth.EncodeKey(d.devPeer.Relay.PK), Payload: raw}
 	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg})
 	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg})
+	if rs = d.responses(t); len(rs) != 2 {
+		t.Fatalf("a read's copy: %d responses, want 2", len(rs))
+	}
+	// One that leaves a mark: deduped by its msg_id, no second answer.
+	sid, _ := envelope.NewULID(time.Now())
+	sraw, _ := d.ep.Seal(&envelope.Inner{ID: sid, Type: "settings.set", TS: time.Now(), Body: []byte(`{}`)})
+	smsg := Message{MsgID: "same-set", Sender: msg.Sender, Payload: sraw}
+	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{smsg})
+	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{smsg})
 	if rs = d.responses(t); len(rs) != 1 {
 		t.Fatalf("msg_id dedupe: %d responses", len(rs))
 	}

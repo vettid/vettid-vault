@@ -17,11 +17,10 @@ import (
 // StateLimit: every input that can grow it is checked against it before
 // it is taken in (a connection's message, a device's or an agent's
 // request), and one connection's own part (its conversation, dedupe
-// marks, kept answers and record) at most a quarter of it. The 8 MiB
-// left below the object's limit hold what grows without an input (the
-// unlock's records, timers) and the estimate of one batch.
+// marks, kept answers and record) at most a quarter of it. The 9 MiB
+// left below the object's limit hold what can pass it (StateHeadroom).
 const (
-	StateLimit = 56 << 20
+	StateLimit = 55 << 20
 
 	stateWarnPercent = 80
 	// stateRearmPercent: a warning comes again only after the state has
@@ -96,6 +95,11 @@ func (m *Manager) measureState(pt []byte) {
 			conn[h.DeviceID] += base64.StdEncoding.EncodedLen(len(h.Inner)) + 256
 		}
 	}
+	for k, id := range m.st.MsgIDPeer {
+		if owned(id) {
+			conn[id] += 2*len(k) + len(id) + 64 // the relay mark and its sender's entry
+		}
+	}
 	for _, a := range m.st.Audit {
 		if a.PeerID != "" && owned(a.PeerID) {
 			conn[a.PeerID] += len(a.Event) + len(a.PeerID) + len(a.Ref) + 80
@@ -153,8 +157,9 @@ func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) 
 	lim := m.stateLimit()
 	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark (§7.5: never held back by itself)
 	if over := m.size.used + n - lim; over > 0 {
-		m.stateEvictAnswers(over) // §7.5: kept answers go before anything is refused, on the measured size
+		m.stateEvictAnswers(over, "") // §7.5: kept answers go before anything is refused, on the measured size
 	}
+	m.stateEvictOwn(peer, n, lim/4)
 	measured := m.size.used+n <= lim
 	if m.size.used+grown+n > lim {
 		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
@@ -199,13 +204,15 @@ func (m *Manager) stateFits(n int) bool {
 // need bytes are freed (§7.5): they are a cache, and go before a message
 // is dropped or a request refused for the whole limit. A copy of their
 // request is still deduplicated, without its answer, as past 24 hours.
-func (m *Manager) stateEvictAnswers(need int) {
+func (m *Manager) stateEvictAnswers(need int, peer string) {
 	if len(m.st.Responses) == 0 {
 		return
 	}
 	keys := make([]string, 0, len(m.st.Responses))
 	for k := range m.st.Responses {
-		keys = append(keys, k)
+		if peer == "" || strings.HasPrefix(k, peer+"|") {
+			keys = append(keys, k)
+		}
 	}
 	sort.Slice(keys, func(i, j int) bool { return m.st.Responses[keys[i]].Expires.Before(m.st.Responses[keys[j]].Expires) })
 	for _, k := range keys {
@@ -227,6 +234,18 @@ func (m *Manager) stateEvictAnswers(need int) {
 	}
 }
 
+// stateEvictOwn: before a sender is refused at its quarter q (raised by
+// its reserve, for stateRoomReservePeek), its own kept answers go,
+// oldest first (§7.5: a device's large reads would fill its part).
+func (m *Manager) stateEvictOwn(peer string, n, q int) {
+	if peer == "" {
+		return
+	}
+	if over := m.size.conn[peer] + m.size.connGrown[peer] + n - q; over > 0 {
+		m.stateEvictAnswers(over, peer)
+	}
+}
+
 // MaxCopyDevices: at most this many apps and desktops (§7.5). Each gets a
 // copy of every message (sealed, in base64: about 330 KB for one of the
 // largest), so that one admitted input's copies stay within the headroom.
@@ -239,7 +258,16 @@ func (m *Manager) copyDevices() int {
 	n := m.pairedCopyDevices()
 	now := m.now()
 	for _, inv := range m.st.Invites {
-		if inv == nil || inv.Used || inv.Transfer || inv.CreatedBy == inviteByRecovery || !inv.Exp.IsZero() && now.After(inv.Exp) {
+		if inv == nil || inv.Transfer || inv.CreatedBy == inviteByRecovery {
+			continue
+		}
+		if inv.Used {
+			// Used: its pairing counts until it is approved (then it is a
+			// paired device), declined or expires, once.
+			if r, waiting := m.pairingRequest(inv.ID); r == nil && waiting == "" {
+				continue
+			}
+		} else if !inv.Exp.IsZero() && now.After(inv.Exp) {
 			continue
 		}
 		if inv.Kind == KindApp || inv.Kind == KindDesktop {
@@ -418,17 +446,37 @@ func (m *Manager) stateTrimAtUnlock() {
 const (
 	stateConnReserve = 256 << 10
 	stateAllReserve  = 2 << 20
+	// stateAppReserve: past the limit, beyond the shared reserve, for the
+	// member's own app alone, so that no other sender can use up what the
+	// member needs.
+	stateAppReserve = 256 << 10
+	// stateRequestCost bounds a stranger's pending connection request as
+	// stored (its record, epoch and tokens; about 3.7 KB measured), of
+	// which MaxRequests come in by themselves, at any fill
+	// (TestStateRequestCost).
+	stateRequestCost = 4 << 10
+	// stateHousekeepingHeadroom: one housekeeping run's notices (feed
+	// items, audit rows, the limit's flags) past the limit.
+	stateHousekeepingHeadroom = 64 << 10
 )
 
-// StateHeadroom is what can pass StateLimit at once, at most (§7.5): the
-// reserve for calls, receipts and identity rotations, one admitted
-// message's copies to every app and desktop (a padded inner of 245,760
-// bytes, sealed, in base64, and its entry's fields), and the room the
-// unlock's own write needs. The parent's object holds StateLimit and this
-// (parent.TestStateLimitFitsMaxObject).
+// StateHeadroom is what can pass StateLimit at once, at most (§7.5), the
+// sum in one place:
+//   - the shared reserve (2 MiB) and the member's app's own (256 KiB);
+//   - one admitted message's copies to every app and desktop (a padded
+//     inner of 245,760 bytes, sealed, in base64, and its entry's fields:
+//     16 × 328,536 bytes);
+//   - the room the unlock's own write needs (256 KiB);
+//   - strangers' pending connection requests (256 × 4 KiB);
+//   - one housekeeping run's notices (64 KiB).
+//
+// The parent's object holds StateLimit and this, with about 444 KB to
+// spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
+// fit).
 func StateHeadroom() int {
 	m := &Manager{}
-	return stateAllReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom
+	return stateAllReserve + stateAppReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom +
+		MaxRequests*stateRequestCost + stateHousekeepingHeadroom
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the
@@ -446,10 +494,15 @@ func (m *Manager) stateRoomReserve(peer string, n int) (ok, convFull, later bool
 	return true, false, false
 }
 
-// stateRoomReservePeek is stateRoomReserve's decision, taking nothing.
+// stateRoomReservePeek is stateRoomReserve's decision, taking nothing but
+// the sender's own kept answers (stateEvictOwn).
 func (m *Manager) stateRoomReservePeek(peer string, n int) (ok, convFull, later bool) {
 	lim := m.stateLimit() + stateAllReserve
+	if d := m.st.Devices[peer]; d != nil && d.Kind == KindApp {
+		lim += stateAppReserve // the member's own app: a reserve no other sender can use
+	}
 	q := m.stateLimit()/4 + stateConnReserve
+	m.stateEvictOwn(peer, n, q)
 	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark
 	measured := m.size.used+n <= lim && m.size.conn[peer]+n <= q
 	if m.size.used+grown+n > lim {
@@ -486,6 +539,12 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.st.StorageConvFed, id)
 	delete(m.st.StorageConvWarned, id)
 	delete(m.st.KeepMarks, id)
+	for k, pid := range m.st.MsgIDPeer {
+		if pid == id {
+			delete(m.st.SeenMsgIDs, k)
+			delete(m.st.MsgIDPeer, k)
+		}
+	}
 }
 
 // unsavedWait is the write's backoff after a refused write (§7.5): none

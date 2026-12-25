@@ -1249,7 +1249,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 				if later {
 					return noAck // §7.5: never dropped on the estimate alone
 				}
-				m.stateFull(p, in.ID, in.TS, conv, now)
+				if m.stateFull(p, in.ID, in.TS, conv, now) {
+					return ackAfterFlush // §7.5: a new notice: acked after the write that holds it
+				}
 				return ackNow
 			}
 		}

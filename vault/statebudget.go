@@ -254,26 +254,31 @@ func (m *Manager) stateCharge(n int) { m.size.grown += n }
 // without a dedupe mark (its msg_id mark is taken back too), audited
 // drop.full; the member is told at most once a day, for the vault or for
 // that connection.
-func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull bool, now time.Time) {
+// It reports whether the drop made a new notice (the sender's, or a feed
+// item): such a drop is acked only after the write that holds it.
+func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull bool, now time.Time) (notice bool) {
 	if m.msgID != "" {
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-	m.receivingTell(p, dropped, now) // §7.5: the sender's vault is told once
-	if convFull {                    // the connection's quarter, not the vault, is full
+	notice = m.receivingTell(p, dropped, now) // §7.5: the sender's vault is told once
+	if convFull {                             // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
 		}
 		if at, ok := m.st.StorageConvFed[p.ID]; !ok || now.Sub(at) >= stateFeedEvery {
 			m.st.StorageConvFed[p.ID] = now
 			m.record(Activity{Kind: "storage.conversation_full", ConnectionID: p.ID, Ref: p.ID, Feed: true}, now)
+			notice = true
 		}
-		return
+		return notice
 	}
 	if now.Sub(m.st.StorageFullFed) >= stateFeedEvery {
 		m.st.StorageFullFed = now
 		m.record(Activity{Kind: "storage.full", Ref: "vault", Feed: true}, now)
+		notice = true
 	}
+	return notice
 }
 
 // stateWarn tells the member each time the state passes 80% of the limit

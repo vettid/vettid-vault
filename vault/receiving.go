@@ -39,9 +39,9 @@ type NotReceivedSpan struct {
 // receivingTell tells p, at a message dropped past the limit, that this
 // vault can't receive its messages now: at once if p was last told "all
 // clear" (or nothing), again after a day while drops go on.
-func (m *Manager) receivingTell(p *Peer, dropped time.Time, now time.Time) {
+func (m *Manager) receivingTell(p *Peer, dropped time.Time, now time.Time) (sent bool) {
 	if at, ok := m.st.ReceivingTold[p.ID]; ok && now.Sub(at) < receivingEvery {
-		return
+		return false
 	}
 	if m.st.ReceivingTold == nil {
 		m.st.ReceivingTold = map[string]time.Time{}
@@ -53,6 +53,7 @@ func (m *Manager) receivingTell(p *Peer, dropped time.Time, now time.Time) {
 	m.st.ReceivingTold[p.ID] = now
 	m.sendTo(p, TypeConnReceiving, strictjson.NewBuilder().Bool("receiving", false).
 		String("since", envelope.FormatTS(m.st.ReceivingSince[p.ID])).Bytes(), now)
+	return true
 }
 
 // receivingClear sends the "all clear" (housekeeping) to each connection

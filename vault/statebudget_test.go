@@ -12,6 +12,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
 // sbSend has a send b n messages of a type b does not know (each answered
@@ -554,7 +555,15 @@ func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
 		d.m.mu.Unlock()
 		t.Fatal("setup: an answer that fits was not kept")
 	}
-	d.m.opt.StateLimit = d.m.size.used + 64 // room for the request, none for its answer
+	// Room for the request (its input cost, and its relay msg_id mark),
+	// none for its answer.
+	id, _ := envelope.NewULID(time.Now())
+	probe, err := d.ep.Seal(&envelope.Inner{ID: id, Type: "vault.status", TS: time.Now(), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+	if err != nil {
+		d.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	d.m.opt.StateLimit = d.m.size.used + d.m.size.grown + stateMarkCost + d.m.stateInCost(probe) + 64
 	d.m.mu.Unlock()
 	_ = d.responses(t) // takes the first answer
 	if err := d.send("vault.status", []byte(`{}`)); err != nil {

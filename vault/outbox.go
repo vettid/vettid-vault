@@ -46,7 +46,7 @@ func (m *Manager) queue(e *OutboxEntry) {
 		return // §3.4.1 rule C: nothing more is sent to a device with two relay successors
 	}
 	m.st.Outbox = append(m.st.Outbox, e)
-	m.stateCharge(m.outboxCost(len(e.Payload))) // §7.5: every stored entry counts where it is made
+	m.stateCharge(m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))) // §7.5: every stored entry counts where it is made
 	m.markUnstored(e)
 }
 

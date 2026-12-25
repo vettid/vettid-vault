@@ -112,6 +112,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.batchedAt = time.Now()
 	m.attLateAtUnlock(m.attNow())
 	m.relayOwedAtUnlock(now) // §3.4.1 "The gate": checked again at each unlock, the key stored by this write
+	m.stateTrimAtUnlock()    // §7.5: past the limit, the kept answers go first
 	if err := m.persist(ctx, false); err != nil {
 		return err
 	}
@@ -206,7 +207,11 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 		// A lock meanwhile ends the wait: the next Step reports it. The
 		// batch's housekeeping does not wait for a collect that succeeds
 		// (waitWithHousekeeping).
-		ok, werr := m.waitWithHousekeeping(ctx, wake, collectWait(refused, err), &pace)
+		wait := collectWait(refused, err)
+		if u := m.unsavedWait(); u > wait {
+			wait = u // §7.5: a refused write is not tried again every second
+		}
+		ok, werr := m.waitWithHousekeeping(ctx, wake, wait, &pace)
 		if werr != nil {
 			return werr // §12.3: the bound's write found another writer
 		}
@@ -887,7 +892,12 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	if _, seen := m.st.SeenMsgIDs[msg.MsgID]; seen {
 		return ackAfterFlush // relay msg_id dedupe (§8.2 layer 1)
 	}
-	m.st.SeenMsgIDs[msg.MsgID] = now
+	// §7.5: every input is counted where it comes in. Past the state's
+	// limit a message leaves no msg_id mark (the inner id's dedupe still
+	// holds for one handled), so that drops cannot grow the state.
+	if ok, _ := m.stateRoom("", stateMarkCost); ok {
+		m.st.SeenMsgIDs[msg.MsgID] = now
+	}
 	m.relayAt, m.msgID, m.msgJTI = time.Time{}, msg.MsgID, msg.JTI
 	if t, err := time.Parse(time.RFC3339Nano, msg.DepositedAt); err == nil {
 		m.relayAt = t.UTC()
@@ -1233,6 +1243,16 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
+		// §7.5 (0.100.34): past the state's limit, or past the
+		// connection's quarter of it, a connection's message is dropped
+		// before it is recorded; connection.removed passes (its connection
+		// goes with it).
+		if p.Kind == KindConnection && in.Type != "connection.removed" {
+			if ok, conv := m.stateRoom(p.ID, stateInCost(raw)); !ok {
+				m.stateFull(p, in.ID, conv, now)
+				return ackAfterFlush
+			}
+		}
 		if !volatile {
 			m.st.SeenInner[key] = now
 			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
@@ -1414,7 +1434,16 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	handled = true
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
-	body, herr := te.handler.Handle(ctx, s, in)
+	var body json.RawMessage
+	var herr error
+	if req && p.Kind != KindConnection && !m.stateAdmits(in.Type, raw) {
+		// §7.5: past the state's limit, a device's or an agent's request
+		// is refused unless it is on the list of what still goes through
+		// (reads, deletes and removals, the security steps).
+		herr = LimitError("storage", m.stateLimit())
+	} else {
+		body, herr = te.handler.Handle(ctx, s, in)
+	}
 	if herr != nil && !errors.Is(herr, ErrDeferred) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
 		// DEK replacement changes nothing more: the `next` part is dropped

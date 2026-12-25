@@ -58,6 +58,8 @@ var (
 type Options struct {
 	Store  store.Store
 	Sealer Sealer
+	// StateLimit replaces StateLimit (§7.5) when above 0 (tests).
+	StateLimit int
 	// Relay, if nil, is a ClientRelay built from the state's relay URL and
 	// key with HTTP as transport.
 	Relay func(baseURL string, key ed25519.PrivateKey) Relay
@@ -693,6 +695,10 @@ type Manager struct {
 	// only, a phone move's step 2). beginReplace refuses until a write
 	// catches up, since its header names the devices in memory.
 	stateBehind bool
+	// unsavedFails counts the writes refused in a row (§7.5: the wait
+	// grows with it); size is the state's measure.
+	unsavedFails int
+	size         stateSize
 }
 
 // unlocked counts the managers in this process that hold a DEK.
@@ -1303,9 +1309,15 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {
 		m.dropVolatile()
 		m.stateBehind = true
+		if m.unsavedFails == 0 && m.st != nil {
+			// §7.5: the host hears of a refused write at once.
+			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
+		}
+		m.unsavedFails++
 	}
 	if m.stateWritten {
 		m.stateBehind = false
+		m.unsavedFails = 0
 		m.wipeOldIdentity()
 	}
 	return err
@@ -1376,6 +1388,7 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 		m.st.StateSeq--
 		return err
 	}
+	m.measureState(pt) // §7.5: the state's measure, exact at each write
 	// Step 2 of a DEK replacement (§11.14.2): the state under DEK_1.
 	dek, ver := m.dek, m.hdr.DEKVersion
 	if r := m.repl; r != nil {

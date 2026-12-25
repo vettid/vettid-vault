@@ -1149,6 +1149,7 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
 func (m *Manager) housekeeping(now time.Time) {
+	m.stateWarn(now) // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {

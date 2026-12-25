@@ -1,0 +1,292 @@
+package vault
+
+import (
+	"encoding/json"
+	"strings"
+	"time"
+)
+
+// §7.5 (0.100.34): the state's limit, a stopgap until conversations move
+// out of the state (card GC #34239). The parent stores the state only up
+// to about 64 MiB. The whole state, as stored, may hold at most
+// StateLimit: every input that can grow it is checked against it before
+// it is taken in (a connection's message, a device's or an agent's
+// request), and one connection's own part (its conversation, dedupe
+// marks, kept answers and record) at most a quarter of it. The 8 MiB
+// left below the object's limit hold what grows without an input (the
+// unlock's records, timers) and the estimate of one batch.
+const (
+	StateLimit = 56 << 20
+
+	stateWarnPercent = 80
+	// stateMarkCost bounds what a handled message adds beside its body:
+	// its dedupe marks (msg_id and inner id) and the answer kept for it.
+	stateMarkCost = 1024
+	// stateFeedEvery: the full notices come at most once a day.
+	stateFeedEvery = 24 * time.Hour
+)
+
+// ConnSizer is a feature whose part of the state grows per connection: it
+// reports each connection's stored size (the bytes its JSON encoder
+// wrote) as of its last Save.
+type ConnSizer interface {
+	ConnSizes() map[string]int
+}
+
+// stateSize is the state's measure: exact at the last write's encoding,
+// plus an upper bound of what was taken in since.
+type stateSize struct {
+	used      int            // the whole state, as last encoded
+	conn      map[string]int // a connection's part of them, as last encoded
+	grown     int            // taken in since, at most
+	connGrown map[string]int
+	estimated int // every estimate taken, summed across measures (tests)
+}
+
+func (m *Manager) stateLimit() int {
+	if m.opt.StateLimit > 0 {
+		return m.opt.StateLimit
+	}
+	return StateLimit
+}
+
+// measureState measures the state from pt, its encoding as just made
+// (persistState): all of it; a connection's part is its conversation and
+// the like (ConnSizer), its dedupe marks, the answers kept for it and its
+// record.
+func (m *Manager) measureState(pt []byte) {
+	conn := map[string]int{}
+	for _, f := range m.features {
+		if cs, ok := f.(ConnSizer); ok {
+			for c, n := range cs.ConnSizes() {
+				conn[c] += n
+			}
+		}
+	}
+	for k, t := range m.st.SeenInner {
+		if c, _, ok := strings.Cut(k, "|"); ok {
+			conn[c] += seenEntrySize(k, t)
+		}
+	}
+	for k, r := range m.st.Responses {
+		if c, _, ok := strings.Cut(k, "|"); ok {
+			if b, err := json.Marshal(r); err == nil {
+				conn[c] += len(k) + len(b) + 4
+			}
+		}
+	}
+	for id, p := range m.st.Connections {
+		if b, err := json.Marshal(p); err == nil {
+			conn[id] += len(b)
+		}
+	}
+	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown}
+}
+
+// seenEntrySize is a dedupe mark's stored size: "key":"time", in a map.
+func seenEntrySize(k string, t time.Time) int {
+	b, _ := json.Marshal(t)
+	return len(k) + len(b) + 4
+}
+
+// stateRoom reports whether n more bytes fit: the uncapped parts under
+// the limit and, for a connection (peer not ""), its part under a quarter
+// of it (convFull: that quarter is what refused). Taken, they count until
+// the next write measures the state.
+func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
+	lim := m.stateLimit()
+	if m.size.used+m.size.grown+n > lim {
+		return false, false
+	}
+	if peer != "" && m.size.conn[peer]+m.size.connGrown[peer]+n > lim/4 {
+		return false, true
+	}
+	m.size.grown += n
+	if peer != "" {
+		if m.size.connGrown == nil {
+			m.size.connGrown = map[string]int{}
+		}
+		m.size.connGrown[peer] += n
+	}
+	return true, false
+}
+
+// stateInCost bounds what a message of inner plaintext raw adds to the
+// state, as stored: its text escaped (at most six bytes a byte) and its
+// marks and kept answer.
+func stateInCost(raw []byte) int {
+	return 6*len(raw) + stateMarkCost
+}
+
+// stateFull drops a connection's message past the limit (§7.5): acked,
+// without a dedupe mark (its msg_id mark is taken back too), audited
+// drop.full; the member is told at most once a day, for the vault or for
+// that connection.
+func (m *Manager) stateFull(p *Peer, innerID string, convFull bool, now time.Time) {
+	if m.msgID != "" {
+		delete(m.st.SeenMsgIDs, m.msgID)
+	}
+	m.auditRef(now, "full", p.ID, innerID)
+	if convFull { // the connection's quarter, not the vault, is full
+		if m.st.StorageConvFed == nil {
+			m.st.StorageConvFed = map[string]time.Time{}
+		}
+		if at, ok := m.st.StorageConvFed[p.ID]; !ok || now.Sub(at) >= stateFeedEvery {
+			m.st.StorageConvFed[p.ID] = now
+			m.record(Activity{Kind: "storage.conversation_full", ConnectionID: p.ID, Ref: p.ID, Feed: true}, now)
+		}
+		return
+	}
+	if now.Sub(m.st.StorageFullFed) >= stateFeedEvery {
+		m.st.StorageFullFed = now
+		m.record(Activity{Kind: "storage.full", Ref: "vault", Feed: true}, now)
+	}
+}
+
+// stateWarn tells the member each time the state passes 80% of the limit
+// (housekeeping): again once it has fallen below and risen past it.
+func (m *Manager) stateWarn(now time.Time) {
+	over := (m.size.used+m.size.grown)*100 >= m.stateLimit()*stateWarnPercent
+	switch {
+	case over && !m.st.StorageWarned:
+		m.st.StorageWarned = true
+		m.record(Activity{Kind: "storage.warning", Ref: "vault", Feed: true}, now)
+	case !over && m.st.StorageWarned:
+		m.st.StorageWarned = false
+		m.dirty = true
+	}
+}
+
+// stateTrimAtUnlock: at the unlock, if the state is past the limit once
+// what has expired is gone, the kept answers go too (§7.5): a later copy
+// is still deduplicated, without its answer, as past 24 hours.
+func (m *Manager) stateTrimAtUnlock() {
+	m.exportLive()
+	m.prune()
+	pt, err := json.Marshal(m.st)
+	if err != nil {
+		return
+	}
+	m.measureState(pt)
+	if m.size.used > m.stateLimit() && len(m.st.Responses) > 0 {
+		m.st.Responses = map[string]CachedResponse{}
+		m.dirty = true
+	}
+}
+
+// forgetPeerMarks deletes a removed connection's dedupe marks and the
+// answers kept for it (§7.5): its later copies are refused anyway, and a
+// new connection has a new id.
+func (m *Manager) forgetPeerMarks(id string) {
+	pre := id + "|"
+	for k := range m.st.SeenInner {
+		if strings.HasPrefix(k, pre) {
+			delete(m.st.SeenInner, k)
+		}
+	}
+	for k := range m.st.Responses {
+		if strings.HasPrefix(k, pre) {
+			delete(m.st.Responses, k)
+		}
+	}
+	delete(m.size.conn, id)
+	delete(m.size.connGrown, id)
+	delete(m.st.StorageConvFed, id)
+}
+
+// unsavedWait is the wait after a refused write (§7.5): 1 s, twice as long
+// each time, at most 10 minutes; 0 while writes succeed.
+func (m *Manager) unsavedWait() time.Duration {
+	m.mu.Lock()
+	n := m.unsavedFails
+	m.mu.Unlock()
+	if n == 0 {
+		return 0
+	}
+	return min(time.Second<<min(n-1, 10), 10*time.Minute)
+}
+
+// stateAdmits reports whether a device's or an agent's request of type
+// typ, of inner plaintext raw, goes through (§7.5): one on the list of
+// what still goes through at the limit always does; any other only if
+// it fits.
+func (m *Manager) stateAdmits(typ string, raw []byte) bool {
+	if StateLimitPasses(typ) {
+		return true
+	}
+	ok, _ := m.stateRoom("", stateInCost(raw))
+	return ok
+}
+
+// StateLimitPasses reports whether a request of type typ goes through
+// past the state's limit (§7.5): reads, every kind of delete and removal,
+// and the steps that keep the vault safe (lock, owner check, recovery, a
+// changed PIN or password, revoking an agent or a device, key changes).
+// A type absent from stateLimitList is refused (TestStateLimitListCovers
+// keeps every registered request type on the list).
+func StateLimitPasses(typ string) bool { return stateLimitList[typ] }
+
+// StateLimitListed reports whether typ is on the list either way (tests).
+func StateLimitListed(typ string) bool {
+	_, ok := stateLimitList[typ]
+	return ok
+}
+
+// stateLimitList: true passes at the limit, false is refused. Every
+// registered request type is here.
+var stateLimitList = map[string]bool{
+	// Reads.
+	"account.get": true, "action.list": true, "audit.export": true, "audit.list": true, "block.list": true,
+	"call.list": true, "call.permission.list": true, "connection.audit.list": true,
+	"connection.authenticate.document": true, "connection.authenticate.list": true, "connection.get": true,
+	"connection.invite.list": true, "connection.list": true, "connection.request.list": true,
+	"credential.get": true, "credential.utk.get": true, "credential.version": true,
+	"critical-secret-use.get": true, "critical-secret-use.list": true, "device.list": true,
+	"feed.get": true, "feed.list": true, "grant.list": true, "intro.list": true, "item.get": true,
+	"item.list": true, "item.reveal": true, "leash.grant.list": true, "leash.item.list": true,
+	"leash.status.get": true, "location.get": true, "location.history.list": true,
+	"location.share.list": true, "message.attachment.get": true, "message.get": true,
+	"message.list": true, "pending.list": true, "presence.get": true, "profile.get": true,
+	"settings.get": true, "share.pending.list": true, "share.rule.list": true, "tag.list": true,
+	"vault.status": true, "vote.get": true, "vote.list": true, "wallet.address.list": true,
+	"wallet.balance": true, "wallet.get": true, "wallet.history": true, "wallet.list": true,
+	"feed.update": true, "message.read": true, // marking read
+	// Deletes and removals, and what only ends or declines.
+	"message.delete": true, "message.attachment.discard": true, "item.delete": true, "feed.delete": true,
+	"location.history.delete": true, "share.rule.delete": true, "tag.delete": true,
+	"connection.remove": true, "connection.decline": true, "connection.invite.cancel": true,
+	"block.add": true, "block.remove": true, "connection.asks.mute": true,
+	"device.unlink": true, "device.pair.reject": true, "device.transfer.reject": true,
+	"device.session.deny": true, "device.session.end": true, "grant.revoke": true,
+	"leash.grant.revoke": true, "intro.cancel": true, "intro.decline": true,
+	"location.share.stop": true, "critical-secret-use.deny": true,
+	"connection.authenticate.deny": true, "vote.release": true, "push.unregister": true,
+	// The steps that keep the vault safe.
+	"vault.lock": true, "vault.delete": true, "vault.owner-check": true, "vault.secret.renew": true,
+	"vault.enroll.confirm": true, "pin.change": true, "credential.password.change": true,
+	"credential.lock": true, "credential.unlock": true, "credential.recover": true,
+	"credential.reset": true, "credential.rotate": true, "credential.ack": true,
+	"credential.alarm.confirm": true, "approval.decide": true, "connection.rotation.resolve": true,
+	"relay.token.refresh": true, "device.transfer.create": true, "device.transfer.approve": true,
+	"device.session.request": true, "device.session.approve": true,
+	// Refused at the limit: everything that adds.
+	"account.name.set": false, "action.configure": false, "action.invoke": false, "action.respond": false,
+	"agent.request": false, "call.permission.set": false, "call.start": false,
+	"connection.approve": false, "connection.asks.resume": false,
+	"connection.authenticate.approve": false, "connection.authenticate.request": false,
+	"connection.invite.accept": false, "connection.invite.create": false, "connection.update": false,
+	"credential.create": false, "critical-secret-use.approve": false, "critical-secret-use.request": false,
+	"device.pair.approve": false, "device.pair.create": false, "grant.catalog": false,
+	"grant.decide": false, "grant.fetch": false, "grant.request": false, "guide.sync": false,
+	"intro.accept": false, "intro.create": false, "item.put": false, "item.sensitivity": false,
+	"item.tag": false, "leash.agent.resume": false, "leash.grant.issue": false, "leash.item.set": false,
+	"location.history.share": false, "location.request": false, "location.share.start": false,
+	"message.send": false, "presence.query": false, "presence.set": false, "profile.set": false,
+	"push.confirm": false, "push.register": false, "settings.set": false, "share.decide": false,
+	"share.rule.set": false, "tag.merge": false, "tag.set": false, "vote.cast": false,
+	"vote.check": false, "vote.closed": false, "vote.confirm": false, "vote.evidence": false,
+	"vote.extended": false, "vote.proposal": false, "vote.results.submit": false,
+	"vote.site.sync": false, "wallet.address.new": false, "wallet.address.used": false,
+	"wallet.caps.raise": false, "wallet.caps.set": false, "wallet.create": false,
+	"wallet.psbt.inspect": false, "wallet.sign": false, "wallet.update": false,
+}

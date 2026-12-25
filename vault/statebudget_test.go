@@ -1,0 +1,454 @@
+package vault
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+)
+
+// sbSend has a send b n messages of a type b does not know (each answered
+// unsupported_type, its answer kept, §8.2) in one batch, and returns the
+// batch's error and its collector.
+func sbSend(t *testing.T, a, b *devFixture, n int, tag string) (error, *fakeCollector) {
+	t.Helper()
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		for range n {
+			a.m.sendTo(p, "x.budget", []byte(`{}`), a.m.now())
+		}
+	}
+	a.m.mu.Unlock()
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	var msgs []Message
+	for i, d := range srTake(t, a, b) {
+		msgs = append(msgs, Message{MsgID: fmt.Sprintf("%s-%d", tag, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+	}
+	c := &fakeCollector{}
+	return b.m.ProcessBatch(context.Background(), c, msgs), c
+}
+
+// sbPair is a connected pair whose b stores through a store that refuses
+// a state past max (0: no limit), with b's state limit set to limit.
+func sbPair(t *testing.T, limit int) (a, b *devFixture, ss *sizeStore) {
+	t.Helper()
+	a, b = firstContact(t, connected)
+	sinkOf(b) // records the activities from here on
+	ss = &sizeStore{Store: b.store}
+	b.m.mu.Lock()
+	b.m.opt.Store = ss
+	b.m.opt.StateLimit = limit
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	b.m.mu.Unlock()
+	return a, b, ss
+}
+
+func sbAudits(d *devFixture, event string) int {
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	n := 0
+	for _, e := range d.m.st.Audit {
+		if e.Event == event {
+			n++
+		}
+	}
+	return n
+}
+
+// §7.5: one connection may hold at most a quarter of the limit. Past it,
+// its messages are dropped (drop.full, no dedupe mark), the member is told
+// for that connection, and every write is stored.
+func TestStateLimitConnectionQuarter(t *testing.T) {
+	a, b, ss := sbPair(t, 0)
+	b.m.mu.Lock()
+	conn := b.m.size.conn[firstConn0(b.m)]
+	used := b.m.size.used
+	b.m.opt.StateLimit = 4 * (conn + 48<<10) // the quarter: 48 KiB more for this connection
+	if b.m.opt.StateLimit < used+256<<10 {
+		b.m.opt.StateLimit = used + 256<<10 // and the whole limit far off
+	}
+	b.m.mu.Unlock()
+	ss.max = ss.last() + b.m.opt.StateLimit
+	handled := 0
+	for round := range 40 {
+		if err, _ := sbSend(t, a, b, 10, fmt.Sprintf("q%d", round)); err != nil {
+			t.Fatalf("a write refused: %v", err)
+		}
+		handled += 10
+		srTake(t, b, a)
+	}
+	full := sbAudits(b, "full")
+	if full == 0 || full == handled {
+		t.Fatalf("%d of %d dropped past the quarter", full, handled)
+	}
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused", len(ss.refused))
+	}
+	if !b.hasActivity("storage.conversation_full") || b.hasActivity("storage.full") {
+		t.Fatal("the member was not told of the conversation (or was told the vault is full)")
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	if q := b.m.size.conn[firstConn0(b.m)]; q > b.m.opt.StateLimit/4 {
+		t.Fatalf("the connection holds %d, past its quarter %d", q, b.m.opt.StateLimit/4)
+	}
+	t.Logf("%d of %d messages dropped past the quarter; no write refused", full, handled)
+}
+
+// §7.5: past the whole limit, a connection's messages are dropped and the
+// member is told the vault is full; the writes are stored.
+func TestStateLimitWhole(t *testing.T) {
+	a, b, ss := sbPair(t, 0)
+	b.m.mu.Lock()
+	used := b.m.size.used
+	conn := b.m.size.conn[firstConn0(b.m)]
+	lim := used + 24<<10
+	if 4*(conn+32<<10) > lim { // the quarter must not be what refuses
+		lim = 4 * (conn + 32<<10)
+		used = lim - 24<<10
+	}
+	b.m.opt.StateLimit = lim
+	b.m.size.used = used // as if the rest of the state held the difference
+	b.m.mu.Unlock()
+	ss.max = ss.last() + 2*lim
+	for round := range 40 {
+		b.m.mu.Lock()
+		if b.m.size.used < used {
+			b.m.size.used = used // keep the stand-in after each write's measure
+		}
+		b.m.mu.Unlock()
+		if err, _ := sbSend(t, a, b, 10, fmt.Sprintf("w%d", round)); err != nil {
+			t.Fatalf("a write refused: %v", err)
+		}
+		srTake(t, b, a)
+	}
+	if sbAudits(b, "full") == 0 || !b.hasActivity("storage.full") {
+		t.Fatal("nothing dropped past the limit, or the member not told")
+	}
+}
+
+// §7.5 "Deleting": a removed connection's dedupe marks and kept answers go
+// with it.
+func TestStateRemovalForgetsMarks(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	if err, _ := sbSend(t, a, b, 3, "r"); err != nil {
+		t.Fatal(err)
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	id := firstConn0(b.m)
+	marks := func() (n int) {
+		for k := range b.m.st.SeenInner {
+			if len(k) > len(id) && k[:len(id)+1] == id+"|" {
+				n++
+			}
+		}
+		for k := range b.m.st.Responses {
+			if len(k) > len(id) && k[:len(id)+1] == id+"|" {
+				n++
+			}
+		}
+		return n
+	}
+	if marks() == 0 {
+		t.Fatal("setup: no marks")
+	}
+	b.m.removePeer(b.m.st.Connections[id], "", b.m.now())
+	if n := marks(); n != 0 {
+		t.Fatalf("%d marks outlived the connection", n)
+	}
+}
+
+// §7.5 "At the unlock": past the limit once what expired is gone, the kept
+// answers go; the dedupe marks stay.
+func TestStateTrimAtUnlock(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	if err, _ := sbSend(t, a, b, 5, "u"); err != nil {
+		t.Fatal(err)
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	marks, answers := len(b.m.st.SeenInner), len(b.m.st.Responses)
+	if answers == 0 {
+		t.Fatal("setup: no kept answers")
+	}
+	b.m.opt.StateLimit = 1 << 20 // far above: nothing goes
+	b.m.stateTrimAtUnlock()
+	if len(b.m.st.Responses) != answers {
+		t.Fatal("answers dropped under the limit")
+	}
+	b.m.opt.StateLimit = 1 // past it
+	b.m.stateTrimAtUnlock()
+	if len(b.m.st.Responses) != 0 || len(b.m.st.SeenInner) != marks {
+		t.Fatalf("past the limit: %d answers kept, marks %d of %d", len(b.m.st.Responses), len(b.m.st.SeenInner), marks)
+	}
+}
+
+// §7.5: the warning comes each time the state passes 80%: again after it
+// has fallen below and risen past it.
+func TestStateWarnEachTime(t *testing.T) {
+	d := newDevFixture(t)
+	sink := sinkOf(d)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 1000
+	count := func() (n int) {
+		for _, a := range sink.got {
+			if a.Kind == "storage.warning" {
+				n++
+			}
+		}
+		return n
+	}
+	now := d.m.now()
+	for i, used := range []int{100, 850, 900, 500, 810, 820} {
+		d.m.size = stateSize{used: used}
+		d.m.stateWarn(now.Add(time.Duration(i) * time.Minute))
+	}
+	if n := count(); n != 2 {
+		t.Fatalf("%d warnings, want 2", n)
+	}
+}
+
+// §7.5 "A write refused all the same": the host hears at once, the wait
+// grows from 1 s to at most 10 minutes, and a stored write ends it.
+func TestStateUnsavedWaitAndAlarm(t *testing.T) {
+	d := newDevFixture(t)
+	var events []string
+	d.m.mu.Lock()
+	d.m.opt.Lifecycle = func(ev LifecycleEvent) { events = append(events, ev.Event) }
+	d.m.mu.Unlock()
+	if w := d.m.unsavedWait(); w != 0 {
+		t.Fatalf("wait %v before any refusal", w)
+	}
+	fs := failWrites(d, 1<<20)
+	var waits []time.Duration
+	for range 12 {
+		d.m.mu.Lock()
+		_ = d.m.persist(context.Background(), false)
+		d.m.mu.Unlock()
+		waits = append(waits, d.m.unsavedWait())
+	}
+	alarms := 0
+	for _, e := range events {
+		if e == "alarm.state_unsaved" {
+			alarms++
+		}
+	}
+	if alarms != 1 || waits[0] != time.Second || waits[1] != 2*time.Second || waits[11] != 10*time.Minute {
+		t.Fatalf("alarms %d, waits %v", alarms, waits)
+	}
+	fs.mu.Lock()
+	fs.failState = 0
+	fs.mu.Unlock()
+	d.m.mu.Lock()
+	err := d.m.persist(context.Background(), false)
+	d.m.mu.Unlock()
+	if err != nil || d.m.unsavedWait() != 0 {
+		t.Fatalf("after a stored write: %v, wait %v", err, d.m.unsavedWait())
+	}
+}
+
+// §7.5: the measure is the encoder's. After a random series of changes,
+// the uncapped total equals the state's encoding less the capped parts,
+// encoded apart; and each connection's part counts at least its dedupe
+// marks, kept answers and record as encoded.
+func TestStateMeasureMatchesEncoder(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	r := rand.New(rand.NewPCG(7, 11))
+	for round := range 8 {
+		if err, _ := sbSend(t, a, b, 1+r.IntN(8), fmt.Sprintf("m%d", round)); err != nil {
+			t.Fatal(err)
+		}
+		b.m.mu.Lock()
+		for range r.IntN(20) {
+			b.m.audit(b.m.now(), "test_event", "")
+		}
+		if r.IntN(2) == 0 {
+			raw, _ := json.Marshal(map[string]string{"x": strings.Repeat("<", r.IntN(4000))})
+			b.m.st.Features["feed"] = raw
+		}
+		if err := b.m.persist(context.Background(), false); err != nil {
+			b.m.mu.Unlock()
+			t.Fatal(err)
+		}
+		pt, _ := json.Marshal(b.m.st)
+		if got := b.m.size.used; got != len(pt) {
+			t.Fatalf("round %d: measured %d, encoded %d", round, got, len(pt))
+		}
+		id := firstConn0(b.m)
+		real := 0
+		for k, v := range b.m.st.SeenInner {
+			if len(k) > len(id) && k[:len(id)+1] == id+"|" {
+				one, _ := json.Marshal(map[string]time.Time{k: v})
+				real += len(one) - 2 + 1
+			}
+		}
+		for k, v := range b.m.st.Responses {
+			if len(k) > len(id) && k[:len(id)+1] == id+"|" {
+				one, _ := json.Marshal(map[string]CachedResponse{k: v})
+				real += len(one) - 2 + 1
+			}
+		}
+		rec, _ := json.Marshal(b.m.st.Connections[id])
+		real += len(rec)
+		if got := b.m.size.conn[id]; got < real || got > real+real/50+64 {
+			t.Fatalf("round %d: connection measured %d, encoded %d", round, got, real)
+		}
+		b.m.mu.Unlock()
+		srTake(t, b, a)
+	}
+}
+
+// firstConn0 is the one connection's id (the caller holds m.mu).
+func firstConn0(m *Manager) string {
+	for id := range m.st.Connections {
+		return id
+	}
+	return ""
+}
+
+// §7.5: past the limit, a device's request is refused unless its type is
+// on the list of what still goes through; a listed one passes, and a
+// request that fits counts until the next write.
+func TestStateAdmits(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 100_000
+	raw := make([]byte, 1000)
+	d.m.size = stateSize{used: 100_000 - stateInCost(raw) - 10}
+	if !d.m.stateAdmits("message.send", raw) {
+		t.Fatal("refused with room")
+	}
+	if d.m.stateAdmits("message.send", raw) || d.m.stateAdmits("item.put", raw) {
+		t.Fatal("past the limit, a request that adds went through")
+	}
+	for _, typ := range []string{"message.delete", "connection.remove", "vault.lock", "pin.change", "device.unlink", "leash.grant.revoke", "message.list"} {
+		if !d.m.stateAdmits(typ, raw) {
+			t.Fatalf("%s refused past the limit", typ)
+		}
+	}
+}
+
+// §7.5: every request type the vault registers is on the list, passing or
+// refused, so that none is forgotten (the features' types: features/all).
+func TestStateLimitListCovers(t *testing.T) {
+	d := newDevFixture(t)
+	for typ, te := range d.m.registry {
+		if te.spec.Request && !StateLimitListed(typ) && !strings.HasPrefix(typ, "test.") && !strings.HasPrefix(typ, "spend.") {
+			t.Errorf("%s is not on the state limit's list", typ)
+		}
+	}
+}
+
+// §7.5: connection.removed passes at the limit, and its connection goes.
+func TestStateLimitConnectionRemovedPasses(t *testing.T) {
+	a, b, _ := sbPair(t, 1) // nothing fits
+	if err, _ := sbSend(t, a, b, 1, "x"); err != nil || sbAudits(b, "full") != 1 {
+		t.Fatalf("setup: %v, %d dropped", err, sbAudits(b, "full"))
+	}
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		a.m.sendTo(p, "connection.removed", []byte(`{}`), a.m.now())
+	}
+	a.m.mu.Unlock()
+	pump(t, a, b)
+	b.m.mu.Lock()
+	n := len(b.m.st.Connections)
+	b.m.mu.Unlock()
+	if n != 0 {
+		t.Fatal("connection.removed did not get through at the limit")
+	}
+}
+
+// §7.5: the estimate between two writes is an upper bound. After a batch
+// of random inputs (texts with escapes, of random sizes), the state's
+// real growth, as the next write encodes it, never exceeds what the
+// inputs were estimated at.
+func TestStateEstimateBoundsGrowth(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	r := rand.New(rand.NewPCG(3, 5))
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	for round := range 12 {
+		b.m.mu.Lock()
+		before, est0 := b.m.size.used, b.m.size.estimated
+		b.m.mu.Unlock()
+		n := 1 + r.IntN(12)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			for range n {
+				text := strings.Repeat(string("<a\x01 "[r.IntN(4)]), r.IntN(3000))
+				body, _ := json.Marshal(map[string]string{"text": text})
+				a.m.sendTo(p, "x.budget", body, a.m.now())
+			}
+		}
+		a.m.mu.Unlock()
+		var msgs []Message
+		for i, d := range srTake(t, a, b) {
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("e%d-%d", round, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+		}
+		if err := b.m.ProcessBatch(context.Background(), &fakeCollector{}, msgs); err != nil {
+			t.Fatal(err)
+		}
+		b.m.mu.Lock()
+		after, grown := b.m.size.used, b.m.size.estimated-est0
+		b.m.mu.Unlock()
+		if grown == 0 || after-before > grown {
+			t.Fatalf("round %d: %d inputs grew the state by %d, estimated %d", round, n, after-before, grown)
+		}
+		srTake(t, b, a)
+	}
+}
+
+// §7.5: a state at its limit, with the headroom below the object's limit
+// scaled as 8 MiB is to 56 MiB, is locked and unlocked three times in a
+// row: every lock's and unlock's write is stored.
+func TestStateAtTheLimitUnlocksAgain(t *testing.T) {
+	a, b, ss := sbPair(t, 0)
+	b.m.mu.Lock()
+	lim := b.m.size.used + 96<<10
+	b.m.opt.StateLimit = lim
+	b.m.mu.Unlock()
+	ss.max = lim + lim/7
+	for round := range 40 { // fill to the limit: messages past it are dropped
+		if err, _ := sbSend(t, a, b, 10, fmt.Sprintf("f%d", round)); err != nil {
+			t.Fatalf("a write refused while filling: %v", err)
+		}
+		srTake(t, b, a)
+	}
+	if sbAudits(b, "full") == 0 {
+		t.Fatal("setup: the limit was not reached")
+	}
+	m := b.m
+	opts := b.opts
+	opts.Store = ss
+	opts.StateLimit = lim
+	for i := range 3 {
+		if err := m.Lock(context.Background()); err != nil {
+			t.Fatalf("lock %d: %v", i, err)
+		}
+		var err error
+		m, _, err = Unlock(context.Background(), UnlockParams{Options: opts, VaultID: b.vid, PIN: testPIN, UnlockSecret: testSecret})
+		if err != nil {
+			t.Fatalf("unlock %d: %v", i, err)
+		}
+		if err := m.Start(context.Background()); err != nil {
+			t.Fatalf("unlock %d's write: %v (last stored %d, object limit %d)", i, err, ss.last(), ss.max)
+		}
+	}
+	defer m.Crash()
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused", len(ss.refused))
+	}
+	t.Logf("limit %d, object limit %d, last stored %d", lim, ss.max, ss.last())
+}

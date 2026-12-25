@@ -75,6 +75,12 @@ type State struct {
 	Deferred map[string]*DeferredMsg `json:"deferred,omitempty"`
 
 	SeenMsgIDs map[string]time.Time `json:"seen_msg_ids"` // relay msg_id dedupe (16 d)
+	// §7.5 (0.100.34): StorageWarned while the state is past 80% of its
+	// limit (the warning came); when the full notices last came, for the
+	// vault and for a connection.
+	StorageWarned  bool                 `json:"storage_warned,omitempty"`
+	StorageFullFed time.Time            `json:"storage_full_fed,omitzero"`
+	StorageConvFed map[string]time.Time `json:"storage_conv_fed,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,
 	// vote.status), the relay's times of its deposits: the msg_id the relay
 	// returned for each, as milliseconds, kept across retries and restarts

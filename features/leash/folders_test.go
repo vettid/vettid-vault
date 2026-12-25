@@ -367,6 +367,9 @@ func TestRunAnswerFoldersAfterWriteChanged(t *testing.T) {
 	if !errors.As(err, &ra) {
 		t.Fatalf("not referred again: %v", err)
 	}
+	if got := foldersOf(ra.Approval.Folders); got != `{"cwd":{"path":"/home/al/work","write":true}}` {
+		t.Fatalf("the new approval shows %s", got)
+	}
 	out, err := r.approved(t0, body, ra.Approval.Note)
 	if want := `"folders":{"cwd":{"path":"/home/al/work","write":true}}}`; err != nil || !strings.HasSuffix(string(out), want) {
 		t.Fatalf("approved again: %s %v, want ...%s", out, err, want)
@@ -396,5 +399,29 @@ func TestRunAnswerFoldersLastUse(t *testing.T) {
 	}
 	if _, ok := r.it.AgentWays(agent, r.f.AgentRules(t0), r.wifi); ok || r.it.used[r.wifi] != 1 {
 		t.Fatal("the item is still in the catalog after its last use")
+	}
+}
+
+// §10.11 (0.100.31): a run that records its pin on approval
+// (program_unrecorded) in a member folder is answered the folders its
+// approval showed, with the pin recorded; a path with characters JSON
+// may escape is sent as the approval showed it.
+func TestRunAnswerFoldersRecordsPin(t *testing.T) {
+	r := newRig(t)
+	r.rule(t, Auto, 0, 60, r.wifi)
+	r.setRun(r.wifi, 1, false, itemspec.Program{Program: "git"}) // no pin yet
+	rd := itemspec.Folder{Path: "/home/al/R&D <a>"}
+	r.it.ways[[2]string{agent, r.wifi}].Run.Folders = []itemspec.Folder{rd}
+	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"cwd":"/home/al/R&D <a>/x"`)
+	d, held := r.decideS(t0, body)
+	if d != vault.AgentAsk || strings.Join(held.HeldApproval().Flags, ",") != "program_unrecorded,member_folder" {
+		t.Fatalf("held: %v %+v", d, held.HeldApproval())
+	}
+	out, err := r.approved(t0, body, held.HeldApproval().Note)
+	if want := `"value":"hunter22","folders":{"cwd":{"path":"/home/al/R&D <a>","write":false}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+		t.Fatalf("answer: %s %v, want ...%s", out, err, want)
+	}
+	if w := r.stored(r.wifi); w.Version != 2 || w.Run.Programs[0].SHA256 != shaA {
+		t.Fatalf("pin not recorded: v%d %+v", w.Version, w.Run.Programs[0])
 	}
 }

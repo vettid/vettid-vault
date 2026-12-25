@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,5 +248,92 @@ func TestStateRequest129Refused(t *testing.T) {
 	}
 	if !refused || a.m.st.Invites[inv.ID] == nil || a.m.st.Invites[inv.ID].Used {
 		t.Fatalf("the 129th: refused %v, invitation %+v", refused, a.m.st.Invites[inv.ID])
+	}
+}
+
+// stepupStub stands in for a feature's type that a desktop may send only
+// with the app's approval (a step-up), of the normal class.
+type stepupStub struct{}
+
+func (stepupStub) Name() string { return "stepup" }
+func (stepupStub) Types() []TypeSpec {
+	return []TypeSpec{{Type: "x.stepup", Request: true, From: []string{KindApp, KindDesktop}, DesktopApproval: true}}
+}
+func (stepupStub) Load(json.RawMessage) error     { return nil }
+func (stepupStub) Save() (json.RawMessage, error) { return nil, nil }
+func (stepupStub) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+// B2: a desktop's step-up (a normal type held for the app's approval),
+// past its quarter within its reserve, is judged as the hold it becomes:
+// held, not refused.
+func TestStateDesktopStepUpJudgedAsHold(t *testing.T) {
+	d := newDevFixture(t)
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x9c)
+	d.m.mu.Lock()
+	d.m.addFeature(stepupStub{})
+	desk.peer.Access = &AccessSession{ID: "s", Expires: time.Now().Add(time.Hour)}
+	if c, _ := gateClassOf(KindDesktop, "x.stepup", false, true); c != gateNormal {
+		d.m.mu.Unlock()
+		t.Fatalf("setup: x.stepup is class %d, not normal", c)
+	}
+	d.m.opt.StateLimit = 1 << 20
+	d.m.size = stateSize{used: 1000, conn: map[string]int{desk.peer.ID: (1<<20)/4 + 1000}}
+	d.m.mu.Unlock()
+	d.sendFrom(t, desk, &envelope.Inner{Type: "x.stepup", Body: []byte(`{}`)})
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if len(d.m.st.Held) != 1 {
+		t.Fatalf("%d held: a step-up past the quarter was refused as a normal request", len(d.m.st.Held))
+	}
+}
+
+// B4: a stranger whose kept names show nothing (blank) is refused as one
+// without names is.
+func TestStateStrangerBlankNamesRefused(t *testing.T) {
+	a, b := newVaultPair(t)
+	b.m.mu.Lock()
+	b.m.st.Account.FirstName, b.m.st.Account.LastName = "  ", " "
+	b.m.mu.Unlock()
+	_, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	refused := false
+	for _, e := range a.m.st.Audit {
+		if e.Event == "profile_malformed" {
+			refused = true
+		}
+	}
+	if !refused || len(a.m.st.Awaiting) != 0 {
+		t.Fatalf("a stranger with blank names: refused %v, %d waiting", refused, len(a.m.st.Awaiting))
+	}
+}
+
+// B1: copies of a handled message (the same inner id under new relay
+// ids) keep no relay mark of their own.
+func TestStateCopiesKeepNoRelayMark(t *testing.T) {
+	d := newDevFixture(t)
+	id, _ := envelope.NewULID(time.Now())
+	raw, err := d.ep.Seal(&envelope.Inner{ID: id, Type: "settings.set", TS: time.Now(), Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := relayauth.EncodeKey(d.devPeer.Relay.PK)
+	for i := 0; i < 20; i++ {
+		_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{{MsgID: fmt.Sprintf("copy-%d", i), Sender: sender, Payload: raw}})
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	n := 0
+	for k := range d.m.st.SeenMsgIDs {
+		if strings.HasPrefix(k, "copy-") {
+			n++
+		}
+	}
+	if n > 1 {
+		t.Fatalf("%d relay marks for one message and its copies, want at most 1", n)
 	}
 }

@@ -193,6 +193,35 @@ func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
 				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {LastMsgID: "00000000000000000000000004"}}}
 			})
 		}, true},
+		{"the sender's record, past the copy", func(w *rpWorld) {
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {LastMsgID: copyID}}}
+			})
+		}, false},
+		{"the sender's record, another mailbox", func(w *rpWorld) {
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{"other": {}}}
+			})
+		}, false},
+		{"the receiver's telling, its deadline from a 5xx", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour), TriedAt: w.f.clk}}
+			})
+		}, false},
+		{"the receiver's telling, but a telling to the sender dropped at T", func(w *rpWorld) {
+			w.tellLost[0] = true
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, false},
+		{"latched, then pruned", func(w *rpWorld) {
+			w.sent[0] = []string{note}
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+			w.latchCovers()
+			w.do(1, func(_ *Manager, p *Peer) { p.TellDedupe = nil }) // the hold's 76 days over
+		}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := rpNewWorld(t, 1, false, rpModes{})
@@ -216,6 +245,8 @@ func TestRPStaleEndNoteTold(t *testing.T) {
 	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
 	for _, c := range []struct{ name, event, notice, want string }{
 		{"told by keep_unconfirmed", "keep_unconfirmed", NoticeUnconfirmed, "note-told@0"},
+		{"told by undelivered_cutoff", "undelivered_cutoff", NoticeUnconfirmed, "note-told@0"},
+		{"told by undelivered_mailbox_unknown", "undelivered_mailbox_unknown", NoticeNotDelivered, "note-told@0"},
 		{"told by §8.3", "undelivered_stale", NoticeNotDelivered, ""},
 		{"not told", "", "", "note-lost@0"},
 	} {

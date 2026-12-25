@@ -29,7 +29,7 @@ import (
 
 func init() {
 	commands["keycheck"] = command{"keycheck -key-arn ARN -channel prod|staging -manifest FILE [-release N] [-config FILE] [-fixtures DIR] [-record DIR]   run the enclave's §11.10.7 check on a live release key; exit status = failing check number", cmdKeycheck}
-	commands["manifest"] = command{"manifest render|check|digest|sign|import-sig ...   build, check and sign release manifests (vaultctl manifest -h)", cmdManifest}
+	commands["manifest"] = command{"manifest render|check|digest|sign|import-sig|sign-envelope|import-envelope-sig ...   build, check and sign release manifests (vaultctl manifest -h)", cmdManifest}
 }
 
 // exitError carries a specific exit status.
@@ -179,13 +179,19 @@ const manifestUsage = `usage: vaultctl manifest SUBCOMMAND ...
   check -in FILE [-channel C | -config F | -pin F ...] [-previous FILE]
       parse strictly, require canonical bytes, print serial and sha256;
       a served document's signature must verify under the pinned keys
-  digest -in FILE
-      print the digest to sign: SHA-256("vettid/pcr-manifest/1" || 0x00 || bytes)
+  digest -in FILE [-envelope]
+      print the digest to sign: SHA-256("vettid/pcr-manifest/1" || 0x00 || bytes);
+      with -envelope the release log envelope's: SHA-256(PAE(payload type, bytes))
   sign -in FILE (-kms-key ARN | -key PEM) [-channel C | -config F | -pin F ...] -out FILE
       sign with KMS (key A) or a PEM test key, verify, write the served document
   import-sig -in FILE -sig FILE -signer-pub FILE [-channel C | -config F | -pin F ...] -out FILE
       import a signature made elsewhere (key B on its offline token: DER
       or r || s, as binary, hex, base64 or PEM), verify, write the served document
+  sign-envelope -in FILE (-kms-key ARN | -key PEM) [-channel C | -config F | -pin F ...] -out FILE
+  import-envelope-sig -in FILE -sig FILE -signer-pub FILE [-channel C | -config F | -pin F ...] -out FILE
+      the same two for the release log's DSSE envelope (VAULT-RELEASES §7.1),
+      a second signature over the manifest bytes (canonical, at most 49,152
+      bytes); an -out file that exists is refused, never overwritten
 
 Pinned keys come from the channel file (-channel, -config) or -pin files
 (P-256 SubjectPublicKeyInfo as PEM, base64 or hex).`
@@ -206,10 +212,14 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 	serial := fs.Uint64("serial", 0, "serial (render)")
 	previous := fs.String("previous", "", "the published manifest or served document (render, check)")
 	issuedAt := fs.String("issued-at", "", "issued_at, RFC 3339 whole seconds UTC (render; default now)")
-	kmsKey := fs.String("kms-key", "", "KMS key id or ARN (sign)")
-	keyFile := fs.String("key", "", "PEM private key file, test keys only (sign)")
-	sigFile := fs.String("sig", "", "signature file (import-sig)")
-	signerPub := fs.String("signer-pub", "", "the signing key's public key file (import-sig)")
+	kmsKey := fs.String("kms-key", "", "KMS key id or ARN (sign, sign-envelope)")
+	keyFile := fs.String("key", "", "PEM private key file, test keys only (sign, sign-envelope)")
+	sigFile := fs.String("sig", "", "signature file (import-sig, import-envelope-sig)")
+	signerPub := fs.String("signer-pub", "", "the signing key's public key file (import-sig, import-envelope-sig)")
+	var digestEnvelope bool
+	if sub == "digest" { // elsewhere the flag is refused, not ignored
+		fs.BoolVar(&digestEnvelope, "envelope", false, "the release log envelope's digest (digest)")
+	}
 	fs.Usage = func() { fmt.Fprintln(os.Stderr, manifestUsage) }
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -342,14 +352,26 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 		printJSON(map[string]any{"summary": s, "signed": served, "canonical": true})
 		return nil
 	case "digest":
-		m, _, err := readManifest(*in, nil)
+		m, served, err := readManifest(*in, nil)
 		if err != nil {
 			return err
+		}
+		if digestEnvelope {
+			if served {
+				return errServedInput
+			}
+			d, err := manifesttool.EnvelopeDigest(m.Bytes)
+			if err != nil {
+				return err
+			}
+			printJSON(map[string]any{"payload_type": manifesttool.PayloadType, "digest_sha256": fmt.Sprintf("%x", d), "manifest_sha256": manifest.SHA256Hex(m.Bytes), "serial": m.Serial})
+			return nil
 		}
 		d := manifest.Digest(m.Bytes)
 		printJSON(map[string]any{"label": manifest.Label, "digest_sha256": fmt.Sprintf("%x", d), "manifest_sha256": manifest.SHA256Hex(m.Bytes), "serial": m.Serial})
 		return nil
-	case "sign", "import-sig":
+	case "sign", "import-sig", "sign-envelope", "import-envelope-sig":
+		envelope := sub == "sign-envelope" || sub == "import-envelope-sig"
 		keys, err := pinned()
 		if err != nil {
 			return err
@@ -359,10 +381,24 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 			return err
 		}
 		if served {
-			return errors.New("-in is already a served document; pass the manifest bytes")
+			return errServedInput
+		}
+		if envelope {
+			// Before signing: a second envelope signature for a serial is
+			// one the log's monitor alarms on, so none is made for nothing.
+			if *out == "" {
+				return errors.New("-out is required")
+			}
+			if _, err := os.Lstat(*out); err == nil {
+				return fmt.Errorf("%s exists; an envelope is never overwritten", *out)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 		var s *manifest.Served
-		if sub == "sign" {
+		var env []byte
+		var keyID string
+		if sub == "sign" || sub == "sign-envelope" {
 			var signer manifesttool.Signer
 			switch {
 			case *kmsKey != "" && *keyFile == "":
@@ -382,14 +418,19 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 				}
 				signer = manifesttool.FileSigner{Key: k}
 			default:
-				return errors.New("sign needs exactly one of -kms-key or -key")
+				return errors.New(sub + " needs exactly one of -kms-key or -key")
 			}
-			if s, err = manifesttool.Sign(ctx, signer, m.Bytes, keys); err != nil {
+			if envelope {
+				env, keyID, err = manifesttool.SignEnvelope(ctx, signer, m.Bytes, keys)
+			} else {
+				s, err = manifesttool.Sign(ctx, signer, m.Bytes, keys)
+			}
+			if err != nil {
 				return err
 			}
 		} else {
 			if *sigFile == "" || *signerPub == "" {
-				return errors.New("import-sig needs -sig and -signer-pub")
+				return errors.New(sub + " needs -sig and -signer-pub")
 			}
 			sb, err := os.ReadFile(*sigFile)
 			if err != nil {
@@ -403,9 +444,21 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 			if err != nil {
 				return err
 			}
-			if s, err = manifesttool.Assemble(m.Bytes, manifesttool.DecodeBytes(sb), pub, keys); err != nil {
+			if envelope {
+				env, keyID, err = manifesttool.AssembleEnvelope(m.Bytes, manifesttool.DecodeBytes(sb), pub, keys)
+			} else {
+				s, err = manifesttool.Assemble(m.Bytes, manifesttool.DecodeBytes(sb), pub, keys)
+			}
+			if err != nil {
 				return err
 			}
+		}
+		if envelope {
+			if err := writeNew(*out, env); err != nil {
+				return err
+			}
+			printJSON(map[string]any{"key_id": keyID, "summary": manifesttool.Summarize(m)})
+			return nil
 		}
 		if err := write(s.Marshal()); err != nil {
 			return err
@@ -414,6 +467,21 @@ func cmdManifest(ctx context.Context, _ *globals, args []string) error {
 		return nil
 	}
 	return manifestUsageErr()
+}
+
+var errServedInput = errors.New("-in is already a served document; pass the manifest bytes")
+
+// writeNew writes a file that must not exist yet.
+func writeNew(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path)) // no half-written envelope
+	}
+	return nil
 }
 
 func manifestUsageErr() error {

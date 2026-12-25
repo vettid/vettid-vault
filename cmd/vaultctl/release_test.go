@@ -8,8 +8,11 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +20,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/enclave/releasecfg"
+	"github.com/vettid/vettid-vault/internal/manifesttool"
 	"github.com/vettid/vettid-vault/vms/manifest"
 )
 
@@ -209,5 +213,165 @@ func TestManifestCommands(t *testing.T) {
 	}
 	if err := cmdManifest(ctx, nil, []string{"digest", "-in", m2}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// runManifest runs `vaultctl manifest args` and returns what it printed.
+func runManifest(t *testing.T, args ...string) (map[string]any, error) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout := os.Stdout
+	os.Stdout = w
+	runErr := cmdManifest(context.Background(), nil, args)
+	os.Stdout = stdout
+	_ = w.Close()
+	b, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runErr != nil {
+		if len(b) != 0 {
+			t.Fatalf("%v failed but printed %s", args, b)
+		}
+		return nil, runErr
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("%v printed %s: %v", args, b, err)
+	}
+	return out, nil
+}
+
+// sign-envelope (key A), digest -envelope and import-envelope-sig (key B).
+func TestManifestEnvelopeCommands(t *testing.T) {
+	dir := t.TempDir()
+	a, b, c := genKey(t), genKey(t), genKey(t)
+	cfg := stagingConfig(t, dir, a, b)
+	mf := writeFile(t, dir, "m.json", draft())
+	pemKey := func(name string, k *ecdsa.PrivateKey) string {
+		ec, _ := x509.MarshalECPrivateKey(k)
+		return writeFile(t, dir, name, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ec}))
+	}
+	keyA, keyC := pemKey("a.pem", a), pemKey("c.pem", c)
+	path := func(name string) string { return filepath.Join(dir, name) }
+	absent := func(name string) {
+		t.Helper()
+		if _, err := os.Lstat(path(name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s was written: %v", name, err)
+		}
+	}
+
+	out, err := runManifest(t, "sign-envelope", "-in", mf, "-key", keyA, "-config", cfg, "-out", path("env.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := manifest.KeyID(&a.PublicKey); out["key_id"] != id || len(out) != 2 || out["summary"] == nil {
+		t.Fatalf("printed %v", out)
+	}
+	env, err := os.ReadFile(path("env.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manifesttool.VerifyEnvelope(env, draft(), &a.PublicKey); err != nil {
+		t.Fatal(err)
+	}
+	// Never overwritten.
+	if _, err := runManifest(t, "sign-envelope", "-in", mf, "-key", keyA, "-config", cfg, "-out", path("env.json")); err == nil || !strings.Contains(err.Error(), "exists") {
+		t.Fatalf("existing -out: %v", err)
+	}
+	if again, _ := os.ReadFile(path("env.json")); string(again) != string(env) {
+		t.Fatal("the envelope was overwritten")
+	}
+
+	// sign stays the staging flow's: the served document, same output,
+	// written over an existing file.
+	served := writeFile(t, dir, "served.json", []byte("old"))
+	out, err = runManifest(t, "sign", "-in", mf, "-key", keyA, "-config", cfg, "-out", served)
+	if err != nil || len(out) != 2 || out["key_id"] == nil || out["summary"] == nil {
+		t.Fatalf("sign: %v, printed %v", err, out)
+	}
+	sb, _ := os.ReadFile(served)
+	if s, err := manifest.ParseServed(sb); err != nil {
+		t.Fatal(err)
+	} else if _, err := manifest.Verify(s, []*ecdsa.PublicKey{&a.PublicKey}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Key B signs the printed digest offline; high s, as a token may.
+	digest := func(args ...string) []byte {
+		t.Helper()
+		out, err := runManifest(t, append([]string{"digest", "-in", mf}, args...)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, isEnvelope := out["payload_type"]; isEnvelope != (len(args) > 0) || (out["label"] == nil) != isEnvelope || len(out) != 4 {
+			t.Fatalf("digest %v printed %v", args, out)
+		}
+		d, err := hex.DecodeString(out["digest_sha256"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	highSig := func(name string, d []byte) string {
+		r, s, err := ecdsa.Sign(rand.Reader, b, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := elliptic.P256().Params().N; s.Cmp(new(big.Int).Rsh(n, 1)) <= 0 {
+			s.Sub(n, s)
+		}
+		raw := make([]byte, 64)
+		r.FillBytes(raw[:32])
+		s.FillBytes(raw[32:])
+		return writeFile(t, dir, name, raw)
+	}
+	sigSum, envSum := digest(), digest("-envelope")
+	pubB := writeFile(t, dir, "b.pub", pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki(t, b)}))
+	sig, envSig := highSig("sig.bin", sigSum), highSig("envsig.bin", envSum)
+	if _, err := runManifest(t, "import-envelope-sig", "-in", mf, "-sig", envSig, "-signer-pub", pubB, "-config", cfg, "-out", path("envB.json")); err != nil {
+		t.Fatal(err)
+	}
+	if env, err = os.ReadFile(path("envB.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := manifesttool.VerifyEnvelope(env, draft(), &b.PublicKey); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runManifest(t, "import-sig", "-in", mf, "-sig", sig, "-signer-pub", pubB, "-config", cfg, "-out", path("servedB.json")); err != nil {
+		t.Fatal(err)
+	}
+	sb, _ = os.ReadFile(path("servedB.json"))
+	if s, err := manifest.ParseServed(sb); err != nil || new(big.Int).SetBytes(s.Sig[32:]).Cmp(new(big.Int).Rsh(elliptic.P256().Params().N, 1)) > 0 {
+		t.Fatalf("import-sig wrote a high s (%v)", err)
+	}
+
+	// Refused: nothing is printed (runManifest) and nothing written.
+	for name, args := range map[string][]string{
+		"served document":         {"sign-envelope", "-in", served, "-key", keyA, "-config", cfg},
+		"unpinned key":            {"sign-envelope", "-in", mf, "-key", keyC, "-config", cfg},
+		"no pins":                 {"sign-envelope", "-in", mf, "-key", keyA},
+		"no key":                  {"sign-envelope", "-in", mf, "-config", cfg},
+		"the served sig's digest": {"import-envelope-sig", "-in", mf, "-sig", sig, "-signer-pub", pubB, "-config", cfg},
+		"the envelope's digest":   {"import-sig", "-in", mf, "-sig", envSig, "-signer-pub", pubB, "-config", cfg},
+		"no signature":            {"import-envelope-sig", "-in", mf, "-signer-pub", pubB, "-config", cfg},
+		"sign -envelope":          {"sign", "-envelope", "-in", mf, "-key", keyA, "-config", cfg},
+	} {
+		if _, err := runManifest(t, append(args, "-out", path("refused.json"))...); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+		absent("refused.json")
+	}
+	if _, err := runManifest(t, "sign-envelope", "-in", mf, "-key", keyA, "-config", cfg); err == nil || err.Error() != "-out is required" {
+		t.Errorf("no -out: %v", err)
+	}
+	if err := writeNew(served, []byte("x")); !errors.Is(err, os.ErrExist) {
+		t.Errorf("a file that appeared while signing: %v", err)
+	}
+	if _, err := runManifest(t, "digest", "-envelope", "-in", served); err == nil {
+		t.Error("envelope digest of a served document")
 	}
 }

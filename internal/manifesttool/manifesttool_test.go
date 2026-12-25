@@ -198,6 +198,7 @@ func TestSignFileAndImport(t *testing.T) {
 }
 
 // fakeKMS answers GetPublicKey and Sign (JSON 1.1) for one generated key.
+// KMS returns low or high s; this one always returns high s.
 func fakeKMS(t *testing.T, k *ecdsa.PrivateKey, spec string) *httptest.Server {
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -220,6 +221,7 @@ func fakeKMS(t *testing.T, k *ecdsa.PrivateKey, spec string) *httptest.Server {
 			}
 			msg, _ := base64.StdEncoding.DecodeString(in["Message"].(string))
 			der, _ := ecdsa.SignASN1(rand.Reader, k, msg)
+			der = withS(t, der, true)
 			_ = json.NewEncoder(w).Encode(map[string]any{"KeyId": in["KeyId"], "Signature": base64.StdEncoding.EncodeToString(der), "SigningAlgorithm": "ECDSA_SHA_256"})
 		default:
 			w.WriteHeader(400)

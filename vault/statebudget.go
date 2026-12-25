@@ -234,6 +234,56 @@ func (m *Manager) stateEvictAnswers(need int, peer string) {
 	}
 }
 
+// stateOutsideStart sets this write's budget for what is stored outside a
+// member's own step (§7.5): stateOutsideBudget past the limit, none needed
+// below it (-1).
+func (m *Manager) stateOutsideStart() {
+	m.outsideOn, m.upkeepDone = !m.stateFits(0), nil
+	m.outsideLeft, m.upkeepLeft = stateOutsideBudget, stateUpkeepPerRun
+}
+
+// stateOutsideTake takes n bytes of this write's budget (§7.5): true
+// below the limit, or when they fit.
+func (m *Manager) stateOutsideTake(n int) bool {
+	if !m.outsideOn {
+		return true
+	}
+	if n > m.outsideLeft {
+		return false
+	}
+	m.outsideLeft -= n
+	return true
+}
+
+// stateUpkeepTake takes one contact's upkeep from this run (§7.5): at most
+// stateUpkeepPerRun past the limit, each within the write's budget.
+func (m *Manager) stateUpkeepTake() bool {
+	if !m.outsideOn {
+		return true
+	}
+	if m.upkeepLeft == 0 || !m.stateOutsideTake(stateUpkeepCost) {
+		return false
+	}
+	m.upkeepLeft--
+	return true
+}
+
+// upkeepFor reports whether p's upkeep may be started in this run (§7.5):
+// a contact counts once a run, whatever its upkeep (rekey, tokens).
+func (m *Manager) upkeepFor(p *Peer) bool {
+	if !m.outsideOn || m.upkeepDone[p.ID] {
+		return true
+	}
+	if !m.stateUpkeepTake() {
+		return false
+	}
+	if m.upkeepDone == nil {
+		m.upkeepDone = map[string]bool{}
+	}
+	m.upkeepDone[p.ID] = true
+	return true
+}
+
 // stateEvictOwn: before a sender is refused at its quarter q (raised by
 // its reserve, for stateRoomReservePeek), its own kept answers go,
 // oldest first (§7.5: a device's large reads would fill its part).
@@ -459,9 +509,21 @@ const (
 	// request; of which MaxRequests come in by themselves, at any fill
 	// (TestStateRequestCost).
 	stateRequestCost = 6656
-	// stateHousekeepingHeadroom: one housekeeping run's notices (feed
-	// items, audit rows, the limit's flags) past the limit.
-	stateHousekeepingHeadroom = 64 << 10
+	// stateUpkeepPerRun: past the limit, housekeeping starts a contact's
+	// upkeep (its rekey, its re-minted tokens) for at most this many
+	// contacts a run, the longest overdue first; the rest in later runs.
+	stateUpkeepPerRun = 8
+	// stateUpkeepCost bounds one contact's upkeep as stored: a rekey's
+	// queued hs.init and its pending epoch, and the re-minted tokens'
+	// records and relay.token.issued (TestStateUpkeepCost).
+	stateUpkeepCost = 20 << 10
+	// stateOutsideBudget: past the limit, what one write may store outside
+	// a member's own step (stateOutsideTake): upkeep for stateUpkeepPerRun
+	// contacts, and answers, notices, feed items and what keep requests
+	// send. What does not fit goes from memory, or waits for the next run.
+	stateOutsideBudget = stateUpkeepPerRun*stateUpkeepCost + 32<<10
+	// stateFeedItemCost bounds a feed item as stored.
+	stateFeedItemCost = 1 << 10
 )
 
 // StateHeadroom is what can pass StateLimit at once, at most (§7.5), the
@@ -472,7 +534,9 @@ const (
 //     16 × 328,536 bytes);
 //   - the room the unlock's own write needs (256 KiB);
 //   - strangers' pending connection requests (192 × 6.5 KiB);
-//   - one housekeeping run's notices (64 KiB).
+//   - what one write may store outside a member's own step past the
+//     limit (stateOutsideBudget: 8 contacts' upkeep, 20 KiB each, and
+//     32 KiB of answers, notices and feed items).
 //
 // The parent's object holds StateLimit and this, with about 215 KB to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
@@ -480,7 +544,7 @@ const (
 func StateHeadroom() int {
 	m := &Manager{}
 	return stateAllReserve + stateAppReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom +
-		MaxRequests*stateRequestCost + stateHousekeepingHeadroom
+		MaxRequests*stateRequestCost + stateOutsideBudget
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the

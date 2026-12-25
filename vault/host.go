@@ -306,6 +306,9 @@ func (m *Manager) record(a Activity, now time.Time) {
 		return
 	}
 	m.countHeld(a)
+	if a.Feed && !m.stateOutsideTake(stateFeedItemCost) {
+		a.Feed = false // §7.5: past the limit, beyond this write's budget: audited, not kept in the feed
+	}
 	var s *Session
 	for _, f := range m.features {
 		if sink, ok := f.(ActivitySink); ok {

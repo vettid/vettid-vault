@@ -1680,6 +1680,9 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 	// past the limit to a request on the list of what still goes through,
 	// is neither kept nor stored in the outbox: it is sent once from memory.
 	fromMemory := m.stateNoCache
+	if !fromMemory && !m.stateOutsideTake(m.outboxCost(len(out.Body)+768)) {
+		fromMemory = true // §7.5: past the limit, beyond this write's budget
+	}
 	if !fromMemory {
 		if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
 			if !m.stateFits(responseEntrySize(key, CachedResponse{Inner: j}) + m.outboxCost(len(j))) {

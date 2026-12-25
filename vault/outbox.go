@@ -123,6 +123,9 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if m.hkFromMemory && (p.Kind == KindApp || p.Kind == KindDesktop) && hkNotice[typ] {
 		o.MemoryOnly = true // §7.5: a housekeeping notice past the limit (not its token upkeep)
 	}
+	if !o.MemoryOnly && o.Call == "" && !outsideDurable[typ] && !m.stateOutsideTake(m.outboxCost(len(body)+768)) {
+		o.MemoryOnly = true // §7.5: past the limit, beyond this write's budget: from memory
+	}
 	if !m.holdDelivers(p, typ, body) {
 		return "" // the owner check's hold (§3.6.3): no fan-out
 	}
@@ -178,9 +181,20 @@ func (m *Manager) notifyDevices(typ string, body json.RawMessage, except string,
 }
 
 func (m *Manager) notifyDevicesWith(typ string, body json.RawMessage, except string, o SendOptions, now time.Time) {
+	queued := 0
 	for _, p := range m.ownerDevices() {
 		if p.ID != except && (o.Kind == "" || o.Kind == p.Kind) {
-			m.sendWith(p, typ, body, o, now)
+			po := o
+			if queued >= MaxCopyDevices {
+				// §7.5: a vault from before the cap with more than 16 apps
+				// and desktops queues copies for 16 of them; the others get
+				// theirs from memory and read the conversation again at
+				// their next opening.
+				po.MemoryOnly = true
+			} else if !o.MemoryOnly {
+				queued++
+			}
+			m.sendWith(p, typ, body, po, now)
 		}
 	}
 }
@@ -1155,6 +1169,10 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
+// outsideDurable: upkeep that must stay queued past the limit; it is
+// gated where it is made (stateUpkeepTake), not dropped to memory.
+var outsideDurable = map[string]bool{tokenIssuedType: true, tokenRefreshType: true, "relay.address.update": true, "identity.rotate": true}
+
 // hkNotice: what housekeeping tells the devices about (§7.5): these go
 // from memory past the limit; its token upkeep and answers do not.
 var hkNotice = map[string]bool{"sync.event": true, "connection.event": true}
@@ -1165,7 +1183,8 @@ func (m *Manager) housekeeping(now time.Time) {
 	// opening); below it nothing changes.
 	m.hkFromMemory = !m.stateFits(0)
 	defer func() { m.hkFromMemory = false }()
-	m.stateWarn(now) // §7.5: each time the state passes 80% of its limit
+	m.stateOutsideStart() // this write's budget past the limit (§7.5)
+	m.stateWarn(now)      // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {
@@ -1215,6 +1234,7 @@ func (m *Manager) housekeeping(now time.Time) {
 			}
 		}
 	}
+	rekeys := []*Peer{}
 	for _, p := range m.allPeers() {
 		m.tickDemoted(p, now)
 		m.tickFallback(p, now) // 0.100.4 §6.3.1: a deferred fallback, once its hold ends
@@ -1234,6 +1254,16 @@ func (m *Manager) housekeeping(now time.Time) {
 			continue
 		}
 		if kr := m.sessions[p.ID]; kr != nil && kr.Current() != nil && kr.Current().NeedsRekey(now) {
+			rekeys = append(rekeys, p)
+		}
+	}
+	// §7.5: past the limit, at most stateUpkeepPerRun contacts' rekeys a
+	// run, the longest overdue (oldest epoch) first; the rest wait.
+	sort.SliceStable(rekeys, func(i, j int) bool {
+		return m.sessions[rekeys[i].ID].Current().Created().Before(m.sessions[rekeys[j].ID].Current().Created())
+	})
+	for _, p := range rekeys {
+		if m.upkeepFor(p) {
 			m.startRekey(p, now)
 		}
 	}

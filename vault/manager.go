@@ -706,6 +706,13 @@ type Manager struct {
 	// not in the sender's part (a read, a keep past its quarter).
 	gateChargeGrownOnly bool
 	hkFromMemory        bool // §7.5: housekeeping past the limit: its notices to devices from memory
+	// outsideLeft, upkeepLeft: this write's budget past the limit for what
+	// is stored outside a member's own step, and the contacts' upkeep left
+	// in this run (§7.5); -1 below the limit. upkeepDone: the contacts
+	// counted in this run.
+	outsideOn               bool
+	outsideLeft, upkeepLeft int
+	upkeepDone              map[string]bool
 	// innerMarkKept: the message being handled, from a device or an agent,
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool

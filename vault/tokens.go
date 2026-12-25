@@ -167,13 +167,22 @@ func (m *Manager) remintIssued(now time.Time) {
 		if p.State != PeerActive {
 			continue
 		}
-		if t := m.latestIssued(p.ID, TokStanding); t == nil || t.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow {
+		standing := func() bool {
+			t := m.latestIssued(p.ID, TokStanding)
+			return t == nil || t.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow
+		}()
+		reconnect := p.Kind == KindConnection && func() bool {
+			t := m.latestIssued(p.ID, TokReconnect)
+			return t == nil || handshake.ReconnectRemintDue(t.Exp, now)
+		}()
+		if (standing || reconnect) && !m.upkeepFor(p) {
+			continue // §7.5: past the limit, a later run's
+		}
+		if standing {
 			m.issueTo(p, TokStanding, now)
 		}
-		if p.Kind == KindConnection {
-			if t := m.latestIssued(p.ID, TokReconnect); t == nil || handshake.ReconnectRemintDue(t.Exp, now) {
-				m.issueTo(p, TokReconnect, now)
-			}
+		if reconnect {
+			m.issueTo(p, TokReconnect, now)
 		}
 	}
 }

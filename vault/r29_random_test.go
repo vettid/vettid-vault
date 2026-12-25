@@ -1796,25 +1796,35 @@ const rpToldNoticeResidual = "residual:told (RK14 step 6, §8.3)"
 // ref, that the note may not have been delivered: a feed notice
 // (message.delivery_unconfirmed or message.not_delivered, ref id) and the
 // audit it comes with, §3.4.2 RK14 step 6's keep_unconfirmed or one of
-// §8.3's undelivered_*. Not undelivered_window: a note past §8.4's 16 days
+// §8.3's undelivered_* listed below. Not undelivered_window: a note past §8.4's 16 days
 // is excused only after a 5xx or a crash (toldRef), so that a regression of
 // the #6875 re-stamp stays a loss. A drop record's telling is shown under
 // its first message's id with a count: that message counts as told, the
 // record's other messages do not (they stay lost: the oracle errs that way).
 func (w *rpWorld) toldAny(s int, id string) bool {
-	audited := false
-	for _, a := range w.f.m(s).st.Audit {
-		if a.Ref == id && (a.Event == "keep_unconfirmed" || strings.HasPrefix(a.Event, "undelivered_") && a.Event != "undelivered_window") {
-			audited = true
-			break
-		}
+	// Each audit with the notice it is made with: RK14 step 6's, and §8.3's
+	// cases where the message did not reach the peer (not undelivered_window,
+	// see above; not undelivered_unreadable or undelivered_refused, which a
+	// re-seal or key fault would end notes with).
+	notice := map[string]string{
+		"keep_unconfirmed":            NoticeUnconfirmed,
+		"undelivered_stale":           NoticeNotDelivered,
+		"undelivered_key_gone":        NoticeNotDelivered,
+		"undelivered_mailbox_unknown": NoticeNotDelivered,
+		"undelivered_removed":         NoticeNotDelivered,
 	}
-	if !audited || w.f.sink[s] == nil {
+	if w.f.sink[s] == nil {
 		return false
 	}
-	for _, a := range w.f.sink[s].got {
-		if a.Ref == id && (a.Kind == NoticeUnconfirmed || a.Kind == NoticeNotDelivered) {
-			return true
+	for _, a := range w.f.m(s).st.Audit {
+		kind, ok := notice[a.Event]
+		if !ok || a.Ref != id {
+			continue
+		}
+		for _, n := range w.f.sink[s].got {
+			if n.Ref == id && n.Kind == kind {
+				return true
+			}
 		}
 	}
 	return false

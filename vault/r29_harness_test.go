@@ -106,6 +106,11 @@ func TestRPToldAny(t *testing.T) {
 		{"another note's notice", "keep_unconfirmed", id, unconf, other, false},
 		{"unconfirmed_late: toldRef's", "unconfirmed_late", id, unconf, id, false},
 		{"another notice kind", "keep_unconfirmed", id, "connection.stale", id, false},
+		{"§8.3 removed", "undelivered_removed", id, notDel, id, true},
+		{"unreadable: a re-seal fault's end", "undelivered_unreadable", id, notDel, id, false},
+		{"refused", "undelivered_refused", id, notDel, id, false},
+		{"keep_unconfirmed with not_delivered", "keep_unconfirmed", id, notDel, id, false},
+		{"undelivered_stale with delivery_unconfirmed", "undelivered_stale", id, unconf, id, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := rpNewWorld(t, 1, false, rpModes{})

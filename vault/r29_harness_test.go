@@ -2,7 +2,9 @@ package vault
 
 import (
 	"math/rand/v2"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
@@ -145,6 +147,87 @@ func TestRPToldHow(t *testing.T) {
 			}
 			if w.toldHow(1, id) != rpToldNone {
 				t.Fatal("the other side's audit and notice count")
+			}
+		})
+	}
+}
+
+// A note the relay dropped at T is excused by a long lock only if no
+// telling covers the dropped copy: the receiver's telling with a
+// last_msg_id below it that the relay accepted, or one the sender
+// recorded. Otherwise RK14's re-deposit decides, and a sender that
+// ignores tellings fails.
+func TestRPTTLExcuseNeedsNoTelling(t *testing.T) {
+	const note, mb, copyID = "01MW2NP9PG7T6WNZN95AZ2KPJQ", "oldmailbox", "00000000000000000000000005"
+	for _, c := range []struct {
+		name    string
+		set     func(w *rpWorld)
+		covered bool
+	}{
+		{"no telling", func(w *rpWorld) {}, false},
+		{"the receiver's telling, accepted", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, LastMsgID: "00000000000000000000000004", Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, true},
+		{"the receiver's telling, null last_msg_id", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, true},
+		{"the receiver's telling, not yet accepted", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) { p.TellDedupe = []TellHold{{Mailbox: mb}} })
+		}, false},
+		{"the receiver's telling, past the copy", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: mb, LastMsgID: copyID, Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, false},
+		{"another mailbox's telling", func(w *rpWorld) {
+			w.do(1, func(_ *Manager, p *Peer) {
+				p.TellDedupe = []TellHold{{Mailbox: "other", Until: w.f.clk.Add(time.Hour)}}
+			})
+		}, false},
+		{"the sender's record", func(w *rpWorld) {
+			w.do(0, func(_ *Manager, p *Peer) {
+				p.Keep = &RelayKeep{Told: map[string]ToldMailbox{mb: {LastMsgID: "00000000000000000000000004"}}}
+			})
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.ttlNote[note] = true
+			w.ttlAt[note] = []rpDropped{{mb: mb, id: copyID}}
+			c.set(w)
+			if got := w.rk14Covers(0, note); got != c.covered {
+				t.Fatalf("rk14Covers = %v, want %v", got, c.covered)
+			}
+			if got := w.ttlExcused(0, note, true, false); got == c.covered {
+				t.Fatalf("excused %v with a long lock", got)
+			}
+		})
+	}
+}
+
+// At a stale end a note told by an RK14 fallback is note-told, as
+// notesLost counts it, not note-lost; one told by §8.3 (undelivered_*)
+// is accounted for; one neither waiting nor told is note-lost.
+func TestRPStaleEndNoteTold(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	for _, c := range []struct{ name, event, notice, want string }{
+		{"told by keep_unconfirmed", "keep_unconfirmed", NoticeUnconfirmed, "note-told@0"},
+		{"told by §8.3", "undelivered_stale", NoticeNotDelivered, ""},
+		{"not told", "", "", "note-lost@0"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.sent[0] = []string{id}
+			if c.event != "" {
+				w.f.m(0).auditRef(w.f.clk, c.event, w.f.id[0], id)
+				w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: c.notice, Ref: id, Feed: true})
+			}
+			if got := strings.Join(w.notesUnaccounted(), ","); got != c.want {
+				t.Fatalf("notesUnaccounted = %q, want %q", got, c.want)
 			}
 		})
 	}

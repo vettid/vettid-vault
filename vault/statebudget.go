@@ -185,6 +185,22 @@ func (m *Manager) stateWarn(now time.Time) {
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
+	// And for each connection, at 80% of its quarter.
+	quarter := m.stateLimit() / 4
+	for _, id := range sortedKeys(m.st.Connections) {
+		over := (m.size.conn[id]+m.size.connGrown[id])*100 >= quarter*stateWarnPercent
+		switch {
+		case over && !m.st.StorageConvWarned[id]:
+			if m.st.StorageConvWarned == nil {
+				m.st.StorageConvWarned = map[string]bool{}
+			}
+			m.st.StorageConvWarned[id] = true
+			m.record(Activity{Kind: "storage.conversation_warning", ConnectionID: id, Ref: id, Feed: true}, now)
+		case !over && m.st.StorageConvWarned[id]:
+			delete(m.st.StorageConvWarned, id)
+			m.dirty = true
+		}
+	}
 }
 
 // stateTrimAtUnlock: at the unlock, if the state is past the limit once
@@ -223,6 +239,7 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.size.conn, id)
 	delete(m.size.connGrown, id)
 	delete(m.st.StorageConvFed, id)
+	delete(m.st.StorageConvWarned, id)
 }
 
 // unsavedWait is the wait after a refused write (§7.5): 1 s, twice as long

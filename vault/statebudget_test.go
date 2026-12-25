@@ -591,3 +591,28 @@ func TestStateOutboxCounted(t *testing.T) {
 		t.Fatalf("a 30,000-byte entry counted %d", d.m.size.grown-g0)
 	}
 }
+
+// §7.5: a connection's warning comes each time its part passes 80% of its
+// quarter: again after it has fallen below and risen past it.
+func TestStateConversationWarnEachTime(t *testing.T) {
+	d := newDevFixture(t)
+	sink := sinkOf(d)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 4000 // a quarter of 1,000
+	d.m.st.Connections["c1"] = &Peer{ID: "c1", Kind: KindConnection}
+	now := d.m.now()
+	for i, used := range []int{100, 850, 900, 500, 810} {
+		d.m.size = stateSize{conn: map[string]int{"c1": used}}
+		d.m.stateWarn(now.Add(time.Duration(i) * time.Minute))
+	}
+	n := 0
+	for _, a := range sink.got {
+		if a.Kind == "storage.conversation_warning" && a.ConnectionID == "c1" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d warnings for the conversation, want 2", n)
+	}
+}

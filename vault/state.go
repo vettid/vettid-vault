@@ -81,6 +81,9 @@ type State struct {
 	StorageWarned  bool                 `json:"storage_warned,omitempty"`
 	StorageFullFed time.Time            `json:"storage_full_fed,omitzero"`
 	StorageConvFed map[string]time.Time `json:"storage_conv_fed,omitempty"`
+	// StorageConvWarned: the connections past 80% of their quarter (the
+	// warning came; §7.5).
+	StorageConvWarned map[string]bool `json:"storage_conv_warned,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,
 	// vote.status), the relay's times of its deposits: the msg_id the relay
 	// returned for each, as milliseconds, kept across retries and restarts

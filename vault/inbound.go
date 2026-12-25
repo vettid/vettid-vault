@@ -208,14 +208,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 		// A lock meanwhile ends the wait: the next Step reports it. The
 		// batch's housekeeping does not wait for a collect that succeeds
 		// (waitWithHousekeeping).
-		wait := collectWait(refused, err)
-		if m.unsavedWait() > 0 {
-			// §7.5: while writes are refused, collecting goes on at most
-			// 15 s apart (a lock or a deletion from a device gets in); the
-			// write itself waits for its own backoff (nextWriteTry).
-			wait = min(wait, unsavedCollectEvery)
-		}
-		ok, werr := m.waitWithHousekeeping(ctx, wake, wait, &pace)
+		ok, werr := m.waitWithHousekeeping(ctx, wake, m.loopWait(refused, err), &pace)
 		if werr != nil {
 			return werr // §12.3: the bound's write found another writer
 		}

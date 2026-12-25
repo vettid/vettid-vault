@@ -457,6 +457,18 @@ func unsavedBackoff(n int) time.Duration {
 	return min(time.Second<<min(n-2, 10), 10*time.Minute)
 }
 
+// loopWait is Run's wait after a step that failed: collectWait, and while
+// writes are refused at most unsavedCollectEvery (§7.5: a lock or a
+// deletion from a device gets in; the write waits for its own backoff,
+// nextWriteTry, not for this).
+func (m *Manager) loopWait(refused int, err error) time.Duration {
+	wait := collectWait(refused, err)
+	if m.unsavedWait() > 0 || errors.Is(err, errUnsavedWait) {
+		wait = min(wait, unsavedCollectEvery)
+	}
+	return wait
+}
+
 // unsavedCollectEvery: while writes are refused, the vault still collects
 // at most this far apart.
 const unsavedCollectEvery = 15 * time.Second

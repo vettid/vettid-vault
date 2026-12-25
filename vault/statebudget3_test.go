@@ -97,6 +97,10 @@ func TestStateSendAtQuarterThroughDispatch(t *testing.T) {
 		t.Fatalf("a send at the quarter: %+v", rs)
 	}
 	d.m.mu.Lock()
+	if _, kept := d.m.st.Responses[d.devPeer.ID+"|"+id]; kept {
+		d.m.mu.Unlock()
+		t.Fatal("a send refused at the quarter kept its answer (B7)")
+	}
 	_, marked := d.m.st.SeenInner[d.devPeer.ID+"|"+id]
 	d.m.size.conn[p.ID] = 0
 	d.m.mu.Unlock()

@@ -310,3 +310,31 @@ func firstConn(d *devFixture) string {
 	}
 	return ""
 }
+
+// §7.3: a message refused for its ts takes nothing. b runs 10 minutes
+// behind: X, sealed at a's real time, is in b's future (§8.4) and refused;
+// Y, sealed with a's clock as far behind, is handled, with room for one.
+func TestRateLimitTSRefusedTakesNothing(t *testing.T) {
+	a, b := firstContact(t, connected)
+	x := rbSendUnknown(t, a, b)
+	back := func() time.Time { return time.Now().Add(-10 * time.Minute) }
+	a.m.mu.Lock()
+	a.m.now = back
+	a.m.mu.Unlock()
+	y := rbSendUnknown(t, a, b)
+	b.m.mu.Lock()
+	b.m.now = back
+	b.m.mu.Unlock()
+	rbSetBucket(b, 1)
+	rbGive(t, a, b, "x", x)
+	rbGive(t, a, b, "y", y)
+	if n := len(rbAudits(b, "stale_or_future")); n != 1 {
+		t.Fatalf("%d stale_or_future audits, want X's", n)
+	}
+	if refs := rbAudits(b, "rate_limited"); len(refs) != 0 {
+		t.Fatal("Y dropped: X, refused for its ts, took from the bucket")
+	}
+	if n := len(rbTake(t, b, a)); n != 1 {
+		t.Fatalf("%d answers, want Y's", n)
+	}
+}

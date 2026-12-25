@@ -1062,6 +1062,7 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
 	defer func() { m.stateNoCache = false }() // §7.5: set for this request only
+	keepMark := false                         // §7.5: the request was held or handed to its handler
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
@@ -1245,6 +1246,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// Volatile responses (§8.2) also to an agent whose grant covers the
 	// type (LEASH decides below): an agent's answer is never cached either.
 	volatile := te != nil && te.spec.Volatile && te.spec.Request && in.Re == "" && (te.allows(p.Kind) || p.Kind == KindAgent)
+	// §7.5: a pure read from a device or an agent is always volatile: no
+	// mark, no kept answer (a copy runs it again, which changes nothing).
+	volatile = volatile || te != nil && te.spec.Request && in.Re == "" && p.Kind != KindConnection && stateReadOnly[in.Type]
 	if !eph {
 		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
 			// §8.2 layer 2: a retransmission. Re-send a cached response, in a
@@ -1271,7 +1275,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// leaves nothing behind; one on the list is counted, and its
 		// answer is not kept for copies (stateNoCache).
 		if p.Kind != KindConnection && te != nil && in.Re == "" && te.request(p.Kind) {
-			if !m.stateAdmit(in.Type, raw) {
+			if !m.stateAdmit(p, in.Type, raw) {
 				m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
 				return ackAfterFlush
 			}
@@ -1279,6 +1283,21 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if !volatile {
 			m.st.SeenInner[key] = now
 			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
+			if p.Kind != KindConnection {
+				// §7.5: a device's or an agent's request refused before
+				// its handler (an unknown type, one it may not send, a
+				// missing session) leaves no mark and no kept answer: a
+				// copy is refused again, and nothing grows.
+				defer func() {
+					if !keepMark {
+						delete(m.st.SeenInner, key)
+						if cr, ok := m.st.Responses[key]; ok {
+							suite.Wipe(cr.Inner)
+							delete(m.st.Responses, key)
+						}
+					}
+				}()
+			}
 		}
 	}
 	m.s1Heard(p, now) // §3.4.2 RK13: past dedupe and the ts window, under an epoch
@@ -1448,6 +1467,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	if ask {
 		if req && !eph {
+			keepMark = true // held: its mark is its dedupe while it waits
 			m.hold(p, in, key, volatile, held, now)
 		} else {
 			m.audit(now, "approval_required", p.ID)
@@ -1455,6 +1475,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return disp(eph)
 	}
 	handled = true
+	keepMark = true
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
 	body, herr := te.handler.Handle(ctx, s, in)

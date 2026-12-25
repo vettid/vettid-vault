@@ -190,7 +190,7 @@ func TestStateTrimAtUnlock(t *testing.T) {
 	if len(b.m.st.Responses) != answers {
 		t.Fatal("answers dropped under the limit")
 	}
-	b.m.opt.StateLimit = 1 // past it
+	b.m.opt.StateLimit = b.m.size.used - 1 // just past it: dropping the answers is enough
 	b.m.stateTrimAtUnlock()
 	if len(b.m.st.Responses) != 0 || len(b.m.st.SeenInner) != marks {
 		t.Fatalf("past the limit: %d answers kept, marks %d of %d", len(b.m.st.Responses), len(b.m.st.SeenInner), marks)
@@ -331,16 +331,16 @@ func TestStateAdmit(t *testing.T) {
 	d.m.opt.StateLimit = 1_000_000
 	raw := make([]byte, 1000)
 	d.m.size = stateSize{used: 1_000_000 - d.m.stateInCost(raw) - 10}
-	if !d.m.stateAdmit("message.send", raw) || d.m.stateNoCache {
+	if !d.m.stateAdmit(d.devPeer, "message.send", raw) || d.m.stateNoCache {
 		t.Fatal("refused with room")
 	}
-	if d.m.stateAdmit("message.send", raw) || d.m.stateAdmit("item.put", raw) {
+	if d.m.stateAdmit(d.devPeer, "message.send", raw) || d.m.stateAdmit(d.devPeer, "item.put", raw) {
 		t.Fatal("past the limit, a request that adds went through")
 	}
 	before := d.m.size.grown
 	for _, typ := range []string{"message.delete", "connection.remove", "vault.lock", "pin.change", "device.unlink", "leash.grant.revoke", "feed.list", "push.register"} {
 		d.m.stateNoCache = false
-		if !d.m.stateAdmit(typ, raw) || !d.m.stateNoCache {
+		if !d.m.stateAdmit(d.devPeer, typ, raw) || !d.m.stateNoCache {
 			t.Fatalf("%s refused past the limit, or its answer kept", typ)
 		}
 	}
@@ -549,7 +549,7 @@ func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
 	d.m.opt.StateLimit = 1 << 30
 	kept0 := len(d.m.st.Responses)
 	d.m.mu.Unlock()
-	if err := d.send("vault.status", []byte(`{}`)); err != nil {
+	if err := d.send("settings.set", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	d.m.mu.Lock()
@@ -560,7 +560,7 @@ func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
 	// Room for the request (its input cost, and its relay msg_id mark),
 	// none for its answer.
 	id, _ := envelope.NewULID(time.Now())
-	probe, err := d.ep.Seal(&envelope.Inner{ID: id, Type: "vault.status", TS: time.Now(), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+	probe, err := d.ep.Seal(&envelope.Inner{ID: id, Type: "settings.set", TS: time.Now(), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
 	if err != nil {
 		d.m.mu.Unlock()
 		t.Fatal(err)
@@ -568,7 +568,7 @@ func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
 	d.m.opt.StateLimit = d.m.size.used + d.m.size.grown + stateMarkCost + d.m.stateInCost(probe) + 64
 	d.m.mu.Unlock()
 	_ = d.responses(t) // takes the first answer
-	if err := d.send("vault.status", []byte(`{}`)); err != nil {
+	if err := d.send("settings.set", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	d.m.mu.Lock()
@@ -635,4 +635,98 @@ func TestNoHolderBodyIsACopy(t *testing.T) {
 	if !errors.As(NoHolderError(), &he) || string(he.Body) != NoHolderBody {
 		t.Fatalf("a later no-holder answer: %q", he.Body)
 	}
+}
+
+// §7.5 "At the unlock", the last resort: still past the limit once the
+// kept answers are gone, the dedupe marks go, oldest first, until the
+// unlock's own write fits; the drop is audited.
+func TestStateTrimAtUnlockDropsMarksLast(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	for i := range 4 {
+		if _, err := sbSend(t, a, b, 5, fmt.Sprintf("lr%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	marks := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	b.m.stateTrimAtUnlock()
+	answers := 0
+	for k, r := range b.m.st.Responses {
+		answers += responseEntrySize(k, r)
+	}
+	b.m.opt.StateLimit = b.m.size.used - answers - 2048 // past it by more than the answers
+	b.m.stateTrimAtUnlock()
+	left := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	if left >= marks || len(b.m.st.Responses) != 0 {
+		t.Fatalf("marks %d of %d left, %d answers", left, marks, len(b.m.st.Responses))
+	}
+	noted := false
+	for _, e := range b.m.st.Audit {
+		noted = noted || e.Event == "state_marks_dropped"
+	}
+	if !noted {
+		t.Fatal("the last resort was not audited")
+	}
+}
+
+// sbFlood sends n requests of type typ from td to d, 32 a batch.
+func sbFlood(t *testing.T, d *devFixture, td *tdev, typ string, n int) {
+	t.Helper()
+	for sent := 0; sent < n; {
+		var msgs []Message
+		for ; len(msgs) < 32 && sent < n; sent++ {
+			id, _ := envelope.NewULID(testNow())
+			raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: testNow(), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.seq++
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("fl%d", d.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), Payload: raw})
+		}
+		_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, msgs)
+		_ = d.responses(t)
+	}
+}
+
+// §7.5: at the limit, 10,000 reads from the member's device and 10,000
+// requests of every kind from an agent leave the stored state under the
+// limit and a small margin; then a lock and an unlock still commit.
+func TestStateFloodAtTheLimit(t *testing.T) {
+	d := newDevFixture(t)
+	ag := d.addDevice(t, "agent1", KindAgent, 0x70)
+	ss := &sizeStore{Store: d.store}
+	d.m.mu.Lock()
+	d.m.opt.Store = ss
+	if err := d.m.persist(context.Background(), false); err != nil {
+		d.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	lim := d.m.size.used
+	d.m.opt.StateLimit = lim
+	d.m.mu.Unlock()
+	const margin = 64 << 10
+	ss.max = ss.last() + margin
+	sbFlood(t, d, d.self(), "vault.status", 10000)
+	for _, typ := range []string{"vault.status", "settings.set", "item.put", "x.unknown"} {
+		sbFlood(t, d, ag, typ, 2500)
+	}
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused: the state passed the limit by more than %d", len(ss.refused), margin)
+	}
+	if err := d.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	opts := d.opts
+	opts.Store = ss
+	opts.StateLimit = lim
+	m, _, err := Unlock(context.Background(), UnlockParams{Options: opts, VaultID: d.vid, PIN: testPIN, UnlockSecret: testSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("the unlock's write: %v", err)
+	}
+	t.Logf("limit %d, largest stored %d", lim, ss.last())
 }

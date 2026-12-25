@@ -3,6 +3,7 @@ package vault
 import (
 	"encoding/base64"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -66,18 +67,23 @@ func (m *Manager) measureState(pt []byte) {
 			}
 		}
 	}
+	// A connection's part, and (§7.5) an agent's: their marks and kept
+	// answers (and their records, below).
+	owned := func(id string) bool {
+		if _, ok := m.st.Connections[id]; ok {
+			return true
+		}
+		d := m.st.Devices[id]
+		return d != nil && d.Kind == KindAgent
+	}
 	for k := range m.st.SeenInner {
-		if c, _, ok := strings.Cut(k, "|"); ok {
-			if _, isConn := m.st.Connections[c]; isConn {
-				conn[c] += seenEntrySize(k)
-			}
+		if c, _, ok := strings.Cut(k, "|"); ok && owned(c) {
+			conn[c] += seenEntrySize(k)
 		}
 	}
 	for k, r := range m.st.Responses {
-		if c, _, ok := strings.Cut(k, "|"); ok {
-			if _, isConn := m.st.Connections[c]; isConn {
-				conn[c] += responseEntrySize(k, r)
-			}
+		if c, _, ok := strings.Cut(k, "|"); ok && owned(c) {
+			conn[c] += responseEntrySize(k, r)
 		}
 	}
 	for id, p := range m.st.Connections {
@@ -217,11 +223,53 @@ func (m *Manager) stateTrimAtUnlock() {
 	}
 	m.measureState(pt)
 	suite.Wipe(pt) // the state's plaintext: wiped as persistState wipes its copy
-	if m.size.used > m.stateLimit() && len(m.st.Responses) > 0 {
-		m.st.Responses = map[string]CachedResponse{}
-		m.dirty = true
+	lim := m.stateLimit()
+	if m.size.used <= lim {
+		return
 	}
+	over := m.size.used - lim
+	for k, r := range m.st.Responses {
+		over -= responseEntrySize(k, r)
+		suite.Wipe(r.Inner)
+	}
+	m.st.Responses = map[string]CachedResponse{}
+	m.dirty = true
+	if over <= 0 {
+		return
+	}
+	// The last resort: still past the limit, the dedupe marks go, oldest
+	// first, until the unlock's own write fits under the limit. A copy of
+	// a message handled long ago may then be handled again (§7.5 residual).
+	type mark struct {
+		inner bool
+		key   string
+		at    time.Time
+	}
+	var marks []mark
+	for k, at := range m.st.SeenInner {
+		marks = append(marks, mark{true, k, at})
+	}
+	for k, at := range m.st.SeenMsgIDs {
+		marks = append(marks, mark{false, k, at})
+	}
+	sort.Slice(marks, func(i, j int) bool { return marks[i].at.Before(marks[j].at) })
+	for _, mk := range marks {
+		if over <= -stateUnlockHeadroom {
+			break
+		}
+		if mk.inner {
+			delete(m.st.SeenInner, mk.key)
+		} else {
+			delete(m.st.SeenMsgIDs, mk.key)
+		}
+		over -= seenEntrySize(mk.key)
+	}
+	m.note(time.Now(), "state_marks_dropped", "") // audited: the residual took effect
 }
+
+// stateUnlockHeadroom: the room the unlock's last resort leaves below the
+// limit for the unlock's own records.
+const stateUnlockHeadroom = 256 << 10
 
 // forgetPeerMarks deletes a removed connection's dedupe marks and the
 // answers kept for it (§7.5): its later copies are refused anyway, and a
@@ -263,9 +311,19 @@ func (m *Manager) unsavedWait() time.Duration {
 // goes through (§7.5), raw being its sealed envelope: one on the list of
 // what still goes through always does, and is counted; past the limit its
 // answer is not kept for copies (stateNoCache). Any other goes through
-// only if it fits.
-func (m *Manager) stateAdmit(typ string, raw []byte) bool {
+// only if it fits. An agent's own part (its marks, kept answers and
+// record) is bounded as a connection's is, by a quarter of the limit, and
+// past either only a pure read of its goes through.
+func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) bool {
 	n := m.stateInCost(raw)
+	if p.Kind == KindAgent {
+		if stateReadOnly[typ] {
+			m.stateCharge(n)
+			return true
+		}
+		ok, _ := m.stateRoom(p.ID, n)
+		return ok
+	}
 	if StateLimitPasses(typ) {
 		if !m.stateFits(n) {
 			m.stateCharge(n)
@@ -352,4 +410,23 @@ var stateLimitList = map[string]bool{
 	"vote.site.sync": false, "wallet.address.new": false, "wallet.address.used": false,
 	"wallet.caps.raise": false, "wallet.caps.set": false, "wallet.create": false,
 	"wallet.psbt.inspect": false, "wallet.sign": false, "wallet.update": false,
+}
+
+// stateReadOnly are the pure reads (§7.5): requests that change nothing,
+// answered as volatile ones are, whatever the state's fill. Reads that
+// spend, carry a secret or record themselves (item.get, item.reveal,
+// credential.get, credential.utk.get, audit.export) are not among them.
+var stateReadOnly = map[string]bool{
+	"account.get": true, "action.list": true, "audit.list": true, "block.list": true, "call.list": true,
+	"call.permission.list": true, "connection.audit.list": true, "connection.authenticate.list": true,
+	"connection.get": true, "connection.invite.list": true, "connection.list": true,
+	"connection.request.list": true, "credential.version": true, "critical-secret-use.get": true,
+	"critical-secret-use.list": true, "device.list": true, "feed.get": true, "feed.list": true,
+	"grant.list": true, "intro.list": true, "item.list": true, "leash.grant.list": true,
+	"leash.item.list": true, "leash.status.get": true, "location.get": true,
+	"location.history.list": true, "location.share.list": true, "pending.list": true,
+	"presence.get": true, "profile.get": true, "settings.get": true, "share.pending.list": true,
+	"share.rule.list": true, "tag.list": true, "vault.status": true, "vote.get": true, "vote.list": true,
+	"wallet.address.list": true, "wallet.balance": true, "wallet.get": true, "wallet.history": true,
+	"wallet.list": true,
 }

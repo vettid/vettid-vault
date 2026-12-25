@@ -128,7 +128,7 @@ func TestFailedWriteThenLaterWriteSendsStored(t *testing.T) {
 	d := newDevFixture(t)
 	_ = d.responses(t)
 	failWrites(d, 1)
-	if err := d.send("vault.status", []byte(`{}`)); err == nil {
+	if err := d.send("settings.set", []byte(`{}`)); err == nil {
 		t.Fatal("the batch's write did not fail")
 	}
 	d.m.mu.Lock()
@@ -141,7 +141,7 @@ func TestFailedWriteThenLaterWriteSendsStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := typesOf(d.responses(t))
-	if len(got) != 2 || got[0] != "vault.status" || got[1] != "device.list" {
+	if len(got) != 2 || got[0] != "settings.set" || got[1] != "device.list" {
 		t.Fatalf("after the later write: %v", got)
 	}
 	d.m.mu.Lock()
@@ -257,14 +257,14 @@ func TestFailedWriteThenDeleteSendsAllQueued(t *testing.T) {
 	d := newDevFixture(t)
 	_ = d.responses(t)
 	failWrites(d, 1<<20)
-	if err := d.send("vault.status", []byte(`{}`)); err == nil {
+	if err := d.send("settings.set", []byte(`{}`)); err == nil {
 		t.Fatal("the batch's write did not fail")
 	}
 	if err := d.m.Delete(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := typesOf(d.responses(t))
-	if len(got) != 2 || got[0] != "vault.status" || got[1] != "device.unlinked" {
+	if len(got) != 2 || got[0] != "settings.set" || got[1] != "device.unlinked" {
 		t.Fatalf("sent at the deletion: %v", got)
 	}
 }
@@ -408,14 +408,14 @@ func TestLockStoresAndSendsBeforeLocking(t *testing.T) {
 	d := newDevFixture(t)
 	_ = d.responses(t)
 	failWrites(d, 1)
-	if err := d.send("vault.status", []byte(`{}`)); err == nil {
+	if err := d.send("settings.set", []byte(`{}`)); err == nil {
 		t.Fatal("the batch's write did not fail")
 	}
 	if err := d.m.Lock(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := typesOf(d.responses(t))
-	if len(got) != 2 || got[0] != "vault.status" || got[1] != "vault.locking" {
+	if len(got) != 2 || got[0] != "settings.set" || got[1] != "vault.locking" {
 		t.Fatalf("sent by the lock: %v", got)
 	}
 }

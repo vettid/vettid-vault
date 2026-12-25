@@ -772,7 +772,7 @@ func TestPeerRateLimit(t *testing.T) {
 func TestDepositErrors(t *testing.T) {
 	d := newDevFixture(t)
 	d.relay.failWith = &relayclient.Error{Status: 403, Code: CodeTokenRevoked}
-	_ = d.send("vault.status", []byte(`{}`))
+	_ = d.send("settings.set", []byte(`{}`))
 	if d.devPeer.State != PeerStale {
 		t.Fatal("token_revoked did not mark the principal stale")
 	}

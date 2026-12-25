@@ -348,3 +348,29 @@ func rcvPart(b *devFixture) int {
 	}
 	return 0
 }
+
+// One notice queued per connection: a newer state replaces one not yet
+// deposited (its relay unreachable, say).
+func TestReceivingOneQueued(t *testing.T) {
+	_, b, _ := sbPair(t, 1)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	var p *Peer
+	for _, c := range b.m.st.Connections {
+		p = c
+	}
+	now := b.m.now()
+	b.m.receivingFull(p, now, now)
+	b.m.receivingTaken(p, now)
+	b.m.st.Receiving[p.ID].SentAt = now.Add(-25 * time.Hour)
+	b.m.receivingTick(now)
+	n := 0
+	for _, e := range b.m.st.Outbox {
+		if !e.Done && e.Type == TypeConnReceiving {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d notices queued, want 1", n)
+	}
+}

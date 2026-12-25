@@ -302,8 +302,8 @@ func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-	notice = m.receivingTell(p, dropped, now) // §7.5: the sender's vault is told once
-	if convFull {                             // the connection's quarter, not the vault, is full
+
+	if convFull { // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
 		}
@@ -334,7 +334,6 @@ func (m *Manager) stateWarn(now time.Time) {
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
-	m.receivingClear(now)
 	// And for each connection, at 80% of its quarter.
 	quarter := m.stateLimit() / 4
 	for _, id := range sortedKeys(m.st.Connections) {
@@ -433,7 +432,7 @@ func StateHeadroom() int {
 // stateReserved reports whether a connection's message of type typ may use
 // the reserve.
 func stateReserved(typ string) bool {
-	return strings.HasPrefix(typ, "call.") || typ == "message.receipt" || typ == "identity.rotate" || typ == TypeConnReceiving
+	return strings.HasPrefix(typ, "call.") || typ == "message.receipt" || typ == "identity.rotate"
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the
@@ -490,9 +489,6 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.size.connGrown, id)
 	delete(m.st.StorageConvFed, id)
 	delete(m.st.StorageConvWarned, id)
-	delete(m.st.ReceivingTold, id)
-	delete(m.st.ReceivingSince, id)
-	delete(m.st.ReceivingCleared, id)
 }
 
 // unsavedWait is the write's backoff after a refused write (§7.5): none

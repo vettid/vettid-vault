@@ -42,7 +42,6 @@ func (m *Manager) registerCore() {
 		m.register(TypeSpec{Type: t, Request: req, From: from}, h)
 	}
 	r("vault.status", true, devices, m.hStatus)
-	r(TypeConnReceiving, false, conns, m.hConnReceiving) // §7.5
 	r("vault.lock", true, owners, m.hLock)
 	r("vault.enroll.confirm", true, apps, m.hEnrollConfirm)
 	r("device.pair.create", true, apps, m.hPairCreate)

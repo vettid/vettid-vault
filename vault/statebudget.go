@@ -289,6 +289,42 @@ func (m *Manager) stateTrimAtUnlock() {
 	m.note(time.Now(), "state_marks_dropped", "") // audited: the residual took effect
 }
 
+// §7.5: a connection's calls, receipts and identity rotations keep working
+// at its quarter and at the whole limit, within a reserve: up to
+// stateConnReserve past its quarter for one connection, and up to
+// stateAllReserve past the limit for all of them together, inside the
+// headroom below the object's limit. Past it they are dropped too.
+const (
+	stateConnReserve = 256 << 10
+	stateAllReserve  = 4 << 20
+)
+
+// stateReserved reports whether a connection's message of type typ may use
+// the reserve.
+func stateReserved(typ string) bool {
+	return strings.HasPrefix(typ, "call.") || typ == "message.receipt" || typ == "identity.rotate"
+}
+
+// stateRoomReserve is stateRoomLater with the reserve: the limit and the
+// quarter raised by the reserve's amounts.
+func (m *Manager) stateRoomReserve(peer string, n int) (ok, convFull, later bool) {
+	lim := m.stateLimit() + stateAllReserve
+	q := m.stateLimit()/4 + stateConnReserve
+	measured := m.size.used+n <= lim && m.size.conn[peer]+n <= q
+	if m.size.used+m.size.grown+n > lim {
+		return false, false, measured
+	}
+	if m.size.conn[peer]+m.size.connGrown[peer]+n > q {
+		return false, true, measured
+	}
+	m.size.grown += n
+	if m.size.connGrown == nil {
+		m.size.connGrown = map[string]int{}
+	}
+	m.size.connGrown[peer] += n
+	return true, false, false
+}
+
 // stateUnlockHeadroom: the room the unlock's last resort leaves below the
 // limit for the unlock's own records.
 const stateUnlockHeadroom = 256 << 10

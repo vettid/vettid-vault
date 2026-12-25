@@ -1281,7 +1281,11 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).
 		if p.Kind == KindConnection && in.Type != "connection.removed" && in.Type != TypeConnReceiving {
-			if ok, conv, later := m.stateRoomLater(p.ID, m.stateInCost(raw)); !ok {
+			room := m.stateRoomLater
+			if stateReserved(in.Type) {
+				room = m.stateRoomReserve // §7.5: calls, receipts, identity rotations
+			}
+			if ok, conv, later := room(p.ID, m.stateInCost(raw)); !ok {
 				if later {
 					return noAck // §7.5: never dropped on the estimate alone
 				}

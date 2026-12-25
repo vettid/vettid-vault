@@ -893,3 +893,27 @@ func TestStateUnsavedBackoffAndLock(t *testing.T) {
 		t.Fatalf("a lock from the device waited for the backoff: %v", evs)
 	}
 }
+
+// §7.5: at a connection's quarter, its calls, receipts and identity
+// rotations still get in, within the reserve; a message does not.
+func TestStateReserveForCallsAndReceipts(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	q := b.m.size.conn[id]
+	b.m.opt.StateLimit = 4 * q // the connection at its quarter
+	b.m.mu.Unlock()
+	for _, typ := range []string{"call.end", "call.answer", "message.receipt", "identity.rotate", "x.budget"} {
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			a.m.sendTo(p, typ, []byte(`{}`), a.m.now())
+		}
+		a.m.mu.Unlock()
+		before := sbAudits(b, "full")
+		pump(t, a, b)
+		dropped := sbAudits(b, "full") > before
+		if want := typ == "x.budget"; dropped != want {
+			t.Errorf("%s at the quarter: dropped %v, want %v", typ, dropped, want)
+		}
+	}
+}

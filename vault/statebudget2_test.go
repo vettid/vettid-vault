@@ -82,10 +82,10 @@ func TestStateFullNoticesOnceADay(t *testing.T) {
 	defer d.m.mu.Unlock()
 	now := d.m.now()
 	for i := range 3 {
-		d.m.stateFull(p, fmt.Sprintf("i%d", i), now, false, now.Add(time.Duration(i)*time.Hour))
-		d.m.stateFull(p, fmt.Sprintf("j%d", i), now, true, now.Add(time.Duration(i)*time.Hour))
+		d.m.stateFull(p, fmt.Sprintf("i%d", i), now, false, true, now.Add(time.Duration(i)*time.Hour))
+		d.m.stateFull(p, fmt.Sprintf("j%d", i), now, true, true, now.Add(time.Duration(i)*time.Hour))
 	}
-	d.m.stateFull(p, "late", now, true, now.Add(25*time.Hour))
+	d.m.stateFull(p, "late", now, true, true, now.Add(25*time.Hour))
 	full, conv := 0, 0
 	for _, a := range sink.got {
 		switch a.Kind {

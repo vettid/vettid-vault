@@ -155,7 +155,8 @@ func TestReceivingLostAllClear(t *testing.T) {
 	}
 }
 
-// Out of order: the highest n wins at a.
+// Out of order: the highest n wins at a; an older all-clear within the
+// open period changes nothing; the answer carries the highest n taken.
 func TestReceivingOutOfOrder(t *testing.T) {
 	a, _, _ := sbPair(t, 1<<30)
 	a.m.mu.Lock()
@@ -164,6 +165,9 @@ func TestReceivingOutOfOrder(t *testing.T) {
 	for _, c := range a.m.st.Connections {
 		p = c
 	}
+	base := a.m.now().Add(time.Hour)
+	a.m.now = func() time.Time { return base.Add(10 * time.Hour) }
+	ts := func(h int) string { return envelope.FormatTS(base.Add(time.Duration(h) * time.Hour)) }
 	call := func(body string) string {
 		s := &Session{m: a.m, peer: p, now: a.m.now()}
 		out, err := a.m.hConnReceiving(context.Background(), s, &envelope.Inner{ID: "r", Type: TypeConnReceiving, Body: []byte(body)})
@@ -172,21 +176,22 @@ func TestReceivingOutOfOrder(t *testing.T) {
 		}
 		return string(out)
 	}
-	call(`{"n":1,"full":true,"since":"2026-12-01T00:00:00Z"}`)
-	call(`{"n":3,"full":true,"since":"2026-12-02T00:00:00Z"}`) // n=2 (the all-clear) still on its way
+	call(`{"n":1,"full":true,"since":"` + ts(0) + `"}`)
+	call(`{"n":3,"full":true,"since":"` + ts(4) + `"}`) // n=2 (the all-clear) still on its way
 	if p.NotReceiving == nil {
 		t.Fatal("not marked")
 	}
-	if got := call(`{"n":2,"full":false,"since":"2026-12-01T00:00:00Z","until":"2026-12-01T01:00:00Z"}`); !strings.Contains(got, `"n":2`) {
-		t.Fatalf("an older state not answered with its n: %s", got)
+	if got := call(`{"n":2,"full":false,"since":"` + ts(0) + `","until":"` + ts(1) + `"}`); !strings.Contains(got, `"n":3`) {
+		t.Fatalf("an older state not answered with the highest n: %s", got)
 	}
-	if p.NotReceiving == nil || len(p.NotReceived) != 0 {
-		t.Fatal("an older all-clear ended the newer period")
+	// The open period (from n=1's since) covers it: nothing more to keep.
+	if p.NotReceiving == nil || p.NotReceiving.Sub(base).Abs() > time.Second || len(p.NotReceived) != 0 {
+		t.Fatalf("an older all-clear: open %v, periods %+v", p.NotReceiving, p.NotReceived)
 	}
-	call(`{"n":4,"full":false,"since":"2026-12-02T00:00:00Z","until":"2026-12-02T01:00:00Z"}`)
-	call(`{"n":3,"full":true,"since":"2026-12-02T00:00:00Z"}`) // the "full" again, late
+	call(`{"n":4,"full":false,"since":"` + ts(4) + `","until":"` + ts(5) + `"}`)
+	call(`{"n":3,"full":true,"since":"` + ts(4) + `"}`) // the "full" again, late
 	if p.NotReceiving != nil || len(p.NotReceived) != 1 {
-		t.Fatalf("a late full reopened the period: %v %d", p.NotReceiving, len(p.NotReceived))
+		t.Fatalf("a late full reopened the period: %v %+v", p.NotReceiving, p.NotReceived)
 	}
 }
 
@@ -372,5 +377,77 @@ func TestReceivingOneQueued(t *testing.T) {
 	}
 	if n != 1 {
 		t.Fatalf("%d notices queued, want 1", n)
+	}
+}
+
+// A second period after a confirmed all-clear is told and marked (n keeps
+// growing across periods).
+func TestReceivingSecondPeriod(t *testing.T) {
+	a, b, _ := sbPair(t, 1)
+	for round := 0; round < 2; round++ {
+		rcvAt(time.Duration(round)*3*time.Hour, a, b) // apart by more than the merge
+		rcvRoom(b, 1)
+		sbSend(t, a, b, 1, fmt.Sprintf("s%d-full", round))
+		pump(t, b, a)
+		if since, _ := rcvFlag(a); since == nil {
+			t.Fatalf("period %d not told", round+1)
+		}
+		pump(t, a, b)
+		rcvRoom(b, 1<<30)
+		sbSend(t, a, b, 1, fmt.Sprintf("s%d-clear", round))
+		pump(t, b, a)
+		pump(t, a, b)
+		if since, spans := rcvFlag(a); since != nil || len(spans) != round+1 {
+			t.Fatalf("period %d: open %v, %d periods", round+1, since, len(spans))
+		}
+		rcvRoom(b, 1<<30) // the confirmed all-clear forgotten
+	}
+}
+
+// The "full" lost (replaced before it went out), then the all-clear: a
+// still keeps the period.
+func TestReceivingFullReplacedThenClear(t *testing.T) {
+	a, b, _ := sbPair(t, 1)
+	sbSend(t, a, b, 1, "r1")
+	srTake(t, b, a) // the full, lost
+	rcvRoom(b, 1<<30)
+	pump(t, b, a) // the all-clear (from the housekeeping: room again)
+	if since, spans := rcvFlag(a); since != nil || len(spans) != 1 {
+		t.Fatalf("the period after a lost full: open %v, %d periods", since, len(spans))
+	}
+}
+
+// Room again with nothing more from the contact: the all-clear goes from
+// the housekeeping.
+func TestReceivingClearWithoutAMessage(t *testing.T) {
+	a, b, _ := sbPair(t, 1)
+	sbSend(t, a, b, 1, "w1")
+	pump(t, b, a)
+	pump(t, a, b)
+	rcvRoom(b, 1<<30)
+	pump(t, b, a)
+	if since, _ := rcvFlag(a); since != nil {
+		t.Fatal("the flag stayed with room again")
+	}
+}
+
+// Flapping states close and reopen short periods; periods this close are
+// kept as one, so a long one is not pushed out.
+func TestReceivingFlapsMerge(t *testing.T) {
+	a, _, _ := sbPair(t, 1<<30)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	var p *Peer
+	for _, c := range a.m.st.Connections {
+		p = c
+	}
+	base := a.m.now().Add(time.Hour)
+	a.m.receivingAddSpan(p, NotReceivedSpan{From: base, To: base.Add(48 * time.Hour)}) // the long one
+	for i := 0; i < 20; i++ {
+		at := base.Add(48*time.Hour + time.Duration(i)*10*time.Minute)
+		a.m.receivingAddSpan(p, NotReceivedSpan{From: at, To: at.Add(5 * time.Minute)})
+	}
+	if len(p.NotReceived) != 1 || !p.NotReceived[0].From.Equal(base) {
+		t.Fatalf("flaps pushed the long period out: %+v", p.NotReceived)
 	}
 }

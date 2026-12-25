@@ -695,8 +695,10 @@ type Peer struct {
 	NotReceived  []NotReceivedSpan `json:"not_received,omitempty"`
 	// NotReceivingFed: when the member was last told (at most once a day).
 	NotReceivingFed time.Time `json:"not_receiving_fed,omitzero"`
-	// ReceivingN: the highest n of its connection.receiving taken (§7.5).
-	ReceivingN uint64 `json:"receiving_n,omitempty"`
+	// ReceivingN: the highest n of its connection.receiving taken;
+	// ReceivingSent: the highest n this vault has sent it (§7.5).
+	ReceivingN    uint64 `json:"receiving_n,omitempty"`
+	ReceivingSent uint64 `json:"receiving_sent,omitempty"`
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`

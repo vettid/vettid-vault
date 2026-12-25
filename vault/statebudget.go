@@ -329,13 +329,15 @@ func (m *Manager) stateCharge(n int) { m.size.grown += n }
 // that connection.
 // It reports whether the drop made a new notice (the sender's, or a feed
 // item): such a drop is acked only after the write that holds it.
-func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull bool, now time.Time) (notice bool) {
+func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull, tell bool, now time.Time) (notice bool) {
 	if m.msgID != "" {
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-	notice = m.receivingFull(p, dropped, now) // §7.5: the sender's vault is told once
-	if convFull {                             // the connection's quarter, not the vault, is full
+	if tell {
+		notice = m.receivingFull(p, dropped, now) // §7.5: the sender's vault is told once
+	}
+	if convFull { // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
 		}

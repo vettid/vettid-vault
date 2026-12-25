@@ -403,7 +403,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	}
 	switch {
 	case p.Kind == KindConnection:
-		if m.stateFull(p, in.ID, in.TS, conv, now) {
+		// The sender is told when one of its messages is dropped, not its
+		// upkeep past the reserve (§7.5).
+		if m.stateFull(p, in.ID, in.TS, conv, class == gateNormal && in.Re == "", now) {
 			return ackAfterFlush, true // a new notice: acked after the write that holds it
 		}
 	case req:

@@ -446,9 +446,8 @@ func TestStateLimitConnectionRemovedPasses(t *testing.T) {
 // device of it, as messaging stores a message.deliver and sends
 // message.new (§7.5's estimate must bound both).
 type deliverSink struct {
-	got    []string
-	byConn bool           // report each connection's stored size (ConnSizes)
-	sizes  map[string]int // by connection, as stored
+	got   []string
+	sizes map[string]int // by connection, as stored
 }
 
 // connSink is a deliverSink that reports its sizes per connection, so that

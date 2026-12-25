@@ -103,7 +103,7 @@ var gateKeepWhy = map[string]string{
 	"credential.password.change": "it spends a UTK: a second run is refused utk_invalid",
 	"credential.lock":            "it ends the unlock window: a second run ends nothing more",
 	"credential.unlock":          "it spends a UTK: a second run is refused utk_invalid",
-	"credential.recover":         "always refused here: recovery completes in the open (§11.14)",
+	"credential.recover":         "always refused here: recovery completes in the open (§11.11)",
 	"credential.reset":           "it spends a UTK: a second run is refused utk_invalid",
 	"vault.delete":               "it spends a UTK: a second run is refused utk_invalid",
 	"location.share.stop":        "a stopped share is gone: a second run finds nothing",

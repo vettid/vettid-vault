@@ -162,7 +162,7 @@ const (
 // stateGate is the one admission point (§7.5). It counts what it admits
 // in the sender's part.
 func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer bool) (v gateVerdict, class gateClass, convFull bool) {
-	class, _ = gateClassOf(p.Kind, in.Type, answer, req) // no entry: gateNormal
+	class = gateClassIn(p.Kind, in, answer, req) // no entry: gateNormal
 	if class == gateWithdraw {
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}
@@ -208,6 +208,17 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		return gateLater, class, conv
 	}
 	return gateRefuse, class, conv
+}
+
+// gateClassIn is the class of in from a sender of kind kind: a message with
+// a re that names none of the vault's requests to that sender is
+// gateNormal whatever its type (§7.5).
+func gateClassIn(kind string, in *envelope.Inner, answer, req bool) gateClass {
+	if in.Re != "" && !answer {
+		return gateNormal
+	}
+	c, _ := gateClassOf(kind, in.Type, answer, req)
+	return c
 }
 
 // withdrawMatches reports whether a contact's withdrawal names something a
@@ -269,12 +280,20 @@ func (m *Manager) gateKeepMark(peer, key string) {
 func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte, eph bool, now time.Time) (d disposition, done bool) {
 	req := te != nil && te.request(p.Kind) && in.Re == ""
 	answer := m.answerExpected(p, in.Re)
-	class, _ := gateClassOf(p.Kind, in.Type, answer, req)
+	class := gateClassIn(p.Kind, in, answer, req)
 	ack := ackAfterFlush
 	if eph {
 		ack = ackNow
 	}
 	if class == gateWithdraw {
+		if !m.withdrawMatches(p, in, now) && m.batchHeldBack[p.ID] && !eph {
+			// What it withdraws may be the message held back before it:
+			// it waits behind it, in order.
+			if p.Kind == KindConnection {
+				m.rateRefund(p.ID)
+			}
+			return noAck, true
+		}
 		if !m.withdrawMatches(p, in, now) {
 			// §7.5: a withdrawal of nothing stored is dropped and leaves
 			// nothing.

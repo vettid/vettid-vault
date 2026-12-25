@@ -103,7 +103,9 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	// (§7.5) And the outbox entries to it not yet delivered.
 	for _, e := range m.st.Outbox {
-		if _, isConn := m.st.Connections[e.PeerID]; !e.Done && isConn { // a connection's only: a device's part is bookkeeping
+		// A connection's and an agent's (its answers); not an app's or a
+		// desktop's copies: a device's part is bookkeeping.
+		if p := m.peer(e.PeerID); !e.Done && p != nil && (p.Kind == KindConnection || p.Kind == KindAgent) {
 			conn[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
 		}
 	}

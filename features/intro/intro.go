@@ -759,7 +759,6 @@ func (f *Feature) link(s *vault.Session, body []byte) {
 	f.connecting(s, r)
 }
 
-// closed: the introducer ended the introduction (no reason given).
 // Withdraws implements vault.WithdrawMatcher: intro.closed matches an
 // introduction from the sender not yet closed (§7.5).
 func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
@@ -776,6 +775,7 @@ func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matc
 	return true, r != nil && r.State != StateClosed
 }
 
+// closed: the introducer ended the introduction (no reason given).
 func (f *Feature) closed(s *vault.Session, body []byte) {
 	id, err := ParseID(body)
 	if err != nil {

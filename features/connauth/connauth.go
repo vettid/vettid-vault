@@ -402,14 +402,6 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 	return nil
 }
 
-// withdraw: the challenger will no longer accept a challenge (0.80.0,
-// §10.4 "Withdrawing a challenge"). The id is matched only against the
-// open challenges received on the connection the message arrived on. An
-// id that is unknown, decided, expired, withdrawn or never opened is
-// ignored in silence, and nothing is ever sent back. A match closes the ask
-// as withdrawn: it frees its pending slot, still counts toward the rate,
-// starts no cooldown and counts toward no pause. A held neutral answer of
-// a suppressed challenge with that id is dropped silently.
 // Withdraws implements vault.WithdrawMatcher: a withdrawal matches an open
 // challenge from the sender, or a held answer to one (§7.5).
 func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
@@ -430,6 +422,14 @@ func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matc
 	return true, c != nil && c.Conn == conn
 }
 
+// withdraw: the challenger will no longer accept a challenge (0.80.0,
+// §10.4 "Withdrawing a challenge"). The id is matched only against the
+// open challenges received on the connection the message arrived on. An
+// id that is unknown, decided, expired, withdrawn or never opened is
+// ignored in silence, and nothing is ever sent back. A match closes the ask
+// as withdrawn: it frees its pending slot, still counts toward the rate,
+// starts no cooldown and counts toward no pause. A held neutral answer of
+// a suppressed challenge with that id is dropped silently.
 func (f *Feature) withdraw(s *vault.Session, body []byte) {
 	id, ok := peerwire.ParseConnAuthWithdraw(body)
 	if !ok {

@@ -38,10 +38,14 @@ const (
 
 // Message is one stored message.
 type Message struct {
-	ID        string    `json:"id"`
-	Dir       string    `json:"dir"`
-	Text      string    `json:"text"`
-	SentAt    time.Time `json:"sent_at"`
+	ID     string    `json:"id"`
+	Dir    string    `json:"dir"`
+	Text   string    `json:"text"`
+	SentAt time.Time `json:"sent_at"`
+	// Recv is when the vault stored an incoming message, by its own clock
+	// (§7.5: what a whole-conversation delete reaches; the peer's sent_at
+	// is the peer's to set).
+	Recv      time.Time `json:"recv,omitzero"`
 	Delivered bool      `json:"delivered,omitempty"`
 	Read      bool      `json:"read,omitempty"`
 	// AttID names the message's attachment in the runtime's index
@@ -50,6 +54,16 @@ type Message struct {
 	// Refused is an incoming attachment refused on arrival, which has no
 	// index entry: its device view, failed with its reason.
 	Refused *RefusedAtt `json:"refused,omitempty"`
+}
+
+// storedAt is when the vault stored m by its own clock: an outgoing
+// message's sent_at is the vault's; an incoming one's is its Recv. One
+// stored before Recv existed counts as stored long ago.
+func (m *Message) storedAt() time.Time {
+	if m.Dir == DirIn {
+		return m.Recv
+	}
+	return m.SentAt
 }
 
 // RefusedAtt is what is kept of an attachment refused on arrival.
@@ -508,7 +522,7 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 		}
 		return nil // idempotent by message_id (§10)
 	}
-	m := &Message{ID: id, Dir: DirIn, Text: text, SentAt: sentAt}
+	m := &Message{ID: id, Dir: DirIn, Text: text, SentAt: sentAt, Recv: s.Now().UTC()}
 	var thumb []byte
 	if ah.AttachMaxContent() == 0 {
 		m.Refused = &RefusedAtt{AttID: s.NewID(), Kind: v.Kind, Size: v.Size, Width: v.Width, Height: v.Height, Reason: vault.ReasonFull}
@@ -594,7 +608,7 @@ func (f *Feature) deliver(s *vault.Session, body []byte) error {
 		return err
 	}
 	if f.find(conn, d.MessageID) == nil {
-		m := &Message{ID: d.MessageID, Dir: DirIn, Text: d.Text, SentAt: d.SentAt}
+		m := &Message{ID: d.MessageID, Dir: DirIn, Text: d.Text, SentAt: d.SentAt, Recv: s.Now().UTC()}
 		f.convs[conn] = append(f.convs[conn], m)
 		s.NotifyAllDevices("message.new", msgJSON(conn, m))
 		s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
@@ -835,7 +849,7 @@ func (f *Feature) delConversation(s *vault.Session, conn string) (json.RawMessag
 	upto := s.RequestTS()
 	var ms, kept []*Message
 	for _, m := range all {
-		if !upto.IsZero() && m.SentAt.After(upto) {
+		if !upto.IsZero() && m.storedAt().After(upto) {
 			kept = append(kept, m)
 		} else {
 			ms = append(ms, m)

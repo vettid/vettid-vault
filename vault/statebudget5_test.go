@@ -1,0 +1,125 @@
+package vault
+
+import (
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+)
+
+// connAnswer seals an answer from the connection td with a re that names
+// no request of the vault's.
+func (d *devFixture) connAnswer(t *testing.T, td *tdev, typ, re string) Message {
+	t.Helper()
+	d.seq++
+	id, _ := envelope.NewULID(time.Now())
+	raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: time.Now(), Re: re, Status: envelope.StatusOK, Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Message{MsgID: fmt.Sprintf("ans%d", d.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), JTI: "standing-" + td.peer.ID, Payload: raw}
+}
+
+// §7.5: a message with a re that names none of the vault's requests is
+// normal whatever its type: past the limit a contact's connection.removed
+// with made-up re values leaves no marks, and the connection stays.
+func TestStateUnmatchedAnswerIsNormal(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x7b)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1 << 20
+	before := countsOf(d.m)
+	d.m.mu.Unlock()
+	for i := 0; i < 100; i++ {
+		d.m.mu.Lock()
+		d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
+		delete(d.m.rates, "c1")
+		d.m.mu.Unlock()
+		if err := d.batch([]Message{d.connAnswer(t, td, "connection.removed", fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R%06d", i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if after := countsOf(d.m); after.inner != before.inner || after.keep != before.keep {
+		t.Fatalf("100 made-up answers past the limit: %+v -> %+v", before, after)
+	}
+	if _, ok := d.m.st.Connections["c1"]; !ok {
+		t.Fatal("the connection went")
+	}
+	if c := gateClassIn(KindConnection, &envelope.Inner{Type: "connection.removed", Re: "x"}, false, false); c != gateNormal {
+		t.Fatalf("an unmatched answer classed %d", c)
+	}
+}
+
+// §7.5: a withdrawal that matches nothing waits behind a message of its
+// sender held back in the batch (what it withdraws may be that one).
+func TestStateWithdrawalWaitsBehindHeldBack(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x7c)
+	rs := &revokeSink{held: map[string]bool{}}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.addFeature(rs)
+	p := d.m.st.Connections[td.peer.ID]
+	in := &envelope.Inner{ID: "w1", Type: "data.revoked", Body: []byte(`{"grant_id":"g-new"}`)}
+	d.m.batchHeldBack = map[string]bool{p.ID: true}
+	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp != noAck {
+		t.Fatalf("behind a held-back message: %v %v, want noAck", disp, done)
+	}
+	d.m.batchHeldBack = nil
+	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp == noAck {
+		t.Fatalf("with nothing held back: %v %v, want a drop", disp, done)
+	}
+}
+
+// §7.5: a refused request leaves no relay msg_id mark.
+func TestStateRefusedRequestNoMsgIDMark(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1 << 20
+	d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{}}
+	d.m.msgID = "relay-1"
+	d.m.st.SeenMsgIDs["relay-1"] = d.m.now()
+	_, done := d.m.gateIn(d.devPeer, &envelope.Inner{ID: "r1", Type: "item.create"}, d.m.registry["item.create"], make([]byte, 600), false, d.m.now())
+	_, marked := d.m.st.SeenMsgIDs["relay-1"]
+	d.m.msgID = ""
+	d.m.mu.Unlock()
+	if !done || marked {
+		t.Fatalf("a refused request: done %v, mark kept %v", done, marked)
+	}
+}
+
+// §7.5: a removed peer's keep marks go with it; a used invitation does not
+// count in the 16; copies queued to a device are not in its part, an
+// agent's answers are.
+func TestStateSmallBookkeeping(t *testing.T) {
+	d := newDevFixture(t)
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x7d)
+	ag := d.addDevice(t, "agent1", KindAgent, 0x7e)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.st.KeepMarks = map[string][]string{desk.peer.ID: {"k"}}
+	d.m.removePeer(desk.peer, "", d.m.now())
+	if _, ok := d.m.st.KeepMarks[desk.peer.ID]; ok {
+		t.Fatal("a removed device's keep marks stayed")
+	}
+	base := d.m.copyDevices()
+	d.m.st.Invites["inv-used"] = &Invite{ID: "inv-used", Kind: KindApp, Used: true, Exp: d.m.now().Add(time.Hour)}
+	d.m.st.Invites["inv-open"] = &Invite{ID: "inv-open", Kind: KindDesktop, Exp: d.m.now().Add(time.Hour)}
+	if got := d.m.copyDevices(); got != base+1 {
+		t.Fatalf("copy devices %d, want %d (the used invitation not counted)", got, base+1)
+	}
+	big := make([]byte, 50000)
+	d.m.st.Outbox = append(d.m.st.Outbox, &OutboxEntry{PeerID: d.devPeer.ID, Payload: big}, &OutboxEntry{PeerID: ag.peer.ID, Payload: big})
+	d.m.measureState([]byte("{}"))
+	parts := d.m.size.conn
+	if parts[d.devPeer.ID] >= 50000 {
+		t.Fatalf("a device's part counts its copies: %d", parts[d.devPeer.ID])
+	}
+	if parts[ag.peer.ID] < 50000 {
+		t.Fatalf("an agent's part misses its answers: %d", parts[ag.peer.ID])
+	}
+}

@@ -205,3 +205,47 @@ func TestRK14UnknownAfterLostAnswerRunsOnce(t *testing.T) {
 		t.Fatalf("X handled %d times", got)
 	}
 }
+
+// The expired retry (#828's recheck): Q's deposit of the note X is stored
+// as mA but its answer is lost; P processes mA and locks. Q's retry gets
+// a 201 as mB in P's mailbox, and the relay drops it at its retention,
+// never collected. P unlocks on day 17 and its collects of the mailbox
+// are empty; it then rotates away from it, and after the stop the
+// telling's last_msg_id is mA: Q deposits X again, and it must still not
+// run a second time.
+func TestRK14ExpiredRetryPastDedupeRunsOnce(t *testing.T) {
+	w := rpNewWorld(t, 33805, testing.Verbose(), rpModes{relayrot: true, lost: true})
+	const p, q = 0, 1
+	w.fail[q] = 1
+	w.exec(rpAction{Op: rpSend, A: q}, nil)
+	x := w.sent[q][0]
+	w.pullBoth()
+	w.collect(p, 32, false, false, nil)
+	if got := w.f.handledIDs(p)[x]; got != 1 {
+		t.Fatalf("setup: X handled %d times", got)
+	}
+	w.lock(p)
+	w.advanceLive(17 * 24 * time.Hour) // Q retries; the relay drops mB unseen
+	w.do(q, func(_ *Manager, peer *Peer) {
+		kept := false
+		for _, k := range peer.Keep.Entries {
+			kept = kept || k.InnerID == x
+		}
+		if !kept {
+			t.Fatal("setup: Q keeps no retry of X")
+		}
+	})
+	w.open(p)
+	w.unlockCollect(p)
+	w.collect(p, 32, false, false, nil) // empty
+	w.exec(rpAction{Op: rpRotate, A: p, B: 0}, nil)
+	w.tick(p)
+	w.quiesce()
+	w.dumpAudit()
+	for _, l := range w.trace {
+		t.Log(l)
+	}
+	if got := w.f.handledIDs(p)[x]; got != 1 {
+		t.Fatalf("X handled %d times", got)
+	}
+}

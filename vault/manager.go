@@ -702,6 +702,9 @@ type Manager struct {
 	size         stateSize
 	stateNoCache bool // §7.5: this request's answer is not kept for copies
 	gateKeepPast bool // §7.5: a keep request admitted past its sender's reserve
+	// batchHeldBack: the senders a message of which this batch held back
+	// (§7.5): their later ones wait behind it.
+	batchHeldBack map[string]bool
 	// stateTryWrite: the batch ran a request on the list of what still
 	// goes through that changes the state (a delete): its write is tried
 	// at once, backoff or not (§7.5).

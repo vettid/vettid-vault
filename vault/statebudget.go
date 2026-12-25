@@ -150,8 +150,8 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) {
 	lim := m.stateLimit()
 	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark (§7.5: never held back by itself)
-	if over := m.size.used + grown + n - lim; over > 0 {
-		m.stateEvictAnswers(over) // §7.5: kept answers go before anything is refused
+	if over := m.size.used + n - lim; over > 0 {
+		m.stateEvictAnswers(over) // §7.5: kept answers go before anything is refused, on the measured size
 	}
 	measured := m.size.used+n <= lim
 	if m.size.used+grown+n > lim {
@@ -230,8 +230,25 @@ func (m *Manager) stateEvictAnswers(need int) {
 // largest), so that one admitted input's copies stay within the headroom.
 const MaxCopyDevices = 16
 
-// copyDevices counts the apps and desktops, paired or being paired.
+// copyDevices counts the apps and desktops, paired or being paired (an
+// open pairing invitation; not one for a recovery or a transfer, which
+// replaces a phone and always works).
 func (m *Manager) copyDevices() int {
+	n := m.pairedCopyDevices()
+	now := m.now()
+	for _, inv := range m.st.Invites {
+		if inv == nil || inv.Transfer || inv.CreatedBy == inviteByRecovery || !inv.Exp.IsZero() && now.After(inv.Exp) {
+			continue
+		}
+		if inv.Kind == KindApp || inv.Kind == KindDesktop {
+			n++
+		}
+	}
+	return n
+}
+
+// pairedCopyDevices counts the apps and desktops paired.
+func (m *Manager) pairedCopyDevices() int {
 	n := 0
 	for _, p := range m.st.Devices {
 		if p.Kind == KindApp || p.Kind == KindDesktop {
@@ -463,8 +480,9 @@ func (m *Manager) forgetPeerMarks(id string) {
 			delete(m.st.SeenInner, k)
 		}
 	}
-	for k := range m.st.Responses {
+	for k, cr := range m.st.Responses {
 		if strings.HasPrefix(k, pre) {
+			suite.Wipe(cr.Inner)
 			delete(m.st.Responses, k)
 		}
 	}

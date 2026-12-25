@@ -262,6 +262,12 @@ func (m *Manager) hPairApprove(ctx context.Context, s *Session, in *envelope.Inn
 	if m.isTransferRequest(r.ID) {
 		return nil, errNotFound
 	}
+	if (r.Peer.Kind == KindApp || r.Peer.Kind == KindDesktop) && m.pairedCopyDevices() >= MaxCopyDevices {
+		// §7.5: checked again when the pairing completes (another may
+		// have completed meanwhile); a vault that has more already keeps
+		// them, and takes no further one.
+		return nil, LimitError("devices", MaxCopyDevices)
+	}
 	// An initial access session for a desktop or agent may come with the
 	// pairing approval (§6.8), and an agent's initial LEASH grants
 	// (§6.7, §10.11).

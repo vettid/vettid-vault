@@ -755,6 +755,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	defer func() {
 		m.notBatch, m.unpolled, m.horizon, m.msgGot, m.collectGap = false, false, time.Time{}, time.Time{}, 0
 	}()
+	m.batchHeldBack = nil // §7.5: per batch
 	m.bWaits = m.pendingUnderIn(msgs, now)
 	m.housekeeping(now)
 	m.notifyUnlocked(now)
@@ -845,8 +846,11 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		var err error
 		if m.unsavedFails > 0 && m.now().Before(m.nextWriteTry) && !m.lockPending && !m.deletePending && !m.stateTryWrite {
 			// §7.5: after a refused write the batch's own write waits for
-			// its backoff; the batch is not acked and comes again.
+			// its backoff; the batch is not acked and comes again. Answers
+			// sent from memory (pure reads) go out now: a drain sends only
+			// what a write stored, and those.
 			err = errUnsavedWait
+			m.drainOutbox(ctx)
 		} else {
 			err = m.persist(ctx, false)
 		}

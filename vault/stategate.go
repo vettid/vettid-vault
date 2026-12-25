@@ -167,9 +167,7 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req bool) (
 			m.gateKeepPast = true // its mark is one of the bounded keep marks
 			m.stateNoCache = true
 		}
-		if gateStateFrees(in.Type) {
-			m.stateTryWrite = true
-		}
+		m.stateTryWrite = true // a delete, a lock, the owner check, PIN, recovery: the write is tried at once
 		return gateAdmit, class, false
 	case gateReserve:
 		ok, conv, later := m.stateRoomReserve(p.ID, n)
@@ -225,6 +223,14 @@ func (m *Manager) gateKeepMark(peer, key string) {
 // it is not admitted, ends it: done with the disposition to return.
 func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte, eph bool, now time.Time) (d disposition, done bool) {
 	req := te != nil && te.request(p.Kind) && in.Re == ""
+	if m.batchHeldBack[p.ID] {
+		// §7.5: a message of this sender was held back in this batch: the
+		// later ones wait behind it, in order.
+		if p.Kind == KindConnection && !eph {
+			m.rateRefund(p.ID)
+		}
+		return noAck, true
+	}
 	v, _, conv := m.stateGate(p, in, raw, req)
 	ack := ackAfterFlush
 	if eph {
@@ -237,7 +243,16 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if p.Kind == KindConnection && !eph {
 			m.rateRefund(p.ID) // it comes again; its token was not used
 		}
+		if m.batchHeldBack == nil {
+			m.batchHeldBack = map[string]bool{}
+		}
+		m.batchHeldBack[p.ID] = true
 		return noAck, true
+	}
+	if m.stateBehind {
+		// While writes fail, a drop is acked only after a write has
+		// stored what it left (its audit row, a notice).
+		ack = ackAfterFlush
 	}
 	switch {
 	case p.Kind == KindConnection:

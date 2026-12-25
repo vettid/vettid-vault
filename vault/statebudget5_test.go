@@ -138,10 +138,28 @@ func TestStateRequestCost(t *testing.T) {
 	a, b := newVaultPair(t)
 	_, link := a.linkFor(t, time.Hour)
 	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	a.m.mu.Lock()
+	obBefore, issBefore := len(a.m.st.Outbox), len(a.m.st.Issued)
+	a.m.mu.Unlock()
 	pump(t, b, a) // hs.init: a waits for hs.fin
+	// What the hs.init added besides the record: its queued hs.resp (it
+	// names no peer), counted as if not yet deposited, and the tokens'
+	// issued records.
+	extra := func() int {
+		n := 0
+		for _, e := range a.m.st.Outbox[obBefore:] {
+			n += a.m.outboxCost(len(e.Payload) + len(e.Held))
+		}
+		for _, it := range a.m.st.Issued[issBefore:] {
+			raw, _ := json.Marshal(it)
+			n += len(raw)
+		}
+		return n + stateFeedItemCost
+	}
 	worst := func(p *Peer) {
 		name := strings.Repeat("<", strangerNameChars)
-		p.Profile = strangerNames(json.RawMessage(`{"first_name":"` + strings.Repeat("<", 100) + `","last_name":"` + strings.Repeat("<", 100) + `"}`))
+		raw := json.RawMessage(`{"first_name":"` + strings.Repeat("<", 100) + `","last_name":"` + strings.Repeat("<", 100) + `","name":"` + strings.Repeat("<", 200) + `"}`)
+		p.Profile = strangerNames(raw)
 		if !strings.Contains(string(p.Profile), `"`+name+`"`) {
 			// the builder escapes: compare by decoding
 			var v map[string]string
@@ -150,7 +168,7 @@ func TestStateRequestCost(t *testing.T) {
 				t.Fatalf("names not cut to %d characters: %s", strangerNameChars, p.Profile)
 			}
 		}
-		p.Name = profileName(p.Profile)
+		p.Name = strangerShown(raw)
 		p.Standing.Token = "v4.public." + strings.Repeat("A", handshake.MaxTokenLen-len("v4.public."))
 		p.PeerFeatures = nil
 		for i := 0; i < envelope.MaxFeatures; i++ {
@@ -165,12 +183,7 @@ func TestStateRequestCost(t *testing.T) {
 		}
 		worst(aw.New)
 		raw, _ := json.Marshal(aw)
-		size := len(raw) + len(id)
-		for _, e := range a.m.st.Outbox {
-			if !e.Done && e.PeerID == aw.New.ID {
-				size += a.m.outboxCost(len(e.Payload) + len(e.Held))
-			}
-		}
+		size := len(raw) + len(id) + extra()
 		n++
 		t.Logf("waiting for hs.fin, at worst: %d bytes", size)
 		if size > stateRequestCost {
@@ -192,9 +205,10 @@ func TestStateRequestCost(t *testing.T) {
 			t.Fatal(err)
 		}
 		n++
-		t.Logf("a pending request, at worst: %d bytes", len(raw)+len(id))
-		if len(raw)+len(id) > stateRequestCost {
-			t.Errorf("a pending request is %d bytes, more than %d", len(raw)+len(id), stateRequestCost)
+		size := len(raw) + len(id) + extra()
+		t.Logf("a pending request, at worst: %d bytes", size)
+		if size > stateRequestCost {
+			t.Errorf("a pending request is %d bytes, more than %d", size, stateRequestCost)
 		}
 	}
 	if n < 2 {

@@ -1263,8 +1263,13 @@ func (m *Manager) housekeeping(now time.Time) {
 		return m.sessions[rekeys[i].ID].Current().Created().Before(m.sessions[rekeys[j].ID].Current().Created())
 	})
 	for _, p := range rekeys {
-		if m.upkeepFor(p) {
-			m.startRekey(p, now)
+		if !m.upkeepFor(p) {
+			break
+		}
+		queued := len(m.st.Outbox)
+		m.startRekey(p, now)
+		if len(m.st.Outbox) == queued {
+			m.upkeepGiveBack(p) // nothing started (it waits): its slot goes to the next
 		}
 	}
 	m.refreshHeld(now)

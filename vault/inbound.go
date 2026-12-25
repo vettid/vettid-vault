@@ -1260,6 +1260,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 		key := p.ID + "|" + in.ID
 		if _, dup := m.ephemeralSeen[key]; dup {
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID) // §7.5: a copy keeps no relay mark of its own
+			}
 			return ackNow
 		}
 		// §7.5: the one admission point, before anything is stored.
@@ -1289,6 +1292,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	volatile = volatile || te != nil && te.spec.Request && in.Re == "" && p.Kind != KindConnection && stateReadOnly[in.Type]
 	if !eph {
 		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID) // §7.5: a copy keeps no relay mark of its own
+			}
 			// §8.2 layer 2: a retransmission. Re-send a cached response, in a
 			// new envelope; never re-execute. A volatile request is seen
 			// only while it is held for an approval.

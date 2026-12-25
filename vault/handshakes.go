@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/vettid/vettid-vault/vms/recovery"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/altchan"
@@ -28,7 +29,7 @@ const (
 	EnrollWindow       = 24 * time.Hour      // provisional window (§11.3)
 	// MaxRequests bounds incoming and outgoing connection requests, each
 	// (§10.4).
-	MaxRequests = 192
+	MaxRequests = 128
 )
 
 func policyFor(kind string) handshake.Policy {
@@ -207,14 +208,16 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		m.record(Activity{Kind: "device.transfer.attestation_failed", Ref: inv.ID, Audit: true}, now)
 		return ackAfterFlush
 	}
-	if inv.Kind == KindConnection && !peerwire.ValidHandshakeProfile(body.Profile) {
+	if inv.Kind == KindConnection && (!peerwire.ValidHandshakeProfile(body.Profile) || strangerShown(body.Profile) == "") {
+		// (§7.5: the kept names must show a name: blank ones are refused
+		// as no names are.)
 		// §6.2 (0.18.0): a vault's connection hs.init carries the
 		// account's first and last name.
 		m.audit(now, "profile_malformed", "")
 		return ackAfterFlush
 	}
 	if inv.Kind == KindConnection && m.countRequests(ReqIn) >= MaxRequests {
-		m.audit(now, "request_limit", "") // §10.4: at most MaxRequests (192) incoming requests
+		m.audit(now, "request_limit", "") // §10.4: at most MaxRequests (128) incoming requests; the invitation stays unused
 		return ackAfterFlush
 	}
 	inv.Used = true
@@ -229,6 +232,20 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 // strangerNameChars: a stranger's name, as kept with its request, at most
 // this many characters (§7.5).
 const strangerNameChars = 64
+
+// strangerShown is the name a stranger's request shows: its kept first
+// and last name (§7.5: never an empty one; its own display name comes with
+// the full profile once the connection stands).
+func strangerShown(raw json.RawMessage) string {
+	kept := strangerNames(raw)
+	o, err := strictjson.ParseObject(kept)
+	if err != nil {
+		return ""
+	}
+	f, _, _ := o.OptString("first_name")
+	l, _, _ := o.OptString("last_name")
+	return strings.TrimSpace(strings.TrimSpace(f) + " " + strings.TrimSpace(l))
+}
 
 // strangerNames is a stranger's hs.init profile reduced to its names, each
 // cut to strangerNameChars characters (§7.5).
@@ -266,6 +283,9 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 		p.Profile = strangerNames(body.Profile)
 	}
 	p.Name = profileName(p.Profile)
+	if inv.Kind == KindConnection {
+		p.Name = strangerShown(body.Profile)
+	}
 	p.Attestation = binding
 	p.APIKey = append([]byte(nil), body.APIKey...) // a transfer's new app (0.15.0); the parsed one is wiped
 	if inv.CreatedBy == inviteByRecovery {

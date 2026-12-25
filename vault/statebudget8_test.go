@@ -126,3 +126,48 @@ func TestStateHousekeepingUpkeepStaysQueued(t *testing.T) {
 	}
 	d.m.hkFromMemory = false
 }
+
+// One contact's upkeep at its worst, as stored: a rekey (its queued
+// hs.init and pending epoch) and both re-minted tokens (their records and
+// relay.token.issued), within stateUpkeepCost.
+func TestStateUpkeepCost(t *testing.T) {
+	a, _, _ := sbPair(t, 1<<30)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	size := func() int {
+		raw, _ := json.Marshal(a.m.st)
+		return len(raw)
+	}
+	before := size()
+	later := a.m.now().Add(400 * 24 * time.Hour) // every epoch and token due
+	a.m.now = func() time.Time { return later }
+	var p *Peer
+	for _, c := range a.m.st.Connections {
+		p = c
+	}
+	if kr := a.m.sessions[p.ID]; kr == nil || kr.Current() == nil || !kr.Current().NeedsRekey(later) {
+		t.Fatal("setup: no rekey due")
+	}
+	a.m.startRekey(p, later)
+	a.m.issueTo(p, TokStanding, later)
+	a.m.issueTo(p, TokReconnect, later)
+	grew := size() - before
+	t.Logf("one contact's upkeep: %d bytes", grew)
+	if grew > stateUpkeepCost {
+		t.Fatalf("one contact's upkeep is %d bytes, more than %d", grew, stateUpkeepCost)
+	}
+}
+
+// A5: the headroom's sum, term by term: dropping or changing one fails
+// here (and the parent's test checks that the sum fits).
+func TestStateHeadroomTerms(t *testing.T) {
+	m := &Manager{}
+	want := stateAllReserve + stateAppReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom +
+		MaxRequests*stateRequestCost + stateUpkeepPerRun*stateUpkeepCost + 32<<10
+	if got := StateHeadroom(); got != want {
+		t.Fatalf("StateHeadroom %d, its terms %d", got, want)
+	}
+	if stateOutsideBudget != stateUpkeepPerRun*stateUpkeepCost+32<<10 {
+		t.Fatal("the outside budget is not its terms")
+	}
+}

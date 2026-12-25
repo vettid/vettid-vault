@@ -400,7 +400,7 @@ func (m *Manager) gateMeasured(p *Peer, in *envelope.Inner, held int) bool {
 	}
 	n := max(m.stateInCostN(len(in.Body))+stateMarkCost-(base64.StdEncoding.EncodedLen(held)+256), stateMarkCost)
 	var ok, later bool
-	switch gateClassIn(p.Kind, in, false, true) {
+	switch m.gateClassFor(p, in, false, true) {
 	case gateKeep, gateRead:
 		m.stateCharge(n)
 		return true
@@ -590,6 +590,7 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 	case !m.gateMeasured(p, in, len(h.Inner)):
 		// §7.5: what an approval starts goes through the gate anew.
 		code = "limit"
+		m.stateNoCache = true // §7.5: a refusal for room is answered from memory
 	}
 	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, approved: true}
 	if p.Kind == KindAgent {

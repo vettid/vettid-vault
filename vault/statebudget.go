@@ -284,6 +284,17 @@ func (m *Manager) upkeepFor(p *Peer) bool {
 	return true
 }
 
+// upkeepGiveBack returns p's slot of this run when its upkeep stored
+// nothing (a rekey that waits), so that it does not starve the others.
+func (m *Manager) upkeepGiveBack(p *Peer) {
+	if !m.outsideOn || !m.upkeepDone[p.ID] {
+		return
+	}
+	delete(m.upkeepDone, p.ID)
+	m.upkeepLeft++
+	m.outsideLeft += stateUpkeepCost
+}
+
 // stateEvictOwn: before a sender is refused at its quarter q (raised by
 // its reserve, for stateRoomReservePeek), its own kept answers go,
 // oldest first (§7.5: a device's large reads would fill its part).
@@ -503,20 +514,22 @@ const (
 	// member needs.
 	stateAppReserve = 256 << 10
 	// stateRequestCost bounds a stranger's pending connection request as
-	// stored, at its worst (its names cut to 64 characters, a token of
-	// MaxTokenLen, 32 features of 32 bytes): 6,272 bytes measured while it
-	// waits for hs.fin, its queued hs.resp included, and 5,900 as a
-	// request; of which MaxRequests come in by themselves, at any fill
+	// stored, at its worst, with what it adds (its names cut to 64
+	// characters and the name it shows, a token of MaxTokenLen, 32
+	// features of 32 bytes, its queued hs.resp, its tokens' records and a
+	// feed item): 8,281 bytes measured while it waits for hs.fin, 7,909 as
+	// a request; of which MaxRequests come in by themselves, at any fill
 	// (TestStateRequestCost).
-	stateRequestCost = 6656
+	stateRequestCost = 8704
 	// stateUpkeepPerRun: past the limit, housekeeping starts a contact's
 	// upkeep (its rekey, its re-minted tokens) for at most this many
 	// contacts a run, the longest overdue first; the rest in later runs.
 	stateUpkeepPerRun = 8
 	// stateUpkeepCost bounds one contact's upkeep as stored: a rekey's
 	// queued hs.init and its pending epoch, and the re-minted tokens'
-	// records and relay.token.issued (TestStateUpkeepCost).
-	stateUpkeepCost = 20 << 10
+	// records and relay.token.issued: 20,993 bytes measured
+	// (TestStateUpkeepCost).
+	stateUpkeepCost = 22 << 10
 	// stateOutsideBudget: past the limit, what one write may store outside
 	// a member's own step (stateOutsideTake): upkeep for stateUpkeepPerRun
 	// contacts, and answers, notices, feed items and what keep requests
@@ -533,12 +546,12 @@ const (
 //     inner of 245,760 bytes, sealed, in base64, and its entry's fields:
 //     16 × 328,536 bytes);
 //   - the room the unlock's own write needs (256 KiB);
-//   - strangers' pending connection requests (192 × 6.5 KiB);
+//   - strangers' pending connection requests (128 × 8.5 KiB);
 //   - what one write may store outside a member's own step past the
-//     limit (stateOutsideBudget: 8 contacts' upkeep, 20 KiB each, and
+//     limit (stateOutsideBudget: 8 contacts' upkeep, 22 KiB each, and
 //     32 KiB of answers, notices and feed items).
 //
-// The parent's object holds StateLimit and this, with about 215 KB to
+// The parent's object holds StateLimit and this, with about 232 KB to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {

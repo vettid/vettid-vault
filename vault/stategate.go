@@ -115,9 +115,11 @@ var gateKeepWhy = map[string]string{
 	"approval.decide":            "a decided approval is gone: a second run answers not_found",
 	// The UTK steps (B1): so that the owner check, a PIN change and an
 	// unlock never depend on a reserve.
-	"credential.utk.get": "it tops the device's pool up to 20: a second run issues only what is missing; a resync at most once in its window",
-	"credential.get":     "it reads the stored credential: a second run reads it again",
-	"credential.ack":     "it acks a named version: a second run acks it again or answers stale",
+	"credential.utk.get":       "it tops the device's pool up to 20: a second run issues only what is missing; a resync at most once in its window",
+	"credential.get":           "it reads the stored credential: a second run reads it again",
+	"credential.ack":           "it acks a named version: a second run acks it again or answers stale",
+	"credential.rotate":        "it spends a UTK: a second run is refused utk_invalid",
+	"credential.alarm.confirm": "it confirms the alarm it names: a second run finds it confirmed",
 }
 
 // gateClassOf is the table's entry for a message of type typ from a sender
@@ -167,7 +169,7 @@ const (
 // stateGate is the one admission point (§7.5). It counts what it admits
 // in the sender's part.
 func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer bool) (v gateVerdict, class gateClass, convFull bool) {
-	class = gateClassIn(p.Kind, in, answer, req) // no entry: gateNormal
+	class = m.gateClassFor(p, in, answer, req) // no entry: gateNormal
 	if class == gateWithdraw {
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}
@@ -219,6 +221,19 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		return gateLater, class, conv
 	}
 	return gateRefuse, class, conv
+}
+
+// gateClassFor is gateClassIn for p's message, with a desktop's step-up
+// (a request held for the app's approval) judged as the hold it becomes:
+// on the reserve (§7.5).
+func (m *Manager) gateClassFor(p *Peer, in *envelope.Inner, answer, req bool) gateClass {
+	c := gateClassIn(p.Kind, in, answer, req)
+	if c == gateNormal && p.Kind == KindDesktop && req && in.Re == "" {
+		if te := m.registry[in.Type]; te != nil && te.spec.DesktopApproval {
+			return gateReserve
+		}
+	}
+	return c
 }
 
 // gateClassIn is the class of in from a sender of kind kind: a message with
@@ -342,7 +357,7 @@ func (m *Manager) gateKeepMark(peer, key string) {
 func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte, eph bool, now time.Time) (d disposition, done bool) {
 	req := te != nil && te.request(p.Kind) && in.Re == ""
 	answer := m.answerExpected(p, in.Re)
-	class := gateClassIn(p.Kind, in, answer, req)
+	class := m.gateClassFor(p, in, answer, req)
 	ack := ackAfterFlush
 	if eph {
 		ack = ackNow

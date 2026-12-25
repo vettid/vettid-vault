@@ -768,6 +768,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		// taken before the handler may change the current one.
 		mb := m.collectedFrom()
 		d := m.handleMessage(ctx, msg, now)
+		m.size.selfMark = 0 // §7.5: its own mark, only while it is judged
 		switch d {
 		case ackAfterFlush:
 			durable = append(durable, msg.MsgID)
@@ -1278,6 +1279,14 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// connection's quarter of it, a connection's message is dropped
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).
+		if p.Kind == KindConnection && in.Type == TypeConnReceiving && m.receivingRepeats(p, in.Body) {
+			// §7.5: a notice that repeats what the connection already
+			// says changes nothing: acked, without a mark.
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
+			return ackAfterFlush
+		}
 		if p.Kind == KindConnection && in.Type != "connection.removed" {
 			room := m.stateRoomLater
 			if stateReserved(in.Type) {

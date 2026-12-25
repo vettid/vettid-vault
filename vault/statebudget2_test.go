@@ -364,8 +364,8 @@ func TestStateReceivingFloodBounded(t *testing.T) {
 		sbMinute(b, round)
 		a.m.mu.Lock()
 		for _, p := range a.m.st.Connections {
-			for range 60 {
-				a.m.sendTo(p, TypeConnReceiving, []byte(`{"receiving":false}`), a.m.now())
+			for i := range 60 { // alternating, so that none repeats the last (a repeat leaves no mark)
+				a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"receiving":%v}`, i%2 == 0)), a.m.now())
 			}
 		}
 		a.m.mu.Unlock()
@@ -394,8 +394,11 @@ func TestStateReceivingFloodBounded(t *testing.T) {
 	if len(ss.refused) != 0 {
 		t.Fatalf("%d writes refused: the notices grew past the reserve", len(ss.refused))
 	}
-	if sbAudits(b, "full") == 0 {
-		t.Fatal("none dropped past the reserve")
+	b.m.mu.Lock()
+	part := b.m.size.conn[firstConn0(b.m)]
+	b.m.mu.Unlock()
+	if part > stateConnReserve+8<<10 {
+		t.Fatalf("the connection's part %d passed its reserve %d", part, stateConnReserve)
 	}
 }
 
@@ -459,7 +462,7 @@ func TestStateDeleteTriesTheWrite(t *testing.T) {
 	_ = d.send("x.none", []byte(`{}`))
 	_ = d.send("x.none", []byte(`{}`)) // within the backoff now
 	a := attempts()
-	_ = d.send("settings.set", []byte(`{}`)) // on the list, a write
+	_ = d.send("block.add", []byte(`{}`)) // on the list, and it may free room
 	if attempts() != a+1 {
 		t.Fatalf("a passing write within the backoff: %d attempts, want %d", attempts(), a+1)
 	}
@@ -477,5 +480,32 @@ func TestStateAgentKeepsItsSession(t *testing.T) {
 	}
 	if ok, _ := d.m.stateAdmit(ag.peer, "settings.set", make([]byte, 600)); ok {
 		t.Fatal("an agent past the limit wrote a setting")
+	}
+}
+
+// N4: a connection.receiving that repeats the current value leaves no
+// mark and counts nothing.
+func TestStateReceivingRepeatUnmarked(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	send := func(v bool) {
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"receiving":%v}`, v)), a.m.now())
+		}
+		a.m.mu.Unlock()
+		pump(t, a, b)
+	}
+	send(false)
+	b.m.mu.Lock()
+	marks := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	b.m.mu.Unlock()
+	for range 20 {
+		send(false)
+	}
+	b.m.mu.Lock()
+	after := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	b.m.mu.Unlock()
+	if after != marks {
+		t.Fatalf("repeats left marks: %d → %d", marks, after)
 	}
 }

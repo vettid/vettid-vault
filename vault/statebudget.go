@@ -412,20 +412,30 @@ func stateReserved(typ string) bool {
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the
 // quarter raised by the reserve's amounts.
 func (m *Manager) stateRoomReserve(peer string, n int) (ok, convFull, later bool) {
-	lim := m.stateLimit() + stateAllReserve
-	q := m.stateLimit()/4 + stateConnReserve
-	measured := m.size.used+n <= lim && m.size.conn[peer]+n <= q
-	if m.size.used+m.size.grown+n > lim {
-		return false, false, measured
-	}
-	if m.size.conn[peer]+m.size.connGrown[peer]+n > q {
-		return false, true, measured
+	ok, convFull, later = m.stateRoomReservePeek(peer, n)
+	if !ok {
+		return ok, convFull, later
 	}
 	m.size.grown += n
 	if m.size.connGrown == nil {
 		m.size.connGrown = map[string]int{}
 	}
 	m.size.connGrown[peer] += n
+	return true, false, false
+}
+
+// stateRoomReservePeek is stateRoomReserve's decision, taking nothing.
+func (m *Manager) stateRoomReservePeek(peer string, n int) (ok, convFull, later bool) {
+	lim := m.stateLimit() + stateAllReserve
+	q := m.stateLimit()/4 + stateConnReserve
+	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark
+	measured := m.size.used+n <= lim && m.size.conn[peer]+n <= q
+	if m.size.used+grown+n > lim {
+		return false, false, measured
+	}
+	if m.size.conn[peer]+m.size.connGrown[peer]+n > q {
+		return false, true, measured
+	}
 	return true, false, false
 }
 
@@ -511,9 +521,15 @@ var errUnsavedWait = errors.New("vault: the state's write waits for its backoff"
 func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) (ok, later bool) {
 	n := m.stateInCost(raw)
 	if p.Kind == KindAgent {
-		if stateReadOnly[typ] || stateAgentKeeps[typ] {
+		if stateReadOnly[typ] {
 			m.stateCharge(n)
 			return true, false
+		}
+		if stateAgentKeeps[typ] {
+			// Within the reserve, as a connection's calls are: its session
+			// and tokens keep working, bounded.
+			ok, _, later = m.stateRoomReserve(p.ID, n)
+			return ok, later
 		}
 		ok, _, later = m.stateRoomLater(p.ID, n)
 		return ok, later
@@ -523,13 +539,22 @@ func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) (ok, later bool) {
 			m.stateCharge(n)
 			m.stateNoCache = true
 		}
-		if !stateReadOnly[typ] {
-			m.stateTryWrite = true // §7.5: a delete or the like: its write is tried at once
+		if stateFrees[typ] {
+			m.stateTryWrite = true // §7.5: a delete or the like may make room: its write is tried at once
 		}
 		return true, false
 	}
 	ok, _, later = m.stateRoomLater("", n)
 	return ok, later
+}
+
+// stateFrees are the requests that may free room (§7.5): during the
+// write's backoff a batch that ran one tries its write at once.
+var stateFrees = map[string]bool{
+	"message.delete": true, "message.attachment.discard": true, "item.delete": true, "feed.delete": true,
+	"location.history.delete": true, "share.rule.delete": true, "tag.delete": true, "connection.remove": true,
+	"connection.decline": true, "block.add": true, "device.unlink": true, "grant.revoke": true,
+	"leash.grant.revoke": true, "location.share.stop": true, "vote.release": true,
 }
 
 // stateAgentKeeps: what an agent still sends past its quarter or the limit
@@ -540,8 +565,12 @@ var stateAgentKeeps = map[string]bool{"device.session.request": true, "device.se
 // would hold p's request of type typ back on the estimate alone (§7.5):
 // it is then left for after the batch's write before anything is spent.
 func (m *Manager) stateWouldWait(p *Peer, typ string, raw []byte) bool {
-	if p.Kind == KindAgent && (stateReadOnly[typ] || stateAgentKeeps[typ]) || p.Kind != KindAgent && StateLimitPasses(typ) {
+	if p.Kind == KindAgent && stateReadOnly[typ] || p.Kind != KindAgent && StateLimitPasses(typ) {
 		return false
+	}
+	if p.Kind == KindAgent && stateAgentKeeps[typ] {
+		ok, _, later := m.stateRoomReservePeek(p.ID, m.stateInCost(raw))
+		return !ok && later
 	}
 	n, lim := m.stateInCost(raw), m.stateLimit()
 	grown := max(m.size.grown-m.size.selfMark, 0)

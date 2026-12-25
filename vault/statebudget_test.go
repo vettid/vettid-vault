@@ -790,10 +790,10 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 	lim := d.m.size.used
 	d.m.opt.StateLimit = lim
 	d.m.mu.Unlock()
-	const margin = 64 << 10
+	const margin = stateConnReserve + 64<<10 // the agent's session and token requests use its reserve
 	ss.max = ss.last() + margin
 	sbFlood(t, d, d.self(), "vault.status", 10000)
-	for _, typ := range []string{"vault.status", "settings.set", "item.put", "x.unknown"} {
+	for _, typ := range []string{"vault.status", "settings.set", "item.put", "x.unknown", "device.session.request", "device.session.end", "relay.token.refresh"} {
 		sbFlood(t, d, ag, typ, 2500)
 	}
 	if len(ss.refused) != 0 {

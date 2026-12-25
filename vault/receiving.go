@@ -129,3 +129,17 @@ func (m *Manager) hConnReceiving(_ context.Context, s *Session, in *envelope.Inn
 	m.connChanged(p, s.now)
 	return nil, nil
 }
+
+// receivingRepeats reports whether a connection.receiving from p says what
+// p already says (§7.5): it is then dropped without a mark.
+func (m *Manager) receivingRepeats(p *Peer, body []byte) bool {
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return false
+	}
+	receiving, err := o.Bool("receiving")
+	if err != nil {
+		return false
+	}
+	return receiving == (p.NotReceiving == nil)
+}

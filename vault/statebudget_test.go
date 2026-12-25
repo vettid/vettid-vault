@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -306,7 +307,7 @@ func TestStateUnsavedWaitAndAlarm(t *testing.T) {
 			alarms++
 		}
 	}
-	if alarms != 1 || waits[0] != time.Second || waits[1] != 2*time.Second || waits[11] != 10*time.Minute {
+	if alarms != 1 || waits[0] != 0 || waits[1] != time.Second || waits[2] != 2*time.Second || waits[11] != 10*time.Minute {
 		t.Fatalf("alarms %d, waits %v", alarms, waits)
 	}
 	fs.mu.Lock()
@@ -855,5 +856,40 @@ func TestStateNeverDropsOnTheEstimate(t *testing.T) {
 				t.Fatalf("%d dropped, %d never taken in", n, len(pending))
 			}
 		})
+	}
+}
+
+// §7.5 "A write refused all the same": after a refused write, a batch's
+// own write waits for its backoff (one attempt, not one a batch); a lock
+// from a device goes at once; once the backoff is over a batch writes.
+func TestStateUnsavedBackoffAndLock(t *testing.T) {
+	d := newDevFixture(t)
+	fs := failWrites(d, 1<<20)
+	attempts := func() int { fs.mu.Lock(); defer fs.mu.Unlock(); return 1<<20 - fs.failState }
+	_ = d.send("settings.set", []byte(`{}`)) // the first refusal
+	_ = d.send("settings.set", []byte(`{}`)) // the one retry at once, refused
+	if a := attempts(); a != 2 {
+		t.Fatalf("setup: %d attempts", a)
+	}
+	for range 5 {
+		_ = d.send("settings.set", []byte(`{}`))
+	}
+	if a := attempts(); a != 2 {
+		t.Fatalf("%d write attempts within the backoff, want 2", a)
+	}
+	d.m.mu.Lock()
+	d.m.nextWriteTry = time.Time{} // the backoff over
+	d.m.mu.Unlock()
+	_ = d.send("settings.set", []byte(`{}`))
+	if a := attempts(); a != 3 {
+		t.Fatalf("%d write attempts after the backoff, want 3", a)
+	}
+	var evs []string
+	d.m.mu.Lock()
+	d.m.opt.Lifecycle = func(ev LifecycleEvent) { evs = append(evs, ev.Event) }
+	d.m.mu.Unlock()
+	_ = d.send("vault.lock", []byte(`{}`)) // within the new backoff
+	if !slices.Contains(evs, "locked") {
+		t.Fatalf("a lock from the device waited for the backoff: %v", evs)
 	}
 }

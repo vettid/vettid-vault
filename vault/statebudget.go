@@ -3,6 +3,7 @@ package vault
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -316,8 +317,9 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.st.ReceivingCleared, id)
 }
 
-// unsavedWait is the wait after a refused write (§7.5): 1 s, twice as long
-// each time, at most 10 minutes; 0 while writes succeed.
+// unsavedWait is the write's backoff after a refused write (§7.5): none
+// for the next batch, then 1 s, twice as long each time, at most 10
+// minutes; 0 while writes succeed.
 func (m *Manager) unsavedWait() time.Duration {
 	m.mu.Lock()
 	n := m.unsavedFails
@@ -325,8 +327,24 @@ func (m *Manager) unsavedWait() time.Duration {
 	if n == 0 {
 		return 0
 	}
-	return min(time.Second<<min(n-1, 10), 10*time.Minute)
+	return unsavedBackoff(n)
 }
+
+// unsavedBackoff: the next batch tries the write once more at once; after
+// that 1 s, twice as long each time, at most 10 minutes.
+func unsavedBackoff(n int) time.Duration {
+	if n <= 1 {
+		return 0
+	}
+	return min(time.Second<<min(n-2, 10), 10*time.Minute)
+}
+
+// unsavedCollectEvery: while writes are refused, the vault still collects
+// at most this far apart.
+const unsavedCollectEvery = 15 * time.Second
+
+// errUnsavedWait: a batch's write not tried, its backoff not over.
+var errUnsavedWait = errors.New("vault: the state's write waits for its backoff")
 
 // stateAdmit reports whether a device's or an agent's request of type typ
 // goes through (§7.5), raw being its sealed envelope: one on the list of

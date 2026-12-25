@@ -137,6 +137,9 @@ func TestFailedWriteThenLaterWriteSendsStored(t *testing.T) {
 	if got := d.responses(t); len(got) != 0 {
 		t.Fatalf("sent before a write stored it: %v", typesOf(got))
 	}
+	d.m.mu.Lock()
+	d.m.nextWriteTry = time.Time{} // §7.5: the write's backoff over
+	d.m.mu.Unlock()
 	if err := d.send("device.list", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -475,9 +478,14 @@ func TestFailedWriteKeepsReportsPending(t *testing.T) {
 				if err := d.m.Lock(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
-				// An idle batch: nothing collected, the write is still owed.
-				t.Fatal(err)
+			} else {
+				d.m.mu.Lock()
+				d.m.nextWriteTry = time.Time{} // §7.5: the write's backoff over
+				d.m.mu.Unlock()
+				if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+					// An idle batch: nothing collected, the write is still owed.
+					t.Fatal(err)
+				}
 			}
 			alarm := "alarm." + AlarmCredentialClone
 			if count[EventAppKey] != 1 || !bytes.Equal(keys[0], k) || count[alarm] != 1 || count[EventAccountName] != 1 {

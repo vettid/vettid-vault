@@ -698,6 +698,7 @@ type Manager struct {
 	// unsavedFails counts the writes refused in a row (§7.5: the wait
 	// grows with it); size is the state's measure.
 	unsavedFails int
+	nextWriteTry time.Time // §7.5: a batch's write is not tried before
 	size         stateSize
 	stateNoCache bool // §7.5: this request's answer is not kept for copies
 }
@@ -1315,6 +1316,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
 		}
 		m.unsavedFails++
+		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
 	}
 	if m.stateWritten {
 		m.stateBehind = false

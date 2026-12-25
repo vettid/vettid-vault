@@ -209,8 +209,11 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 		// batch's housekeeping does not wait for a collect that succeeds
 		// (waitWithHousekeeping).
 		wait := collectWait(refused, err)
-		if u := m.unsavedWait(); u > wait {
-			wait = u // §7.5: a refused write is not tried again every second
+		if m.unsavedWait() > 0 {
+			// §7.5: while writes are refused, collecting goes on at most
+			// 15 s apart (a lock or a deletion from a device gets in); the
+			// write itself waits for its own backoff (nextWriteTry).
+			wait = min(wait, unsavedCollectEvery)
 		}
 		ok, werr := m.waitWithHousekeeping(ctx, wake, wait, &pace)
 		if werr != nil {
@@ -845,7 +848,18 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		_ = c.Ack(ctx, id)
 	}
 	if len(msgs) > 0 || m.dirty || m.headerBehind {
-		if err := m.persist(ctx, false); err != nil {
+		var err error
+		if m.unsavedFails > 0 && m.now().Before(m.nextWriteTry) && !m.lockPending {
+			// §7.5: after a refused write the batch's own write waits for
+			// its backoff; the batch is not acked and comes again.
+			err = errUnsavedWait
+		} else {
+			err = m.persist(ctx, false)
+		}
+		if err != nil {
+			if m.lockPending {
+				return m.lockLocked(ctx) // §7.5: a lock goes at once, write or not
+			}
 			// The host reports (alarms, app_key, the name) stay pending:
 			// the in-memory state they describe is stored by the next
 			// write that succeeds, and they are sent after it.

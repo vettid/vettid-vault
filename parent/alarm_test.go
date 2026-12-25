@@ -42,7 +42,7 @@ func TestParseAlarmEvent(t *testing.T) {
 	}
 }
 
-// VAULT-MESSAGING §7.5: the vault's alarm.state_unsaved, as the enclave
+// VAULT-HOST-PROTOCOL §7.2 (0.1.17): the vault's alarm.state_unsaved, as the enclave
 // frames it, is accepted; the parent counts it and logs it, and writes
 // nothing to the vault row.
 func TestStateUnsavedAlarm(t *testing.T) {

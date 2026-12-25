@@ -724,8 +724,8 @@ func accountName(b []byte) bool {
 // onLifecycle updates the running set at once and queues the table write.
 func (p *Parent) onLifecycle(ev Lifecycle) {
 	if ev.Event == EventAlarmStateUnsaved {
-		// VAULT-MESSAGING §7.5: a log line and a metric; nothing on the
-		// vault row, no email.
+		// VAULT-HOST-PROTOCOL §7.2 (0.1.17): a log line and a metric;
+		// nothing on the vault row, no email.
 		p.mu.Lock()
 		p.stats.stateUnsaved++
 		p.mu.Unlock()

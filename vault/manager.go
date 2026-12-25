@@ -701,6 +701,10 @@ type Manager struct {
 	nextWriteTry time.Time // §7.5: a batch's write is not tried before
 	size         stateSize
 	stateNoCache bool // §7.5: this request's answer is not kept for copies
+	// stateTryWrite: the batch ran a request on the list of what still
+	// goes through that changes the state (a delete): its write is tried
+	// at once, backoff or not (§7.5).
+	stateTryWrite bool
 }
 
 // unlocked counts the managers in this process that hold a DEK.

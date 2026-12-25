@@ -689,6 +689,8 @@ type Peer struct {
 	// so that a message lost in one still shows not confirmed.
 	NotReceiving *time.Time        `json:"not_receiving,omitempty"`
 	NotReceived  []NotReceivedSpan `json:"not_received,omitempty"`
+	// NotReceivingFed: when the member was last told (at most once a day).
+	NotReceivingFed time.Time `json:"not_receiving_fed,omitzero"`
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`

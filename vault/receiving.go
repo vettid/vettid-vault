@@ -108,8 +108,14 @@ func (m *Manager) hConnReceiving(_ context.Context, s *Session, in *envelope.Inn
 				since = t.UTC()
 			}
 		}
+		if !p.CreatedAt.IsZero() && since.Before(p.CreatedAt) {
+			since = p.CreatedAt.UTC() // never before the connection was made
+		}
 		p.NotReceiving = &since
-		m.record(Activity{Kind: "connection.not_receiving", ConnectionID: p.ID, Ref: p.ID, Feed: true}, s.now)
+		if p.NotReceivingFed.IsZero() || s.now.Sub(p.NotReceivingFed) >= receivingEvery {
+			p.NotReceivingFed = s.now.UTC() // at most once a day, whatever the peer sends
+			m.record(Activity{Kind: "connection.not_receiving", ConnectionID: p.ID, Ref: p.ID, Feed: true}, s.now)
+		}
 	case receiving && p.NotReceiving != nil:
 		p.NotReceived = append(p.NotReceived, NotReceivedSpan{From: *p.NotReceiving, To: s.now.UTC()})
 		if n := len(p.NotReceived); n > notReceivedKeep {

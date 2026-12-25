@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -161,8 +162,11 @@ func TestStateRunWait(t *testing.T) {
 	d.m.mu.Lock()
 	d.m.unsavedFails = 5
 	d.m.mu.Unlock()
-	if w := d.m.loopWait(0, busy); w > unsavedCollectEvery {
-		t.Fatalf("while writes are refused, a 429's wait %v", w)
+	if w := d.m.loopWait(0, busy); w <= unsavedCollectEvery {
+		t.Fatalf("while writes are refused, the relay's busy wait was cut: %v", w)
+	}
+	if w := d.m.loopWait(0, errors.New("x")); w > unsavedCollectEvery {
+		t.Fatalf("while writes are refused: %v", w)
 	}
 }
 
@@ -347,5 +351,131 @@ func TestStateDeletedCopyAfterReopen(t *testing.T) {
 	give("y1", srTake(t, a, b)[0])
 	if len(sink2.got) != 1 {
 		t.Fatalf("a new message after the reopen: %d", len(sink2.got))
+	}
+}
+
+// H1: a flood of connection.receiving past the limit stays within the
+// reserve: its marks are counted and stop at it.
+func TestStateReceivingFloodBounded(t *testing.T) {
+	a, b, ss := sbPair(t, 1) // nothing fits
+	ss.max = ss.last() + stateConnReserve + 128<<10
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	for round := range 60 {
+		sbMinute(b, round)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			for range 60 {
+				a.m.sendTo(p, TypeConnReceiving, []byte(`{"receiving":false}`), a.m.now())
+			}
+		}
+		a.m.mu.Unlock()
+		pending := srTake(t, a, b)
+		for r := 0; len(pending) > 0 && r < 20; r++ { // the relay delivers again what was not acked
+			var msgs []Message
+			for i, d := range pending {
+				msgs = append(msgs, Message{MsgID: fmt.Sprintf("rf%d-%d-%d", round, r, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+			}
+			c := &fakeCollector{}
+			_ = b.m.ProcessBatch(context.Background(), c, msgs)
+			acked := map[string]bool{}
+			for _, id := range c.acked {
+				acked[id] = true
+			}
+			var left []srDep
+			for i, d := range pending {
+				if !acked[msgs[i].MsgID] {
+					left = append(left, d)
+				}
+			}
+			pending = left
+		}
+		srTake(t, b, a)
+	}
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused: the notices grew past the reserve", len(ss.refused))
+	}
+	if sbAudits(b, "full") == 0 {
+		t.Fatal("none dropped past the reserve")
+	}
+}
+
+func TestStateNotHeldBackByItsOwnMark(t *testing.T) {
+	d := newDevFixture(t)
+	id, _ := envelope.NewULID(time.Now())
+	probe, _ := d.ep.Seal(&envelope.Inner{ID: id, Type: "device.pair.create", TS: time.Now(), Body: []byte(`{"role":"desktop"}`)})
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = d.m.size.used + d.m.stateInCost(probe) + 100
+	d.m.mu.Unlock()
+	for i := range 3 {
+		d.sendID(d.self(), id, "device.pair.create", `{"role":"desktop"}`)
+		if rs := d.responses(t); len(rs) == 1 {
+			return
+		}
+		_ = i
+	}
+	t.Fatal("held back three times in the band of its own mark")
+}
+
+// limitSink answers limit storage, as messaging does at a contact's
+// quarter.
+type limitSink struct{}
+
+func (limitSink) Name() string { return "limitsink" }
+func (limitSink) Types() []TypeSpec {
+	return []TypeSpec{{Type: "x.limited", Request: true, From: []string{KindApp}}}
+}
+func (limitSink) Load(json.RawMessage) error     { return nil }
+func (limitSink) Save() (json.RawMessage, error) { return nil, nil }
+func (limitSink) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	return nil, LimitError("storage", 1)
+}
+
+// M3: a request its handler refuses for room leaves no mark, so the same
+// id runs once there is room.
+func TestStateHandlerStorageRefusalUnmarked(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	d.m.addFeature(limitSink{})
+	d.m.mu.Unlock()
+	stateLimitListTest(t, "x.limited")
+	id, _ := envelope.NewULID(time.Now())
+	d.sendID(d.self(), id, "x.limited", `{}`)
+	d.m.mu.Lock()
+	_, marked := d.m.st.SeenInner[d.devPeer.ID+"|"+id]
+	_, kept := d.m.st.Responses[d.devPeer.ID+"|"+id]
+	d.m.mu.Unlock()
+	if marked || kept {
+		t.Fatalf("marked %v, kept %v", marked, kept)
+	}
+}
+
+// M5: during the write's backoff, a batch that ran a delete (or another
+// write on the passing list) tries its write at once.
+func TestStateDeleteTriesTheWrite(t *testing.T) {
+	d := newDevFixture(t)
+	fs := failWrites(d, 1<<20)
+	attempts := func() int { fs.mu.Lock(); defer fs.mu.Unlock(); return 1<<20 - fs.failState }
+	_ = d.send("x.none", []byte(`{}`))
+	_ = d.send("x.none", []byte(`{}`))
+	_ = d.send("x.none", []byte(`{}`)) // within the backoff now
+	a := attempts()
+	_ = d.send("settings.set", []byte(`{}`)) // on the list, a write
+	if attempts() != a+1 {
+		t.Fatalf("a passing write within the backoff: %d attempts, want %d", attempts(), a+1)
+	}
+}
+
+// M7: an agent past the limit still asks for its session.
+func TestStateAgentKeepsItsSession(t *testing.T) {
+	d := newDevFixture(t)
+	ag := d.addDevice(t, "agent1", KindAgent, 0x71)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1
+	d.m.mu.Unlock()
+	if ok, _ := d.m.stateAdmit(ag.peer, "device.session.request", make([]byte, 600)); !ok {
+		t.Fatal("an agent past the limit could not ask for a session")
+	}
+	if ok, _ := d.m.stateAdmit(ag.peer, "settings.set", make([]byte, 600)); ok {
+		t.Fatal("an agent past the limit wrote a setting")
 	}
 }

@@ -873,13 +873,13 @@ func TestStateUnsavedBackoffAndLock(t *testing.T) {
 	d := newDevFixture(t)
 	fs := failWrites(d, 1<<20)
 	attempts := func() int { fs.mu.Lock(); defer fs.mu.Unlock(); return 1<<20 - fs.failState }
-	_ = d.send("settings.set", []byte(`{}`)) // the first refusal
-	_ = d.send("settings.set", []byte(`{}`)) // the one retry at once, refused
+	_ = d.send("x.none", []byte(`{}`)) // the first refusal
+	_ = d.send("x.none", []byte(`{}`)) // the one retry at once, refused
 	if a := attempts(); a != 2 {
 		t.Fatalf("setup: %d attempts", a)
 	}
 	for range 5 {
-		_ = d.send("settings.set", []byte(`{}`))
+		_ = d.send("x.none", []byte(`{}`)) // not on the list of passing writes
 	}
 	if a := attempts(); a != 2 {
 		t.Fatalf("%d write attempts within the backoff, want 2", a)

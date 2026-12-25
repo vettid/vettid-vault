@@ -842,13 +842,14 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	}
 	if len(msgs) > 0 || m.dirty || m.headerBehind {
 		var err error
-		if m.unsavedFails > 0 && m.now().Before(m.nextWriteTry) && !m.lockPending {
+		if m.unsavedFails > 0 && m.now().Before(m.nextWriteTry) && !m.lockPending && !m.deletePending && !m.stateTryWrite {
 			// §7.5: after a refused write the batch's own write waits for
 			// its backoff; the batch is not acked and comes again.
 			err = errUnsavedWait
 		} else {
 			err = m.persist(ctx, false)
 		}
+		m.stateTryWrite = false
 		if err != nil {
 			if m.lockPending {
 				return m.lockLocked(ctx) // §7.5: a lock goes at once, write or not
@@ -903,7 +904,9 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	// §7.5: every input is counted where it comes in. Past the state's
 	// limit a message leaves no msg_id mark (the inner id's dedupe still
 	// holds for one handled), so that drops cannot grow the state.
+	m.size.selfMark = 0
 	if ok, _ := m.stateRoom("", stateMarkCost); ok {
+		m.size.selfMark = stateMarkCost // its own, left out when it is judged (never held back by itself)
 		m.st.SeenMsgIDs[msg.MsgID] = now
 	}
 	m.relayAt, m.msgID, m.msgJTI = time.Time{}, msg.MsgID, msg.JTI
@@ -1275,14 +1278,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// connection's quarter of it, a connection's message is dropped
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).
-		if p.Kind == KindConnection && in.Type != "connection.removed" && in.Type != TypeConnReceiving {
+		if p.Kind == KindConnection && in.Type != "connection.removed" {
 			room := m.stateRoomLater
 			if stateReserved(in.Type) {
-				room = m.stateRoomReserve // §7.5: calls, receipts, identity rotations
+				room = m.stateRoomReserve // §7.5: calls, receipts, identity rotations, connection.receiving
 			}
 			if ok, conv, later := room(p.ID, m.stateInCost(raw)); !ok {
 				if later {
-					return noAck // §7.5: never dropped on the estimate alone
+					m.rateRefund(p.ID) // §7.5: it comes again; its token was not used
+					return noAck       // §7.5: never dropped on the estimate alone
 				}
 				m.stateFull(p, in.ID, in.TS, conv, now)
 				return ackAfterFlush
@@ -1333,6 +1337,12 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// req: the message is answered, a request of its type, or (0.98.0) a
 	// device's message of a type that is a request from devices only.
 	req := te.request(p.Kind)
+	if req && p.Kind != KindConnection && in.Re == "" && m.stateWouldWait(p, in.Type, raw) {
+		// §7.5: held back on the estimate alone, before anything is spent
+		// or deleted (a UTK, a named blob, an agent's rate): it comes again
+		// intact after the batch's write.
+		return noAck
+	}
 	if req {
 		// §3.5.4 "Using a UTK" (0.52.0): the UTK the request presents is
 		// spent before any other check, so every refusal below leaves it
@@ -1502,6 +1512,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
 	body, herr := te.handler.Handle(ctx, s, in)
+	var lim *HandlerError
+	if errors.As(herr, &lim) && lim.Code == "limit" && strings.Contains(string(lim.Body), `"storage"`) {
+		keepMark = false // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
+	}
 	if herr != nil && !errors.Is(herr, ErrDeferred) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
 		// DEK replacement changes nothing more: the `next` part is dropped
@@ -1834,6 +1848,14 @@ type rateWindow struct {
 
 // PeerRateLimit is the durable-message limit per peer per minute (§7.3).
 const PeerRateLimit = 60
+
+// rateRefund gives back the token a message took that is held back to come
+// again (§7.5).
+func (m *Manager) rateRefund(peer string) {
+	if w := m.rates[peer]; w != nil && w.n > 0 {
+		w.n--
+	}
+}
 
 func (m *Manager) rateAllow(peer string, now time.Time) bool {
 	w := m.rates[peer]

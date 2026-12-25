@@ -49,6 +49,7 @@ type stateSize struct {
 	grown     int            // taken in since, at most
 	connGrown map[string]int
 	estimated int // every estimate taken, summed across measures (tests)
+	selfMark  int // the current message's own msg_id mark, in grown
 }
 
 func (m *Manager) stateLimit() int {
@@ -102,7 +103,16 @@ func (m *Manager) measureState(pt []byte) {
 			suite.Wipe(b) // a record holds its epochs' keys
 		}
 	}
-	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown}
+	for id, p := range m.st.Devices {
+		if p.Kind != KindAgent {
+			continue
+		}
+		if b, err := json.Marshal(p); err == nil {
+			conn[id] += len(b) // an agent's record in its part (§7.5)
+			suite.Wipe(b)
+		}
+	}
+	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark}
 }
 
 // seenEntrySize bounds a dedupe mark's stored size: "key":"time", in a
@@ -129,11 +139,12 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 
 func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) {
 	lim := m.stateLimit()
-	if over := m.size.used + m.size.grown + n - lim; over > 0 {
+	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark (§7.5: never held back by itself)
+	if over := m.size.used + grown + n - lim; over > 0 {
 		m.stateEvictAnswers(over) // §7.5: kept answers go before anything is refused
 	}
 	measured := m.size.used+n <= lim
-	if m.size.used+m.size.grown+n > lim {
+	if m.size.used+grown+n > lim {
 		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
 	}
 	if peer != "" && m.size.conn[peer]+m.size.connGrown[peer]+n > lim/4 {
@@ -368,7 +379,7 @@ func (m *Manager) stateTrimAtUnlock() {
 		}
 		over -= seenEntrySize(mk.key)
 	}
-	m.note(time.Now(), "state_marks_dropped", "") // audited: the residual took effect
+	m.note(m.now(), "state_marks_dropped", "") // audited: the residual took effect
 }
 
 // §7.5: a connection's calls, receipts and identity rotations keep working
@@ -395,7 +406,7 @@ func StateHeadroom() int {
 // stateReserved reports whether a connection's message of type typ may use
 // the reserve.
 func stateReserved(typ string) bool {
-	return strings.HasPrefix(typ, "call.") || typ == "message.receipt" || typ == "identity.rotate"
+	return strings.HasPrefix(typ, "call.") || typ == "message.receipt" || typ == "identity.rotate" || typ == TypeConnReceiving
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the
@@ -474,6 +485,9 @@ func unsavedBackoff(n int) time.Duration {
 // nextWriteTry, not for this).
 func (m *Manager) loopWait(refused int, err error) time.Duration {
 	wait := collectWait(refused, err)
+	if busyRetryAfter(err) > 0 {
+		return wait // the relay's busy signal stands
+	}
 	if m.unsavedWait() > 0 || errors.Is(err, errUnsavedWait) {
 		wait = min(wait, unsavedCollectEvery)
 	}
@@ -497,7 +511,7 @@ var errUnsavedWait = errors.New("vault: the state's write waits for its backoff"
 func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) (ok, later bool) {
 	n := m.stateInCost(raw)
 	if p.Kind == KindAgent {
-		if stateReadOnly[typ] {
+		if stateReadOnly[typ] || stateAgentKeeps[typ] {
 			m.stateCharge(n)
 			return true, false
 		}
@@ -509,10 +523,35 @@ func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) (ok, later bool) {
 			m.stateCharge(n)
 			m.stateNoCache = true
 		}
+		if !stateReadOnly[typ] {
+			m.stateTryWrite = true // §7.5: a delete or the like: its write is tried at once
+		}
 		return true, false
 	}
 	ok, _, later = m.stateRoomLater("", n)
 	return ok, later
+}
+
+// stateAgentKeeps: what an agent still sends past its quarter or the limit
+// (§7.5), so that it keeps a session and its tokens and can read.
+var stateAgentKeeps = map[string]bool{"device.session.request": true, "device.session.end": true, "relay.token.refresh": true}
+
+// stateWouldWait reports, without taking anything, whether stateAdmit
+// would hold p's request of type typ back on the estimate alone (§7.5):
+// it is then left for after the batch's write before anything is spent.
+func (m *Manager) stateWouldWait(p *Peer, typ string, raw []byte) bool {
+	if p.Kind == KindAgent && (stateReadOnly[typ] || stateAgentKeeps[typ]) || p.Kind != KindAgent && StateLimitPasses(typ) {
+		return false
+	}
+	n, lim := m.stateInCost(raw), m.stateLimit()
+	grown := max(m.size.grown-m.size.selfMark, 0)
+	est := m.size.used+grown+n <= lim
+	meas := m.size.used+n <= lim
+	if p.Kind == KindAgent {
+		est = est && m.size.conn[p.ID]+m.size.connGrown[p.ID]+n <= lim/4
+		meas = meas && m.size.conn[p.ID]+n <= lim/4
+	}
+	return !est && meas
 }
 
 // StateLimitPasses reports whether a request of type typ goes through

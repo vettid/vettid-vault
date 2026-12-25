@@ -92,3 +92,116 @@ func TestRK14LockPastDedupeRunsOnce(t *testing.T) {
 		t.Fatalf("M2 handled %d times", got)
 	}
 }
+
+// The retry case (#828's review): Q's deposit of the note X is stored as
+// mA but its answer is lost. P processes mA, so last_msg_id passes it and
+// nothing is open. P rotates its relay key and locks; Q's retry lands in
+// the old mailbox as mB, above last_msg_id, and Q keeps X under mB. P
+// unlocks more than 16 days later, after the stop: the telling covers mB,
+// and Q's re-deposit of X must still not run it a second time.
+func TestRK14RetryPastDedupeRunsOnce(t *testing.T) {
+	w := rpNewWorld(t, 33805, testing.Verbose(), rpModes{relayrot: true, lost: true})
+	const p, q = 0, 1
+	w.fail[q] = 1 // Q's next deposit: stored, its answer lost
+	w.exec(rpAction{Op: rpSend, A: q}, nil)
+	x := w.sent[q][0]
+	w.pullBoth()
+	w.collect(p, 32, false, false, nil)
+	if got := w.f.handledIDs(p)[x]; got != 1 {
+		t.Fatalf("setup: X handled %d times", got)
+	}
+	w.exec(rpAction{Op: rpRotate, A: p, B: 0}, nil)
+	w.tick(p)
+	w.collect(p, 32, false, false, nil)
+	w.lock(p)
+	// Q retries X before it collects P's update (a retry comes seconds
+	// after a lost answer; the follow at Q's next collect): the retry
+	// lands in P's old mailbox as mB.
+	landed := false
+	for i := 0; i < 48*60 && !landed; i++ {
+		w.do(q, func(_ *Manager, peer *Peer) {
+			if peer.Keep != nil {
+				for _, k := range peer.Keep.Entries {
+					landed = landed || k.InnerID == x
+				}
+			}
+		})
+		if !landed {
+			w.f.advance(time.Minute)
+			w.pull(q)
+		}
+	}
+	if !landed {
+		t.Fatal("setup: Q's retry never landed")
+	}
+	w.advanceLive(20 * 24 * time.Hour)
+	w.open(p)
+	w.unlockCollect(p)
+	oldLast := ""
+	w.do(p, func(m *Manager, _ *Peer) { oldLast = m.st.Relay.Old[0].Collect.LastMsgID })
+	w.do(p, func(m *Manager, _ *Peer) {
+		o := m.st.Relay.Old[0].Collect
+		if o.Stopped.IsZero() || o.LastMsgID == "" {
+			t.Fatalf("setup: stop %v, last_msg_id %q", o.Stopped, o.LastMsgID)
+		}
+	})
+	w.do(q, func(_ *Manager, peer *Peer) {
+		for _, k := range peer.Keep.Entries {
+			if k.InnerID == x && !msgIDBefore(oldLast, k.MsgID) {
+				t.Fatalf("setup: X kept under %s, not above last_msg_id %s", k.MsgID, oldLast)
+			}
+		}
+	})
+	w.quiesce()
+	w.dumpAudit()
+	for _, l := range w.trace {
+		t.Log(l)
+	}
+	if got := w.f.handledIDs(p)[x]; got != 1 {
+		t.Fatalf("X handled %d times", got)
+	}
+}
+
+// F8 (#828's review): Q's deposit of the note X is stored as mA but its
+// answer is lost, and Q locks before its retry. P processes mA, rotates
+// its relay key and goes on collecting; the relay ends the old mailbox.
+// Q unlocks on day 15: its retry meets mailbox_unknown, which shows only
+// that this attempt was never stored, and the deposit is held, then
+// re-addressed at Q's follow. P, locked over day 16, must still not run X
+// a second time.
+func TestRK14UnknownAfterLostAnswerRunsOnce(t *testing.T) {
+	w := rpNewWorld(t, 33805, testing.Verbose(), rpModes{relayrot: true, lost: true})
+	const p, q = 0, 1
+	w.fail[q] = 1
+	w.exec(rpAction{Op: rpSend, A: q}, nil)
+	x := w.sent[q][0]
+	w.pullBoth()
+	w.lock(q)
+	w.collect(p, 32, false, false, nil)
+	if got := w.f.handledIDs(p)[x]; got != 1 {
+		t.Fatalf("setup: X handled %d times", got)
+	}
+	w.exec(rpAction{Op: rpRotate, A: p, B: 0}, nil)
+	w.tick(p)
+	w.collect(p, 32, false, false, nil)
+	// P locks on day 14.5; Q unlocks on day 15, after the relay ended
+	// the old mailbox and within X's 16 days, so its retry meets
+	// mailbox_unknown and X is re-addressed at Q's follow; P unlocks on
+	// day 17, past §8.2's 16 days.
+	w.advanceLive(14*24*time.Hour + 12*time.Hour)
+	w.lock(p)
+	w.advanceLive(12 * time.Hour)
+	w.open(q)
+	w.unlockCollect(q)
+	w.advanceLive(2 * 24 * time.Hour)
+	w.open(p)
+	w.unlockCollect(p)
+	w.quiesce()
+	w.dumpAudit()
+	for _, l := range w.trace {
+		t.Log(l)
+	}
+	if got := w.f.handledIDs(p)[x]; got != 1 {
+		t.Fatalf("X handled %d times", got)
+	}
+}

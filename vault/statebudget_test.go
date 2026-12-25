@@ -917,3 +917,28 @@ func TestStateReserveForCallsAndReceipts(t *testing.T) {
 		}
 	}
 }
+
+// §7.5: a connection's undelivered outbox entries count in its part; past
+// its quarter no receipts are queued to it, and the member's message to
+// it is refused limit storage.
+func TestStateQuarterHoldsOutboxAndSends(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addConnection("c1", 0x40)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.queue(&OutboxEntry{ID: "q1", Op: OpDeposit, PeerID: p.ID, Payload: make([]byte, 30000)})
+	pt, _ := json.Marshal(d.m.st)
+	d.m.measureState(pt)
+	if d.m.size.conn[p.ID] < 40000 {
+		t.Fatalf("an undelivered entry not in the connection's part: %d", d.m.size.conn[p.ID])
+	}
+	d.m.opt.StateLimit = 4 * d.m.size.conn[p.ID] // at its quarter
+	before := len(d.m.st.Outbox)
+	d.m.sendTo(p, "message.receipt", []byte(`{}`), d.m.now())
+	if len(d.m.st.Outbox) != before {
+		t.Fatal("a receipt was queued past the quarter")
+	}
+	if err := (&Session{m: d.m}).ConnectionRoom(p.ID); err == nil {
+		t.Fatal("a message to a connection at its quarter was not refused")
+	}
+}

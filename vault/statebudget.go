@@ -87,6 +87,12 @@ func (m *Manager) measureState(pt []byte) {
 			conn[c] += responseEntrySize(k, r)
 		}
 	}
+	// (§7.5) And the outbox entries to it not yet delivered.
+	for _, e := range m.st.Outbox {
+		if !e.Done && owned(e.PeerID) {
+			conn[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
+		}
+	}
 	for id, p := range m.st.Connections {
 		if b, err := json.Marshal(p); err == nil {
 			conn[id] += len(b)
@@ -158,6 +164,23 @@ func (m *Manager) outboxCost(payload int) int {
 func (m *Manager) stateFits(n int) bool {
 	ok, _ := m.stateRoom("", n)
 	return ok
+}
+
+// connPastQuarter reports whether a connection's part has reached its
+// quarter of the limit (§7.5).
+func (m *Manager) connPastQuarter(id string) bool {
+	return m.size.conn[id]+m.size.connGrown[id] >= m.stateLimit()/4
+}
+
+// ConnectionRoom refuses the member's message to connection id with limit
+// storage while that connection's part is at its quarter (§7.5): its
+// undelivered sends count there, so that one contact cannot fill the
+// vault. Nothing is queued.
+func (s *Session) ConnectionRoom(id string) error {
+	if s.m != nil && s.m.connPastQuarter(id) {
+		return LimitError("storage", s.m.stateLimit())
+	}
+	return nil
 }
 
 // stateFitsMeasured is stateFits for what cannot wait for a later batch

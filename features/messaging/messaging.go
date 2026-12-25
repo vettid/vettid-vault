@@ -377,6 +377,9 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 	if err != nil || text == "" || len(text) > MaxText {
 		return nil, errBad
 	}
+	if err := s.ConnectionRoom(conn); err != nil {
+		return nil, err // §7.5: that contact's part is at its quarter
+	}
 	m := &Message{ID: s.NewID(), Dir: DirOut, Text: text, SentAt: s.Now().UTC().Truncate(time.Millisecond)}
 	body := strictjson.NewBuilder().String("message_id", m.ID).String("text", text).
 		String("sent_at", envelope.FormatTS(m.SentAt)).Bytes()
@@ -425,6 +428,10 @@ func (f *Feature) sendAttachment(s *vault.Session, conn string, o strictjson.Obj
 	if err != nil || len(text) > MaxText {
 		refuseBlob(s, o)
 		return nil, errBad
+	}
+	if err := s.ConnectionRoom(conn); err != nil {
+		refuseBlob(s, o) // §10.5.1: a refused send deletes its blob
+		return nil, err
 	}
 	a, err := o.Object("attachment")
 	if err != nil {

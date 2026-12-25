@@ -114,6 +114,9 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if p.RelayConflict != nil {
 		return "" // §3.4.1 rule C: a device with two relay successors is sent nothing more
 	}
+	if typ == "message.receipt" && p.Kind == KindConnection && m.connPastQuarter(p.ID) {
+		return "" // §7.5: past its quarter, no receipts are queued to a connection
+	}
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
 	}

@@ -986,3 +986,16 @@ func TestStateEvictsAnswersFirst(t *testing.T) {
 		t.Fatalf("dropped %d, answers %d of %d left", sbAudits(b, "full"), left, answers)
 	}
 }
+
+// §7.5: at most 16 apps and desktops: a pairing for a 17th is refused
+// limit devices; an agent is not counted.
+func TestStateCopyDevicesCapped(t *testing.T) {
+	d := newDevFixture(t)
+	for i := 0; d.m.copyDevices() < MaxCopyDevices; i++ {
+		d.addDevice(t, fmt.Sprintf("desk%d", i), KindDesktop, byte(0x20+i))
+	}
+	r, _ := d.request(t, "device.pair.create", `{"role":"desktop"}`)
+	if r == nil || r.Error == nil || r.Error.Code != "limit" || !strings.Contains(string(r.Body), `"devices"`) {
+		t.Fatalf("a 17th device: %+v", r)
+	}
+}

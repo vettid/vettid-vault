@@ -201,6 +201,22 @@ func (m *Manager) stateEvictAnswers(need int) {
 	}
 }
 
+// MaxCopyDevices: at most this many apps and desktops (§7.5). Each gets a
+// copy of every message (sealed, in base64: about 330 KB for one of the
+// largest), so that one admitted input's copies stay within the headroom.
+const MaxCopyDevices = 16
+
+// copyDevices counts the apps and desktops, paired or being paired.
+func (m *Manager) copyDevices() int {
+	n := 0
+	for _, p := range m.st.Devices {
+		if p.Kind == KindApp || p.Kind == KindDesktop {
+			n++
+		}
+	}
+	return n
+}
+
 // connPastQuarter reports whether a connection's part has reached its
 // quarter of the limit (§7.5).
 func (m *Manager) connPastQuarter(id string) bool {

@@ -209,6 +209,11 @@ func (m *Manager) hPairCreate(ctx context.Context, s *Session, in *envelope.Inne
 		// answers as for any unknown role.
 		return nil, errBadRequest
 	}
+	if (role == KindApp || role == KindDesktop) && m.copyDevices() >= MaxCopyDevices {
+		// §7.5: every message is copied to each app and desktop, so their
+		// number bounds what one message adds to the state.
+		return nil, LimitError("devices", MaxCopyDevices)
+	}
 	if role == KindApp {
 		// One app per vault (§6.7, 0.9.0): a new phone takes over by a
 		// direct transfer (§6.7.1), never as a second app.

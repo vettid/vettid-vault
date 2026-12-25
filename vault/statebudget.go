@@ -234,18 +234,32 @@ func (m *Manager) stateEvictAnswers(need int, peer string) {
 	}
 }
 
-// stateOutsideStart sets this write's budget for what is stored outside a
-// member's own step (§7.5): stateOutsideBudget past the limit, none needed
-// below it (-1).
-func (m *Manager) stateOutsideStart() {
-	m.outsideOn, m.upkeepDone = !m.stateFits(0), nil
+// stateOutsideArm sets this write's budget for what is stored outside a
+// member's own step (§7.5), once per write: after each write that succeeds
+// the next use sets it afresh, whatever path writes (a batch, the unlock,
+// a run between batches).
+func (m *Manager) stateOutsideArm() {
+	if m.outsideArmed {
+		return
+	}
+	m.outsideArmed, m.upkeepDone = true, nil
 	m.outsideLeft, m.upkeepLeft = stateOutsideBudget, stateUpkeepPerRun
+}
+
+// stateOutsidePast reports, at each use, whether the state is past its
+// limit now (§7.5): below it nothing is bounded here.
+func (m *Manager) stateOutsidePast() bool {
+	if m.stateFits(0) {
+		return false
+	}
+	m.stateOutsideArm()
+	return true
 }
 
 // stateOutsideTake takes n bytes of this write's budget (§7.5): true
 // below the limit, or when they fit.
 func (m *Manager) stateOutsideTake(n int) bool {
-	if !m.outsideOn {
+	if !m.stateOutsidePast() {
 		return true
 	}
 	if n > m.outsideLeft {
@@ -258,7 +272,7 @@ func (m *Manager) stateOutsideTake(n int) bool {
 // stateUpkeepTake takes one contact's upkeep from this run (§7.5): at most
 // stateUpkeepPerRun past the limit, each within the write's budget.
 func (m *Manager) stateUpkeepTake() bool {
-	if !m.outsideOn {
+	if !m.stateOutsidePast() {
 		return true
 	}
 	if m.upkeepLeft == 0 || !m.stateOutsideTake(stateUpkeepCost) {
@@ -271,7 +285,10 @@ func (m *Manager) stateUpkeepTake() bool {
 // upkeepFor reports whether p's upkeep may be started in this run (§7.5):
 // a contact counts once a run, whatever its upkeep (rekey, tokens).
 func (m *Manager) upkeepFor(p *Peer) bool {
-	if !m.outsideOn || m.upkeepDone[p.ID] {
+	if p.Kind != KindConnection {
+		return true // the member's own devices and agents: never held back here
+	}
+	if !m.stateOutsidePast() || m.upkeepDone[p.ID] {
 		return true
 	}
 	if !m.stateUpkeepTake() {
@@ -284,10 +301,42 @@ func (m *Manager) upkeepFor(p *Peer) bool {
 	return true
 }
 
+// rekeysOutstanding counts the rekeys of existing connections started and
+// not yet answered (each holds its record until hs.resp, up to
+// HandshakeTTL): past the limit, at most stateUpkeepPerRun in all (§7.5).
+func (m *Manager) rekeysOutstanding() int {
+	n := 0
+	for _, og := range m.st.Outgoing {
+		if og.New == nil {
+			if p := m.st.Connections[og.PeerID]; p != nil {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// upkeepDo runs one upkeep step for p within this run's places (§7.5): it
+// takes p's place, and gives it back if the step stored nothing (it
+// waited, or something else holds it), so that it does not starve the
+// others. It reports whether it ran.
+func (m *Manager) upkeepDo(p *Peer, step func()) bool {
+	had := m.upkeepDone[p.ID]
+	if !m.upkeepFor(p) {
+		return false
+	}
+	before := len(m.st.Outgoing) + len(m.st.Outbox) + len(m.st.Issued)
+	step()
+	if !had && len(m.st.Outgoing)+len(m.st.Outbox)+len(m.st.Issued) == before {
+		m.upkeepGiveBack(p)
+	}
+	return true
+}
+
 // upkeepGiveBack returns p's slot of this run when its upkeep stored
 // nothing (a rekey that waits), so that it does not starve the others.
 func (m *Manager) upkeepGiveBack(p *Peer) {
-	if !m.outsideOn || !m.upkeepDone[p.ID] {
+	if !m.upkeepDone[p.ID] {
 		return
 	}
 	delete(m.upkeepDone, p.ID)

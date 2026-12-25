@@ -400,7 +400,7 @@ func (m *Manager) gateMeasured(p *Peer, in *envelope.Inner, held int) bool {
 	}
 	n := max(m.stateInCostN(len(in.Body))+stateMarkCost-(base64.StdEncoding.EncodedLen(held)+256), stateMarkCost)
 	var ok, later bool
-	switch m.gateClassFor(p, in, false, true) {
+	switch gateClassIn(p.Kind, in, false, true) { // its own class: a step-up was held as a hold, it runs as itself
 	case gateKeep, gateRead:
 		m.stateCharge(n)
 		return true

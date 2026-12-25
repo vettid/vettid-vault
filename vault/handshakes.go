@@ -2223,7 +2223,9 @@ func (m *Manager) reconnectExpired(now time.Time) {
 			continue // removed earlier in this loop
 		}
 		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) {
-			m.noStandingReconnect(p, now) // 0.88.2: not while carried tokens wait (§6.3.1), nor during §3.4.2 RK11
+			// 0.88.2: not while carried tokens wait (§6.3.1), nor during
+			// §3.4.2 RK11; §7.5: 8 a run past the limit.
+			m.upkeepDo(p, func() { m.noStandingReconnect(p, now) })
 		}
 	}
 }

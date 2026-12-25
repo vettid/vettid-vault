@@ -175,14 +175,15 @@ func (m *Manager) remintIssued(now time.Time) {
 			t := m.latestIssued(p.ID, TokReconnect)
 			return t == nil || handshake.ReconnectRemintDue(t.Exp, now)
 		}()
-		if (standing || reconnect) && !m.upkeepFor(p) {
-			continue // §7.5: past the limit, a later run's
-		}
-		if standing {
-			m.issueTo(p, TokStanding, now)
-		}
-		if reconnect {
-			m.issueTo(p, TokReconnect, now)
+		if standing || reconnect {
+			m.upkeepDo(p, func() { // §7.5: past the limit, 8 a run
+				if standing {
+					m.issueTo(p, TokStanding, now)
+				}
+				if reconnect {
+					m.issueTo(p, TokReconnect, now)
+				}
+			})
 		}
 	}
 }
@@ -222,19 +223,24 @@ func (m *Manager) refreshHeld(now time.Time) {
 		if p.Standing.Token == "" || !now.Before(p.Standing.Exp) {
 			// Expired, or (0.88.2 §8.6) none held after a token_revoked;
 			// not while carried tokens wait (0.88.2 §6.3.1).
-			if p.Kind == KindConnection {
-				m.noStandingReconnect(p, now)
+			if p.Kind == KindConnection { // §7.5: past the limit, 8 a run
+				m.upkeepDo(p, func() { m.noStandingReconnect(p, now) })
 			}
 			continue
 		}
-		if p.Standing.Exp.Sub(now) < HolderRefreshBelow && m.quotaWaits(p.ID) {
-			m.askQuotaRefresh(p, now) // the refresh that passes the quota wait (§8.6)
-		} else if p.Standing.Exp.Sub(now) < HolderRefreshBelow && !m.requestPending(p.ID, tokenRefreshType) {
-			if id := m.sendTo(p, tokenRefreshType, peerwire.TokenRefreshBody(), now); id != "" {
-				m.requests[id] = p.ID
-				m.requestTypes[id] = tokenRefreshType
-			}
+		if p.Standing.Exp.Sub(now) >= HolderRefreshBelow {
+			continue
 		}
+		m.upkeepDo(p, func() { // §7.5: past the limit, 8 a run
+			if m.quotaWaits(p.ID) {
+				m.askQuotaRefresh(p, now) // the refresh that passes the quota wait (§8.6)
+			} else if !m.requestPending(p.ID, tokenRefreshType) {
+				if id := m.sendTo(p, tokenRefreshType, peerwire.TokenRefreshBody(), now); id != "" {
+					m.requests[id] = p.ID
+					m.requestTypes[id] = tokenRefreshType
+				}
+			}
+		})
 	}
 }
 

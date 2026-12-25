@@ -28,10 +28,10 @@ func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
 	pk := rk.Public().(ed25519.PublicKey)
 	addr := handshake.RelayAddr{URL: "https://relay.example.org", Mailbox: relayauth.MailboxID(pk), PK: pk}
 	now := time.Now()
-	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{Purpose: handshake.Purpose(KindApp), Ctx: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
+	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{Purpose: handshake.PurposeConnection, Ctx: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
 		Identity: ik, StaticKEM: kem.Public(), Relay: addr, Token: "v4.public.VEVTVA",
 		ResponderIK: m.keys.ik.Public().(ed25519.PublicKey), ResponderEK: m.keys.kem.Public(), ResponderRelayKey: m.keys.relay.Public().(ed25519.PublicKey),
-		Policy: handshake.PolicyVaultToDevice, Now: now})
+		Policy: handshake.PolicyVaultToVault, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, renv, err := pi.Respond(handshake.ResponderConfig{Identity: m.keys.ik, Token: "v4.public.VEVTVA", Policy: handshake.PolicyVaultToDevice, CollectSender: pk, Now: now})
+	resp, renv, err := pi.Respond(handshake.ResponderConfig{Identity: m.keys.ik, Token: "v4.public.VEVTVA", Policy: handshake.PolicyVaultToVault, CollectSender: pk, Now: now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,10 +66,7 @@ func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
 // tokens after a long lock, the vault past its limit. One housekeeping run
 // stores at most stateOutsideBudget, measured on the real serialized state
 // before the outbox drains, and starts at most stateUpkeepPerRun contacts'
-// upkeep; the next run takes the next ones. (These contacts are paired with
-// the device policy, so their rekeys wait and give their slots back; the
-// tokens are the upkeep measured here. A rekey's own cost:
-// TestStateUpkeepCost.)
+// upkeep; the next run takes the next ones.
 func TestStateUpkeepBoundedPastTheLimit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long")
@@ -92,6 +89,7 @@ func TestStateUpkeepBoundedPastTheLimit(t *testing.T) {
 	for run := 1; run <= 2; run++ {
 		before := size()
 		issued := len(d.m.st.Issued)
+		d.m.outsideArmed = false // as after the write between two runs
 		d.m.housekeeping(later)
 		grew := size() - before
 		now := map[string]bool{}
@@ -120,8 +118,7 @@ func TestStateOutsideBudgetEnforced(t *testing.T) {
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	d.m.opt.StateLimit = 1 // past the limit
-	d.m.stateOutsideStart()
-	if !d.m.outsideOn {
+	if !d.m.stateOutsidePast() {
 		t.Fatal("setup: not past the limit")
 	}
 	queued0, vol0 := len(d.m.st.Outbox), len(d.m.volatile)
@@ -335,5 +332,131 @@ func TestStateCopiesKeepNoRelayMark(t *testing.T) {
 	}
 	if n > 1 {
 		t.Fatalf("%d relay marks for one message and its copies, want at most 1", n)
+	}
+}
+
+// H1, H2: past the limit, no write skips the budget: the unlock's own
+// re-mint and reconnects (Start), and housekeeping's token refresh, each
+// store at most one write's budget with 1,000 contacts due.
+func TestStateUpkeepBoundedOnEveryPath(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long")
+	}
+	d := newDevFixture(t)
+	for i := 0; i < 1000; i++ {
+		d.addSessionConn(t, i)
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 1 // past the limit
+	size := func() int {
+		raw, _ := json.Marshal(d.m.st)
+		return len(raw)
+	}
+	check := func(name string, at time.Time, run func(time.Time)) {
+		t.Helper()
+		d.m.outsideArmed = false // as after a write
+		d.m.now = func() time.Time { return at }
+		before := size()
+		run(at)
+		if grew := size() - before; grew > stateOutsideBudget {
+			t.Errorf("%s stored %d bytes past the limit, more than one write's budget %d", name, grew, stateOutsideBudget)
+		} else {
+			t.Logf("%s: %d bytes", name, grew)
+		}
+	}
+	soon := time.Now().Add(18 * 24 * time.Hour) // every held token in its last 3 days
+	check("the token refresh", soon, d.m.refreshHeld)
+	later := time.Now().Add(400 * 24 * time.Hour) // every token due, every standing one expired
+	check("the unlock's re-mint", later, d.m.remintIssued)
+	check("the unlock's reconnects", later, d.m.reconnectExpired)
+}
+
+// Decision a: eight silent contacts hold the eight places past the limit;
+// an active contact due for a rekey waits, keeping its key, and gets its
+// place once one frees (a silent one's handshake abandoned after
+// HandshakeTTL); sending to every contact works throughout.
+func TestStateRekeyPlacesSilentAndActive(t *testing.T) {
+	d := newDevFixture(t)
+	var silent []*Peer
+	for i := 0; i < stateUpkeepPerRun; i++ {
+		silent = append(silent, d.addSessionConn(t, i))
+	}
+	active := d.addSessionConn(t, 99)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 1 // past the limit
+	start := time.Now()
+	at := start.Add(2 * 24 * time.Hour) // every epoch due (24 h)
+	d.m.now = func() time.Time { return at }
+	for _, p := range silent {
+		p.LastActiveAt = start.Add(-30 * 24 * time.Hour)
+		d.m.startRekey(p, at) // already outstanding, unanswered
+	}
+	active.LastActiveAt = at
+	sendsWork := func(when string) {
+		t.Helper()
+		for _, p := range append(append([]*Peer(nil), silent...), active) {
+			if id := d.m.sendTo(p, "x.budget", []byte(`{}`), at); id == "" {
+				t.Fatalf("%s: sending to %s failed", when, p.ID)
+			}
+		}
+	}
+	d.m.outsideArmed = false
+	d.m.housekeeping(at)
+	if d.m.hasOutgoing(active.ID, handshake.PurposeRekey) {
+		t.Fatal("the active contact got a ninth place")
+	}
+	sendsWork("with the places taken")
+	at = start.Add(2*24*time.Hour + HandshakeTTL + time.Hour) // the silent ones' handshakes end
+	d.m.outsideArmed = false
+	d.m.housekeeping(at)
+	if !d.m.hasOutgoing(active.ID, handshake.PurposeRekey) {
+		t.Fatalf("the active contact did not get a freed place (%d outstanding)", d.m.rekeysOutstanding())
+	}
+	sendsWork("after")
+}
+
+// Decision a: 1,000 contacts due, none answering, 17 daily runs past the
+// limit (their tokens fresh: re-minting is bounded per run, and a re-minted
+// token replaces one that ends within days): the rekeys outstanding stay at
+// most eight, and the state grows by no more than eight of them.
+func TestStateRekeysNoneAnswering16Days(t *testing.T) {
+	if testing.Short() {
+		t.Skip("long")
+	}
+	d := newDevFixture(t)
+	for i := 0; i < 1000; i++ {
+		d.addSessionConn(t, i)
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	start := time.Now()
+	for _, p := range d.m.st.Connections { // their tokens, fresh (not due in these days)
+		d.m.issueTo(p, TokStanding, start)
+		d.m.issueTo(p, TokReconnect, start)
+	}
+	d.m.opt.StateLimit = 1
+	size := func() int {
+		raw, _ := json.Marshal(d.m.st)
+		return len(raw)
+	}
+	base := size()
+	maxGrew := 0
+	for day := 2; day <= 18; day++ {
+		at := start.Add(time.Duration(day) * 24 * time.Hour)
+		d.m.now = func() time.Time { return at }
+		d.m.outsideArmed = false
+		d.m.housekeeping(at)
+		if o := d.m.rekeysOutstanding(); o > stateUpkeepPerRun {
+			t.Fatalf("day %d: %d rekeys outstanding", day, o)
+		}
+		if g := size() - base; g > maxGrew {
+			maxGrew = g
+		}
+	}
+	t.Logf("17 days, none answering: at most %d bytes over the start", maxGrew)
+	if maxGrew > stateUpkeepPerRun*stateUpkeepCost {
+		t.Fatalf("the state grew by %d bytes over 17 days, past eight outstanding rekeys' %d", maxGrew, stateUpkeepPerRun*stateUpkeepCost)
 	}
 }

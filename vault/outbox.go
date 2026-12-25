@@ -185,7 +185,7 @@ func (m *Manager) notifyDevicesWith(typ string, body json.RawMessage, except str
 	for _, p := range m.ownerDevices() {
 		if p.ID != except && (o.Kind == "" || o.Kind == p.Kind) {
 			po := o
-			if queued >= MaxCopyDevices {
+			if queued >= MaxCopyDevices && !m.stateFits(0) {
 				// §7.5: a vault from before the cap with more than 16 apps
 				// and desktops queues copies for 16 of them; the others get
 				// theirs from memory and read the conversation again at
@@ -1183,8 +1183,7 @@ func (m *Manager) housekeeping(now time.Time) {
 	// opening); below it nothing changes.
 	m.hkFromMemory = !m.stateFits(0)
 	defer func() { m.hkFromMemory = false }()
-	m.stateOutsideStart() // this write's budget past the limit (§7.5)
-	m.stateWarn(now)      // §7.5: each time the state passes 80% of its limit
+	m.stateWarn(now) // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {
@@ -1257,19 +1256,23 @@ func (m *Manager) housekeeping(now time.Time) {
 			rekeys = append(rekeys, p)
 		}
 	}
-	// §7.5: past the limit, at most stateUpkeepPerRun contacts' rekeys a
-	// run, the longest overdue (oldest epoch) first; the rest wait.
+	// §7.5: past the limit, at most stateUpkeepPerRun rekeys outstanding in
+	// all (not per run), the contacts heard from most recently first (they
+	// answer and free their place soonest), among equals the longest
+	// overdue; the rest keep their current key and wait for a place.
 	sort.SliceStable(rekeys, func(i, j int) bool {
-		return m.sessions[rekeys[i].ID].Current().Created().Before(m.sessions[rekeys[j].ID].Current().Created())
+		a, b := rekeys[i], rekeys[j]
+		if !a.LastActiveAt.Equal(b.LastActiveAt) {
+			return a.LastActiveAt.After(b.LastActiveAt)
+		}
+		return m.sessions[a.ID].Current().Created().Before(m.sessions[b.ID].Current().Created())
 	})
 	for _, p := range rekeys {
-		if !m.upkeepFor(p) {
+		if p.Kind == KindConnection && !m.stateFits(0) && m.rekeysOutstanding() >= stateUpkeepPerRun {
 			break
 		}
-		queued := len(m.st.Outbox)
-		m.startRekey(p, now)
-		if len(m.st.Outbox) == queued {
-			m.upkeepGiveBack(p) // nothing started (it waits): its slot goes to the next
+		if !m.upkeepDo(p, func() { m.startRekey(p, now) }) {
+			break
 		}
 	}
 	m.refreshHeld(now)

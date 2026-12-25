@@ -710,7 +710,7 @@ type Manager struct {
 	// is stored outside a member's own step, and the contacts' upkeep left
 	// in this run (§7.5); -1 below the limit. upkeepDone: the contacts
 	// counted in this run.
-	outsideOn               bool
+	outsideArmed            bool // this write's budget is set (stateOutsideArm)
 	outsideLeft, upkeepLeft int
 	upkeepDone              map[string]bool
 	// innerMarkKept: the message being handled, from a device or an agent,
@@ -1347,6 +1347,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		m.stateBehind = false
 		m.unsavedFails = 0
 		m.wipeOldIdentity()
+		m.outsideArmed = false // §7.5: the next write's budget starts afresh
 	}
 	return err
 }

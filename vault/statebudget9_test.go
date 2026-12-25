@@ -1,10 +1,12 @@
 package vault
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"testing"
 	"time"
 
@@ -138,5 +140,112 @@ func TestStateOutsideBudgetEnforced(t *testing.T) {
 	}
 	if d.m.stateUpkeepTake() {
 		t.Fatal("a contact's upkeep taken with the budget used up")
+	}
+}
+
+// D: keep and read requests pass a held-back queue; a normal one waits.
+func TestStateKeepAndReadPastHeldBack(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.heldBack = map[string]heldBackEntry{d.devPeer.ID: {id: "held", until: d.m.now().Add(time.Minute)}}
+	for typ, wait := range map[string]bool{"vault.lock": false, "vault.status": false, "connection.update": true} {
+		te := d.m.registry[typ]
+		in := &envelope.Inner{ID: "x-" + typ, Type: typ}
+		disp, done := d.m.gateIn(d.devPeer, in, te, make([]byte, 300), false, d.m.now())
+		if got := done && disp == noAck; got != wait {
+			t.Errorf("%s behind a held-back message: waits %v, want %v", typ, got, wait)
+		}
+	}
+}
+
+// D: the per-conversation warning's latch holds across a real reopen.
+func TestStateConvWarnLatchAfterReopen(t *testing.T) {
+	d := newDevFixture(t)
+	c := d.addConnection("c1", 0x9a)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 4000
+	d.m.size = stateSize{used: 100, conn: map[string]int{c.ID: 900}}
+	d.m.stateWarn(d.m.now())
+	if !d.m.st.StorageConvWarned[c.ID] {
+		d.m.mu.Unlock()
+		t.Fatal("setup: not warned")
+	}
+	if err := d.m.persist(context.Background(), false); err != nil {
+		d.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	d.m.mu.Unlock()
+	if err := d.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := Unlock(context.Background(), UnlockParams{Options: d.opts, VaultID: d.vid, PIN: testPIN, UnlockSecret: testSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs := &recSink{}
+	m.addFeature(rs)
+	m.opt.StateLimit = 4000
+	m.size = stateSize{used: 100, conn: map[string]int{c.ID: 950}}
+	m.stateWarn(m.now())
+	for _, a := range rs.got {
+		if a.Kind == "storage.conversation_warning" {
+			t.Fatal("the conversation warned again after a reopen")
+		}
+	}
+}
+
+// D: the real path keeps only a stranger's names, and a 129th stranger is
+// refused (request_limit) with its invitation left unused.
+func TestStateStrangerRealPath(t *testing.T) {
+	a, b := newVaultPair(t)
+	inv, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	for _, aw := range a.m.st.Awaiting {
+		if aw.New == nil || aw.New.Kind != KindConnection {
+			continue
+		}
+		var v map[string]any
+		if err := json.Unmarshal(aw.New.Profile, &v); err != nil || len(v) != 2 || v["first_name"] == nil || v["last_name"] == nil {
+			a.m.mu.Unlock()
+			t.Fatalf("a stranger's kept profile: %s", aw.New.Profile)
+		}
+		if aw.New.Name == "" {
+			a.m.mu.Unlock()
+			t.Fatal("a stranger shown without a name")
+		}
+	}
+	a.m.mu.Unlock()
+	_ = inv
+}
+
+// D: a 129th stranger is refused (request_limit), its invitation unused.
+func TestStateRequest129Refused(t *testing.T) {
+	a, b := newVaultPair(t)
+	a.m.mu.Lock()
+	now := a.m.now()
+	for i := 0; a.m.countRequests(ReqIn) < MaxRequests; i++ {
+		id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R%06d", i)
+		a.m.st.Requests[id] = &Request{ID: id, Dir: ReqIn, Peer: &Peer{ID: id, Kind: KindConnection}, Created: now, Expires: now.Add(time.Hour)}
+	}
+	a.m.mu.Unlock()
+	inv, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	refused := false
+	for _, e := range a.m.st.Audit {
+		if e.Event == "request_limit" {
+			refused = true
+		}
+	}
+	if !refused || a.m.st.Invites[inv.ID] == nil || a.m.st.Invites[inv.ID].Used {
+		t.Fatalf("the 129th: refused %v, invitation %+v", refused, a.m.st.Invites[inv.ID])
 	}
 }

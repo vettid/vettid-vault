@@ -46,7 +46,8 @@ func TestRPMsgIDs(t *testing.T) {
 	}
 }
 
-// With relay rotation a telling is marshalled, sent and accepted: plain
+// With relay rotation a telling is marshalled (by the hook's rpMsgID), sent
+// and accepted: plain
 // seed 10104782597887527373 audited telling_unsendable for every telling,
 // and lost a note, while the model's msg_ids were not ULIDs. It converges.
 func TestRPTellingSent(t *testing.T) {
@@ -85,32 +86,34 @@ func TestRPQuietPhaseEmptyPoll(t *testing.T) {
 	}
 }
 
-// toldAny: each way a sender's member is told, under the note's own id,
-// that it may not have been delivered (the notice and its audit); nothing
-// else counts.
-func TestRPToldAny(t *testing.T) {
+// toldHow: each way a sender's member is told, under the note's own id,
+// that it may not have been delivered (the notice and its audit), which of
+// them is an accepted end and which a fallback that still fails, and what
+// does not count.
+func TestRPToldHow(t *testing.T) {
 	const id, other = "01MW2NP9PG7T6WNZN95AZ2KPJQ", "01MW2NP9PG7T6WNZN95AZ2KPJR"
 	const unconf, notDel = NoticeUnconfirmed, NoticeNotDelivered
 	for _, c := range []struct {
 		name, event, ref, notice, noticeRef string
-		want                                bool
+		want                                int
 	}{
-		{"RK14 step 6", "keep_unconfirmed", id, unconf, id, true},
-		{"§8.3 case 6", "undelivered_stale", id, notDel, id, true},
-		{"§8.3 case 9", "undelivered_key_gone", id, notDel, id, true},
-		{"§8.3 mailbox_unknown", "undelivered_mailbox_unknown", id, notDel, id, true},
-		{"past 16 days: toldRef's alone", "undelivered_window", id, notDel, id, false},
-		{"audit with no notice", "keep_unconfirmed", id, "", "", false},
-		{"notice with no audit", "redeposit", id, unconf, id, false},
-		{"another note's audit", "keep_unconfirmed", other, unconf, id, false},
-		{"another note's notice", "keep_unconfirmed", id, unconf, other, false},
-		{"unconfirmed_late: toldRef's", "unconfirmed_late", id, unconf, id, false},
-		{"another notice kind", "keep_unconfirmed", id, "connection.stale", id, false},
-		{"§8.3 removed", "undelivered_removed", id, notDel, id, true},
-		{"unreadable: a re-seal fault's end", "undelivered_unreadable", id, notDel, id, false},
-		{"refused", "undelivered_refused", id, notDel, id, false},
-		{"keep_unconfirmed with not_delivered", "keep_unconfirmed", id, notDel, id, false},
-		{"undelivered_stale with delivery_unconfirmed", "undelivered_stale", id, unconf, id, false},
+		{"§8.3 case 6", "undelivered_stale", id, notDel, id, rpToldNotice},
+		{"§8.3 case 9", "undelivered_key_gone", id, notDel, id, rpToldNotice},
+		{"§8.3 removed", "undelivered_removed", id, notDel, id, rpToldNotice},
+		{"RK14 step 6: no telling came", "keep_unconfirmed", id, unconf, id, rpToldFallback},
+		{"RK14 step 5's cutoff", "undelivered_cutoff", id, unconf, id, rpToldFallback},
+		{"a mailbox the peer moved from", "undelivered_mailbox_unknown", id, notDel, id, rpToldFallback},
+		{"past 16 days: toldRef's alone", "undelivered_window", id, unconf, id, rpToldNone},
+		{"unreadable: a re-seal fault's end", "undelivered_unreadable", id, notDel, id, rpToldNone},
+		{"refused", "undelivered_refused", id, notDel, id, rpToldNone},
+		{"unconfirmed_late: toldRef's", "unconfirmed_late", id, unconf, id, rpToldNone},
+		{"audit with no notice", "undelivered_stale", id, "", "", rpToldNone},
+		{"notice with no audit", "redeposit", id, notDel, id, rpToldNone},
+		{"another note's audit", "undelivered_stale", other, notDel, id, rpToldNone},
+		{"another note's notice", "undelivered_stale", id, notDel, other, rpToldNone},
+		{"another notice kind", "undelivered_stale", id, "connection.stale", id, rpToldNone},
+		{"undelivered_stale with delivery_unconfirmed", "undelivered_stale", id, unconf, id, rpToldNone},
+		{"keep_unconfirmed with not_delivered", "keep_unconfirmed", id, notDel, id, rpToldNone},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := rpNewWorld(t, 1, false, rpModes{})
@@ -118,10 +121,10 @@ func TestRPToldAny(t *testing.T) {
 			if c.notice != "" {
 				w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: c.notice, Ref: c.noticeRef, Feed: true})
 			}
-			if got := w.toldAny(0, id); got != c.want {
-				t.Fatalf("toldAny = %v, want %v", got, c.want)
+			if got := w.toldHow(0, id); got != c.want {
+				t.Fatalf("toldHow = %d, want %d", got, c.want)
 			}
-			if w.toldAny(1, id) {
+			if w.toldHow(1, id) != rpToldNone {
 				t.Fatal("the other side's audit and notice count")
 			}
 		})

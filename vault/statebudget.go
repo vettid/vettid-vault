@@ -329,12 +329,14 @@ func (m *Manager) stateCharge(n int) { m.size.grown += n }
 // that connection.
 // It reports whether the drop made a new notice (the sender's, or a feed
 // item): such a drop is acked only after the write that holds it.
-func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull bool, now time.Time) (notice bool) {
+func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull, tell bool, now time.Time) (notice bool) {
 	if m.msgID != "" {
 		delete(m.st.SeenMsgIDs, m.msgID)
 	}
 	m.auditRef(now, "full", p.ID, innerID)
-
+	if tell {
+		notice = m.receivingFull(p, dropped, now) // §7.5: the sender's vault is told once
+	}
 	if convFull { // the connection's quarter, not the vault, is full
 		if m.st.StorageConvFed == nil {
 			m.st.StorageConvFed = map[string]time.Time{}
@@ -366,6 +368,7 @@ func (m *Manager) stateWarn(now time.Time) {
 		m.st.StorageWarned = false
 		m.dirty = true
 	}
+	m.receivingTick(now)
 	// And for each connection, at 80% of its quarter.
 	quarter := m.stateLimit() / 4
 	for _, id := range sortedKeys(m.st.Connections) {
@@ -549,6 +552,7 @@ func (m *Manager) forgetPeerMarks(id string) {
 			delete(m.st.MsgIDPeer, k)
 		}
 	}
+	delete(m.st.Receiving, id)
 }
 
 // unsavedWait is the write's backoff after a refused write (§7.5): none
@@ -675,7 +679,8 @@ var stateLimitList = map[string]bool{
 	"message.send": false, "presence.query": false, "presence.set": false, "profile.set": false,
 
 	"share.rule.set": false, "tag.merge": false, "tag.set": false, "vote.cast": false,
-	"vote.check": false, "vote.closed": false, "vote.confirm": false, "vote.evidence": false,
+	"vote.check": false, "vote.closed": false, TypeConnReceiving: false, // a connection's: gateConn decides
+	"vote.confirm": false, "vote.evidence": false,
 	"vote.extended": false, "vote.proposal": false, "vote.results.submit": false,
 	"vote.site.sync": false, "wallet.address.new": false, "wallet.address.used": false,
 	"wallet.caps.raise": false, "wallet.caps.set": false, "wallet.create": false,

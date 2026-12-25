@@ -82,10 +82,10 @@ func TestStateFullNoticesOnceADay(t *testing.T) {
 	defer d.m.mu.Unlock()
 	now := d.m.now()
 	for i := range 3 {
-		d.m.stateFull(p, fmt.Sprintf("i%d", i), now, false, now.Add(time.Duration(i)*time.Hour))
-		d.m.stateFull(p, fmt.Sprintf("j%d", i), now, true, now.Add(time.Duration(i)*time.Hour))
+		d.m.stateFull(p, fmt.Sprintf("i%d", i), now, false, true, now.Add(time.Duration(i)*time.Hour))
+		d.m.stateFull(p, fmt.Sprintf("j%d", i), now, true, true, now.Add(time.Duration(i)*time.Hour))
 	}
-	d.m.stateFull(p, "late", now, true, now.Add(25*time.Hour))
+	d.m.stateFull(p, "late", now, true, true, now.Add(25*time.Hour))
 	full, conv := 0, 0
 	for _, a := range sink.got {
 		switch a.Kind {
@@ -356,6 +356,65 @@ func TestStateDeletedCopyAfterReopen(t *testing.T) {
 	if len(sink2.got) != 1 {
 		t.Fatalf("a new message after the reopen: %d", len(sink2.got))
 	}
+}
+
+// H1: a flood of connection.receiving past the limit stays within the
+// reserve: its marks are counted and stop at it.
+func TestStateReceivingFloodBounded(t *testing.T) {
+	a, b, ss := sbPair(t, 1) // nothing fits
+	ss.max = ss.last() + stateConnReserve + 128<<10
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	for round := range 60 {
+		sbMinute(b, round)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			for i := range 60 { // each newer than the last, alternating
+				a.m.sendTo(p, TypeConnReceiving, []byte(fmt.Sprintf(`{"n":%d,"full":%v}`, round*60+i+1, i%2 == 0)), a.m.now())
+			}
+		}
+		a.m.mu.Unlock()
+		pending := srTake(t, a, b)
+		for r := 0; len(pending) > 0 && r < 20; r++ { // the relay delivers again what was not acked
+			var msgs []Message
+			for i, d := range pending {
+				msgs = append(msgs, Message{MsgID: fmt.Sprintf("rf%d-%d-%d", round, r, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+			}
+			c := &fakeCollector{}
+			_ = b.m.ProcessBatch(context.Background(), c, msgs)
+			acked := map[string]bool{}
+			for _, id := range c.acked {
+				acked[id] = true
+			}
+			var left []srDep
+			for i, d := range pending {
+				if !acked[msgs[i].MsgID] {
+					left = append(left, d)
+				}
+			}
+			pending = left
+		}
+		srTake(t, b, a)
+	}
+	if len(ss.refused) != 0 {
+		t.Fatalf("%d writes refused: the notices grew past the reserve", len(ss.refused))
+	}
+	// Its part: the marks within the reserve, and the audit rows of the
+	// drops past it, which the audit's cap bounds (shared by all senders:
+	// card GC #34571).
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	part, rows, rowBytes := b.m.size.conn[id], 0, 0
+	for _, e := range b.m.st.Audit {
+		if e.PeerID == id {
+			rows++
+			rowBytes += len(e.Event) + len(e.PeerID) + len(e.Ref) + 80
+		}
+	}
+	b.m.mu.Unlock()
+	if part-rowBytes > stateConnReserve+8<<10 || rows > AuditMax {
+		t.Fatalf("the connection's part %d (audit rows %d, %d bytes) passed its reserve %d", part, rows, rowBytes, stateConnReserve)
+	}
+
 }
 
 func TestStateNotHeldBackByItsOwnMark(t *testing.T) {

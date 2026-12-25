@@ -50,7 +50,7 @@ var gateConn = map[string]gateClass{
 	// Calls, receipts and the connection's upkeep: within the reserve.
 	"call.answer": gateReserve, "call.end": gateReserve, "call.ice": gateReserve, "call.offer": gateReserve,
 	"call.ringing": gateReserve, "call.update": gateReserve, "message.receipt": gateReserve,
-	"identity.rotate": gateReserve, "connection.approved": gateReserve,
+	"identity.rotate": gateReserve, TypeConnReceiving: gateReserve, "connection.approved": gateReserve,
 	"relay.address.update": gateReserve, "relay.deposit.unopened": gateReserve, "relay.mailbox.closed": gateReserve,
 	"relay.token.issued": gateReserve, "relay.token.refresh": gateReserve,
 	"presence.ping": gateReserve, "presence.pong": gateReserve,
@@ -310,6 +310,9 @@ func (m *Manager) answerExpected(p *Peer, re string) bool {
 	if peer, ok := m.requests[re]; ok && peer == p.ID {
 		return true
 	}
+	if p.Kind == KindConnection && m.receivingAwaits(p, re) {
+		return true // the answer to this vault's notice (§7.5)
+	}
 	return quotaRequest(p, re)
 }
 
@@ -380,6 +383,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	}
 	switch v {
 	case gateAdmit:
+		if p.Kind == KindConnection && !eph && class == gateNormal {
+			m.receivingTaken(p, now) // §7.5: taken in again: the all-clear goes
+		}
 		return 0, false
 	case gateLater:
 		if p.Kind == KindConnection && !eph {
@@ -397,7 +403,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	}
 	switch {
 	case p.Kind == KindConnection:
-		if m.stateFull(p, in.ID, in.TS, conv, now) {
+		// The sender is told when one of its messages is dropped, not its
+		// upkeep past the reserve (§7.5).
+		if m.stateFull(p, in.ID, in.TS, conv, class == gateNormal && in.Re == "", now) {
 			return ackAfterFlush, true // a new notice: acked after the write that holds it
 		}
 	case req:

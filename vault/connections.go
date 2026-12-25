@@ -368,6 +368,17 @@ func peerJSON(p *Peer, now time.Time) []byte {
 		if relayHeldShown(p) {
 			b.Raw("relay_held", relayHeldJSON(p.RelayHold)) // §3.4.2 RK14
 		}
+		if p.NotReceiving != nil { // §7.5
+			b.Raw("not_receiving", strictjson.NewBuilder().String("since", envelope.FormatTS(*p.NotReceiving)).Bytes())
+		}
+		if len(p.NotReceived) > 0 {
+			spans := make([]json.RawMessage, 0, len(p.NotReceived))
+			for _, sp := range p.NotReceived {
+				spans = append(spans, strictjson.NewBuilder().String("from", envelope.FormatTS(sp.From)).String("to", envelope.FormatTS(sp.To)).Bytes())
+			}
+			arr, _ := json.Marshal(spans)
+			b.Raw("not_received", arr)
+		}
 	}
 	if needsAccess(p.Kind) && p.Access != nil && now.Before(p.Access.Expires) {
 		b.String("session_expires_at", envelope.FormatTS(p.Access.Expires))

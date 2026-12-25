@@ -87,6 +87,9 @@ type State struct {
 	// StorageConvWarned: the connections past 80% of their quarter (the
 	// warning came; §7.5).
 	StorageConvWarned map[string]bool `json:"storage_conv_warned,omitempty"`
+	// Receiving: what this vault last told each connection it could not
+	// receive from (§7.5).
+	Receiving map[string]*ReceivingState `json:"receiving,omitempty"`
 	// KeepMarks: per sender, the marks of keep requests admitted past its
 	// reserve, oldest first, at most gateKeepMarks (§7.5).
 	KeepMarks map[string][]string `json:"keep_marks,omitempty"`
@@ -684,6 +687,18 @@ type Peer struct {
 	// RelayHold is §3.4.2 RK14's hold episode toward the peer (relays7.go):
 	// since the first mailbox_unknown; nil when none.
 	RelayHold *RelayHold `json:"relay_hold,omitempty"`
+	// NotReceiving: since when the peer's vault can't receive new messages
+	// (§7.5, connection.receiving: the first dropped message's own ts);
+	// nil once it can. NotReceived: the last periods it couldn't, ended,
+	// so that a message lost in one still shows not confirmed.
+	NotReceiving *time.Time        `json:"not_receiving,omitempty"`
+	NotReceived  []NotReceivedSpan `json:"not_received,omitempty"`
+	// NotReceivingFed: when the member was last told (at most once a day).
+	NotReceivingFed time.Time `json:"not_receiving_fed,omitzero"`
+	// ReceivingN: the highest n of its connection.receiving taken;
+	// ReceivingSent: the highest n this vault has sent it (§7.5).
+	ReceivingN    uint64 `json:"receiving_n,omitempty"`
+	ReceivingSent uint64 `json:"receiving_sent,omitempty"`
 	// Keep is §3.4.2 RK14 step 3's keep of the vault's recent deposits to
 	// the peer, with its drop records and pins (relays8.go).
 	Keep *RelayKeep `json:"keep,omitempty"`

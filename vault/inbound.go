@@ -1790,6 +1790,10 @@ func (m *Manager) handleResponse(p *Peer, in *envelope.Inner, now time.Time) {
 	if p.Kind == KindConnection && m.attUnsupported(p, in, now) {
 		return // a peer without release A answered our attachment's deliver (§10.5.1)
 	}
+	if p.Kind == KindConnection && in.Type == TypeConnReceiving && m.receivingAwaits(p, in.Re) {
+		m.receivingAnswered(p, in) // §7.5: it confirms the state's n
+		return
+	}
 	if fr, ok := m.featureReqs[in.Re]; ok && fr.peer == p.ID {
 		delete(m.featureReqs, in.Re)
 		s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), now: now, inner: in, relayAt: m.relayAt}

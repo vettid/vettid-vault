@@ -414,3 +414,45 @@ func TestStateOrderAfterHeldBackThroughDispatch(t *testing.T) {
 		t.Fatalf("once the first is in, both: %v", got)
 	}
 }
+
+// B5: a sender at its quarter has its own kept answers evicted, oldest
+// first, before it is refused.
+func TestStateOwnAnswersEvictedAtTheQuarter(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.opt.StateLimit = 4 << 20
+	big := make([]byte, 600<<10)
+	for i := 0; i < 2; i++ {
+		k := fmt.Sprintf("%s|old%d", d.devPeer.ID, i)
+		d.m.st.Responses[k] = CachedResponse{Inner: append([]byte(nil), big...), Expires: d.m.now().Add(time.Duration(i) * time.Hour)}
+	}
+	d.m.measureState([]byte(strings.Repeat("x", 1500<<10)))
+	if d.m.size.conn[d.devPeer.ID] <= (4<<20)/4 {
+		t.Fatalf("setup: part %d not past the quarter", d.m.size.conn[d.devPeer.ID])
+	}
+	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "n", Type: "item.create"}, make([]byte, 600), true, false); v != gateAdmit {
+		t.Fatal("refused at the quarter with its own kept answers still there")
+	}
+	if _, ok := d.m.st.Responses[d.devPeer.ID+"|old0"]; ok {
+		t.Fatal("the oldest kept answer not evicted first")
+	}
+}
+
+// B7: a request refused at the gate keeps no answer, under its key or "".
+func TestStateRefusalKeepsNoAnswer(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1 << 20
+	d.m.size = stateSize{used: 1<<20 + stateAllReserve + stateAppReserve + 1, conn: map[string]int{}}
+	d.m.mu.Unlock()
+	r := d.appRequest(t, "connection.update", `{}`)
+	if r == nil || r.Error == nil || r.Error.Code != "limit" {
+		t.Fatalf("setup: %+v", r)
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if len(d.m.st.Responses) != 0 {
+		t.Fatalf("a refusal kept an answer: %d", len(d.m.st.Responses))
+	}
+}

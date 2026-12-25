@@ -24,7 +24,7 @@ const (
 	MetricRelayWaitMax   = "RelayStreamWaitMax"    // longest wait for a stream in this minute and the one before
 	MetricRelayErrors    = "RelayRequestErrors"    // relay requests without an answer since the last record
 	MetricRelayRefused   = "RelayGrowthRefused"    // requests that waited at a connection bound since the last record
-	MetricStateUnsaved   = "VaultStateUnsaved"     // vaults' refused state writes reported since the last record
+	MetricStateUnsaved   = "VaultStateUnsaved"     // alarm.state_unsaved reports (a vault's first refused state write since its last stored one) since the last record
 )
 
 var egressMetricClass = map[string]string{egressRelay: "Relay", egressKMS: "KMS", egressPush: "Push", egressOther: "Other"}

@@ -128,8 +128,8 @@ type InstanceRow struct {
 const EventAlarmCredentialClone = "alarm.credential_clone"
 
 // EventAlarmStateUnsaved is the vault's alarm that a write of its state
-// was refused (VAULT-MESSAGING §7.5, §11.5): sent at once, not after a
-// write. The parent logs it and counts it (VaultStateUnsaved); it writes
+// was refused (VAULT-MESSAGING §7.5): sent at once, not after a write, at
+// the first refusal since the last stored write. The parent logs it and counts it (VaultStateUnsaved); it writes
 // nothing to the vault row and emails nobody.
 const EventAlarmStateUnsaved = "alarm.state_unsaved"
 

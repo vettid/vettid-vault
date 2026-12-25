@@ -372,21 +372,29 @@ func TestRPHeldToTheLimit(t *testing.T) {
 	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
 	for _, c := range []struct {
 		name         string
-		stale        bool
-		heldBefore   time.Duration
+		stale, over  bool
+		since        time.Duration // this hold began this long before the end
+		oldHold      bool          // an earlier hold's audit, a limit ago
 		want         int
 		wantVerdicts string
 	}{
-		{"at the hold's limit", true, HoldLimit, rpToldNotice, ""},
-		{"held less than the limit", true, HoldLimit - time.Hour, rpToldFallback, "note-told@0"},
-		{"not stale", false, HoldLimit, rpToldFallback, "note-told@0"},
+		{"at the hold's limit", true, true, HoldLimit, false, rpToldNotice, ""},
+		{"a note held days after its hold began", true, true, HoldLimit + 10*24*time.Hour, false, rpToldNotice, ""},
+		{"held less than the limit", true, false, HoldLimit - time.Hour, false, rpToldFallback, "note-told@0"},
+		{"an older hold on record, this one not over", true, false, time.Hour, true, rpToldFallback, "note-told@0"},
+		{"over, but ended before the limit", true, true, HoldLimit - time.Hour, false, rpToldFallback, "note-told@0"},
+		{"not stale", false, true, HoldLimit, false, rpToldFallback, "note-told@0"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			w := rpNewWorld(t, 1, false, rpModes{})
 			w.sent[0] = []string{id}
 			w.do(0, func(m *Manager, p *Peer) {
-				m.auditRef(w.f.clk.Add(-c.heldBefore), "deposit_held_mailbox_unknown", p.ID, "")
+				if c.oldHold {
+					m.auditRef(w.f.clk.Add(-HoldLimit-24*time.Hour), "deposit_held_mailbox_unknown", p.ID, "")
+				}
+				m.auditRef(w.f.clk.Add(-time.Hour), "deposit_held_mailbox_unknown", p.ID, "")
 				m.auditRef(w.f.clk, "undelivered_mailbox_unknown", p.ID, id)
+				p.RelayHold = &RelayHold{Since: w.f.clk.Add(-c.since), Over: c.over}
 				if c.stale {
 					p.State = PeerStale
 				}
@@ -422,5 +430,35 @@ func TestRPRRDropBooksDrops(t *testing.T) {
 	}
 	if len(w.tellDropped[x.side]) != 1 {
 		t.Fatal("the telling not booked")
+	}
+}
+
+// At a stale end, toldRef's window ends count as told only with the
+// member's notice under the note's id (R5).
+func TestRPStaleEndWindowNeedsNotice(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	for _, c := range []struct {
+		name   string
+		notice bool
+		want   string
+	}{{"undelivered_window with its notice", true, ""}, {"undelivered_window alone", false, "note-lost@0"}} {
+		t.Run(c.name, func(t *testing.T) {
+			w := rpNewWorld(t, 1, false, rpModes{})
+			w.sent[0] = []string{id}
+			w.f.m(0).auditRef(w.f.clk, "undelivered_window", w.f.id[0], id)
+			if c.notice {
+				w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: id, Feed: true})
+			}
+			if got := strings.Join(w.notesUnaccounted(), ","); got != c.want {
+				t.Fatalf("notesUnaccounted = %q, want %q", got, c.want)
+			}
+			want := 0
+			if c.notice {
+				want = 1
+			}
+			if _, _, _, win := w.noteTally(); win != want {
+				t.Fatalf("window tally %d, want %d", win, want)
+			}
+		})
 	}
 }

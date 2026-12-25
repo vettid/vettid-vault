@@ -173,6 +173,7 @@ var rpTotals struct {
 	// specified (an accepted end, the member told), and excused by a long
 	// lock, split by whether the sender's member was told in the end.
 	specRuns, specNotes                                   int
+	windowRuns, windowNotes                               int // told by undelivered_window, or unconfirmed_late (toldRef)
 	excusedRuns, excusedNotes, excusedTold, excusedUntold int
 }
 var rpJumps = [...]time.Duration{61 * time.Second, 10 * time.Minute, time.Hour + time.Second, 24*time.Hour + time.Second,
@@ -1765,7 +1766,11 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	if w.f.audited(0, "quota_refresh_refused") || w.f.audited(1, "quota_refresh_refused") {
 		rpTotals.refusedRuns++
 	}
-	spec, exc, excTold := w.noteTally()
+	spec, exc, excTold, win := w.noteTally()
+	if win > 0 {
+		rpTotals.windowRuns++
+		rpTotals.windowNotes += win
+	}
 	if spec > 0 {
 		rpTotals.specRuns++
 		rpTotals.specNotes += spec
@@ -1897,6 +1902,7 @@ func TestR29RandomPair(t *testing.T) {
 		t.Logf("%-50s %5d  e.g. %s", k, len(seeds), strings.Join(ss, " "))
 	}
 	t.Logf("notes told as specified (not handled, the member told as the spec states), whatever the run's label: %d in %d runs", rpTotals.specNotes, rpTotals.specRuns)
+	t.Logf("notes told by a window end (undelivered_window, or unconfirmed_late with the peer's stale_or_future), with the member's notice, whatever the run's label: %d in %d runs", rpTotals.windowNotes, rpTotals.windowRuns)
 	t.Logf("notes excused by a long lock (not handled), whatever the run's label: %d in %d runs; the sender's member told %d, nobody told %d",
 		rpTotals.excusedNotes, rpTotals.excusedRuns, rpTotals.excusedTold, rpTotals.excusedUntold)
 	t.Logf("runs in which relay.token.issued delivered a token already revoked (follow-up, not R29-T1): %d", len(rpIssuedRevokedRuns))
@@ -2004,9 +2010,10 @@ func (w *rpWorld) toldHow(s int, id string) int {
 }
 
 // noteTally counts the notes not handled: told as specified (rpToldNotice),
-// and excused by a long lock (ttlExcused), and of those how many the
-// sender's member was told of in the end (any notice under its id).
-func (w *rpWorld) noteTally() (spec, excused, excusedTold int) {
+// told by a window end (toldRef, with the notice) when not so, and
+// excused by a long lock (ttlExcused), and of those how many the sender's
+// member was told of in the end (any notice under its id).
+func (w *rpWorld) noteTally() (spec, excused, excusedTold, window int) {
 	over, single := w.lockShape()
 	for s := 0; s < 2; s++ {
 		if w.f.m(s).st == nil {
@@ -2019,6 +2026,8 @@ func (w *rpWorld) noteTally() (spec, excused, excusedTold int) {
 			}
 			if w.toldHow(s, id) == rpToldNotice {
 				spec++
+			} else if w.toldRef(s, id) && w.noticed(s, id) {
+				window++
 			}
 			if w.ttlExcused(s, id, over, single) {
 				excused++
@@ -2028,24 +2037,21 @@ func (w *rpWorld) noteTally() (spec, excused, excusedTold int) {
 			}
 		}
 	}
-	return spec, excused, excusedTold
+	return spec, excused, excusedTold, window
 }
 
 // heldToLimit reports whether an undelivered_mailbox_unknown at time at,
 // on side s, is the end RK14 "The hold" states: side s ends stale, and
-// its hold began (deposit_held_mailbox_unknown) at least HoldLimit before
-// it. Any other such end (a deposit ended at its first refusal, or at a
-// follow instead of re-addressed) is a fallback, a failure.
+// this hold (the peer's RelayHold) is over, ended at or after its Since
+// plus HoldLimit. Any other such end (a deposit ended at its first
+// refusal, or at a follow instead of re-addressed) is a fallback, a
+// failure; an older hold on record does not count.
 func (w *rpWorld) heldToLimit(s int, at time.Time) bool {
-	if p := w.f.p(s); p == nil || p.State != PeerStale {
+	p := w.f.p(s)
+	if p == nil || p.State != PeerStale || p.RelayHold == nil || !p.RelayHold.Over {
 		return false
 	}
-	for _, a := range w.f.m(s).st.Audit {
-		if a.Event == "deposit_held_mailbox_unknown" && !a.At.After(at.Add(-HoldLimit)) {
-			return true
-		}
-	}
-	return false
+	return !at.Before(p.RelayHold.Since.Add(HoldLimit))
 }
 
 // noticed reports whether side s's member got a notice under note id's

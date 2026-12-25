@@ -126,6 +126,9 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 
 func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) {
 	lim := m.stateLimit()
+	if over := m.size.used + m.size.grown + n - lim; over > 0 {
+		m.stateEvictAnswers(over) // §7.5: kept answers go before anything is refused
+	}
 	measured := m.size.used+n <= lim
 	if m.size.used+m.size.grown+n > lim {
 		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
@@ -164,6 +167,38 @@ func (m *Manager) outboxCost(payload int) int {
 func (m *Manager) stateFits(n int) bool {
 	ok, _ := m.stateRoom("", n)
 	return ok
+}
+
+// stateEvictAnswers drops kept answers (§8.2), oldest first, until about
+// need bytes are freed (§7.5): they are a cache, and go before a message
+// is dropped or a request refused for the whole limit. A copy of their
+// request is still deduplicated, without its answer, as past 24 hours.
+func (m *Manager) stateEvictAnswers(need int) {
+	if len(m.st.Responses) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(m.st.Responses))
+	for k := range m.st.Responses {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return m.st.Responses[keys[i]].Expires.Before(m.st.Responses[keys[j]].Expires) })
+	for _, k := range keys {
+		if need <= 0 {
+			break
+		}
+		r := m.st.Responses[k]
+		sz := responseEntrySize(k, r)
+		suite.Wipe(r.Inner)
+		delete(m.st.Responses, k)
+		m.size.used -= sz
+		if c, _, ok := strings.Cut(k, "|"); ok {
+			if _, counted := m.size.conn[c]; counted {
+				m.size.conn[c] -= sz
+			}
+		}
+		need -= sz
+		m.dirty = true
+	}
 }
 
 // connPastQuarter reports whether a connection's part has reached its

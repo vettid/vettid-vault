@@ -646,15 +646,23 @@ func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
 	d.m.opt.StateLimit = d.m.size.used + d.m.size.grown + stateMarkCost + d.m.stateInCost(probe) + 64
 	d.m.mu.Unlock()
 	_ = d.responses(t) // takes the first answer
+	d.m.mu.Lock()
+	keys0 := map[string]bool{}
+	for k := range d.m.st.Responses {
+		keys0[k] = true
+	}
+	d.m.mu.Unlock()
 	if err := d.send("settings.set", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	d.m.mu.Lock()
-	kept := len(d.m.st.Responses)
-	d.m.mu.Unlock()
-	if kept != kept0+1 {
-		t.Fatalf("an answer that does not fit was kept (%d kept)", kept)
+	for k := range d.m.st.Responses {
+		if !keys0[k] {
+			d.m.mu.Unlock()
+			t.Fatalf("an answer that does not fit was kept (%s)", k)
+		}
 	}
+	d.m.mu.Unlock()
 	if got := len(d.responses(t)); got != 1 {
 		t.Fatalf("the answer was not sent once: %d answers", got)
 	}
@@ -940,5 +948,41 @@ func TestStateQuarterHoldsOutboxAndSends(t *testing.T) {
 	}
 	if err := (&Session{m: d.m}).ConnectionRoom(p.ID); err == nil {
 		t.Fatal("a message to a connection at its quarter was not refused")
+	}
+}
+
+// §7.5: kept answers go, oldest first, before a connection's message is
+// dropped for the whole limit.
+func TestStateEvictsAnswersFirst(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	// Stored text outside the connection's part, so that the whole limit,
+	// not its quarter, is what binds.
+	b.m.mu.Lock()
+	pad := &deliverSink{got: []string{strings.Repeat("a", 400_000)}}
+	b.m.addFeature(pad)
+	b.m.mu.Unlock()
+	for i := range 6 {
+		sbMinute(b, i)
+		if err := sbSendAll(t, a, b, 8, fmt.Sprintf("ev%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		srTake(t, b, a)
+	}
+	b.m.mu.Lock()
+	answers := len(b.m.st.Responses)
+	b.m.opt.StateLimit = b.m.size.used + 512 // room only once answers go
+	b.m.mu.Unlock()
+	if answers == 0 {
+		t.Fatal("setup: no kept answers")
+	}
+	sbMinute(b, 7)
+	if err := sbSendAll(t, a, b, 1, "post"); err != nil {
+		t.Fatal(err)
+	}
+	b.m.mu.Lock()
+	left := len(b.m.st.Responses)
+	b.m.mu.Unlock()
+	if sbAudits(b, "full") != 0 || left >= answers {
+		t.Fatalf("dropped %d, answers %d of %d left", sbAudits(b, "full"), left, answers)
 	}
 }

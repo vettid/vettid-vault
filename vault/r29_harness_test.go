@@ -73,6 +73,25 @@ func TestRPTellingSent(t *testing.T) {
 	}
 }
 
+// RK14 end to end: plain seed 7896570916727821893 has a note re-deposited
+// after its receiver's telling, handled once, and converges. With the
+// tellings ignored the note would not be re-deposited.
+func TestRPRedepositDelivers(t *testing.T) {
+	w := rpRunWorld(t, 7896570916727821893, 40, false, rpModes{relayrot: true})
+	if v := w.verdict(); v != "" {
+		t.Fatalf("verdict %q, want converged", v)
+	}
+	for s := 0; s < 2; s++ {
+		got := w.f.handledIDs(1 - s)
+		for _, a := range w.f.m(s).st.Audit {
+			if a.Event == "redeposit" && got[a.Ref] == 1 {
+				return
+			}
+		}
+	}
+	t.Fatal("no re-deposited note was handled")
+}
+
 // The quiet phase polls each side whatever its queue holds, so each side's
 // unlock drain completes (0.100.6 §12.2), which S1's end waits for. Plain
 // seed 2237194884017522496's rotating side had nothing queued and never

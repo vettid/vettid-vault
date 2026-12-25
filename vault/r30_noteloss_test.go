@@ -903,9 +903,21 @@ func TestR30NoteOracle(t *testing.T) {
 	if lost, res := w.notesLost(); len(lost) != 0 || res != rpCrashToldResidual {
 		t.Fatalf("told after a crash: %v %q, want the residual", lost, res)
 	}
-	// A lost note behind a long lock is not absorbed by the lock class.
+	// Told by its own id (RK14 step 6, §8.3): only the sender's notice counts.
 	w = newW()
-	w.sent[0] = []string{"a"}
+	w.sent[0] = []string{"f"}
+	f.do(1, func(m *Manager, p *Peer) { m.auditRef(f.clk, "keep_unconfirmed", p.ID, "f") })
+	if lost, res := w.notesLost(); len(lost) != 1 || res != "" {
+		t.Fatalf("the receiver's keep_unconfirmed: %v %q, want lost", lost, res)
+	}
+	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "keep_unconfirmed", p.ID, "f") })
+	if lost, res := w.notesLost(); len(lost) != 0 || res != rpToldNoticeResidual {
+		t.Fatalf("told by keep_unconfirmed: %v %q, want the residual", lost, res)
+	}
+	// A lost note behind a long lock is not absorbed by the lock class (a
+	// note of its own: "a" was told above, and a told note is a residual).
+	w = newW()
+	w.sent[0] = []string{"e"}
 	w.locks[1] = long
 	if v := w.verdict(); v != "diverged:note-lost@0" {
 		t.Fatalf("verdict %q, want diverged:note-lost@0 (no lock class)", v)

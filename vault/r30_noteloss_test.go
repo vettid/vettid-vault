@@ -1177,6 +1177,10 @@ func TestR30StaleEndAccountsNotes(t *testing.T) {
 		t.Fatalf("a note gone silently: %v, want note-lost@0", why)
 	}
 	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "undelivered_stale", p.ID, in.ID) })
+	if why := w.notesUnaccounted(); len(why) != 1 || why[0] != "note-lost@0" {
+		t.Fatalf("an audit without the member's notice: %v, want note-lost@0", why)
+	}
+	f.sink[0].got = append(f.sink[0].got, Activity{Kind: NoticeNotDelivered, Ref: in.ID, Feed: true})
 	if why := w.notesUnaccounted(); len(why) != 0 {
 		t.Fatalf("a note told: %v", why)
 	}

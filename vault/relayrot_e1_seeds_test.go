@@ -12,7 +12,7 @@ import (
 // at the next unlock. Each converges with the resend.
 //
 // One of them now runs a note twice. With the relay model's msg_ids
-// ULID-shaped and the quiet phase polling each side, its tellings are sent:
+// ULID-shaped, its tellings are sent:
 // one comes more than 16 days after its receiver processed a note, with a
 // last_msg_id of null, and the re-deposit is run again, since RK14 step 2's
 // dedupe after the telling keeps only the ids §8.2 still holds (the spec

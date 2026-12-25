@@ -1418,6 +1418,11 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 					waiting = true
 				}
 			}
+			for _, a := range m.st.Audit {
+				if a.Ref == id && strings.HasPrefix(a.Event, "undelivered_") {
+					told = true
+				}
+			}
 			if w.toldAny(s, id) {
 				told = true
 			}
@@ -1783,18 +1788,32 @@ func (m *Manager) stOutbox() []*OutboxEntry {
 }
 
 // rpToldNoticeResidual: a run whose only fault is a test.note its sender
-// told by its own id that it may not have been delivered (toldAny): not a
-// silent loss, so counted apart.
+// told its member about by the note's own id (toldAny): not a silent loss,
+// so counted apart.
 const rpToldNoticeResidual = "residual:told (RK14 step 6, §8.3)"
 
-// toldAny reports whether side s told the member, by note id's own ref,
-// that the note may not have been delivered: §3.4.2 RK14 step 6's
-// keep_unconfirmed (message.delivery_unconfirmed), or any of §8.3's
-// undelivered_* (message.not_delivered). A drop record's telling names
-// the record's ref and a count, not the note, so it is not seen here.
+// toldAny reports whether side s's member was told, under note id's own
+// ref, that the note may not have been delivered: a feed notice
+// (message.delivery_unconfirmed or message.not_delivered, ref id) and the
+// audit it comes with, §3.4.2 RK14 step 6's keep_unconfirmed or one of
+// §8.3's undelivered_*. Not undelivered_window: a note past §8.4's 16 days
+// is excused only after a 5xx or a crash (toldRef), so that a regression of
+// the #6875 re-stamp stays a loss. A drop record's telling is shown under
+// its first message's id with a count: that message counts as told, the
+// record's other messages do not (they stay lost: the oracle errs that way).
 func (w *rpWorld) toldAny(s int, id string) bool {
+	audited := false
 	for _, a := range w.f.m(s).st.Audit {
-		if a.Ref == id && (a.Event == "keep_unconfirmed" || strings.HasPrefix(a.Event, "undelivered_")) {
+		if a.Ref == id && (a.Event == "keep_unconfirmed" || strings.HasPrefix(a.Event, "undelivered_") && a.Event != "undelivered_window") {
+			audited = true
+			break
+		}
+	}
+	if !audited || w.f.sink[s] == nil {
+		return false
+	}
+	for _, a := range w.f.sink[s].got {
+		if a.Ref == id && (a.Kind == NoticeUnconfirmed || a.Kind == NoticeNotDelivered) {
 			return true
 		}
 	}

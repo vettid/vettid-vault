@@ -911,6 +911,10 @@ func TestR30NoteOracle(t *testing.T) {
 		t.Fatalf("the receiver's keep_unconfirmed: %v %q, want lost", lost, res)
 	}
 	f.do(0, func(m *Manager, p *Peer) { m.auditRef(f.clk, "keep_unconfirmed", p.ID, "f") })
+	if lost, res := w.notesLost(); len(lost) != 1 || res != "" {
+		t.Fatalf("keep_unconfirmed with no notice to the member: %v %q, want lost", lost, res)
+	}
+	f.sink[0].got = append(f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: "f", Feed: true})
 	if lost, res := w.notesLost(); len(lost) != 0 || res != rpToldNoticeResidual {
 		t.Fatalf("told by keep_unconfirmed: %v %q, want the residual", lost, res)
 	}

@@ -447,10 +447,10 @@ type Manager struct {
 	featureNames map[string]bool
 
 	ephemeralSeen map[string]time.Time
-	rates         map[string]*rateWindow
-	requests      map[string]string    // our outstanding request inner id -> peer id
-	requestTypes  map[string]string    // ... -> type
-	quotaAsk      map[string]*quotaAsk // peer id -> its quota refreshes (memory: a restart asks again)
+	buckets       map[string]*peerBucket // §7.3 (0.100.33): in memory, full at each start
+	requests      map[string]string      // our outstanding request inner id -> peer id
+	requestTypes  map[string]string      // ... -> type
+	quotaAsk      map[string]*quotaAsk   // peer id -> its quota refreshes (memory: a restart asks again)
 	// volatile holds deposits that must never reach vault state (responses
 	// carrying secret values, TypeSpec.Volatile); drained after the
 	// durable outbox, dropped on failure or lock.
@@ -985,7 +985,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		opt:      o, now: o.Now, st: st, hdr: hdr, dek: dek,
 		sessions: map[string]*handshake.Keyring{}, reqEpochs: map[string]*handshake.Epoch{},
 		awaiting: map[string]*handshake.Responder{}, outgoing: map[string]*handshake.Initiator{},
-		ephemeralSeen: map[string]time.Time{}, rates: map[string]*rateWindow{}, requests: map[string]string{}, requestTypes: map[string]string{},
+		ephemeralSeen: map[string]time.Time{}, requests: map[string]string{}, requestTypes: map[string]string{},
 		unlockID: newUnlockID(),
 		runWake:  make(chan struct{}),
 	}

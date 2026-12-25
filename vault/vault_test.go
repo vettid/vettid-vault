@@ -753,18 +753,40 @@ func TestEphemeralClass(t *testing.T) {
 	}
 }
 
-// §7.3: more than 60 durable messages per minute from a peer are dropped.
-func TestPeerRateLimit(t *testing.T) {
-	m := &Manager{rates: map[string]*rateWindow{}}
+// §7.3 (0.100.33): a connection's bucket holds 2,000 and refills at 60 a
+// minute; receipts and statuses take from a bucket of their own.
+func TestPeerRateBucket(t *testing.T) {
+	m := &Manager{}
 	now := time.Now()
 	n := 0
-	for range 100 {
-		if m.rateAllow("p", now) {
+	for range PeerBucketSize + 100 {
+		if m.bucketTake("p", "message.deliver", now) {
 			n++
 		}
 	}
-	if n != PeerRateLimit || !m.rateAllow("p", now.Add(time.Minute)) {
-		t.Fatalf("allowed %d", n)
+	if n != PeerBucketSize {
+		t.Fatalf("a full bucket took %d", n)
+	}
+	if !m.bucketTake("p", "message.receipt", now) || !m.bucketTake("p", TypeAttStatus, now) {
+		t.Fatal("receipts used up by messages")
+	}
+	if m.bucketTake("p", "message.deliver", now.Add(500*time.Millisecond)) {
+		t.Fatal("refilled within a second")
+	}
+	took := 0
+	for range 100 {
+		if m.bucketTake("p", "message.deliver", now.Add(time.Minute)) {
+			took++
+		}
+	}
+	if took != PeerBucketRefill {
+		t.Fatalf("a minute refilled %d, want %d", took, PeerBucketRefill)
+	}
+	if !m.bucketTake("q", "message.deliver", now) {
+		t.Fatal("another connection's bucket is shared")
+	}
+	if m2 := (&Manager{}); m2.rateBucket("p", now).msg != PeerBucketSize {
+		t.Fatal("a new start's bucket is not full")
 	}
 }
 

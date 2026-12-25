@@ -1215,10 +1215,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp, m.relayRotation())
 	}
-	if !eph && p.Kind == KindConnection && !m.rateAllow(p.ID, now) {
-		m.audit(now, "rate_limited", p.ID) // §7.3: acked, dropped, audited
-		return ackAfterFlush
-	}
 	key := p.ID + "|" + in.ID
 	// Volatile responses (§8.2) also to an agent whose grant covers the
 	// type (LEASH decides below): an agent's answer is never cached either.
@@ -1231,6 +1227,17 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			if cr, ok := m.st.Responses[key]; ok {
 				m.resendCached(p, cr.Inner)
 			}
+			return ackAfterFlush
+		}
+		// §7.3 (0.100.33): a connection's member messages, receipts and
+		// statuses take from its buckets, after the dedupe check and the ts
+		// window (a copy, or a message refused for its ts, takes nothing)
+		// and before the inner id is recorded, so that a later copy is not
+		// taken for one already handled. Upkeep takes from neither: the
+		// token's quota bounds it. Past the bucket: acked, dropped and
+		// audited; neither member is told (§8.3 Residuals).
+		if p.Kind == KindConnection && !inboundUpkeep(in.Type) && !m.bucketTake(p.ID, in.Type, now) {
+			m.auditRef(now, "rate_limited", p.ID, in.ID)
 			return ackAfterFlush
 		}
 		if !volatile {
@@ -1721,25 +1728,6 @@ func (m *Manager) auditPeer(now time.Time, event, peer, ref string, conn bool) {
 	if n := len(m.st.Audit); n > AuditMax {
 		m.st.Audit = append([]AuditEntry(nil), m.st.Audit[n-AuditMax:]...)
 	}
-}
-
-// rateWindow counts durable messages per peer per minute (§7.3).
-type rateWindow struct {
-	start time.Time
-	n     int
-}
-
-// PeerRateLimit is the durable-message limit per peer per minute (§7.3).
-const PeerRateLimit = 60
-
-func (m *Manager) rateAllow(peer string, now time.Time) bool {
-	w := m.rates[peer]
-	if w == nil || now.Sub(w.start) >= time.Minute {
-		w = &rateWindow{start: now}
-		m.rates[peer] = w
-	}
-	w.n++
-	return w.n <= PeerRateLimit
 }
 
 // prune drops expired dedupe, response-cache and ephemeral entries.

@@ -451,3 +451,45 @@ func TestReceivingFlapsMerge(t *testing.T) {
 		t.Fatalf("flaps pushed the long period out: %+v", p.NotReceived)
 	}
 }
+
+// The peer has taken a higher n (this vault restored from an older copy):
+// its answer makes this vault number above it and send again, and that
+// settles in one round.
+func TestReceivingRenumber(t *testing.T) {
+	a, b, _ := sbPair(t, 1)
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		p.ReceivingN = 10
+	}
+	a.m.mu.Unlock()
+	sbSend(t, a, b, 1, "n1")
+	pump(t, b, a) // n=1: older than 10, answered 10
+	if since, _ := rcvFlag(a); since != nil {
+		t.Fatal("setup: an older n marked")
+	}
+	pump(t, a, b) // b numbers 11 and sends again
+	if rs := rcvState(b); rs == nil || rs.N != 11 {
+		t.Fatalf("not renumbered: %+v", rs)
+	}
+	pump(t, b, a)
+	if since, _ := rcvFlag(a); since == nil {
+		t.Fatal("the renumbered state not taken")
+	}
+	pump(t, a, b)
+	if rs := rcvState(b); rs == nil || rs.Confirmed != 11 {
+		t.Fatalf("not confirmed after the renumber: %+v", rs)
+	}
+}
+
+// Upkeep dropped past the reserve, or an answer to nothing, tells nothing.
+func TestReceivingNotForUpkeep(t *testing.T) {
+	_, b, _ := sbPair(t, 1)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	for _, p := range b.m.st.Connections {
+		b.m.stateFull(p, "u1", b.m.now(), false, false, b.m.now())
+	}
+	if len(b.m.st.Receiving) != 0 {
+		t.Fatal("an upkeep drop told the sender")
+	}
+}

@@ -164,7 +164,7 @@ func (m *Manager) receivingAnswered(p *Peer, in *envelope.Inner) {
 	n := rs.N
 	if in.Error == nil {
 		if o, err := strictjson.ParseObject(in.Body); err == nil {
-			if v, err := o.Uint("n", 0, 1<<53); err == nil {
+			if v, err := o.Uint("n", 0, 1<<53-1); err == nil { // room to number above it
 				n = v
 			}
 		}

@@ -398,7 +398,12 @@ func (f *deliverSink) Handle(_ context.Context, s *Session, in *envelope.Inner) 
 		return nil, err
 	}
 	f.got = append(f.got, b.Text)
-	s.NotifyDevices("x.new", in.Body)
+	// The copy to each device is longer than the input (as message.new
+	// carries more than message.deliver), so that it can pad to a larger
+	// bucket.
+	copy, _ := json.Marshal(map[string]string{"connection_id": s.From().ID, "message_id": in.ID, "text": b.Text,
+		"sent_at": "2026-12-25T00:00:00.000Z", "direction": "in", "kind": "x.new.with.a.longer.name"})
+	s.NotifyDevices("x.new", copy)
 	return nil, nil
 }
 
@@ -407,7 +412,7 @@ func (f *deliverSink) Handle(_ context.Context, s *Session, in *envelope.Inner) 
 // and sent to each device, the state's real growth, as the next write
 // encodes it, never exceeds what the inputs were estimated at.
 func TestStateEstimateBoundsGrowth(t *testing.T) {
-	a, b, _ := sbPair(t, 0)
+	a, b, ss := sbPair(t, 0)
 	b.m.mu.Lock()
 	b.m.addFeature(&deliverSink{})
 	devices := len(b.m.st.Devices)
@@ -421,11 +426,14 @@ func TestStateEstimateBoundsGrowth(t *testing.T) {
 		b.m.mu.Lock()
 		before, est0 := b.m.size.used, b.m.size.estimated
 		b.m.mu.Unlock()
+		ss.mu.Lock()
+		writes0 := len(ss.stored)
+		ss.mu.Unlock()
 		n := 1 + r.IntN(12)
 		a.m.mu.Lock()
 		for _, p := range a.m.st.Connections {
 			for range n {
-				text := strings.Repeat(string("<a\x01\u2028"[r.IntN(4)]), r.IntN(3000))
+				text := strings.Repeat(string("<a\x01\u2028"[r.IntN(4)]), r.IntN(17000))
 				body, _ := json.Marshal(map[string]string{"text": text})
 				a.m.sendTo(p, "x.deliver", body, a.m.now())
 			}
@@ -439,8 +447,19 @@ func TestStateEstimateBoundsGrowth(t *testing.T) {
 			t.Fatal(err)
 		}
 		b.m.mu.Lock()
-		after, grown := b.m.size.used, b.m.size.estimated-est0
+		grown := b.m.size.estimated - est0
 		b.m.mu.Unlock()
+		// The batch's largest write (before its drain sends the outbox):
+		// what the estimate must bound. A write's object is the state's
+		// encoding, sealed (a fixed overhead, the same before and after).
+		ss.mu.Lock()
+		largest := 0
+		for _, n := range ss.stored[writes0:] {
+			largest = max(largest, n)
+		}
+		last := ss.stored[writes0-1]
+		ss.mu.Unlock()
+		after := before + largest - last
 		if grown == 0 || after-before > grown {
 			t.Fatalf("round %d: %d inputs grew the state by %d, estimated %d", round, n, after-before, grown)
 		}
@@ -516,4 +535,50 @@ func TestStateAtTheLimitUnlocksAgain(t *testing.T) {
 		t.Fatalf("%d writes refused", len(ss.refused))
 	}
 	t.Logf("limit %d, object limit %d, last stored %d", lim, ss.max, ss.last())
+}
+
+// §7.5: an answer that does not fit under the limit is not kept for
+// copies (nor stored in the outbox): it is sent once from memory.
+func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
+	d := newDevFixture(t)
+	_ = d.responses(t)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1 << 30
+	kept0 := len(d.m.st.Responses)
+	d.m.mu.Unlock()
+	if err := d.send("vault.status", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	d.m.mu.Lock()
+	if len(d.m.st.Responses) != kept0+1 {
+		d.m.mu.Unlock()
+		t.Fatal("setup: an answer that fits was not kept")
+	}
+	d.m.opt.StateLimit = d.m.size.used + 64 // room for the request, none for its answer
+	d.m.mu.Unlock()
+	_ = d.responses(t) // takes the first answer
+	if err := d.send("vault.status", []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	d.m.mu.Lock()
+	kept := len(d.m.st.Responses)
+	d.m.mu.Unlock()
+	if kept != kept0+1 {
+		t.Fatalf("an answer that does not fit was kept (%d kept)", kept)
+	}
+	if got := len(d.responses(t)); got != 1 {
+		t.Fatalf("the answer was not sent once: %d answers", got)
+	}
+}
+
+// §7.5: every outbox entry counts when it is queued.
+func TestStateOutboxCounted(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	g0 := d.m.size.grown
+	d.m.queue(&OutboxEntry{ID: "x", Op: OpDeposit, PeerID: "nobody", Payload: make([]byte, 30000)})
+	if d.m.size.grown-g0 < 40000 {
+		t.Fatalf("a 30,000-byte entry counted %d", d.m.size.grown-g0)
+	}
 }

@@ -121,14 +121,20 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 	return true, false
 }
 
-// stateInCost bounds what a message adds to the state, as stored, from
-// raw, its sealed envelope (longer than its plaintext): its text escaped
-// (at most six bytes a byte), a copy for each device (message.new, sealed
-// and in base64: at most two bytes a byte), and its marks and kept answer.
+// stateInCost bounds what an input itself adds to the state, as stored,
+// from raw, its sealed envelope (longer than its plaintext): its text
+// escaped (at most six bytes a byte) and its marks. What its handling
+// sends (an answer, a copy to each device, a profile to each connection)
+// is counted where it is made: each outbox entry when it is queued, a
+// kept answer when it is kept (§7.5).
 func (m *Manager) stateInCost(raw []byte) int { return m.stateInCostN(len(raw)) }
 
-func (m *Manager) stateInCostN(n int) int {
-	return (6+2*len(m.st.Devices))*n + stateMarkCost
+func (m *Manager) stateInCostN(n int) int { return 6*n + stateMarkCost }
+
+// outboxCost bounds an outbox entry's stored size: its payload in base64
+// and its other fields.
+func (m *Manager) outboxCost(payload int) int {
+	return base64.StdEncoding.EncodedLen(payload) + 768
 }
 
 // stateFits reports whether n more bytes fit under the limit, and takes

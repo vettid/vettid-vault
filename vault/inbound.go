@@ -1596,14 +1596,23 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 		c.Body = cached
 		keep = &c
 	}
-	if m.stateNoCache {
-		// §7.5: past the state's limit, a request on the list of what
-		// still goes through is answered, its answer not kept for copies.
-	} else if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
-		if old, ok := m.st.Responses[key]; ok {
-			suite.Wipe(old.Inner) // replaced: the older answer's plaintext goes
+	// §7.5: an answer is kept for copies only while it fits under the
+	// state's limit (counted then); one that does not fit, or any answer
+	// past the limit to a request on the list of what still goes through,
+	// is neither kept nor stored in the outbox: it is sent once from memory.
+	fromMemory := m.stateNoCache
+	if !fromMemory {
+		if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
+			if !m.stateFits(responseEntrySize(key, CachedResponse{Inner: j}) + m.outboxCost(len(j))) {
+				suite.Wipe(j)
+				fromMemory = true
+			} else {
+				if old, ok := m.st.Responses[key]; ok {
+					suite.Wipe(old.Inner) // replaced: the older answer's plaintext goes
+				}
+				m.st.Responses[key] = CachedResponse{Inner: j, Expires: now.Add(ResponseRetention)}
+			}
 		}
-		m.st.Responses[key] = CachedResponse{Inner: j, Expires: now.Add(ResponseRetention)}
 	}
 	if keep != out && sentOnce {
 		// The answer holds what the vault must never keep (a pairing code,
@@ -1623,6 +1632,10 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 		// retransmission gets the cache's copy. The handler's bytes are
 		// wiped either way (above; holdCallMsg keeps a copy).
 		m.holdCallMsg(p, out, holdCall, false, "", now)
+		return
+	}
+	if fromMemory {
+		m.depositOnce(p, out)
 		return
 	}
 	m.sealAndQueue(p, out)

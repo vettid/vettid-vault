@@ -1,6 +1,7 @@
 package leash
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/vettid/vettid-vault/features/itemspec"
 	"github.com/vettid/vettid-vault/internal/featuretest"
 	"github.com/vettid/vettid-vault/vault"
+	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
 // setFolders gives the agent's item the run way, git pinned, each false,
@@ -281,5 +283,145 @@ func TestRunFoldersUnapprovedForbidden(t *testing.T) {
 		if res.Code != "forbidden" || r.it.used[r.wifi] != 0 {
 			t.Fatalf("%s unapproved: %q, used %d", extra, res.Code, r.it.used[r.wifi])
 		}
+	}
+}
+
+// approvedS is approved with the session kept, for its cached copy.
+func (r *rig) approvedS(now time.Time, body string, note json.RawMessage) (json.RawMessage, *vault.Session, error) {
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "agent.request", TS: now, Body: json.RawMessage(body)}
+	from, _ := r.h.Device(agent)
+	s := vault.NewApprovedSession(context.Background(), r.h, from, now, in, note)
+	out, err := r.f.Handle(context.Background(), s, in)
+	return out, s, err
+}
+
+// §10.11 (0.100.31): the answer to an item.run with a cwd, non-empty
+// inputs or an output carries folders, the matched entries its approval
+// showed ({} for inputs only); a plain run's answer has none. The cached
+// copy has neither value nor folders.
+func TestRunAnswerFolders(t *testing.T) {
+	cases := []struct{ name, extra, folders string }{
+		{"cwd", `,"cwd":"/home/al/work/site"`, `{"cwd":{"path":"/home/al/work","write":false}}`},
+		{"inputs", `,"inputs":[{"path":"/home/al/work/a.pdf","size":3}]`, `{}`},
+		{"output", `,"output":{"folder":"/home/al/out/sub","names":["r.pdf"]}`, `{"output":{"path":"/home/al/out","write":true}}`},
+		{"all", `,"cwd":"/home/al/work","inputs":[{"path":"/home/al/work/a","size":0}],"output":{"folder":"/home/al/out","names":["x"]}`,
+			`{"cwd":{"path":"/home/al/work","write":false},"output":{"path":"/home/al/out","write":true}}`},
+		{"empty inputs and a cwd", `,"cwd":"/home/al/out","inputs":[]`, `{"cwd":{"path":"/home/al/out","write":true}}`},
+	}
+	for _, c := range cases {
+		r := newRig(t)
+		r.rule(t, Auto, 0, 60, r.wifi)
+		r.setFolders(r.wifi, 3, workRO, outRW)
+		body := runBody(r.wifi, "/usr/bin/git", shaA, c.extra)
+		d, held := r.decideS(t0, body)
+		if d != vault.AgentAsk {
+			t.Fatalf("%s: %v", c.name, d)
+		}
+		// The answer carries what the approval showed.
+		if shown := foldersOf(held.HeldApproval().Folders); shown != c.folders {
+			t.Fatalf("%s: approval showed %s, want %s", c.name, shown, c.folders)
+		}
+		out, s, err := r.approvedS(t0, body, held.HeldApproval().Note)
+		want := `{"item_id":"` + r.wifi + `","field_id":"f1","value":"hunter22","folders":` + c.folders + `}`
+		if err != nil || string(out) != want {
+			t.Fatalf("%s: %s %v, want %s", c.name, out, err, want)
+		}
+		if got, want := string(s.CachedResponseBody()), `{"item_id":"`+r.wifi+`","field_id":"f1","withheld":true}`; got != want {
+			t.Fatalf("%s: cached %s, want %s", c.name, got, want)
+		}
+	}
+	// A plain run, allowed at once, and one with an empty inputs list: no
+	// folders.
+	for _, extra := range []string{"", `,"inputs":[]`} {
+		r := newRig(t)
+		r.rule(t, Auto, 0, 60, r.wifi)
+		r.setFolders(r.wifi, 1, workRO)
+		res := featuretest.Call(r.f, r.h, t0, vault.KindAgent, "agent.request", runBody(r.wifi, "/usr/bin/git", shaA, extra))
+		if want := `{"item_id":"` + r.wifi + `","field_id":"f1","value":"hunter22"}`; !res.OK() || string(res.Body) != want {
+			t.Fatalf("plain %q: %q %s, want %s", extra, res.Code, res.Body, want)
+		}
+	}
+	// A plain run approved (each): no folders either.
+	r := newRig(t)
+	r.rule(t, Auto, 0, 60, r.wifi)
+	r.setRun(r.wifi, 1, true, itemspec.Program{Program: "/usr/bin/git", SHA256: shaA, Path: "/usr/bin/git"})
+	body := runBody(r.wifi, "/usr/bin/git", shaA, "")
+	_, held := r.decideS(t0, body)
+	if out, err := r.approved(t0, body, held.HeldApproval().Note); err != nil || strings.Contains(string(out), "folders") {
+		t.Fatalf("each, no cwd: %s %v", out, err)
+	}
+}
+
+// §10.11 (0.100.31): a run held while its entry's write was turned on is
+// referred again; approved again, its answer carries the entry as the new
+// approval showed it, never the old one.
+func TestRunAnswerFoldersAfterWriteChanged(t *testing.T) {
+	r := newRig(t)
+	r.rule(t, Auto, 0, 60, r.wifi)
+	r.setFolders(r.wifi, 1, workRO, outRW)
+	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"cwd":"/home/al/work"`)
+	_, held := r.decideS(t0, body)
+	r.setFolders(r.wifi, 2, itemspec.Folder{Path: "/home/al/work", Write: true}, outRW)
+	_, err := r.approved(t0, body, held.HeldApproval().Note)
+	var ra *vault.ReferAgainError
+	if !errors.As(err, &ra) {
+		t.Fatalf("not referred again: %v", err)
+	}
+	if got := foldersOf(ra.Approval.Folders); got != `{"cwd":{"path":"/home/al/work","write":true}}` {
+		t.Fatalf("the new approval shows %s", got)
+	}
+	out, err := r.approved(t0, body, ra.Approval.Note)
+	if want := `"folders":{"cwd":{"path":"/home/al/work","write":true}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+		t.Fatalf("approved again: %s %v, want ...%s", out, err, want)
+	}
+	// And back to read only: referred again, then answered write false.
+	r.setFolders(r.wifi, 3, workRO, outRW)
+	if _, err := r.approved(t0, body, ra.Approval.Note); !errors.As(err, &ra) {
+		t.Fatalf("write off: not referred again: %v", err)
+	}
+	out, err = r.approved(t0, body, ra.Approval.Note)
+	if want := `"folders":{"cwd":{"path":"/home/al/work","write":false}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+		t.Fatalf("write off, approved: %s %v, want ...%s", out, err, want)
+	}
+}
+
+// §10.11 (0.100.31): a run that spends its rule's last use still gets
+// folders in its answer, though the item then leaves the agent's catalog.
+func TestRunAnswerFoldersLastUse(t *testing.T) {
+	r := newRig(t)
+	r.rule(t, Auto, 1, 60, r.wifi)
+	r.setFolders(r.wifi, 1, workRO, outRW)
+	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"output":{"folder":"/home/al/out","names":["x"]}`)
+	_, held := r.decideS(t0, body)
+	out, err := r.approved(t0, body, held.HeldApproval().Note)
+	if want := `"value":"hunter22","folders":{"output":{"path":"/home/al/out","write":true}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+		t.Fatalf("last use: %s %v, want ...%s", out, err, want)
+	}
+	if _, ok := r.it.AgentWays(agent, r.f.AgentRules(t0), r.wifi); ok || r.it.used[r.wifi] != 1 {
+		t.Fatal("the item is still in the catalog after its last use")
+	}
+}
+
+// §10.11 (0.100.31): a run that records its pin on approval
+// (program_unrecorded) in a member folder is answered the folders its
+// approval showed, with the pin recorded; a path with characters JSON
+// may escape is sent as the approval showed it.
+func TestRunAnswerFoldersRecordsPin(t *testing.T) {
+	r := newRig(t)
+	r.rule(t, Auto, 0, 60, r.wifi)
+	r.setRun(r.wifi, 1, false, itemspec.Program{Program: "git"}) // no pin yet
+	rd := itemspec.Folder{Path: "/home/al/R&D <a>"}
+	r.it.ways[[2]string{agent, r.wifi}].Run.Folders = []itemspec.Folder{rd}
+	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"cwd":"/home/al/R&D <a>/x"`)
+	d, held := r.decideS(t0, body)
+	if d != vault.AgentAsk || strings.Join(held.HeldApproval().Flags, ",") != "program_unrecorded,member_folder" {
+		t.Fatalf("held: %v %+v", d, held.HeldApproval())
+	}
+	out, err := r.approved(t0, body, held.HeldApproval().Note)
+	if want := `"value":"hunter22","folders":{"cwd":{"path":"/home/al/R&D <a>","write":false}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+		t.Fatalf("answer: %s %v, want ...%s", out, err, want)
+	}
+	if w := r.stored(r.wifi); w.Version != 2 || w.Run.Programs[0].SHA256 != shaA {
+		t.Fatalf("pin not recorded: v%d %+v", w.Version, w.Run.Programs[0])
 	}
 }

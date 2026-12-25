@@ -756,43 +756,84 @@ func TestEphemeralClass(t *testing.T) {
 // §7.3 (0.100.33): a connection's bucket holds 2,000 and refills at 60 a
 // minute; receipts and statuses take from a bucket of their own.
 func TestPeerRateBucket(t *testing.T) {
-	m := &Manager{}
+	if PeerBucketSize != 2000 || PeerBucketRefill != 60 || peerBucketCost != time.Second {
+		t.Fatal("§7.3: 2,000 a bucket, 60 a minute")
+	}
 	now := time.Now()
-	n := 0
-	for range PeerBucketSize + 100 {
+	take := func(m *Manager, typ string, upkeep bool, at time.Time, k int) (n int) {
+		for range k {
+			if m.bucketTake("p", typ, upkeep, at) {
+				n++
+			}
+		}
+		return n
+	}
+	for _, c := range []struct {
+		name   string
+		typ    string
+		upkeep bool
+	}{{"messages", "message.deliver", false}, {"receipts", "message.receipt", false}, {"statuses", TypeAttStatus, false}, {"upkeep", "identity.rotate", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			m := &Manager{}
+			if n := take(m, c.typ, c.upkeep, now, 2100); n != 2000 {
+				t.Fatalf("a full bucket took %d", n)
+			}
+			if take(m, c.typ, c.upkeep, now.Add(999*time.Millisecond), 1) != 0 {
+				t.Fatal("refilled within a second")
+			}
+			if n := take(m, c.typ, c.upkeep, now.Add(time.Minute), 100); n != 60 {
+				t.Fatalf("a minute refilled %d, want 60", n)
+			}
+			if n := take(m, c.typ, c.upkeep, now.Add(240*time.Hour), 2100); n != 2000 {
+				t.Fatalf("ten days refilled %d, want the bucket's 2,000", n)
+			}
+		})
+	}
+	t.Run("kinds apart", func(t *testing.T) {
+		m := &Manager{}
+		take(m, "message.deliver", false, now, 2000)
+		if !m.bucketTake("p", "message.receipt", false, now) || !m.bucketTake("p", TypeAttStatus, false, now) || !m.bucketTake("p", "profile.update", true, now) {
+			t.Fatal("receipts or upkeep used up by messages")
+		}
+		if !m.bucketTake("q", "message.deliver", false, now) {
+			t.Fatal("another connection's bucket is shared")
+		}
+	})
+	t.Run("no rounding", func(t *testing.T) { // nine in steps of 100 ms after an empty bucket, then one at a second
+		m := &Manager{}
+		take(m, "profile.update", true, now, 2000)
+		for i := 1; i <= 9; i++ {
+			m.bucketTake("p", "profile.update", true, now.Add(time.Duration(i)*100*time.Millisecond))
+		}
+		if !m.bucketTake("p", "message.deliver", false, now.Add(time.Second)) {
+			t.Fatal("a message dropped")
+		}
+		take(m, "message.deliver", false, now.Add(time.Second), 2000)
+		if !m.bucketTake("p", "message.deliver", false, now.Add(2*time.Second)) {
+			t.Fatal("a second's refill lost")
+		}
+	})
+	t.Run("clock set back", func(t *testing.T) {
+		m := &Manager{}
+		take(m, "message.deliver", false, now.Add(time.Hour), 2000)
 		if m.bucketTake("p", "message.deliver", false, now) {
-			n++
+			t.Fatal("credit from a clock set back")
+		}
+		if !m.bucketTake("p", "message.deliver", false, now.Add(time.Second)) {
+			t.Fatal("no refill after a clock set back")
+		}
+	})
+	for typ, want := range map[string]bool{"relay.token.issued": true, "relay.address.update": true, "relay.mailbox.closed": true,
+		"relay.deposit.unopened": true, "profile.update": true, "identity.rotate": true, "call.update": true, "connection.removed": true,
+		"vault.held": false, "message.deliver": false, "message.receipt": false, "att.x": false} {
+		if inboundUpkeep(typ, true) != want {
+			t.Errorf("inboundUpkeep(%s) = %v", typ, !want)
 		}
 	}
-	if n != PeerBucketSize {
-		t.Fatalf("a full bucket took %d", n)
+	if inboundUpkeep("relay.unknown", false) {
+		t.Error("an unknown relay type is upkeep")
 	}
-	if !m.bucketTake("p", "message.receipt", false, now) || !m.bucketTake("p", TypeAttStatus, false, now) {
-		t.Fatal("receipts used up by messages")
-	}
-	if m.bucketTake("p", "message.deliver", false, now.Add(500*time.Millisecond)) {
-		t.Fatal("refilled within a second")
-	}
-	took := 0
-	for range 100 {
-		if m.bucketTake("p", "message.deliver", false, now.Add(time.Minute)) {
-			took++
-		}
-	}
-	if took != PeerBucketRefill {
-		t.Fatalf("a minute refilled %d, want %d", took, PeerBucketRefill)
-	}
-	if !m.bucketTake("q", "message.deliver", false, now) {
-		t.Fatal("another connection's bucket is shared")
-	}
-	if !m.bucketTake("p", "identity.rotate", true, now) {
-		t.Fatal("upkeep used up by messages")
-	}
-	if inboundUpkeep("relay.unknown", false) || !inboundUpkeep("relay.token.issued", true) || !inboundUpkeep("profile.update", true) ||
-		inboundUpkeep("message.deliver", true) || inboundUpkeep("att.x", true) {
-		t.Fatal("inboundUpkeep")
-	}
-	if m2 := (&Manager{}); m2.rateBucket("p", now).msg != PeerBucketSize || m2.rateBucket("p", now).upk != PeerBucketSize {
+	if m2 := (&Manager{}); m2.rateBucket("p", now).msg != peerBucketCap || m2.rateBucket("p", now).upk != peerBucketCap || m2.rateBucket("p", now).rcpt != peerBucketCap {
 		t.Fatal("a new start's bucket is not full")
 	}
 }

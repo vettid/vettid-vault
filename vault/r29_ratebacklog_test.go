@@ -1,8 +1,13 @@
 package vault
 
 import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
 )
 
 // A backlog P drains after a lock is not dropped by §7.3's per-peer
@@ -70,7 +75,7 @@ func TestRateLimitFloodBounded(t *testing.T) {
 	pid := ""
 	w.do(p, func(m *Manager, peer *Peer) {
 		pid = peer.ID
-		m.buckets = map[string]*peerBucket{pid: {msg: 3, rcpt: PeerBucketSize, upk: PeerBucketSize, at: w.f.clk}}
+		m.buckets = map[string]*peerBucket{pid: {msg: 3 * peerBucketCost, rcpt: peerBucketCap, upk: peerBucketCap, at: w.f.clk}}
 	})
 	for i := 0; i < 5; i++ {
 		w.exec(rpAction{Op: rpSend, A: q}, nil)
@@ -121,7 +126,7 @@ func TestRateLimitCopyTakesNothing(t *testing.T) {
 	w := rpNewWorld(t, 34108, false, rpModes{lost: true})
 	const p, q = 0, 1
 	w.do(p, func(m *Manager, peer *Peer) {
-		m.buckets = map[string]*peerBucket{peer.ID: {msg: 2, rcpt: PeerBucketSize, upk: PeerBucketSize, at: w.f.clk.Add(time.Hour)}}
+		m.buckets = map[string]*peerBucket{peer.ID: {msg: 2 * peerBucketCost, rcpt: peerBucketCap, upk: peerBucketCap, at: w.f.clk.Add(time.Hour)}}
 	})
 	w.fail[q] = 1 // X: stored, its answer lost
 	w.exec(rpAction{Op: rpSend, A: q}, nil)
@@ -149,4 +154,159 @@ func TestRateLimitCopyTakesNothing(t *testing.T) {
 			t.Fatal("a message dropped: the copy took from the bucket")
 		}
 	}
+}
+
+// rbDep is a deposit taken from the relay, undelivered.
+type rbDep struct {
+	payload []byte
+	jti     string
+}
+
+// rbTake flushes from's deposits to to's mailbox and returns them,
+// undelivered.
+func rbTake(t *testing.T, from, to *devFixture) []rbDep {
+	t.Helper()
+	from.m.mu.Lock()
+	from.m.flushThenDrain(context.Background())
+	from.m.mu.Unlock()
+	from.relay.mu.Lock()
+	defer from.relay.mu.Unlock()
+	toPK := to.m.keys.relay.Public().(ed25519.PublicKey)
+	var out []rbDep
+	kept := from.relay.deposits[:0]
+	for _, dep := range from.relay.deposits {
+		if dep.mailbox != to.m.st.Relay.Mailbox {
+			kept = append(kept, dep)
+			continue
+		}
+		jti := ""
+		if c, err := relayauth.ParseToken(dep.token, toPK); err == nil {
+			jti = c.Jti
+		}
+		out = append(out, rbDep{dep.payload, jti})
+	}
+	from.relay.deposits = kept
+	return out
+}
+
+// rbGive delivers payload to to as from's message under msgID: a copy
+// with a fresh msg_id, as a retry is (§8.2 layer 2).
+func rbGive(t *testing.T, from, to *devFixture, msgID string, d rbDep) {
+	t.Helper()
+	pk := from.m.keys.relay.Public().(ed25519.PublicKey)
+	if err := to.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{{MsgID: msgID, Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rbSetBucket sets b's message bucket for its one connection to n messages.
+func rbSetBucket(b *devFixture, n int) {
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	for id := range b.m.st.Connections {
+		b.m.buckets = map[string]*peerBucket{id: {msg: time.Duration(n) * peerBucketCost, rcpt: peerBucketCap, upk: peerBucketCap, at: b.m.now()}}
+	}
+}
+
+// rbSendUnknown has a send b one message of a type b does not know (b
+// answers it unsupported_type, and caches the answer), and returns its
+// payload, undelivered.
+func rbSendUnknown(t *testing.T, a, b *devFixture) rbDep {
+	t.Helper()
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		a.m.sendTo(p, "x.rate.test", []byte(`{}`), a.m.now())
+	}
+	a.m.mu.Unlock()
+	ps := rbTake(t, a, b)
+	if len(ps) != 1 {
+		t.Fatalf("setup: %d deposits", len(ps))
+	}
+	return ps[0]
+}
+
+func rbAudits(d *devFixture, event string) (refs []string) {
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	for _, a := range d.m.st.Audit {
+		if a.Event == event {
+			refs = append(refs, a.Ref)
+		}
+	}
+	return refs
+}
+
+// §7.3: the answer to a copy, sent again, takes from the bucket of the
+// copy's class; past it, the copy is acked and audited, and nothing is
+// sent. With room for 3: the message and two copies are answered, three
+// more copies are not.
+func TestRateLimitResentAnswer(t *testing.T) {
+	a, b := firstContact(t, connected)
+	payload := rbSendUnknown(t, a, b)
+	rbSetBucket(b, 3)
+	for i := range 6 {
+		rbGive(t, a, b, fmt.Sprintf("copy%d", i), payload)
+	}
+	if n := len(rbTake(t, b, a)); n != 3 {
+		t.Fatalf("%d answers to a message and 5 copies with room for 3, want 3", n)
+	}
+	if n := len(rbAudits(b, "rate_limited")); n != 3 {
+		t.Fatalf("%d rate_limited audits, want 3", n)
+	}
+}
+
+// §7.3: the bucket is asked before the inner id is recorded, so a message
+// dropped past it and sent again once there is room is handled, once; the
+// audit names its inner id.
+func TestRateLimitDroppedThenResent(t *testing.T) {
+	a, b := firstContact(t, connected)
+	payload := rbSendUnknown(t, a, b)
+	rbSetBucket(b, 0)
+	rbGive(t, a, b, "first", payload)
+	refs := rbAudits(b, "rate_limited")
+	if len(refs) != 1 || refs[0] == "" {
+		t.Fatalf("rate_limited audits %q, want one with the inner id", refs)
+	}
+	if n := len(rbTake(t, b, a)); n != 0 {
+		t.Fatalf("a dropped message answered %d times", n)
+	}
+	rbSetBucket(b, 10)
+	rbGive(t, a, b, "again", payload)
+	if n := len(rbTake(t, b, a)); n != 1 {
+		t.Fatalf("the message sent again with room answered %d times, want once", n)
+	}
+	key := firstConn(b) + "|" + refs[0]
+	b.m.mu.Lock()
+	_, seen := b.m.st.SeenInner[key]
+	b.m.mu.Unlock()
+	if !seen {
+		t.Fatal("the inner id of the message handled is not recorded")
+	}
+}
+
+// §7.3: a removed connection's buckets go with it.
+func TestRateBucketGoesWithTheConnection(t *testing.T) {
+	a, b := firstContact(t, connected)
+	rbGive(t, a, b, "one", rbSendUnknown(t, a, b))
+	id := firstConn(b)
+	b.m.mu.Lock()
+	if b.m.buckets[id] == nil {
+		b.m.mu.Unlock()
+		t.Fatal("setup: no bucket")
+	}
+	b.m.removePeer(b.m.st.Connections[id], "", b.m.now())
+	_, kept := b.m.buckets[id]
+	b.m.mu.Unlock()
+	if kept {
+		t.Fatal("the bucket outlived its connection")
+	}
+}
+
+func firstConn(d *devFixture) string {
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	for id := range d.m.st.Connections {
+		return id
+	}
+	return ""
 }

@@ -8,20 +8,28 @@ import (
 // §7.3 (0.100.33): a connection's durable messages are limited by three
 // buckets, not by 60 a minute: one for its member messages, one for its
 // receipts and attachment statuses, one for its vault's upkeep. Each
-// holds PeerBucketSize and refills at PeerBucketRefill a minute, at each
-// batch's time; all are full whenever the vault starts (they live in
-// memory only), so a backlog of up to 2,000 held while the vault was
-// locked or the peer offline passes at once, and a flood is cut to the
-// refill rate after its first 2,000.
+// holds PeerBucketSize and refills continuously at PeerBucketRefill a
+// minute, at each batch's time; all are full whenever the vault starts
+// (they live in memory only), so a backlog of up to 2,000 held while the
+// vault was locked passes at once, and a flood is cut to the refill rate
+// after its first 2,000. A bucket holds time, in whole nanoseconds: one
+// message costs peerBucketCost, so that no rounding drops a message.
 const (
 	PeerBucketSize   = 2000
 	PeerBucketRefill = 60 // a minute
+
+	peerBucketCost = time.Minute / PeerBucketRefill
+	peerBucketCap  = PeerBucketSize * peerBucketCost
 )
 
-// peerBucket is one connection's two buckets and when they were last
-// filled.
+// inboundUpkeepTypes are a connection's vault's upkeep types, besides the
+// relay ones: messages that keep the connection working, or end it.
+var inboundUpkeepTypes = map[string]bool{"profile.update": true, "identity.rotate": true, "call.update": true, "connection.removed": true}
+
+// peerBucket is one connection's three buckets, as credit in time, and
+// when they were last filled.
 type peerBucket struct {
-	msg, rcpt, upk float64
+	msg, rcpt, upk time.Duration
 	at             time.Time
 }
 
@@ -32,16 +40,18 @@ func (m *Manager) rateBucket(peer string, now time.Time) *peerBucket {
 	}
 	b := m.buckets[peer]
 	if b == nil {
-		b = &peerBucket{msg: PeerBucketSize, rcpt: PeerBucketSize, upk: PeerBucketSize, at: now}
+		b = &peerBucket{msg: peerBucketCap, rcpt: peerBucketCap, upk: peerBucketCap, at: now}
 		m.buckets[peer] = b
 		return b
 	}
-	if d := now.Sub(b.at); d > 0 {
-		add := d.Minutes() * PeerBucketRefill
-		b.msg = min(PeerBucketSize, b.msg+add)
-		b.rcpt = min(PeerBucketSize, b.rcpt+add)
-		b.upk = min(PeerBucketSize, b.upk+add)
+	switch d := now.Sub(b.at); {
+	case d > 0:
+		b.msg = min(peerBucketCap, b.msg+d)
+		b.rcpt = min(peerBucketCap, b.rcpt+d)
+		b.upk = min(peerBucketCap, b.upk+d)
 		b.at = now
+	case d < 0:
+		b.at = now // a clock set back: refill from here, without credit
 	}
 	return b
 }
@@ -57,20 +67,21 @@ func (m *Manager) bucketTake(peer, typ string, upkeep bool, now time.Time) bool 
 	case upkeep:
 		n = &b.upk
 	}
-	if *n < 1 {
+	if *n < peerBucketCost {
 		return false
 	}
-	*n--
+	*n -= peerBucketCost
 	return true
 }
 
 // inboundUpkeep reports whether a registered message of type typ from a
-// connection is its vault's upkeep (§8.3 "The member's notice": the relay
-// token messages, relay.address.update, relay.mailbox.closed,
-// relay.deposit.unopened, profile.update, identity.rotate, vault.held,
-// call.update), which takes from the upkeep bucket, so that a flood of
-// member messages cannot push it out. A type the vault does not know
-// takes from the message bucket.
+// connection is its vault's upkeep (the relay token messages,
+// relay.address.update, relay.mailbox.closed, relay.deposit.unopened,
+// profile.update, identity.rotate, call.update, connection.removed),
+// which takes from the upkeep bucket, so that a flood of member messages
+// cannot push it out. Receipts and attachment statuses take from their
+// own bucket; every other type, and any the vault does not know, from
+// the message bucket.
 func inboundUpkeep(typ string, registered bool) bool {
-	return registered && (upkeepTypes[typ] || strings.HasPrefix(typ, "relay."))
+	return registered && (inboundUpkeepTypes[typ] || strings.HasPrefix(typ, "relay."))
 }

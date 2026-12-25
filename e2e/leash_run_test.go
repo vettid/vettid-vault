@@ -297,9 +297,13 @@ func TestLeashItemRunFolders(t *testing.T) {
 	}
 	// The whole answer: the folders as the approval.pending above showed
 	// them (VAULT-MESSAGING 0.100.31), then the value.
-	if got := <-ch; got.err != nil || !got.r.OK() || string(got.r.Body()) != `{"item_id":"`+wifi+`","field_id":"f1",`+
+	got := <-ch
+	if got.err != nil || got.r == nil {
+		t.Fatalf("approved: %v", got.err)
+	}
+	if !got.r.OK() || string(got.r.Body()) != `{"item_id":"`+wifi+`","field_id":"f1",`+
 		`"folders":{"cwd":{"path":"/home/al/work","write":false},"output":{"path":"/home/al/out","write":true}},"value":"hunter22"}` {
-		t.Fatalf("approved: %+v %s", got, got.r.Body())
+		t.Fatalf("approved: %s", got.r.Body())
 	}
 
 	// Held, then the output's entry loses write (a narrowing, no window

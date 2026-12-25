@@ -133,7 +133,7 @@ func TestNoSpendWhenNeverHandled(t *testing.T) {
 	// The rate limit (§7.3, 0.100.33): a message past the bucket spends
 	// nothing.
 	c := f.asConnection(t, "c1", 0x52)
-	f.m.buckets = map[string]*peerBucket{c.peer.ID: {msg: 3, rcpt: 3, at: time.Now().Add(time.Hour)}} // no refill during the test
+	f.m.buckets = map[string]*peerBucket{c.peer.ID: {msg: 3 * peerBucketCost, rcpt: 3 * peerBucketCost, at: time.Now()}} // the test runs in well under a second
 	for i := 0; i < 4; i++ {
 		f.sendFrom(t, c, &envelope.Inner{Type: "spend.conn", Body: []byte(spendBody)})
 	}

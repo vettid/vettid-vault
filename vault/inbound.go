@@ -1223,8 +1223,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
 			// §8.2 layer 2: a retransmission. Re-send a cached response, in a
 			// new envelope; never re-execute. A volatile request is seen
-			// only while it is held for an approval.
+			// only while it is held for an approval. (§7.3) To a connection,
+			// the answer sent again takes from the bucket of the copy's
+			// class; with none left it is not sent (the copy was handled
+			// already: nothing is lost). A copy not answered takes nothing.
 			if cr, ok := m.st.Responses[key]; ok {
+				if p.Kind == KindConnection && !m.bucketTake(p.ID, in.Type, inboundUpkeep(in.Type, te != nil), now) {
+					m.auditRef(now, "rate_limited", p.ID, in.ID)
+					return ackAfterFlush
+				}
 				m.resendCached(p, cr.Inner)
 			}
 			return ackAfterFlush

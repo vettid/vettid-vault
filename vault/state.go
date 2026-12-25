@@ -86,7 +86,10 @@ type State struct {
 	StorageConvWarned map[string]bool `json:"storage_conv_warned,omitempty"`
 	// ReceivingTold: the connections told "not receiving", and when;
 	// ReceivingCleared: when each was last told "all clear" (§7.5).
-	ReceivingTold    map[string]time.Time `json:"receiving_told,omitempty"`
+	ReceivingTold map[string]time.Time `json:"receiving_told,omitempty"`
+	// KeepMarks: per sender, the marks of keep requests admitted past its
+	// reserve, oldest first, at most gateKeepMarks (§7.5).
+	KeepMarks        map[string][]string  `json:"keep_marks,omitempty"`
 	ReceivingSince   map[string]time.Time `json:"receiving_since,omitempty"` // the first dropped message's ts
 	ReceivingCleared map[string]time.Time `json:"receiving_cleared,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,

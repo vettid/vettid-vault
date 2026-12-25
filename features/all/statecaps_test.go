@@ -183,6 +183,21 @@ func TestStateCappedPartsAtTheirCaps(t *testing.T) {
 	t.Logf("the capped parts at their caps: %d bytes, against the object's limit %d", sum, objectLimit)
 }
 
+// §7.5: every type a feature registers has a gate entry for every kind of
+// sender that may send it.
+func TestStateGateCoversFeatures(t *testing.T) {
+	for _, f := range all.Dev() {
+		for _, ts := range f.Types() {
+			for _, kind := range ts.From {
+				req := ts.Request || ts.DeviceRequest && kind != vault.KindConnection
+				if !vault.StateGateHasEntry(kind, ts.Type, req) {
+					t.Errorf("%s from a %s (%s) has no gate entry", ts.Type, kind, f.Name())
+				}
+			}
+		}
+	}
+}
+
 // §7.5: every request type a feature registers is on the state limit's
 // list, passing or refused, so that none is forgotten.
 func TestStateLimitListCoversFeatures(t *testing.T) {

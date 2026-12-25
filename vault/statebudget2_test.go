@@ -13,6 +13,7 @@ import (
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
 // Tests that fail without each rule of §7.5 (the review's mutants).
@@ -468,18 +469,20 @@ func TestStateDeleteTriesTheWrite(t *testing.T) {
 	}
 }
 
-// M7: an agent past the limit still asks for its session.
+// An agent past the limit still asks for its session, within its reserve;
+// its writes are refused.
 func TestStateAgentKeepsItsSession(t *testing.T) {
 	d := newDevFixture(t)
 	ag := d.addDevice(t, "agent1", KindAgent, 0x71)
 	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
 	d.m.opt.StateLimit = 1
-	d.m.mu.Unlock()
-	if ok, _ := d.m.stateAdmit(ag.peer, "device.session.request", make([]byte, 600)); !ok {
+	raw := make([]byte, 600)
+	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "a", Type: "device.session.request"}, raw, true); v != gateAdmit {
 		t.Fatal("an agent past the limit could not ask for a session")
 	}
-	if ok, _ := d.m.stateAdmit(ag.peer, "settings.set", make([]byte, 600)); ok {
-		t.Fatal("an agent past the limit wrote a setting")
+	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "b", Type: "agent.request"}, raw, true); v == gateAdmit {
+		t.Fatal("an agent past the limit made a request")
 	}
 }
 
@@ -507,5 +510,94 @@ func TestStateReceivingRepeatUnmarked(t *testing.T) {
 	b.m.mu.Unlock()
 	if after != marks {
 		t.Fatalf("repeats left marks: %d → %d", marks, after)
+	}
+}
+
+// §7.5: every type the vault registers has a gate entry for every kind of
+// sender that may send it (the features' types: features/all).
+func TestStateGateCoversTheRegistry(t *testing.T) {
+	d := newDevFixture(t)
+	for typ, te := range d.m.registry {
+		if strings.HasPrefix(typ, "test.") || strings.HasPrefix(typ, "spend.") {
+			continue
+		}
+		for _, kind := range te.spec.From {
+			req := te.request(kind)
+			if !StateGateHasEntry(kind, typ, req) {
+				t.Errorf("%s from a %s has no gate entry", typ, kind)
+			}
+		}
+	}
+}
+
+// §7.5: a device's reserve used up by settings.set, then each request that
+// keeps the member in charge still goes through, and its marks stay
+// bounded per device.
+func TestStateKeepPastTheDeviceReserve(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1
+	d.m.mu.Unlock()
+	sbFlood(t, d, d.self(), "settings.set", 4500) // its reserve used up (about 72 bytes a mark)
+	d.m.mu.Lock()
+	marks0 := len(d.m.st.SeenInner)
+	d.m.mu.Unlock()
+	for typ := range gateKeepWhy {
+		d.m.mu.Lock()
+		v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "k-" + typ, Type: typ}, make([]byte, 600), true)
+		d.m.mu.Unlock()
+		if v != gateAdmit {
+			t.Errorf("%s refused with the device's reserve used up", typ)
+		}
+	}
+	_ = marks0
+	sbFloodBody(t, d, d.self(), "device.unlink", `{"device_id":"nobody"}`, 200) // a keep type, many times
+	d.m.mu.Lock()
+	after1 := len(d.m.st.SeenInner)
+	d.m.mu.Unlock()
+	sbFloodBody(t, d, d.self(), "device.unlink", `{"device_id":"nobody"}`, 200)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if n := len(d.m.st.KeepMarks[d.devPeer.ID]); n > gateKeepMarks {
+		t.Fatalf("%d keep marks for the device, past %d", n, gateKeepMarks)
+	}
+	if after2 := len(d.m.st.SeenInner); after2 > after1 {
+		t.Fatalf("keep requests past the reserve kept adding marks: %d → %d", after1, after2)
+	}
+}
+
+// sbFloodBody is sbFlood with a body.
+func sbFloodBody(t *testing.T, d *devFixture, td *tdev, typ, body string, n int) {
+	t.Helper()
+	var pending [][]byte
+	for range n {
+		id, _ := envelope.NewULID(testNow())
+		raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: testNow(), Body: []byte(body), Features: []string{handshake.CapConfirm}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending = append(pending, raw)
+	}
+	for round := 0; len(pending) > 0 && round < 200; round++ {
+		batch := pending[:min(32, len(pending))]
+		var msgs []Message
+		for _, raw := range batch {
+			d.seq++
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("fb%d", d.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), Payload: raw})
+		}
+		c := &fakeCollector{}
+		_ = d.m.ProcessBatch(context.Background(), c, msgs)
+		_ = d.responses(t)
+		acked := map[string]bool{}
+		for _, id := range c.acked {
+			acked[id] = true
+		}
+		var left [][]byte
+		for i, raw := range batch {
+			if !acked[msgs[i].MsgID] {
+				left = append(left, raw) // the relay delivers it again
+			}
+		}
+		pending = append(left, pending[len(batch):]...)
 	}
 }

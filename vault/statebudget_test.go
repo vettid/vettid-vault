@@ -170,8 +170,17 @@ func TestStateLimitConnectionQuarter(t *testing.T) {
 	}
 	b.m.mu.Lock()
 	defer b.m.mu.Unlock()
-	if q := b.m.size.conn[firstConn0(b.m)]; q > b.m.opt.StateLimit/4 {
-		t.Fatalf("the connection holds %d, past its quarter %d", q, b.m.opt.StateLimit/4)
+	// Its audit rows count in its part too, and are bounded by AuditMax,
+	// not by the quarter (a drop writes one): set apart here.
+	id := firstConn0(b.m)
+	audit := 0
+	for _, a := range b.m.st.Audit {
+		if a.PeerID == id {
+			audit += len(a.Event) + len(a.PeerID) + len(a.Ref) + 80
+		}
+	}
+	if q := b.m.size.conn[id] - audit; q > b.m.opt.StateLimit/4 {
+		t.Fatalf("the connection holds %d besides its audit rows, past its quarter %d", q, b.m.opt.StateLimit/4)
 	}
 	t.Logf("%d of %d messages dropped past the quarter; no write refused", full, handled)
 }
@@ -380,34 +389,20 @@ func firstConn0(m *Manager) string {
 	return ""
 }
 
-// §7.5: past the limit, a device's request is refused unless its type is
-// on the list of what still goes through; a listed one passes, is
-// counted, and past the limit its answer is not kept for copies.
-func TestStateAdmit(t *testing.T) {
+// §7.5: the gate, past the limit: a device's request not on the list is
+// refused; one on the list passes within the reserve; reads always pass.
+func TestStateGateDevice(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
-	d.m.opt.StateLimit = 1_000_000
-	raw := make([]byte, 1000)
-	d.m.size = stateSize{used: 1_000_000 - d.m.stateInCost(raw) - 10}
-	if ok, _ := d.m.stateAdmit(d.devPeer, "message.send", raw); !ok || d.m.stateNoCache {
-		t.Fatal("refused with room")
-	}
-	if ok1, _ := d.m.stateAdmit(d.devPeer, "message.send", raw); ok1 {
-		t.Fatal("past the limit, a send went through")
-	}
-	if ok2, _ := d.m.stateAdmit(d.devPeer, "item.put", raw); ok2 {
-		t.Fatal("past the limit, a request that adds went through")
-	}
-	before := d.m.size.grown
-	for _, typ := range []string{"message.delete", "connection.remove", "vault.lock", "pin.change", "device.unlink", "leash.grant.revoke", "feed.list", "push.register"} {
-		d.m.stateNoCache = false
-		if ok, _ := d.m.stateAdmit(d.devPeer, typ, raw); !ok || !d.m.stateNoCache {
-			t.Fatalf("%s refused past the limit, or its answer kept", typ)
+	d.m.opt.StateLimit = 1
+	raw := make([]byte, 600)
+	in := func(typ string) *envelope.Inner { return &envelope.Inner{ID: "x", Type: typ} }
+	for typ, want := range map[string]gateVerdict{"message.send": gateRefuse, "item.put": gateRefuse,
+		"settings.set": gateAdmit, "message.delete": gateAdmit, "vault.lock": gateAdmit, "feed.list": gateAdmit} {
+		if v, _, _ := d.m.stateGate(d.devPeer, in(typ), raw, true); v != want {
+			t.Errorf("%s past the limit: %v, want %v", typ, v, want)
 		}
-	}
-	if d.m.size.grown <= before {
-		t.Fatal("what passed past the limit was not counted")
 	}
 }
 
@@ -755,23 +750,11 @@ func TestStateTrimAtUnlockDropsMarksLast(t *testing.T) {
 	}
 }
 
-// sbFlood sends n requests of type typ from td to d, 32 a batch.
+// sbFlood sends n requests of type typ from td to d, 32 a batch, with the
+// relay's redelivery of what a batch left unacked.
 func sbFlood(t *testing.T, d *devFixture, td *tdev, typ string, n int) {
 	t.Helper()
-	for sent := 0; sent < n; {
-		var msgs []Message
-		for ; len(msgs) < 32 && sent < n; sent++ {
-			id, _ := envelope.NewULID(testNow())
-			raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: testNow(), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			d.seq++
-			msgs = append(msgs, Message{MsgID: fmt.Sprintf("fl%d", d.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), Payload: raw})
-		}
-		_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, msgs)
-		_ = d.responses(t)
-	}
+	sbFloodBody(t, d, td, typ, `{}`, n)
 }
 
 // §7.5: at the limit, 10,000 reads from the member's device and 10,000

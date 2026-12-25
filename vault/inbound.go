@@ -1072,8 +1072,8 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
-	defer func() { m.stateNoCache = false }() // §7.5: set for this request only
-	keepMark := false                         // §7.5: the request was held or handed to its handler
+	defer func() { m.stateNoCache, m.gateKeepPast = false, false }() // §7.5: set for this message only
+	keepMark := false                                                // §7.5: the request was held or handed to its handler
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
@@ -1237,20 +1237,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if _, dup := m.ephemeralSeen[key]; dup {
 			return ackNow
 		}
-		// §7.5: a connection's ephemeral message that can store something
-		// (a location update with history, say) is checked as a durable
-		// one is; call signalling, which stores nothing past its capped
-		// history, passes.
-		if p.Kind == KindConnection && !strings.HasPrefix(in.Type, "call.") {
-			if ok, conv, later := m.stateRoomLater(p.ID, m.stateInCost(raw)); !ok {
-				if later {
-					return noAck // §7.5: never dropped on the estimate alone
-				}
-				if m.stateFull(p, in.ID, in.TS, conv, now) {
-					return ackAfterFlush // §7.5: a new notice: acked after the write that holds it
-				}
-				return ackNow
-			}
+		// §7.5: the one admission point, before anything is stored.
+		if d, done := m.gateIn(p, in, te, raw, true, now); done {
+			return d
 		}
 		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp, m.relayRotation())
 	}
@@ -1275,10 +1264,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
-		// §7.5 (0.101.2): past the state's limit, or past the
-		// connection's quarter of it, a connection's message is dropped
-		// before it is recorded; connection.removed passes (its connection
-		// goes with it).
 		if p.Kind == KindConnection && in.Type == TypeConnReceiving && m.receivingRepeats(p, in.Body) {
 			// §7.5: a notice that repeats what the connection already
 			// says changes nothing: acked, without a mark.
@@ -1287,23 +1272,17 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
-		if p.Kind == KindConnection && in.Type != "connection.removed" {
-			room := m.stateRoomLater
-			if stateReserved(in.Type) {
-				room = m.stateRoomReserve // §7.5: calls, receipts, identity rotations, connection.receiving
-			}
-			if ok, conv, later := room(p.ID, m.stateInCost(raw)); !ok {
-				if later {
-					m.rateRefund(p.ID) // §7.5: it comes again; its token was not used
-					return noAck       // §7.5: never dropped on the estimate alone
-				}
-				m.stateFull(p, in.ID, in.TS, conv, now)
-				return ackAfterFlush
-			}
+		// §7.5 (0.101.2): the one admission point, before anything is
+		// stored for the message (no mark, no hold, no handler).
+		if d, done := m.gateIn(p, in, te, raw, false, now); done {
+			return d
 		}
 		if !volatile {
 			m.st.SeenInner[key] = now
 			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
+			if m.gateKeepPast {
+				m.gateKeepMark(p.ID, key) // §7.5: a keep request past the reserve: its mark is one of the bounded ones
+			}
 			if p.Kind != KindConnection {
 				// §7.5: a device's or an agent's request refused before
 				// its handler (an unknown type, one it may not send, a
@@ -1346,12 +1325,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// req: the message is answered, a request of its type, or (0.98.0) a
 	// device's message of a type that is a request from devices only.
 	req := te.request(p.Kind)
-	if req && p.Kind != KindConnection && in.Re == "" && m.stateWouldWait(p, in.Type, raw) {
-		// §7.5: held back on the estimate alone, before anything is spent
-		// or deleted (a UTK, a named blob, an agent's rate): it comes again
-		// intact after the batch's write.
-		return noAck
-	}
 	if req {
 		// §3.5.4 "Using a UTK" (0.52.0): the UTK the request presents is
 		// spent before any other check, so every refusal below leaves it
@@ -1500,21 +1473,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			m.audit(now, "approval_required", p.ID)
 		}
 		return disp(eph)
-	}
-	// §7.5: a device's or an agent's request is checked against the
-	// state's limit last, after its session and right-to-send checks: past
-	// the limit, one not on the list of what still goes through is answered
-	// limit, from memory, and leaves nothing behind (its mark goes with the
-	// deferred unmark above); one on the list is counted, and its answer is
-	// not kept for copies (stateNoCache).
-	if p.Kind != KindConnection && req && in.Re == "" {
-		if ok, later := m.stateAdmit(p, in.Type, raw); !ok {
-			if later {
-				return noAck // §7.5: never refused on the estimate alone
-			}
-			m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
-			return disp(eph)
-		}
 	}
 	handled = true
 	keepMark = true

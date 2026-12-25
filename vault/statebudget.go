@@ -78,8 +78,7 @@ func (m *Manager) measureState(pt []byte) {
 		if _, ok := m.st.Connections[id]; ok {
 			return true
 		}
-		d := m.st.Devices[id]
-		return d != nil && d.Kind == KindAgent
+		return m.st.Devices[id] != nil // (§7.5) a device's or an agent's bookkeeping counts in its part
 	}
 	for k := range m.st.SeenInner {
 		if c, _, ok := strings.Cut(k, "|"); ok && owned(c) {
@@ -89,6 +88,17 @@ func (m *Manager) measureState(pt []byte) {
 	for k, r := range m.st.Responses {
 		if c, _, ok := strings.Cut(k, "|"); ok && owned(c) {
 			conn[c] += responseEntrySize(k, r)
+		}
+	}
+	// (§7.5) A device's held requests and every sender's audit rows.
+	for _, h := range m.st.Held {
+		if h != nil && owned(h.DeviceID) {
+			conn[h.DeviceID] += base64.StdEncoding.EncodedLen(len(h.Inner)) + 256
+		}
+	}
+	for _, a := range m.st.Audit {
+		if a.PeerID != "" && owned(a.PeerID) {
+			conn[a.PeerID] += len(a.Event) + len(a.PeerID) + len(a.Ref) + 80
 		}
 	}
 	// (§7.5) And the outbox entries to it not yet delivered.
@@ -511,43 +521,6 @@ const unsavedCollectEvery = 15 * time.Second
 // errUnsavedWait: a batch's write not tried, its backoff not over.
 var errUnsavedWait = errors.New("vault: the state's write waits for its backoff")
 
-// stateAdmit reports whether a device's or an agent's request of type typ
-// goes through (§7.5), raw being its sealed envelope: one on the list of
-// what still goes through always does, and is counted; past the limit its
-// answer is not kept for copies (stateNoCache). Any other goes through
-// only if it fits. An agent's own part (its marks, kept answers and
-// record) is bounded as a connection's is, by a quarter of the limit, and
-// past either only a pure read of its goes through.
-func (m *Manager) stateAdmit(p *Peer, typ string, raw []byte) (ok, later bool) {
-	n := m.stateInCost(raw)
-	if p.Kind == KindAgent {
-		if stateReadOnly[typ] {
-			m.stateCharge(n)
-			return true, false
-		}
-		if stateAgentKeeps[typ] {
-			// Within the reserve, as a connection's calls are: its session
-			// and tokens keep working, bounded.
-			ok, _, later = m.stateRoomReserve(p.ID, n)
-			return ok, later
-		}
-		ok, _, later = m.stateRoomLater(p.ID, n)
-		return ok, later
-	}
-	if StateLimitPasses(typ) {
-		if !m.stateFits(n) {
-			m.stateCharge(n)
-			m.stateNoCache = true
-		}
-		if stateFrees[typ] {
-			m.stateTryWrite = true // §7.5: a delete or the like may make room: its write is tried at once
-		}
-		return true, false
-	}
-	ok, _, later = m.stateRoomLater("", n)
-	return ok, later
-}
-
 // stateFrees are the requests that may free room (§7.5): during the
 // write's backoff a batch that ran one tries its write at once.
 var stateFrees = map[string]bool{
@@ -560,28 +533,6 @@ var stateFrees = map[string]bool{
 // stateAgentKeeps: what an agent still sends past its quarter or the limit
 // (§7.5), so that it keeps a session and its tokens and can read.
 var stateAgentKeeps = map[string]bool{"device.session.request": true, "device.session.end": true, "relay.token.refresh": true}
-
-// stateWouldWait reports, without taking anything, whether stateAdmit
-// would hold p's request of type typ back on the estimate alone (§7.5):
-// it is then left for after the batch's write before anything is spent.
-func (m *Manager) stateWouldWait(p *Peer, typ string, raw []byte) bool {
-	if p.Kind == KindAgent && stateReadOnly[typ] || p.Kind != KindAgent && StateLimitPasses(typ) {
-		return false
-	}
-	if p.Kind == KindAgent && stateAgentKeeps[typ] {
-		ok, _, later := m.stateRoomReservePeek(p.ID, m.stateInCost(raw))
-		return !ok && later
-	}
-	n, lim := m.stateInCost(raw), m.stateLimit()
-	grown := max(m.size.grown-m.size.selfMark, 0)
-	est := m.size.used+grown+n <= lim
-	meas := m.size.used+n <= lim
-	if p.Kind == KindAgent {
-		est = est && m.size.conn[p.ID]+m.size.connGrown[p.ID]+n <= lim/4
-		meas = meas && m.size.conn[p.ID]+n <= lim/4
-	}
-	return !est && meas
-}
 
 // StateLimitPasses reports whether a request of type typ goes through
 // past the state's limit (§7.5): reads, every kind of delete and removal,

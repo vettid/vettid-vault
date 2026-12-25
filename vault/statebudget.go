@@ -9,7 +9,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
-// §7.5 (0.100.34): the state's limit, a stopgap until conversations move
+// §7.5 (0.101.2): the state's limit, a stopgap until conversations move
 // out of the state (card GC #34239). The parent stores the state only up
 // to about 64 MiB. The whole state, as stored, may hold at most
 // StateLimit: every input that can grow it is checked against it before

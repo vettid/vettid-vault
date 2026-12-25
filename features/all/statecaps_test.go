@@ -24,7 +24,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/attwire"
 )
 
-// VAULT-MESSAGING 0.100.34 §7.5: the parent stores the state only up to
+// VAULT-MESSAGING 0.101.2 §7.5: the parent stores the state only up to
 // objectLimit bytes of JSON. The parts with caps of their own were once
 // thought to fit beside a limit on the rest; at their caps, with the
 // worst escapes, they hold far more than the object (this test's table),
@@ -176,7 +176,7 @@ func TestStateCappedPartsAtTheirCaps(t *testing.T) {
 	t.Logf("capped parts, as measureState counts them: %d bytes (%.2f MiB)", strict, float64(strict)/(1<<20))
 	t.Logf("with the vault-level records:              %d bytes (%.2f MiB)", sum, float64(sum)/(1<<20))
 	t.Logf("per connection (capped parts):             %d bytes, filled for %d connections", perConn, capConns)
-	// §7.5 (0.100.34): these parts' own caps do not keep the state under
+	// §7.5 (0.101.2): these parts' own caps do not keep the state under
 	// the object's limit (they hold far more), so the whole state counts
 	// against StateLimit instead; this test records their sizes, for card
 	// GC #34239. It fails only if a part reads back less than it was given.

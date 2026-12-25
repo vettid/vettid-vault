@@ -811,7 +811,7 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 }
 
 // delConversation deletes a whole conversation in one request (§7.5,
-// 0.100.34), also one with a connection already removed, as each of its
+// 0.101.2), also one with a connection already removed, as each of its
 // messages would be deleted: a sent one's kept copy stays (§8.3 "A local
 // delete"), a stored attachment is erased. Its dedupe marks stay, so
 // that a copy of a deleted message does not come back. Not for an agent.

@@ -1255,7 +1255,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
-		// §7.5 (0.100.34): past the state's limit, or past the
+		// §7.5 (0.101.2): past the state's limit, or past the
 		// connection's quarter of it, a connection's message is dropped
 		// before it is recorded; connection.removed passes (its connection
 		// goes with it).

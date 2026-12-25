@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"slices"
 	"testing"
 	"time"
 
@@ -224,6 +225,9 @@ func TestFailedLockReportsStoredHeader(t *testing.T) {
 				t.Fatal("the write did not fail")
 			}
 			h := d.storedHeader()
+			// §7.5: a refused write is reported to the host at once
+			// (alarm.state_unsaved); the rest waits as before.
+			evs = slices.DeleteFunc(evs, func(ev LifecycleEvent) bool { return ev.Event == "alarm.state_unsaved" })
 			if len(evs) != 1 || evs[0].Event != "locked" {
 				t.Fatalf("lifecycle %+v", evs)
 			}
@@ -442,6 +446,9 @@ func TestFailedWriteKeepsReportsPending(t *testing.T) {
 			d.m.opt.Store = fs
 			early := false
 			d.m.opt.Lifecycle = func(ev LifecycleEvent) {
+				if ev.Event == "alarm.state_unsaved" {
+					return // §7.5: a refused write is reported at once, by design
+				}
 				count[ev.Event]++
 				if ev.Event == EventAppKey {
 					keys = append(keys, ev.AppKey)

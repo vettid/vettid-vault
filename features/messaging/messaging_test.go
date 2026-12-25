@@ -388,3 +388,28 @@ func TestDeleteWholeConversation(t *testing.T) {
 		t.Fatal("a conversation that is not there deleted")
 	}
 }
+
+// attHost records the vault's AttachErase calls (the rest of the
+// attachment host is not used here).
+type attHost struct {
+	keptHost
+	vault.AttachmentHost
+	erased []string
+}
+
+func (h *attHost) AttachErase(_ *vault.Session, attID string) { h.erased = append(h.erased, attID) }
+
+// §7.5: deleting a whole conversation erases its stored attachments.
+func TestDeleteWholeConversationErasesAttachments(t *testing.T) {
+	f := New()
+	f.convs["c1"] = []*Message{{ID: "m1", Dir: DirIn, AttID: "a1"}, {ID: "m2", Dir: DirOut}, {ID: "m3", Dir: DirOut, AttID: "a3"}}
+	h := &attHost{}
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"c1"}`)}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, time.Now(), in)
+	if _, err := f.Handle(context.Background(), s, in); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(h.erased, ",") != "a1,a3" {
+		t.Fatalf("erased %v", h.erased)
+	}
+}

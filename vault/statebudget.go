@@ -378,8 +378,19 @@ func (m *Manager) stateTrimAtUnlock() {
 // headroom below the object's limit. Past it they are dropped too.
 const (
 	stateConnReserve = 256 << 10
-	stateAllReserve  = 4 << 20
+	stateAllReserve  = 2 << 20
 )
+
+// StateHeadroom is what can pass StateLimit at once, at most (§7.5): the
+// reserve for calls, receipts and identity rotations, one admitted
+// message's copies to every app and desktop (a padded inner of 245,760
+// bytes, sealed, in base64, and its entry's fields), and the room the
+// unlock's own write needs. The parent's object holds StateLimit and this
+// (parent.TestStateLimitFitsMaxObject).
+func StateHeadroom() int {
+	m := &Manager{}
+	return stateAllReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom
+}
 
 // stateReserved reports whether a connection's message of type typ may use
 // the reserve.

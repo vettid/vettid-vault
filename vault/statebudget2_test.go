@@ -1,12 +1,15 @@
 package vault
 
 import (
+	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
@@ -205,5 +208,144 @@ func TestStateDeleteThenReceive(t *testing.T) {
 	}
 	if sbAudits(b, "full") != full {
 		t.Fatal("not received after the conversation was deleted")
+	}
+}
+
+// ephSink takes a connection's ephemeral x.eph.
+type ephSink struct{ n int }
+
+func (f *ephSink) Name() string { return "ephsink" }
+func (f *ephSink) Types() []TypeSpec {
+	return []TypeSpec{{Type: "x.eph", Ephemeral: true, From: []string{KindConnection}}}
+}
+func (f *ephSink) Load(json.RawMessage) error     { return nil }
+func (f *ephSink) Save() (json.RawMessage, error) { return nil, nil }
+func (f *ephSink) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	f.n++
+	return nil, nil
+}
+
+// §7.5: a connection's ephemeral message (not call signalling) is checked
+// as a durable one is: past the limit it is dropped.
+func TestStateEphemeralChecked(t *testing.T) {
+	a, b, _ := sbPair(t, 1)
+	sink := &ephSink{}
+	b.m.mu.Lock()
+	b.m.addFeature(sink)
+	b.m.mu.Unlock()
+	a.m.mu.Lock()
+	a.m.addFeature(&ephSink{}) // so that a knows the type to send
+	for _, p := range a.m.st.Connections {
+		a.m.sendWith(p, "x.eph", []byte(`{}`), SendOptions{Exp: a.m.now().Add(time.Minute)}, a.m.now())
+	}
+	a.m.mu.Unlock()
+	pump(t, a, b)
+	if sink.n != 0 || sbAudits(b, "full") != 1 {
+		t.Fatalf("an ephemeral message past the limit: handled %d, dropped %d", sink.n, sbAudits(b, "full"))
+	}
+}
+
+// countSink counts the requests it handles (non-volatile, answered).
+type countSink struct{ n int }
+
+func (f *countSink) Name() string { return "countsink" }
+func (f *countSink) Types() []TypeSpec {
+	return []TypeSpec{{Type: "x.count", Request: true, From: []string{KindApp}}}
+}
+func (f *countSink) Load(json.RawMessage) error     { return nil }
+func (f *countSink) Save() (json.RawMessage, error) { return nil, nil }
+func (f *countSink) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	f.n++
+	return json.RawMessage(`{}`), nil
+}
+
+// §7.5: a request whose kept answer the unlock trimmed, sent again, runs
+// once: its mark stays, only its answer went.
+func TestStateTrimmedAnswerRequestRunsOnce(t *testing.T) {
+	d := newDevFixture(t)
+	sink := &countSink{}
+	d.m.mu.Lock()
+	d.m.addFeature(sink)
+	d.m.mu.Unlock()
+	stateLimitListTest(t, "x.count")
+	id, _ := envelope.NewULID(time.Now())
+	d.sendID(d.self(), id, "x.count", `{}`)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1 // past it: the trim drops the kept answers (and, last, marks)
+	d.m.size.used = 1 << 30
+	d.m.st.Responses = map[string]CachedResponse{} // as the trim's first step leaves it
+	d.m.opt.StateLimit = 1 << 30
+	d.m.mu.Unlock()
+	d.sendID(d.self(), id, "x.count", `{}`)
+	if sink.n != 1 {
+		t.Fatalf("handled %d times", sink.n)
+	}
+}
+
+// stateLimitListTest puts a test type on the list for the test's length.
+func stateLimitListTest(t *testing.T, typ string) {
+	t.Helper()
+	stateLimitList[typ] = false
+	t.Cleanup(func() { delete(stateLimitList, typ) })
+}
+
+// §7.5: a deleted conversation's copy does not come back after a reopen
+// (its marks were stored), and a new message is received.
+func TestStateDeletedCopyAfterReopen(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	sink := &connSink{}
+	b.m.mu.Lock()
+	b.m.addFeature(sink)
+	b.m.mu.Unlock()
+	body, _ := json.Marshal(map[string]string{"text": "hello"})
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		a.m.sendTo(p, "x.deliver", body, a.m.now())
+	}
+	a.m.mu.Unlock()
+	x := srTake(t, a, b)
+	if len(x) != 1 {
+		t.Fatal("setup")
+	}
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	give := func(id string, d srDep) {
+		if err := b.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{{MsgID: id, Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	give("x1", x[0])
+	b.m.mu.Lock()
+	sink.got, sink.sizes = nil, nil // the conversation deleted
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	b.m.mu.Unlock()
+	if err := b.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := Unlock(context.Background(), UnlockParams{Options: b.opts, VaultID: b.vid, PIN: testPIN, UnlockSecret: testSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	sink2 := &connSink{}
+	m.mu.Lock()
+	m.addFeature(sink2)
+	m.mu.Unlock()
+	b.m = m
+	give("x2", x[0]) // the old copy, a new msg_id
+	if len(sink2.got) != 0 {
+		t.Fatal("a copy of a deleted message came back after a reopen")
+	}
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		a.m.sendTo(p, "x.deliver", body, a.m.now())
+	}
+	a.m.mu.Unlock()
+	give("y1", srTake(t, a, b)[0])
+	if len(sink2.got) != 1 {
+		t.Fatalf("a new message after the reopen: %d", len(sink2.got))
 	}
 }

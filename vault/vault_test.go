@@ -798,15 +798,26 @@ func TestPeerRateBucket(t *testing.T) {
 		if !m.bucketTake("q", "message.deliver", false, now) {
 			t.Fatal("another connection's bucket is shared")
 		}
+		take(m, "profile.update", true, now, 2100)
+		if !m.bucketTake("p", "message.receipt", false, now) {
+			t.Fatal("upkeep took from the receipts' bucket")
+		}
 	})
-	t.Run("no rounding", func(t *testing.T) { // nine in steps of 100 ms after an empty bucket, then one at a second
+	t.Run("a clock far ahead", func(t *testing.T) {
 		m := &Manager{}
-		take(m, "profile.update", true, now, 2000)
+		take(m, "message.deliver", false, now, 2000)
+		if n := take(m, "message.deliver", false, now.AddDate(300, 0, 0), 2100); n != 2000 {
+			t.Fatalf("a clock 300 years ahead refilled %d, want the bucket's 2,000", n)
+		}
+	})
+	t.Run("no rounding", func(t *testing.T) { // the message bucket empty, nine upkeep steps of 100 ms, then exactly one message at a second
+		m := &Manager{}
+		take(m, "message.deliver", false, now, 2000)
 		for i := 1; i <= 9; i++ {
 			m.bucketTake("p", "profile.update", true, now.Add(time.Duration(i)*100*time.Millisecond))
 		}
-		if !m.bucketTake("p", "message.deliver", false, now.Add(time.Second)) {
-			t.Fatal("a message dropped")
+		if n := take(m, "message.deliver", false, now.Add(time.Second), 3); n != 1 {
+			t.Fatalf("%d messages at one second, want exactly 1", n)
 		}
 		take(m, "message.deliver", false, now.Add(time.Second), 2000)
 		if !m.bucketTake("p", "message.deliver", false, now.Add(2*time.Second)) {

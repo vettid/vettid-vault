@@ -46,6 +46,7 @@ func (m *Manager) rateBucket(peer string, now time.Time) *peerBucket {
 	}
 	switch d := now.Sub(b.at); {
 	case d > 0:
+		d = min(d, peerBucketCap) // a clock far ahead: no more than a full bucket, never an overflow
 		b.msg = min(peerBucketCap, b.msg+d)
 		b.rcpt = min(peerBucketCap, b.rcpt+d)
 		b.upk = min(peerBucketCap, b.upk+d)

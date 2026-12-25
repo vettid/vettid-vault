@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
 // A backlog P drains after a lock is not dropped by §7.3's per-peer
@@ -336,5 +338,52 @@ func TestRateLimitTSRefusedTakesNothing(t *testing.T) {
 	}
 	if n := len(rbTake(t, b, a)); n != 1 {
 		t.Fatalf("%d answers, want Y's", n)
+	}
+}
+
+// §7.3: with a connection's message bucket empty, its connection.removed
+// still passes (upkeep), and the connection is gone.
+func TestRateLimitConnectionRemovedPasses(t *testing.T) {
+	a, b := firstContact(t, connected)
+	rbSetBucket(b, 0)
+	a.m.mu.Lock()
+	for _, p := range a.m.st.Connections {
+		a.m.sendTo(p, "connection.removed", []byte(`{}`), a.m.now())
+	}
+	a.m.mu.Unlock()
+	pump(t, a, b)
+	if firstConn(b) != "" || len(rbAudits(b, "rate_limited")) != 0 {
+		t.Fatal("connection.removed did not pass with the message bucket empty")
+	}
+}
+
+// §7.3: the bucket's limit on a re-sent answer is a connection's: a
+// device's copies are answered each time, whatever its bucket.
+func TestRateLimitDeviceCopiesAnswered(t *testing.T) {
+	d := newDevFixture(t)
+	_ = d.responses(t)
+	d.m.mu.Lock()
+	d.m.buckets = map[string]*peerBucket{d.devPeer.ID: {at: d.m.now()}} // empty
+	d.m.mu.Unlock()
+	id, _ := envelope.NewULID(time.Now())
+	in := &envelope.Inner{ID: id, Type: "x.rate.test", TS: time.Now(), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}}
+	for i := range 3 {
+		raw, err := d.ep.Seal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := Message{MsgID: fmt.Sprintf("dc%d", i), Sender: relayauth.EncodeKey(d.devPeer.Relay.PK), Payload: raw}
+		if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	for _, r := range d.responses(t) {
+		if r.Re == id {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("a device's request and two copies answered %d times, want 3", n)
 	}
 }

@@ -429,12 +429,6 @@ func StateHeadroom() int {
 	return stateAllReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom
 }
 
-// stateReserved reports whether a connection's message of type typ may use
-// the reserve.
-func stateReserved(typ string) bool {
-	return strings.HasPrefix(typ, "call.") || typ == "message.receipt" || typ == "identity.rotate"
-}
-
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the
 // quarter raised by the reserve's amounts.
 func (m *Manager) stateRoomReserve(peer string, n int) (ok, convFull, later bool) {
@@ -543,10 +537,6 @@ var stateFrees = map[string]bool{
 	"connection.decline": true, "block.add": true, "device.unlink": true, "grant.revoke": true,
 	"leash.grant.revoke": true, "location.share.stop": true, "vote.release": true,
 }
-
-// stateAgentKeeps: what an agent still sends past its quarter or the limit
-// (§7.5), so that it keeps a session and its tokens and can read.
-var stateAgentKeeps = map[string]bool{"device.session.request": true, "device.session.end": true, "relay.token.refresh": true}
 
 // StateLimitPasses reports whether a request of type typ goes through
 // past the state's limit (§7.5): reads, every kind of delete and removal,

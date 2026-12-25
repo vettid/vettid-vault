@@ -54,8 +54,8 @@ import (
 // longer than T (with R29RP_RELAYROT, a copy whose recorded T had ended by
 // the time its mailbox was removed, a tie included, counts as dropped at T;
 // one with any of its T left then is a loss), and a note told rather than
-// delivered (rpToldResidual,
-// rpCrashToldResidual). The quota-wait and lock-wait residuals are closed
+// delivered (rpToldResidual, rpCrashToldResidual, and a note its sender
+// told by its own id, rpToldNoticeResidual). The quota-wait and lock-wait residuals are closed
 // by card GC #6875's re-stamp at deposit. TestR29RandomPair fails when any
 // run ends outside them (rpAccepted).
 //
@@ -403,13 +403,19 @@ func (w *rpWorld) logf(format string, args ...any) {
 	}
 }
 
+// rpMsgID is the relay model's n-th msg_id: ULID-shaped (RELAY-PROTOCOL
+// §1), as relay.mailbox.closed's last_msg_id must be, and in the relay's
+// order. A 26-digit zero-padded counter is valid Crockford base32 (its
+// first symbol is 0, so it is below 7ZZ…) and sorts as the counter does.
+func rpMsgID(n uint64) string { return fmt.Sprintf("%026d", n) }
+
 // hook sets side s's relay stub to the simulated clock and relay checks.
 func (w *rpWorld) hook(s int) {
 	r := w.f.d[s].relay
 	r.mu.Lock()
 	r.now = func() time.Time { return w.f.clk }
 	r.checkPayload = func(mailbox, token string, payload []byte) error { return w.check(s, mailbox, token, payload) }
-	r.newID = func() string { return fmt.Sprintf("d%08d", w.dn.Add(1)) }
+	r.newID = func() string { return rpMsgID(uint64(w.dn.Add(1))) }
 	r.mu.Unlock()
 	w.f.m(s).opt.Hooks.Adopt = func(_, kind, tok, from string) { w.judgeAdoption(s, kind, tok, from) }
 	w.f.m(s).opt.Hooks.Revoke = func(_, jti, why string) {
@@ -1161,6 +1167,12 @@ func (w *rpWorld) quiesce() {
 			w.collect(0, 32, false, false, nil)
 			w.collect(1, 32, false, false, nil)
 		}
+		// One poll of each side whatever its queue holds: a vault's
+		// long-poll returns an empty batch, a real one, so a side with
+		// nothing queued still completes its unlock's drain (0.100.6
+		// §12.2) and S1's end is judged (RK13).
+		w.collect(0, 32, false, false, nil)
+		w.collect(1, 32, false, false, nil)
 		w.tick(0)
 		w.tick(1)
 		if w.md.refresh {
@@ -1406,10 +1418,8 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 					waiting = true
 				}
 			}
-			for _, a := range m.st.Audit {
-				if a.Ref == id && strings.HasPrefix(a.Event, "undelivered_") {
-					told = true
-				}
+			if w.toldAny(s, id) {
+				told = true
 			}
 			if !waiting && !told {
 				bad = true
@@ -1436,7 +1446,7 @@ func (w *rpWorld) notesUnaccounted() (why []string) {
 // undelivered_window, or unconfirmed_late at its deposit (told:
 // rpToldResidual, rpCrashToldResidual).
 func (w *rpWorld) notesLost() (why []string, residual string) {
-	told, crashTold := false, false // quota-wait and lock-wait are no longer excused (#6875)
+	told, crashTold, toldAny := false, false, false // quota-wait and lock-wait are no longer excused (#6875)
 	over, single := w.lockShape()
 	for s := 0; s < 2; s++ {
 		o := 1 - s
@@ -1456,6 +1466,8 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 				told = true
 			case w.crashNote[id] && w.toldRef(s, id):
 				crashTold = true
+			case w.toldAny(s, id):
+				toldAny = true
 			default:
 				lost = true
 				w.logf("note %s from %d lost: ttl %v quota %v stale-copy %v dropped-with-a-mailbox %v", id, s, w.ttlNote[id], w.quotaNote[id], w.staleNote[id], w.rrRemovedNote(id))
@@ -1473,6 +1485,8 @@ func (w *rpWorld) notesLost() (why []string, residual string) {
 		residual = rpToldResidual
 	case crashTold:
 		residual = rpCrashToldResidual
+	case toldAny:
+		residual = rpToldNoticeResidual
 	}
 	return why, residual
 }
@@ -1766,6 +1780,25 @@ func (m *Manager) stOutbox() []*OutboxEntry {
 		return nil
 	}
 	return m.st.Outbox
+}
+
+// rpToldNoticeResidual: a run whose only fault is a test.note its sender
+// told by its own id that it may not have been delivered (toldAny): not a
+// silent loss, so counted apart.
+const rpToldNoticeResidual = "residual:told (RK14 step 6, §8.3)"
+
+// toldAny reports whether side s told the member, by note id's own ref,
+// that the note may not have been delivered: §3.4.2 RK14 step 6's
+// keep_unconfirmed (message.delivery_unconfirmed), or any of §8.3's
+// undelivered_* (message.not_delivered). A drop record's telling names
+// the record's ref and a count, not the note, so it is not seen here.
+func (w *rpWorld) toldAny(s int, id string) bool {
+	for _, a := range w.f.m(s).st.Audit {
+		if a.Ref == id && (a.Event == "keep_unconfirmed" || strings.HasPrefix(a.Event, "undelivered_")) {
+			return true
+		}
+	}
+	return false
 }
 
 // toldRef reports whether side s told the member that note id may not have

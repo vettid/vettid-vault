@@ -130,13 +130,15 @@ func TestNoSpendWhenNeverHandled(t *testing.T) {
 	if len(sp.spends) != 0 {
 		t.Fatalf("an event spent: %q", sp.spends)
 	}
-	// The rate limit (§7.3): the dropped message spends nothing.
+	// The rate limit (§7.3, 0.101.1): a message past the bucket spends
+	// nothing.
 	c := f.asConnection(t, "c1", 0x52)
-	for i := 0; i < PeerRateLimit+1; i++ {
+	f.m.buckets = map[string]*peerBucket{c.peer.ID: {msg: 3 * peerBucketCost, rcpt: 3 * peerBucketCost, at: time.Now()}} // the test runs in well under a second
+	for i := 0; i < 4; i++ {
 		f.sendFrom(t, c, &envelope.Inner{Type: "spend.conn", Body: []byte(spendBody)})
 	}
-	if len(sp.spends) != PeerRateLimit {
-		t.Fatalf("%d spends for %d messages within the limit", len(sp.spends), PeerRateLimit)
+	if len(sp.spends) != 3 {
+		t.Fatalf("%d spends for 3 messages within the bucket", len(sp.spends))
 	}
 	// Enrollment: no credential, no no_holder body.
 	f.oc.noCred, sp.holder = true, ""

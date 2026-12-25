@@ -322,7 +322,7 @@ func TestRunAnswerFolders(t *testing.T) {
 			t.Fatalf("%s: approval showed %s, want %s", c.name, shown, c.folders)
 		}
 		out, s, err := r.approvedS(t0, body, held.HeldApproval().Note)
-		want := `{"item_id":"` + r.wifi + `","field_id":"f1","value":"hunter22","folders":` + c.folders + `}`
+		want := `{"item_id":"` + r.wifi + `","field_id":"f1","folders":` + c.folders + `,"value":"hunter22"}`
 		if err != nil || string(out) != want {
 			t.Fatalf("%s: %s %v, want %s", c.name, out, err, want)
 		}
@@ -371,7 +371,7 @@ func TestRunAnswerFoldersAfterWriteChanged(t *testing.T) {
 		t.Fatalf("the new approval shows %s", got)
 	}
 	out, err := r.approved(t0, body, ra.Approval.Note)
-	if want := `"folders":{"cwd":{"path":"/home/al/work","write":true}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+	if want := `"folders":{"cwd":{"path":"/home/al/work","write":true}},"value":"hunter22"}`; err != nil || !strings.HasSuffix(string(out), want) {
 		t.Fatalf("approved again: %s %v, want ...%s", out, err, want)
 	}
 	// And back to read only: referred again, then answered write false.
@@ -380,7 +380,7 @@ func TestRunAnswerFoldersAfterWriteChanged(t *testing.T) {
 		t.Fatalf("write off: not referred again: %v", err)
 	}
 	out, err = r.approved(t0, body, ra.Approval.Note)
-	if want := `"folders":{"cwd":{"path":"/home/al/work","write":false}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+	if want := `"folders":{"cwd":{"path":"/home/al/work","write":false}},"value":"hunter22"}`; err != nil || !strings.HasSuffix(string(out), want) {
 		t.Fatalf("write off, approved: %s %v, want ...%s", out, err, want)
 	}
 }
@@ -394,11 +394,15 @@ func TestRunAnswerFoldersLastUse(t *testing.T) {
 	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"output":{"folder":"/home/al/out","names":["x"]}`)
 	_, held := r.decideS(t0, body)
 	out, err := r.approved(t0, body, held.HeldApproval().Note)
-	if want := `"value":"hunter22","folders":{"output":{"path":"/home/al/out","write":true}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+	if want := `"folders":{"output":{"path":"/home/al/out","write":true}},"value":"hunter22"}`; err != nil || !strings.HasSuffix(string(out), want) {
 		t.Fatalf("last use: %s %v, want ...%s", out, err, want)
 	}
 	if _, ok := r.it.AgentWays(agent, r.f.AgentRules(t0), r.wifi); ok || r.it.used[r.wifi] != 1 {
 		t.Fatal("the item is still in the catalog after its last use")
+	}
+	// The next catalog answer no longer lists it.
+	if res := featuretest.Call(r.f, r.h, t0, vault.KindAgent, "agent.request", `{"op":"catalog"}`); !res.OK() || strings.Contains(string(res.Body), r.wifi) {
+		t.Fatalf("the next catalog: %q %s", res.Code, res.Body)
 	}
 }
 
@@ -410,15 +414,15 @@ func TestRunAnswerFoldersRecordsPin(t *testing.T) {
 	r := newRig(t)
 	r.rule(t, Auto, 0, 60, r.wifi)
 	r.setRun(r.wifi, 1, false, itemspec.Program{Program: "git"}) // no pin yet
-	rd := itemspec.Folder{Path: "/home/al/R&D <a>"}
+	rd := itemspec.Folder{Path: `/home/al/R&D <a> \ "q"`} // characters JSON escapes, a Windows path's among them
 	r.it.ways[[2]string{agent, r.wifi}].Run.Folders = []itemspec.Folder{rd}
-	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"cwd":"/home/al/R&D <a>/x"`)
+	body := runBody(r.wifi, "/usr/bin/git", shaA, `,"cwd":"/home/al/R&D <a> \\ \"q\"/x"`)
 	d, held := r.decideS(t0, body)
 	if d != vault.AgentAsk || strings.Join(held.HeldApproval().Flags, ",") != "program_unrecorded,member_folder" {
 		t.Fatalf("held: %v %+v", d, held.HeldApproval())
 	}
 	out, err := r.approved(t0, body, held.HeldApproval().Note)
-	if want := `"value":"hunter22","folders":{"cwd":{"path":"/home/al/R&D <a>","write":false}}}`; err != nil || !strings.HasSuffix(string(out), want) {
+	if want := `"folders":{"cwd":{"path":"/home/al/R&D <a> \\ \"q\"","write":false}},"value":"hunter22"}`; err != nil || !strings.HasSuffix(string(out), want) {
 		t.Fatalf("answer: %s %v, want ...%s", out, err, want)
 	}
 	if w := r.stored(r.wifi); w.Version != 2 || w.Run.Programs[0].SHA256 != shaA {

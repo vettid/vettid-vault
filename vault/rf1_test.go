@@ -432,7 +432,7 @@ func TestRekeyFallbackSplitAfterTableB(t *testing.T) {
 				f.d.m.mu.Unlock()
 			case "rate limited":
 				f.d.m.mu.Lock()
-				f.d.m.rates[f.p.ID] = &rateWindow{start: f.now(), n: PeerRateLimit}
+				f.d.m.buckets = map[string]*peerBucket{f.p.ID: {at: f.now()}} // empty
 				f.d.m.mu.Unlock()
 			}
 			var raws []json.RawMessage

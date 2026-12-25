@@ -124,8 +124,14 @@ type InstanceRow struct {
 // EventAlarmCredentialClone is the vault's content-free host alarm of a
 // Protean Credential clone (VAULT-MESSAGING §3.5.9, §11.5): the parent
 // records it on the vault row (alarm, alarm_pending) and the member API
-// emails the member. It is the only alarm kind.
+// emails the member.
 const EventAlarmCredentialClone = "alarm.credential_clone"
+
+// EventAlarmStateUnsaved is the vault's alarm that a write of its state
+// was refused (VAULT-MESSAGING §7.5, §11.5): sent at once, not after a
+// write. The parent logs it and counts it (VaultStateUnsaved); it writes
+// nothing to the vault row and emails nobody.
+const EventAlarmStateUnsaved = "alarm.state_unsaved"
 
 // Lifecycle is a lifecycle event for the vault table (§11.5).
 type Lifecycle struct {

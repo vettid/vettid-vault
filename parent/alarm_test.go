@@ -1,12 +1,16 @@
 package parent
 
 import (
+	"context"
+	"log/slog"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-vault/enclave"
 	"github.com/vettid/vettid-vault/internal/hostproto"
+	"github.com/vettid/vettid-vault/vault"
 )
 
 // The alarm id is a ULID the member API's mailer accepts
@@ -33,9 +37,43 @@ func TestParseAlarmEvent(t *testing.T) {
 		_, ok := parseLifecycle(&hostproto.Frame{Fields: [][]byte{[]byte(ev), []byte("v1"), []byte(pcr), []byte(pcr), []byte("1")}})
 		return ok
 	}
-	if !f(EventAlarmCredentialClone) || f("alarm.other") || f("alarm") {
+	if !f(EventAlarmCredentialClone) || !f(EventAlarmStateUnsaved) || f("alarm.other") || f("alarm") {
 		t.Fatal("alarm parsing")
 	}
+}
+
+// VAULT-MESSAGING §7.5: the vault's alarm.state_unsaved, as the enclave
+// frames it, is accepted; the parent counts it and logs it, and writes
+// nothing to the vault row.
+func TestStateUnsavedAlarm(t *testing.T) {
+	pcr := strings.Repeat("a", 96)
+	ev, ok := parseLifecycle(&hostproto.Frame{Fields: enclave.LifecycleFields(vault.LifecycleEvent{
+		Event: "alarm.state_unsaved", VaultID: "v1", Release: pcr, VaultVersion: pcr, StateVersion: 1})})
+	if !ok || ev.Event != EventAlarmStateUnsaved {
+		t.Fatalf("the vault's frame: %+v %v", ev, ok)
+	}
+	tb := &countTables{}
+	var logged strings.Builder
+	p := &Parent{cfg: Config{Tables: tb}, log: slog.New(slog.NewTextHandler(&logged, nil)), now: time.Now,
+		running: map[string]*lease{}, taking: map[string]int{}, events: make(chan func(context.Context), 8)}
+	p.onLifecycle(ev)
+	if p.stats.stateUnsaved != 1 || len(p.events) != 0 || tb.calls != 0 {
+		t.Fatalf("counted %d, %d events queued, %d table writes", p.stats.stateUnsaved, len(p.events), tb.calls)
+	}
+	if !strings.Contains(logged.String(), "vault state write refused") || !strings.Contains(logged.String(), "vault_id=v1") {
+		t.Fatalf("log: %s", logged.String())
+	}
+}
+
+// countTables counts the lifecycle writes.
+type countTables struct {
+	Tables
+	calls int
+}
+
+func (c *countTables) Lifecycle(context.Context, Lifecycle, string, time.Time) error {
+	c.calls++
+	return nil
 }
 
 // §11.5 (0.15.0): lifecycle frames carry the app key and its sequence

@@ -76,6 +76,7 @@ type stats struct {
 	processed     int
 	splitBrain    int
 	leasesLost    int
+	stateUnsaved  uint64 // alarm.state_unsaved events (VaultStateUnsaved)
 }
 
 // New validates the configuration.
@@ -670,7 +671,7 @@ func parseLifecycle(f *hostproto.Frame) (Lifecycle, bool) {
 		if ev.Name == nil {
 			return Lifecycle{}, false
 		}
-	case "enrolled", "unlocked", "locked", "moved", "deleted", EventAlarmCredentialClone:
+	case "enrolled", "unlocked", "locked", "moved", "deleted", EventAlarmCredentialClone, EventAlarmStateUnsaved:
 	default:
 		return Lifecycle{}, false
 	}
@@ -722,6 +723,15 @@ func accountName(b []byte) bool {
 
 // onLifecycle updates the running set at once and queues the table write.
 func (p *Parent) onLifecycle(ev Lifecycle) {
+	if ev.Event == EventAlarmStateUnsaved {
+		// VAULT-MESSAGING §7.5: a log line and a metric; nothing on the
+		// vault row, no email.
+		p.mu.Lock()
+		p.stats.stateUnsaved++
+		p.mu.Unlock()
+		p.log.Warn("vault state write refused", "vault_id", ev.VaultID)
+		return
+	}
 	p.mu.Lock()
 	switch ev.Event {
 	case "unlocked":

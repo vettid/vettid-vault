@@ -1505,6 +1505,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	keepMark = true
 	if m.gateKeepPast && !volatile {
 		m.gateKeepMark(p.ID, key) // §7.5: a keep request past the quarter: its mark is one of the bounded ones
+		if m.msgID != "" {
+			delete(m.st.SeenMsgIDs, m.msgID) // its inner mark, bounded, is its dedupe; no relay mark beside it
+		}
 	}
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil

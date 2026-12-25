@@ -826,11 +826,26 @@ func (f *Feature) delConversation(s *vault.Session, conn string) (json.RawMessag
 	if viewerOf(s) == viewAgent {
 		return nil, errBad
 	}
-	ms, ok := f.convs[conn]
+	all, ok := f.convs[conn]
 	if !ok {
 		return nil, errNotFound
 	}
-	delete(f.convs, conn)
+	// Only what was there by the request's own ts (§7.5: a copy of it run
+	// again later deletes nothing newer).
+	upto := s.RequestTS()
+	var ms, kept []*Message
+	for _, m := range all {
+		if !upto.IsZero() && m.SentAt.After(upto) {
+			kept = append(kept, m)
+		} else {
+			ms = append(ms, m)
+		}
+	}
+	if len(kept) > 0 {
+		f.convs[conn] = kept
+	} else {
+		delete(f.convs, conn)
+	}
 	if s == nil {
 		return nil, nil
 	}

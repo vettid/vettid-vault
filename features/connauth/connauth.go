@@ -410,6 +410,26 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 // as withdrawn: it frees its pending slot, still counts toward the rate,
 // starts no cooldown and counts toward no pause. A held neutral answer of
 // a suppressed challenge with that id is dropped silently.
+// Withdraws implements vault.WithdrawMatcher: a withdrawal matches an open
+// challenge from the sender, or a held answer to one (§7.5).
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+	if typ != peerwire.TypeConnAuthWithdraw {
+		return false, false
+	}
+	id, ok := peerwire.ParseConnAuthWithdraw(body)
+	if !ok {
+		return true, false
+	}
+	conn := s.From().ID
+	if s.HeldAnswerFor(conn, peerwire.TypeConnAuthResponse, id) {
+		return true, true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.d.In[id]
+	return true, c != nil && c.Conn == conn
+}
+
 func (f *Feature) withdraw(s *vault.Session, body []byte) {
 	id, ok := peerwire.ParseConnAuthWithdraw(body)
 	if !ok {

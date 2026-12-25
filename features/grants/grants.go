@@ -1759,6 +1759,32 @@ func (f *Feature) revokeGrant(s *vault.Session, g *Grant) {
 	syncChanged(s, g)
 }
 
+// Withdraws implements vault.WithdrawMatcher: data.revoked matches a grant
+// with the sender not yet revoked (§7.5).
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+	if typ != "data.revoked" {
+		return false, false
+	}
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return true, false
+	}
+	id, err := ulid(o, "grant_id")
+	if err != nil {
+		return true, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	conn := s.From().ID
+	g := f.d.Received[conn+"|"+id]
+	if g == nil {
+		if gv := f.d.Given[id]; gv != nil && gv.Conn == conn {
+			g = gv
+		}
+	}
+	return true, g != nil && g.State != StateRevoked
+}
+
 func (f *Feature) dataRevoked(s *vault.Session, body []byte) {
 	conn := s.From().ID
 	o, err := strictjson.ParseObject(body)

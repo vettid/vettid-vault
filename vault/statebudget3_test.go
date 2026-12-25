@@ -19,7 +19,7 @@ func TestStateAgentQuarter(t *testing.T) {
 	defer d.m.mu.Unlock()
 	d.m.opt.StateLimit = 1 << 20
 	d.m.size = stateSize{used: 1000, conn: map[string]int{ag.peer.ID: (1 << 20) / 4}}
-	v, _, conv := d.m.stateGate(ag.peer, &envelope.Inner{ID: "a", Type: "agent.request"}, make([]byte, 600), true)
+	v, _, conv := d.m.stateGate(ag.peer, &envelope.Inner{ID: "a", Type: "agent.request"}, make([]byte, 600), true, false)
 	if v != gateRefuse || !conv {
 		t.Fatalf("an agent at its quarter: %v (quarter %v)", v, conv)
 	}
@@ -32,11 +32,11 @@ func TestStateAllReserveBound(t *testing.T) {
 	defer d.m.mu.Unlock()
 	d.m.opt.StateLimit = 1 << 20
 	d.m.size = stateSize{used: 1<<20 + stateAllReserve - 1000, conn: map[string]int{}}
-	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "r", Type: "settings.set"}, make([]byte, 600), true); v == gateAdmit {
+	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "r", Type: "settings.set"}, make([]byte, 600), true, false); v == gateAdmit {
 		t.Fatal("admitted past the whole reserve")
 	}
 	d.m.size = stateSize{used: 1 << 20, conn: map[string]int{}}
-	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "s", Type: "settings.set"}, make([]byte, 600), true); v != gateAdmit {
+	if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "s", Type: "settings.set"}, make([]byte, 600), true, false); v != gateAdmit {
 		t.Fatal("refused at the limit with the reserve free")
 	}
 }

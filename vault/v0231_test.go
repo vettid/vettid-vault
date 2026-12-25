@@ -243,6 +243,10 @@ func (withdrawStub) Types() []TypeSpec {
 }
 func (withdrawStub) Load(json.RawMessage) error     { return nil }
 func (withdrawStub) Save() (json.RawMessage, error) { return json.RawMessage(`{}`), nil }
+func (withdrawStub) Withdraws(s *Session, typ string, body []byte) (bool, bool) {
+	id, ok := peerwire.ParseConnAuthWithdraw(body)
+	return true, ok && s.HeldAnswerFor(s.From().ID, peerwire.TypeConnAuthResponse, id)
+}
 func (withdrawStub) Handle(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	if id, ok := peerwire.ParseConnAuthWithdraw(in.Body); ok {
 		s.DropHeld(s.From().ID, peerwire.TypeConnAuthResponse, id)

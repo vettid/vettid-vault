@@ -29,14 +29,19 @@ const (
 	gateReserve
 	// gateKeep: the member's safety (a device's delete, lock, owner check,
 	// PIN, recovery, removals; a connection's connection.removed): always
-	// admitted. Past the reserve its marks are bounded per sender
+	// admitted. Past the quarter or the limit its marks are bounded per sender
 	// (gateKeepMarks), the oldest going first: each of these requests is
 	// safe to run twice (gateKeepWhy).
 	gateKeep
+	// gateWithdraw: a contact's withdrawal. One that matches something
+	// stored (WithdrawMatcher) is gateKeep: what only removes is bounded by
+	// what is there, and a second run finds nothing. One that matches
+	// nothing is dropped and leaves nothing: no mark, no audit row.
+	gateWithdraw
 )
 
 // gateKeepMarks: the marks of keep requests a sender holds past its
-// reserve, at most.
+// quarter or the limit, at most.
 const gateKeepMarks = 32
 
 // gateConn is a connection's types (§7.5).
@@ -53,22 +58,22 @@ var gateConn = map[string]gateClass{
 	"message.deliver": gateNormal, "message.attachment.deliver": gateNormal, "message.attachment.status": gateNormal,
 	"action.invocation": gateNormal, "action.offered": gateNormal, "action.result": gateNormal,
 	"connection.authenticate.challenge": gateNormal, "connection.authenticate.response": gateNormal,
-	"connection.authenticate.rotated": gateNormal, "connection.authenticate.withdraw": gateNormal,
+	"connection.authenticate.rotated": gateNormal, "connection.authenticate.withdraw": gateWithdraw,
 	"critical-secret.result": gateNormal, "critical-secret.use": gateNormal,
 	"data.catalog.get": gateNormal, "data.catalog": gateNormal, "data.decided": gateNormal, "data.fetch": gateNormal,
-	"data.request": gateNormal, "data.revoked": gateNormal, "data.shared": gateNormal, "data.value": gateNormal,
-	"intro.answer": gateNormal, "intro.closed": gateNormal, "intro.connect": gateNormal, "intro.invite": gateNormal,
+	"data.request": gateNormal, "data.revoked": gateWithdraw, "data.shared": gateNormal, "data.value": gateNormal,
+	"intro.answer": gateNormal, "intro.closed": gateWithdraw, "intro.connect": gateNormal, "intro.invite": gateNormal,
 	"intro.link": gateNormal, "intro.offer": gateNormal,
 	"location.requested": gateNormal, "location.shared": gateNormal, "location.snapshot": gateNormal,
-	"location.stopped": gateNormal, "location.update": gateNormal,
-	"profile.update": gateNormal, "vote.closed": gateNormal, "vote.extended": gateNormal, "vote.proposal": gateNormal,
+	"location.stopped": gateWithdraw, "location.update": gateNormal,
+	"profile.update": gateNormal, "vote.closed": gateReserve, "vote.extended": gateNormal, "vote.proposal": gateNormal,
 }
 
 // gateAgent is an agent's types: its reads, its session and upkeep within
 // the reserve, its requests within the limit and its quarter.
 var gateAgent = map[string]gateClass{
 	"leash.grant.list": gateRead, "leash.status.get": gateRead, "vault.status": gateRead,
-	"device.session.request": gateReserve, "device.session.end": gateReserve, "relay.token.refresh": gateReserve,
+	"device.session.request": gateReserve, "device.session.end": gateKeep, "relay.token.refresh": gateReserve,
 	"relay.address.update": gateReserve, "relay.token.issued": gateReserve, "device.features": gateReserve,
 	"agent.request": gateNormal,
 }
@@ -85,10 +90,10 @@ var gateDeviceEvent = map[string]gateClass{
 // no harm (§7.5: past the reserve, their marks are bounded, so a copy of
 // one long done may run again).
 var gateKeepWhy = map[string]string{
-	"message.delete":             "deleting what is gone answers not_found",
+	"message.delete":             "a message gone answers not_found; a conversation deletes only what was there by the request's ts",
 	"item.delete":                "deleting what is gone answers not_found",
 	"feed.delete":                "deleting what is gone answers not_found",
-	"location.history.delete":    "deleting what is gone answers not_found",
+	"location.history.delete":    "it deletes only points recorded by the request's ts",
 	"connection.remove":          "a removed connection answers not_found",
 	"device.unlink":              "an unlinked device answers not_found",
 	"leash.grant.revoke":         "a revoked grant answers not_found",
@@ -96,11 +101,18 @@ var gateKeepWhy = map[string]string{
 	TypeOwnerCheck:               "it spends a UTK: a second run is refused utk_invalid",
 	"pin.change":                 "it spends a UTK: a second run is refused utk_invalid",
 	"credential.password.change": "it spends a UTK: a second run is refused utk_invalid",
-	"credential.lock":            "it spends a UTK: a second run is refused utk_invalid",
+	"credential.lock":            "it ends the unlock window: a second run ends nothing more",
 	"credential.unlock":          "it spends a UTK: a second run is refused utk_invalid",
-	"credential.recover":         "it spends a UTK: a second run is refused utk_invalid",
+	"credential.recover":         "always refused here: recovery completes in the open (§11.14)",
 	"credential.reset":           "it spends a UTK: a second run is refused utk_invalid",
 	"vault.delete":               "it spends a UTK: a second run is refused utk_invalid",
+	"location.share.stop":        "a stopped share is gone: a second run finds nothing",
+	"grant.revoke":               "a revoked grant stays revoked: a second run changes nothing",
+	"block.add":                  "a blocked identity answers exists; a removed connection or request answers not_found",
+	"device.session.end":         "ending is the safe side: a second run at most ends a later session, asked for again",
+	"device.session.deny":        "a denied request is gone: a second run answers not_found",
+	"connection.decline":         "a declined request is gone: a second run answers not_found",
+	"approval.decide":            "a decided approval is gone: a second run answers not_found",
 }
 
 // gateClassOf is the table's entry for a message of type typ from a sender
@@ -108,7 +120,7 @@ var gateKeepWhy = map[string]string{
 // bounds it). found: the table has an entry.
 func gateClassOf(kind, typ string, answer, req bool) (c gateClass, found bool) {
 	if answer {
-		return gateReserve, true // bounded by the vault's own requests
+		return gateReserve, true // it matches one of the vault's own requests, which bound it
 	}
 	switch kind {
 	case KindConnection:
@@ -149,8 +161,11 @@ const (
 
 // stateGate is the one admission point (§7.5). It counts what it admits
 // in the sender's part.
-func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req bool) (v gateVerdict, class gateClass, convFull bool) {
-	class, _ = gateClassOf(p.Kind, in.Type, in.Re != "", req) // no entry: gateNormal
+func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer bool) (v gateVerdict, class gateClass, convFull bool) {
+	class, _ = gateClassOf(p.Kind, in.Type, answer, req) // no entry: gateNormal
+	if class == gateWithdraw {
+		class = gateKeep // gateIn has dropped one that matches nothing
+	}
 	n := m.stateInCost(raw)
 	switch class {
 	case gateRead:
@@ -195,6 +210,36 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req bool) (
 	return gateRefuse, class, conv
 }
 
+// withdrawMatches reports whether a contact's withdrawal names something a
+// feature still holds for it (§7.5).
+func (m *Manager) withdrawMatches(p *Peer, in *envelope.Inner, now time.Time) bool {
+	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), now: now, inner: in}
+	for _, f := range m.features {
+		if w, ok := f.(WithdrawMatcher); ok {
+			if is, match := w.Withdraws(s, in.Type, in.Body); is {
+				return match
+			}
+		}
+	}
+	return false
+}
+
+// answerExpected reports whether re names one of the vault's own requests
+// to p (a feature's, a tracked one, a quota refresh): only such an answer
+// is bounded by them (§7.5); any other is gateNormal.
+func (m *Manager) answerExpected(p *Peer, re string) bool {
+	if re == "" {
+		return false
+	}
+	if fr, ok := m.featureReqs[re]; ok && fr.peer == p.ID {
+		return true
+	}
+	if peer, ok := m.requests[re]; ok && peer == p.ID {
+		return true
+	}
+	return quotaRequest(p, re)
+}
+
 // gateStateFrees: a request that may free room tries the write at once.
 func gateStateFrees(typ string) bool { return stateFrees[typ] }
 
@@ -223,7 +268,24 @@ func (m *Manager) gateKeepMark(peer, key string) {
 // it is not admitted, ends it: done with the disposition to return.
 func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte, eph bool, now time.Time) (d disposition, done bool) {
 	req := te != nil && te.request(p.Kind) && in.Re == ""
-	if m.batchHeldBack[p.ID] {
+	answer := m.answerExpected(p, in.Re)
+	class, _ := gateClassOf(p.Kind, in.Type, answer, req)
+	ack := ackAfterFlush
+	if eph {
+		ack = ackNow
+	}
+	if class == gateWithdraw {
+		if !m.withdrawMatches(p, in, now) {
+			// §7.5: a withdrawal of nothing stored is dropped and leaves
+			// nothing.
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
+			return ack, true
+		}
+		class = gateKeep
+	}
+	if m.batchHeldBack[p.ID] && !eph && class != gateKeep && class != gateRead {
 		// §7.5: a message of this sender was held back in this batch: the
 		// later ones wait behind it, in order.
 		if p.Kind == KindConnection && !eph {
@@ -231,11 +293,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		}
 		return noAck, true
 	}
-	v, _, conv := m.stateGate(p, in, raw, req)
-	ack := ackAfterFlush
-	if eph {
-		ack = ackNow
-	}
+	v, _, conv := m.stateGate(p, in, raw, req, answer)
 	switch v {
 	case gateAdmit:
 		return 0, false
@@ -260,6 +318,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 			return ackAfterFlush, true // a new notice: acked after the write that holds it
 		}
 	case req:
+		if m.msgID != "" {
+			delete(m.st.SeenMsgIDs, m.msgID) // refused: no mark
+		}
 		m.respondErrorBody(p, in, "", "limit", "", limitBody("storage", m.stateLimit(), -1), now)
 	default:
 		if m.msgID != "" {

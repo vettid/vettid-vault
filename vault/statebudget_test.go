@@ -400,7 +400,7 @@ func TestStateGateDevice(t *testing.T) {
 	in := func(typ string) *envelope.Inner { return &envelope.Inner{ID: "x", Type: typ} }
 	for typ, want := range map[string]gateVerdict{"message.send": gateRefuse, "item.put": gateRefuse,
 		"settings.set": gateAdmit, "message.delete": gateAdmit, "vault.lock": gateAdmit, "feed.list": gateAdmit} {
-		if v, _, _ := d.m.stateGate(d.devPeer, in(typ), raw, true); v != want {
+		if v, _, _ := d.m.stateGate(d.devPeer, in(typ), raw, true, false); v != want {
 			t.Errorf("%s past the limit: %v, want %v", typ, v, want)
 		}
 	}

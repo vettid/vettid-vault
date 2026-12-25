@@ -1276,9 +1276,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if !volatile {
 			m.st.SeenInner[key] = now
 			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
-			if m.gateKeepPast {
-				m.gateKeepMark(p.ID, key) // §7.5: a keep request past the reserve: its mark is one of the bounded ones
-			}
+
 			if p.Kind != KindConnection {
 				// §7.5: a device's or an agent's request refused before
 				// its handler (an unknown type, one it may not send, a
@@ -1472,6 +1470,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	handled = true
 	keepMark = true
+	if m.gateKeepPast && !volatile {
+		m.gateKeepMark(p.ID, key) // §7.5: a keep request past the quarter: its mark is one of the bounded ones
+	}
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
 	body, herr := te.handler.Handle(ctx, s, in)

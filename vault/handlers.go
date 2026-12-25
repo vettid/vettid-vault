@@ -715,6 +715,16 @@ func (s *Session) SetHeldFrom(t time.Time) { s.heldFrom = t }
 // Now returns the processing time.
 func (s *Session) Now() time.Time { return s.now }
 
+// RequestTS is the request's own ts (zero without one): what a delete may
+// reach is bounded by it, so that a copy of the request run again later
+// deletes nothing newer (§7.5).
+func (s *Session) RequestTS() time.Time {
+	if s == nil || s.inner == nil {
+		return time.Time{}
+	}
+	return s.inner.TS
+}
+
 // HandledAt is the vault's clock read now, while this message is handled; Now is the batch's start. For a time a
 // feature compares with times taken the same way (a call's silence, from its answer and keep-alives), so a long
 // batch does not shorten it. A session no Manager built asks its host (HandlingClock), else has only Now.
@@ -981,6 +991,35 @@ type ActivitySink interface {
 // matches no request (§8.1).
 type ResponseObserver interface {
 	Response(s *Session, in *envelope.Inner) bool
+}
+
+// WithdrawMatcher is a feature that takes a contact's withdrawals (a grant
+// revoked, a share stopped, a challenge withdrawn, an introduction closed):
+// Withdraws reports whether typ is one of them and, if so, whether its body
+// names something the feature still holds for the sender. VAULT-MESSAGING
+// §7.5: a withdrawal that matches always passes the state's limit; one
+// that does not is dropped and leaves nothing. Called with no lock of the
+// feature's held.
+type WithdrawMatcher interface {
+	Withdraws(s *Session, typ string, body []byte) (is, matches bool)
+}
+
+// HeldAnswerFor reports whether the connection conn has a held answer of
+// type typ for ref (§10.4.1).
+func (s *Session) HeldAnswerFor(conn, typ, ref string) bool {
+	if s == nil || s.m == nil {
+		return false
+	}
+	p := s.m.st.Connections[conn]
+	if p == nil || p.Asks == nil {
+		return false
+	}
+	for _, h := range p.Asks.Held {
+		if h.Type == typ && h.Ref == ref {
+			return true
+		}
+	}
+	return false
 }
 
 // TickObserver is implemented by features with work that is due by the

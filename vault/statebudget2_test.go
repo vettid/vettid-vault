@@ -430,10 +430,10 @@ func TestStateAgentKeepsItsSession(t *testing.T) {
 	defer d.m.mu.Unlock()
 	d.m.opt.StateLimit = 1
 	raw := make([]byte, 600)
-	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "a", Type: "device.session.request"}, raw, true); v != gateAdmit {
+	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "a", Type: "device.session.request"}, raw, true, false); v != gateAdmit {
 		t.Fatal("an agent past the limit could not ask for a session")
 	}
-	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "b", Type: "agent.request"}, raw, true); v == gateAdmit {
+	if v, _, _ := d.m.stateGate(ag.peer, &envelope.Inner{ID: "b", Type: "agent.request"}, raw, true, false); v == gateAdmit {
 		t.Fatal("an agent past the limit made a request")
 	}
 }
@@ -469,7 +469,7 @@ func TestStateKeepPastTheDeviceReserve(t *testing.T) {
 	d.m.mu.Unlock()
 	for typ := range gateKeepWhy {
 		d.m.mu.Lock()
-		v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "k-" + typ, Type: typ}, make([]byte, 600), true)
+		v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "k-" + typ, Type: typ}, make([]byte, 600), true, false)
 		d.m.mu.Unlock()
 		if v != gateAdmit {
 			t.Errorf("%s refused with the device's reserve used up", typ)

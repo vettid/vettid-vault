@@ -103,7 +103,7 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	// (§7.5) And the outbox entries to it not yet delivered.
 	for _, e := range m.st.Outbox {
-		if !e.Done && owned(e.PeerID) {
+		if _, isConn := m.st.Connections[e.PeerID]; !e.Done && isConn { // a connection's only: a device's part is bookkeeping
 			conn[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
 		}
 	}
@@ -237,7 +237,7 @@ func (m *Manager) copyDevices() int {
 	n := m.pairedCopyDevices()
 	now := m.now()
 	for _, inv := range m.st.Invites {
-		if inv == nil || inv.Transfer || inv.CreatedBy == inviteByRecovery || !inv.Exp.IsZero() && now.After(inv.Exp) {
+		if inv == nil || inv.Used || inv.Transfer || inv.CreatedBy == inviteByRecovery || !inv.Exp.IsZero() && now.After(inv.Exp) {
 			continue
 		}
 		if inv.Kind == KindApp || inv.Kind == KindDesktop {
@@ -483,6 +483,7 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.size.connGrown, id)
 	delete(m.st.StorageConvFed, id)
 	delete(m.st.StorageConvWarned, id)
+	delete(m.st.KeepMarks, id)
 }
 
 // unsavedWait is the write's backoff after a refused write (§7.5): none
@@ -596,7 +597,7 @@ var stateLimitList = map[string]bool{
 	"action.respond": true, "settings.set": true,
 	// Refused at the limit: everything that adds.
 	"account.name.set": false, "action.configure": false, "action.invoke": false,
-	"agent.request": false, "call.permission.set": false, "call.start": false,
+	"agent.request": false, "call.permission.set": false, "call.start": true,
 	"connection.approve": false, "connection.asks.resume": false,
 	"connection.authenticate.approve": false, "connection.authenticate.request": false,
 	"connection.invite.accept": false, "connection.invite.create": false, "connection.update": false,

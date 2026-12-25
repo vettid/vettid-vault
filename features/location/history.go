@@ -247,7 +247,7 @@ func (f *Feature) historyList(s *vault.Session, body []byte) (json.RawMessage, e
 	return b.Bytes(), nil
 }
 
-func (f *Feature) historyDelete(s *vault.Session, body []byte) (json.RawMessage, error) {
+func (f *Feature) historyDelete(s *vault.Session, body []byte, upto time.Time) (json.RawMessage, error) {
 	r, err := ParseRange(body, false, false)
 	if err != nil {
 		return nil, err
@@ -255,7 +255,9 @@ func (f *Feature) historyDelete(s *vault.Session, body []byte) (json.RawMessage,
 	kept := f.d.Log[:0]
 	deleted := 0
 	for _, p := range f.d.Log {
-		if r.in(p.At) {
+		// Only points recorded by the request's own ts (VAULT-MESSAGING
+		// §7.5: a copy of it run again later deletes nothing newer).
+		if r.in(p.At) && (upto.IsZero() || !p.At.After(upto)) {
 			deleted++
 			continue
 		}

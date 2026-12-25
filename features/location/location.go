@@ -209,7 +209,7 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 	case "location.history.list":
 		return f.historyList(s, in.Body)
 	case "location.history.delete":
-		return f.historyDelete(s, in.Body)
+		return f.historyDelete(s, in.Body, in.TS)
 	case "location.history.share":
 		return f.historyShare(s, in.Body)
 	default:
@@ -639,6 +639,26 @@ func (f *Feature) shared(s *vault.Session, body []byte) {
 		String("precision", in.Precision).String("expires_at", envelope.FormatTS(in.Expires)).Bytes())
 	s.Record(vault.Activity{Kind: "location.share.received", ConnectionID: conn, Ref: in.ID, Direction: "in", Audit: true})
 	s.Record(vault.Activity{Kind: "location.shared", ConnectionID: conn, Ref: in.ID, Feed: true})
+}
+
+// Withdraws implements vault.WithdrawMatcher: location.stopped matches a
+// share with the sender still running (§7.5).
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+	if typ != "location.stopped" {
+		return false, false
+	}
+	id, err := ParseShareID(body)
+	if err != nil {
+		return true, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	conn := s.From().ID
+	if sh := f.d.In[id]; sh != nil && sh.Conn == conn {
+		return true, true
+	}
+	o := f.d.Out[id]
+	return true, o != nil && o.Conn == conn
 }
 
 func (f *Feature) stopped(s *vault.Session, body []byte) {

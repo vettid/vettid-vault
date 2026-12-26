@@ -166,13 +166,16 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	case a.Batch > 0:
 		key = a.Kind + "|" + a.ConnectionID
 	}
-	if key != "" && f.batched(s, key, a.Ref) {
+	if key != "" && f.batched(s, key, a.Ref, a.Count) {
 		return
 	}
 	if a.Replace != "" && a.Key != "" && a.ConnectionID != "" && f.replaced(s, a, p) {
 		return
 	}
 	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref, Key: a.Key}
+	if a.Count > 1 {
+		it.Count = a.Count // (0.101.3) one activity for several messages
+	}
 	f.add(s, it)
 	if key != "" {
 		if f.st.Batches == nil {
@@ -190,7 +193,7 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 // ask within 10 minutes of the batch's first updates the batch's item (a
 // new seq, the same item_id, count) instead of creating one; it reports
 // false when no batch is open (none, ended, or its item deleted).
-func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
+func (f *Feature) batched(s *vault.Session, conn, ref string, n int) bool {
 	now := s.Now()
 	for c, b := range f.st.Batches {
 		w := b.Window
@@ -216,7 +219,7 @@ func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
 	if it.Count < 1 {
 		it.Count = 1
 	}
-	it.Count++
+	it.Count += max(n, 1)
 	f.st.Seq++
 	it.Seq = f.st.Seq
 	s.NotifyAllDevices("sync.event", strictjson.NewBuilder().String("kind", "feed.updated").String("item_id", it.ID).

@@ -817,7 +817,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		m.tickPendingB(p, end)
 	}
 	m.bWaits = nil
-	m.s9Boundary(c, end) // §3.4.1 S9: its 24 hours start at its boundary, after the drain
+	m.s9Boundary(c, end)       // §3.4.1 S9: its 24 hours start at its boundary, after the drain
+	m.outcomeTick(end)         // 0.101.3 §8.3: the end without a complete collect, after the batch's receipts
+	m.outcomeCollected(c, end) // 0.101.3 §8.3: a complete collect moves confirmed_through
 	// The stream once the drain is complete and no S9 wait is left (not
 	// while old mailboxes are collected): the long-poll gives way.
 	if c == m.collector && !m.collectorStream && m.wantStream() {
@@ -1125,6 +1127,17 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		defer func() {
 			if m.peerKeyRefusals == n {
 				m.keepReceipt(p, body)
+				m.outcomeReceipt(p, "message.receipt", body, now) // 0.101.3 §8.3: only when it changes something
+			}
+		}()
+	}
+	if p != nil && p.Kind == KindConnection && in.Type == TypeAttStatus {
+		// 0.101.3 §8.3: a stored status for the member's own photo takes
+		// the receipt's early path.
+		body, n := append([]byte(nil), in.Body...), m.peerKeyRefusals
+		defer func() {
+			if m.peerKeyRefusals == n {
+				m.outcomeReceipt(p, TypeAttStatus, body, now)
 			}
 		}()
 	}

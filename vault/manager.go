@@ -459,6 +459,9 @@ type Manager struct {
 	// memory only by inner id (0.97.0 §10.10, callheld.go); wiped at lock.
 	callMsgs map[string]*callMsg
 	dirty    bool
+	// outcomeEnds: real ends of a message's copies since the last write,
+	// stored by outcomeSettle (0.101.3 §8.3).
+	outcomeEnds []outcomeEnding
 
 	// transferAfter is the transfer request the current handler approved:
 	// the transfer completes after the handler returns (§6.7.1), outside
@@ -1028,6 +1031,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		}
 		m.addFeature(f)
 	}
+	m.outcomeOpened() // 0.101.3 §8.3: the fact on every waiting text message after an unclean load
 	// Audited once per opening of the state (an unlock, a recovery open),
 	// by the features that record activity. The audit log is Required:
 	// when it does not read, nothing is opened and nothing recorded.
@@ -1298,6 +1302,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		}
 		return ErrLocked
 	}
+	m.outcomeSettle(m.now()) // 0.101.3 §8.3: outcomes once no copy of the message is open
 	m.stateWritten = false
 	err := m.persistState(ctx, create)
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {

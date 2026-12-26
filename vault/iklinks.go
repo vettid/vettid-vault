@@ -844,20 +844,26 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	m.quotaRefreshEnded(e)                 // a quota refresh's (#216): no answer can come
 	m.auditRef(now, reason, e.PeerID, ref) // ref: the message's inner id
 	m.dirty = true
-	if reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval {
-		return // the member's own removal: audited, not told (#7806)
-	}
-	if e.Unconfirmed {
-		// Told at its late deposit that it may not have been delivered: any
-		// end since is audited, not told again; "couldn't be delivered"
-		// would overstate it, as it may have arrived (lead, #7906).
-		return
-	}
+	// The member's own removal is audited, not told (#7806). One told at
+	// its late deposit that it may not have been delivered: any end since
+	// is audited, not told again; "couldn't be delivered" would overstate
+	// it, as it may have arrived (lead, #7906).
+	quiet := reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval || e.Unconfirmed
 	kind := NoticeNotDelivered
 	if reason == "undelivered_window" || e.Resend {
 		// (0.100.4 §8.3) An entry sent back by the peer's notice is told
 		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
+	}
+	var tell *outcomeNotice
+	if !quiet {
+		tell = m.tellFor(e, typ, kind, ref)
+	}
+	// 0.101.3 §8.3 "Each message's outcome": a text message's outcome and
+	// notice are decided in one place (outcomeSettle); an ended connection
+	// stores only an untried one's not_delivered.
+	if m.outcomeEndTell(e, reason == "undelivered_removed", tell) || quiet {
+		return
 	}
 	m.notice(e, typ, kind, ref, now)
 }
@@ -881,6 +887,9 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 		return
 	}
 	m.auditRef(now, "unconfirmed_late", e.PeerID, e.InnerID)
+	if m.outcomeUnconfirmed(e, typ, now) {
+		return // 0.101.3 §8.3: a text message's outcome and notice, in one place
+	}
 	m.notice(e, typ, NoticeUnconfirmed, e.InnerID, now)
 }
 
@@ -894,6 +903,12 @@ func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
 // inner id applied to once (none when once is empty). A drop record's ref
 // names its batch (its first dropped message), not each message in it.
 func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time.Time) {
+	m.noticeAsNamed(e, typ, kind, ref, once, noticeName(m.peer(e.PeerID)), now)
+}
+
+// noticeAsNamed is noticeAs with the connection's name as noted earlier
+// (its record may be gone by now: a removal).
+func (m *Manager) noticeAsNamed(e *OutboxEntry, typ, kind, ref, once, name string, now time.Time) {
 	p := m.peer(e.PeerID)
 	if (p != nil && p.Kind != KindConnection) || !memberMessage(e, typ) {
 		return
@@ -910,10 +925,9 @@ func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time
 			return // (0.100.4 §8.3) told already, by another copy of the same inner id
 		}
 	}
-	// The connection's name as the vault has it now (its display name, else
-	// its first and last name: noticeName), so that the app can name a
-	// connection that is gone (vault-local: the feed only).
-	name := noticeName(p)
+	// The connection's name as noted (its display name, else its first and
+	// last name: noticeName), so that the app can name a connection that is
+	// gone (vault-local: the feed only).
 	m.record(Activity{Kind: kind, ConnectionID: e.PeerID, Name: name, Ref: ref, Feed: true, Batch: NoticeWindow}, now)
 }
 

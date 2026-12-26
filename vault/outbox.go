@@ -988,6 +988,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if mayHaveStored(err) {
 		e.Tried = true // 0.88.7 §8.3: it may have reached the relay
 	}
+	m.outcomeDeposit(e, err, now)                               // 0.101.3 §8.3: the message's fact, and a 201's deadline
 	m.tellingAttempt(p, e, err == nil, mayHaveStored(err), now) // §3.4.2 RK14 step 2: the dedupe's 76 days
 	if err == nil {
 		m.recordDepositTime(e, msgID, now)

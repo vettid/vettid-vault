@@ -62,6 +62,8 @@ type Options struct {
 	StateLimit int
 	// StateCeiling replaces the ceiling C (§7.5) when above 0 (tests).
 	StateCeiling int
+	// StateMargin replaces the margin M (§7.5) when above 0 (tests).
+	StateMargin int
 	// Relay, if nil, is a ClientRelay built from the state's relay URL and
 	// key with HTTP as transport.
 	Relay func(baseURL string, key ed25519.PrivateKey) Relay

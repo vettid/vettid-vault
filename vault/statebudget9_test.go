@@ -61,6 +61,8 @@ func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
 	p.Reconnect = HeldToken{Token: "v4.public.VEVTVA", Exp: now.Add(365 * 24 * time.Hour)}
 	eid := vfr.Epoch.ID()
 	p.LastEpochID = append([]byte(nil), eid[:]...)
+	p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), eid[:]...), Signer: append([]byte(nil), p.IK...)}) // its record, as an activation keeps
+	p.Confirmed = append([]byte(nil), eid[:]...)
 	m.mu.Unlock()
 	return p
 }

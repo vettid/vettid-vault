@@ -126,14 +126,18 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	// §7.5: the standing upkeep as encoded, counted as a flat amount a peer.
 	residue := 0
-	for _, p := range m.allPeers() {
+	for _, p := range m.st.Connections {
 		if b, err := json.Marshal(p.Sessions.Retired); err == nil {
 			residue += len(b)
 			suite.Wipe(b)
 		}
 	}
-	if b, err := json.Marshal(m.st.Issued); err == nil {
-		residue += len(b)
+	for _, it := range m.st.Issued {
+		if _, ok := m.st.Connections[it.PeerID]; ok {
+			if b, err := json.Marshal(it); err == nil {
+				residue += len(b) + 1 // and its comma
+			}
+		}
 	}
 	for id, p := range m.st.Devices {
 		if p.Kind != KindAgent {

@@ -73,15 +73,24 @@ func (m *Manager) stateCeiling() int {
 	return m.stateLimit() + stateTerms() + stateUpkeepBand
 }
 
-// stateUsed is the state as last measured, its standing upkeep (retired
-// epochs, token records) counted as stateStandingCost a peer instead of
+// stateUsed is the state as last measured, a contact's standing upkeep
+// (retired epochs, token records) counted as stateStandingCost a contact
+// instead of
 // its measured bytes (§7.5): it is never less than the real size, and the
 // standing upkeep counts under the limit, not in the band.
 func (m *Manager) stateUsed() int {
 	if m.st == nil {
 		return m.size.used
 	}
-	return m.size.used - m.size.residue + (len(m.st.Connections)+len(m.st.Devices))*stateStandingCost
+	return m.size.used - m.size.residue + len(m.st.Connections)*stateStandingCost
+}
+
+// stateMargin is M.
+func (m *Manager) stateMargin() int {
+	if m.opt.StateMargin > 0 {
+		return m.opt.StateMargin
+	}
+	return stateMustMargin
 }
 
 // stateTotal is the gate's estimate of the whole state, as counted.
@@ -174,7 +183,7 @@ func (m *Manager) stateRoomFor(p *Peer, typ string, cost int, answer bool) strin
 	case (mustStore[typ] || typ == "connection.removed") && p.Kind == KindConnection:
 		// A deletion's notices too: past C + M they are owed, and its
 		// delivery step sends them from memory (deliverOwed).
-		if m.stateTotal()+cost <= m.stateCeiling()+stateMustMargin {
+		if m.stateTotal()+cost <= m.stateCeiling()+m.stateMargin() {
 			return ""
 		}
 		return "owe"

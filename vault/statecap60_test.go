@@ -85,7 +85,7 @@ func ceiling60(t *testing.T, mode string) {
 		}
 	}
 	maxSize := 0
-	var longestWait time.Duration // the longest an answering contact was owed work
+	var longestWait time.Duration  // the longest an answering contact was owed work
 	var longestAfter time.Duration // the same, for marks made after the relay's outage
 	// answer: the contacts that answer complete what the vault started with
 	// them, as at their hs.fin, and are heard from.

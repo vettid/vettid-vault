@@ -32,8 +32,9 @@ func TestStateHoldNotCountedTwice(t *testing.T) {
 	d.m.opt.StateLimit = 1 << 20
 	held := d.m.stateInCostN(len(body)) + stateMarkCost
 	// Room for the held copy and the batch's own housekeeping (its token
-	// upkeep, about 2.4 KB), not for the gate's charge (about 4.5 KB) again.
-	d.m.size = stateSize{used: 1<<20 + stateAllReserve - held - 4196, conn: map[string]int{}}
+	// upkeep, admitted at its bound costTokens), not for the gate's charge
+	// (about 4.5 KB) again.
+	d.m.size = stateSize{used: 1<<20 + stateAllReserve - held - costTokens - 1024, conn: map[string]int{}}
 	d.m.mu.Unlock()
 	d.sendFrom(t, desk, &envelope.Inner{Type: "block.add", Body: []byte(body)})
 	d.m.mu.Lock()

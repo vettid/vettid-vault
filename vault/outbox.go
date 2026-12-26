@@ -46,7 +46,11 @@ func (m *Manager) queue(e *OutboxEntry) {
 		return // §3.4.1 rule C: nothing more is sent to a device with two relay successors
 	}
 	m.st.Outbox = append(m.st.Outbox, e)
-	m.stateCharge(m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))) // §7.5: every stored entry counts where it is made
+	if m.admitting == "" || e.PeerID != m.admitting {
+		// §7.5: every stored entry counts where it is made; work admitted
+		// for its peer has taken its whole bound already (admit).
+		m.stateCharge(m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL)))
+	}
 	m.markUnstored(e)
 }
 

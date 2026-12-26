@@ -699,3 +699,56 @@ func FuzzPeerMessage(f *testing.F) {
 		_ = featuretest.Call(a.f, a.h, t0, "connection:cB", ty, string(body))
 	})
 }
+
+// §7.5 (round 6, A3): a denial whose data.decided the queue does not take
+// is owed and sent again at housekeeping, once there is room.
+func TestDenyOwedWhenNotTaken(t *testing.T) {
+	a, b := pair()
+	r := ok(t, call(t, b, t0, "app", "grant.request", `{"connection_id":"cA","items":[{"kind":"item","ref":"`+s1+`"}],"uses":1}`))
+	rid, _ := r.String("request_id")
+	relay(t, b, a, t0, "data.request")
+	a.h.Sent = nil
+	a.h.DownConns["cB"] = true // the queue refuses
+	ok(t, call(t, a, t0, "app", "grant.decide", `{"request_id":"`+rid+`","approve":false}`))
+	if len(a.h.SentOfType("data.decided")) != 0 || a.f.d.DeniedUntold[rid] != "cB" {
+		t.Fatalf("not owed: sent %d, owed %v", len(a.h.SentOfType("data.decided")), a.f.d.DeniedUntold)
+	}
+	s := vault.NewSession(context.Background(), a.h, vault.PeerInfo{}, t0, nil)
+	a.f.RetryWithdrawals(s) // still refused: still owed
+	if a.f.d.DeniedUntold[rid] != "cB" {
+		t.Fatal("forgotten while still refused")
+	}
+	delete(a.h.DownConns, "cB")
+	a.f.RetryWithdrawals(s)
+	if len(a.h.SentOfType("data.decided")) != 1 || len(a.f.d.DeniedUntold) != 0 {
+		t.Fatalf("not sent once there is room: sent %d, owed %v", len(a.h.SentOfType("data.decided")), a.f.d.DeniedUntold)
+	}
+}
+
+// §7.5 (round 6, A3): a rule grant's data.shared the queue does not take
+// is owed and sent again at housekeeping once there is room; a grant no
+// longer active is not shared.
+func TestShareOwedWhenNotTaken(t *testing.T) {
+	a, _ := pair()
+	s := vault.NewSession(context.Background(), a.h, vault.PeerInfo{}, t0, nil)
+	a.h.DownConns["cB"] = true // the queue refuses
+	m1 := itemspec.Meta{ItemID: s1, Name: "one", Category: "other"}
+	m2 := itemspec.Meta{ItemID: s2, Name: "two", Category: "other"}
+	ids, err := a.f.IssueRuleGrants(s, "cB", "01JB2Z6V9K3M4N5P6Q7R8S9T10", []itemspec.Meta{m1, m2}, 0, itemspec.RateLimits{}, time.Time{})
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("issue: %v %v", ids, err)
+	}
+	if len(a.h.SentOfType("data.shared")) != 0 || len(a.f.d.Given[ids[0]].ShareUntold) == 0 || len(a.f.d.Given[ids[1]].ShareUntold) == 0 {
+		t.Fatal("not owed")
+	}
+	a.f.d.Given[ids[1]].State = StateRevoked // no longer to share
+	delete(a.h.DownConns, "cB")
+	a.f.RetryWithdrawals(s)
+	sent := a.h.SentOfType("data.shared")
+	if len(sent) != 1 || !strings.Contains(string(sent[0].Body), ids[0]) || strings.Contains(string(sent[0].Body), ids[1]) {
+		t.Fatalf("shared %v", sent)
+	}
+	if len(a.f.d.Given[ids[0]].ShareUntold) != 0 || len(a.f.d.Given[ids[1]].ShareUntold) != 0 {
+		t.Fatal("still owed")
+	}
+}

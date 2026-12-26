@@ -193,8 +193,9 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 	case "outbox":
 		var ob struct {
 			Handshake bool `json:"handshake"`
+			Confirm   bool `json:"confirm"`
 		}
-		if json.Unmarshal(e, &ob) == nil && ob.Handshake {
+		if json.Unmarshal(e, &ob) == nil && (ob.Handshake || ob.Confirm) {
 			return len(e) // a contact's answer, queued: in its reservation
 		}
 		return 0

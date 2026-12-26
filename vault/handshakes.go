@@ -1847,6 +1847,8 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		}
 		return ackAfterFlush
 	}
+	ogAcct, ogFor := m.outgoingAcct(og)
+	ogCost := outgoingCost(id, og) // before the record goes: its hs.fin takes its room
 	m.forgetOutgoing(id)
 	delete(m.outgoing, id)
 	if og.New != nil {
@@ -2031,14 +2033,14 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	// profile.update after an ik rotation, §10.8) follows it.
 	newID := res.Epoch.ID()
 	fin := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: res.Fin,
-		Handshake: true, FinEpoch: newID[:], Acct: AcctOwn, For: p.ID}
-	if og.New != nil {
-		fin.Acct, fin.For = AcctRequests, "" // a stranger's: the requests' term
-	}
+		Handshake: true, FinEpoch: newID[:], Acct: ogAcct, For: ogFor}
 	if carried != nil && carried.Standing.Token != "" {
 		fin.Token, fin.CarriedTok = carried.Standing.Token, true
 	}
-	m.queueDeposit(fin, now)
+	// §7.5: hs.fin takes the room of the outgoing record it replaces, in
+	// the same write, in its account: completing a handshake is never
+	// refused (and the epoch is made pending only with its hs.fin queued).
+	m.finInRecordRoom(fin, ogAcct, ogFor, ogCost, now)
 	if og.Purpose == handshake.PurposeReconnect {
 		// §6.6 "Crossing reconnects" (0.72.1; between two persons 0.74.0,
 		// where our th1 was the lower): our reconnect completed first

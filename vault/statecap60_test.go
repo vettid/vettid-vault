@@ -99,7 +99,13 @@ func checkEveryWrite(t *testing.T) {
 			}
 		}
 	}
-	t.Cleanup(func() { testAfterMeasure = nil })
+	finOverRecord.Store(0)
+	t.Cleanup(func() {
+		testAfterMeasure = nil
+		if n := finOverRecord.Load(); n > 0 {
+			t.Errorf("%d hs.fin larger than the outgoing record whose room it takes", n)
+		}
+	})
 }
 
 func ceiling60(t *testing.T, mode string, contacts int) {

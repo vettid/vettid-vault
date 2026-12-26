@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/handshake"
@@ -430,8 +431,8 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 	case "issued", "awaiting":
 		return len(e)
 	case "outbox":
-		if f, err := rawFields(e, "handshake"); err == nil && bytes.Equal(f[0], []byte("true")) {
-			return len(e) // a contact's answer, queued: in its reservation
+		if f, err := rawFields(e, "handshake", "confirm"); err == nil && (bytes.Equal(f[0], []byte("true")) || bytes.Equal(f[1], []byte("true"))) {
+			return len(e) // a contact's answer, or its hs.confirm, queued: in its reservation
 		}
 		return 0
 	case "connections":
@@ -481,6 +482,9 @@ const (
 	// most (TestStateMarkSize bounds a mark).
 	reserveMarkMax = 144
 	reserveMarks   = 17 * reserveMarkMax
+	// reserveConfirm: the responder's hs.confirm, one queued at a time
+	// (confirmQueued), in the contact's reservation (TestStateConfirmSize).
+	reserveConfirm = 1536
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat), its open
@@ -492,7 +496,7 @@ const (
 // measured: what goes past it is content, at content's door (the quarter
 // and L), or waits, or takes the spare term.
 func (m *Manager) reserveFor(p *Peer, upkeep int) int {
-	return max(upkeep, stateFlatUpkeep) + reserveRekey + reserveReconnect + reservePerRot + reserveMarks
+	return max(upkeep, stateFlatUpkeep) + reserveRekey + reserveReconnect + reservePerRot + reserveMarks + reserveConfirm
 }
 
 // reservedUnused is, summed over the contacts, what their reservations
@@ -736,7 +740,7 @@ func (m *Manager) auditRoom(e AuditEntry) {
 
 // contactReservation is what a new contact's reservation holds (§7.5): its
 // upkeep's flat amount and room for its open answers.
-const contactReservation = stateFlatUpkeep + reserveRekey + reserveReconnect + reservePerRot + reserveMarks
+const contactReservation = stateFlatUpkeep + reserveRekey + reserveReconnect + reservePerRot + reserveMarks + reserveConfirm
 
 // roomForContact reports whether content, as counted, has room for one
 // more contact's reservation (§7.5): checked where a new connection is
@@ -845,3 +849,45 @@ func (m *Manager) releaseTermLinks(p *Peer) {
 		m.dirty = true
 	}
 }
+
+// outgoingAcct is the account an outgoing handshake's record is in, as
+// entryAccount places it.
+func (m *Manager) outgoingAcct(og *OutgoingHS) (Account, string) {
+	switch {
+	case og.Acct != "":
+		return og.Acct, og.For
+	case og.New != nil:
+		return AcctRequests, "" // a stranger's handshake
+	default:
+		return AcctOwn, "" // the vault's own handshake with a known peer
+	}
+}
+
+// outgoingCost is an outgoing handshake's record as stored, with its key's
+// framing.
+func outgoingCost(id string, og *OutgoingHS) int {
+	b, err := json.Marshal(og)
+	if err != nil {
+		return 0
+	}
+	defer wipeBytes(b) // it holds the handshake's ephemeral secret
+	return len(b) + len(id) + 4
+}
+
+// finInRecordRoom queues hs.fin in the room of the outgoing record it
+// replaces (removed in this write): taken without a door, so completing a
+// handshake is never refused for room. One larger than its record is
+// counted (finOverRecord; the tests hold it at none).
+func (m *Manager) finInRecordRoom(fin *OutboxEntry, acct Account, peer string, recordCost int, now time.Time) {
+	m.acctGrow(acct, peer, -recordCost) // the record goes in this write
+	n := m.outboxCost(len(fin.Payload)+len(fin.Held)) + 6*(len(fin.Token)+len(fin.RelayURL))
+	if n > recordCost {
+		finOverRecord.Add(1)
+	}
+	if m.enqueueTaken(fin, now) {
+		m.acctGrow(acct, peer, n)
+	}
+}
+
+// finOverRecord counts hs.fin entries larger than the record they replace.
+var finOverRecord atomic.Int64

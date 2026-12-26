@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -70,5 +71,41 @@ func TestStateMarkSize(t *testing.T) {
 		t.Fatalf("a mark takes %d bytes, more than reserveMarkMax %d", n, reserveMarkMax)
 	} else {
 		t.Logf("a mark takes %d bytes", n)
+	}
+}
+
+// §7.5 (round 6, A2): completing a handshake is never refused for room.
+// With the initiator's own work full once its hs.init is out, its hs.fin
+// still goes (in the room of the outgoing record it replaces), and both
+// sides reach the new epoch, through the real dispatch.
+func TestStateFinWithOwnWorkFull(t *testing.T) {
+	for _, purpose := range []string{"reconnect", "rekey"} {
+		t.Run(purpose, func(t *testing.T) {
+			f := newR29Fx(t)
+			f.longTokens()
+			checkEveryWrite(t)
+			before := append([]byte(nil), f.cur(0)...)
+			f.do(0, func(m *Manager, p *Peer) {
+				if purpose == "reconnect" {
+					m.startReconnect(p, f.clk)
+				} else {
+					m.startRekey(p, f.clk)
+				}
+			})
+			if f.deliver(0, 1, kHSInit) == 0 {
+				t.Fatal("setup: no hs.init")
+			}
+			f.do(0, func(m *Manager, p *Peer) { m.opt.StateBand = m.acctUsed(AcctOwn) }) // U full
+			if f.deliver(1, 0, kHSResp) == 0 {
+				t.Fatal("setup: no hs.resp")
+			}
+			if f.deliver(0, 1, kHSFin) == 0 {
+				t.Fatalf("no hs.fin with own work full; audits %v", auditEvents(f.m(0)))
+			}
+			f.settle()
+			if bytes.Equal(f.cur(0), before) || !bytes.Equal(f.cur(0), f.cur(1)) {
+				t.Fatalf("the %s did not complete: epochs %x / %x (before %x)", purpose, f.cur(0), f.cur(1), before)
+			}
+		})
 	}
 }

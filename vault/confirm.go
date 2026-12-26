@@ -483,13 +483,17 @@ func (m *Manager) queueConfirm(p *Peer, now time.Time) {
 	if err != nil {
 		return
 	}
-	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Confirm: true, Acct: AcctOwn, For: p.ID}
+	// §7.5: in the contact's reservation (reserveConfirm), as its answers.
+	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Confirm: true, Acct: AcctContent, For: p.ID}
 	cid := kr.Current().ID()
 	if c := p.carriedFor(cid[:]); c != nil && !c.Discarded && c.Standing.Token != "" {
 		// 0.88.2 §6.3.1: on the standing token the handshake carried.
 		e.Token, e.CarriedTok = c.Standing.Token, true
 	}
-	m.queueDeposit(e, now)
+	if !m.queueReserved(p, e, now) {
+		m.audit(now, "confirm_not_taken", p.ID) // tried again at the next batch (reconfirm)
+		return
+	}
 	p.ConfirmAt = now
 	m.dirty = true
 }

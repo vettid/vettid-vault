@@ -13,7 +13,11 @@
 //     development keys only), or a signature made elsewhere and imported
 //     (key B, on an offline hardware token);
 //   - Assemble checks a signature against the pinned public keys and
-//     writes the served document.
+//     writes the served document;
+//   - SignEnvelope and AssembleEnvelope do the same for the DSSE envelope
+//     that the release transparency log takes (VAULT-RELEASES §7.1).
+//
+// Every signature written here is low s, whoever made it.
 //
 // Nothing here holds a real key: tests generate their own.
 package manifesttool
@@ -184,8 +188,8 @@ func CheckSuccessor(prev, next *manifest.Manifest) error {
 	return nil
 }
 
-// Signer signs a manifest digest (SHA-256 of the label, 0x00 and the
-// manifest bytes) with ECDSA P-256 and returns r || s (64 bytes).
+// Signer signs a digest (manifest.Digest or EnvelopeDigest) with ECDSA
+// P-256 and returns r || s (64 bytes), in low or high s.
 type Signer interface {
 	Public(ctx context.Context) (*ecdsa.PublicKey, error)
 	SignDigest(ctx context.Context, digest [32]byte) ([]byte, error)
@@ -209,31 +213,49 @@ func Sign(ctx context.Context, s Signer, manifestBytes []byte, pinned []*ecdsa.P
 // (r || s, or ASN.1 DER as tokens and KMS return it) and the signing
 // public key, which must be one of pinned; the signature must verify.
 func Assemble(manifestBytes, sig []byte, pub *ecdsa.PublicKey, pinned []*ecdsa.PublicKey) (*manifest.Served, error) {
-	if pub == nil || pub.Curve != elliptic.P256() {
-		return nil, errors.New("the signing key is not a P-256 key")
-	}
-	id, err := manifest.KeyID(pub)
+	id, err := pinnedKeyID(pub, pinned)
 	if err != nil {
 		return nil, err
-	}
-	isPinned := false
-	for _, k := range pinned {
-		if kid, err := manifest.KeyID(k); err == nil && kid == id {
-			isPinned = true
-		}
-	}
-	if !isPinned {
-		return nil, fmt.Errorf("the signing key %s is not one of the pinned manifest keys", id)
 	}
 	raw, err := RawSignature(sig)
 	if err != nil {
 		return nil, err
 	}
-	s := &manifest.Served{Manifest: append([]byte(nil), manifestBytes...), Sig: raw, KeyID: id}
+	s := &manifest.Served{Manifest: append([]byte(nil), manifestBytes...), Sig: lowS(raw), KeyID: id}
 	if _, err := manifest.Verify(s, []*ecdsa.PublicKey{pub}); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// pinnedKeyID returns pub's key id; pub must be one of pinned.
+func pinnedKeyID(pub *ecdsa.PublicKey, pinned []*ecdsa.PublicKey) (string, error) {
+	if pub == nil || pub.Curve != elliptic.P256() {
+		return "", errors.New("the signing key is not a P-256 key")
+	}
+	id, err := manifest.KeyID(pub)
+	if err != nil {
+		return "", err
+	}
+	for _, k := range pinned {
+		if kid, err := manifest.KeyID(k); err == nil && kid == id {
+			return id, nil
+		}
+	}
+	return "", fmt.Errorf("the signing key %s is not one of the pinned manifest keys", id)
+}
+
+// lowS returns the r || s signature with s at most n/2 (VAULT-RELEASES
+// §7.1): (r, s) and (r, n - s) verify alike, and only the low one is
+// written. An s outside the group order is left for the verifier to refuse.
+func lowS(raw []byte) []byte {
+	out := append([]byte(nil), raw...)
+	n := elliptic.P256().Params().N
+	s := new(big.Int).SetBytes(raw[32:])
+	if s.Cmp(new(big.Int).Rsh(n, 1)) > 0 && s.Cmp(n) < 0 {
+		s.Sub(n, s).FillBytes(out[32:])
+	}
+	return out
 }
 
 // RawSignature converts a signature to r || s: 64 raw bytes are taken as

@@ -144,19 +144,12 @@ func (m *Manager) outcomeDeposit(e *OutboxEntry, err error, now time.Time) {
 	}
 }
 
-// outcomeEnd notes a real end of one copy of e's message: its outcome, by
-// its fact (not_confirmed or not_delivered), is stored once no other copy
-// of the message is open (outcomeSettle). At an ended connection
+// outcomeEndTell notes a real end of one copy of e's message, with the
+// member's notice the end would give (nil: none). Its outcome, by its fact
+// (not_confirmed or not_delivered), and its notice are decided in one
+// place, outcomeSettle, once no other copy is open. At an ended connection
 // (removed, blocked, replaced) only an untried message's not_delivered is
-// stored: every other shows not_confirmed by the computed rule. With m.mu
-// held.
-func (m *Manager) outcomeEnd(e *OutboxEntry, ended bool, now time.Time) {
-	m.outcomeEndTell(e, ended, nil)
-}
-
-// outcomeEndTell is outcomeEnd with the member's notice the end would
-// give (nil: none): a text message's notice is decided where its outcome
-// is, in outcomeSettle, never here. It reports whether e is a text
+// stored: every other shows not_confirmed by the computed rule. It reports whether e is a text
 // message (its notice is then outcomeSettle's).
 func (m *Manager) outcomeEndTell(e *OutboxEntry, ended bool, tell *outcomeNotice) bool {
 	if !m.textMessage(e) {

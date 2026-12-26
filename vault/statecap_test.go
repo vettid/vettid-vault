@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -570,6 +571,11 @@ func TestStateReserveMeasured(t *testing.T) {
 		a.m.mu.Lock()
 		before := len(a.m.st.Awaiting)
 		a.m.mu.Unlock()
+		// The relay not reachable: the answer's hs.resp stays queued beside
+		// its record, the moment that counts with content full.
+		a.relay.mu.Lock()
+		a.relay.failMailbox = map[string]error{b.m.st.Relay.Mailbox: errors.New("relay unreachable")}
+		a.relay.mu.Unlock()
 		pump(t, b, a)
 		a.m.mu.Lock()
 		defer a.m.mu.Unlock()
@@ -585,6 +591,15 @@ func TestStateReserveMeasured(t *testing.T) {
 		if len(a.m.st.Awaiting) <= before {
 			t.Fatalf("%s: no answer stored", purpose)
 		}
+		queued := false
+		for _, aw := range a.m.st.Awaiting {
+			for _, e := range a.m.st.Outbox {
+				queued = queued || e.ID == aw.RespOutbox && !e.Done
+			}
+		}
+		if !queued {
+			t.Fatalf("%s: its hs.resp is not queued", purpose)
+		}
 		return n
 	}
 	// A rotation's own cost in each answer is calculated from its measured
@@ -596,5 +611,57 @@ func TestStateReserveMeasured(t *testing.T) {
 		if rk+rc > bound {
 			t.Fatalf("with %d rotations the answers take %d, more than reserved %d", rot, rk+rc, bound)
 		}
+	}
+}
+
+// The settling case (§7.5): content full to the last byte, the relay not
+// reachable, a contact's rekey and then its reconnect: both answers taken
+// in its reservation and queued, and every account within its bound.
+func TestStateReserveHoldsBothAnswers(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	pb := b.m.st.Connections[firstConn0(b.m)]
+	a.m.mu.Lock()
+	a.m.dirty = true
+	_ = a.m.persist(context.Background(), false)
+	a.m.opt.StateLimit = a.m.stateUsed() // content full to the last byte
+	a.m.mu.Unlock()
+	a.relay.mu.Lock()
+	a.relay.failMailbox = map[string]error{b.m.st.Relay.Mailbox: errors.New("relay unreachable")}
+	a.relay.mu.Unlock()
+	for _, purpose := range []string{"rekey", "reconnect"} {
+		b.m.mu.Lock()
+		if purpose == "rekey" {
+			b.m.startRekey(pb, b.m.now())
+		} else {
+			b.m.dropRekey(pb.ID)
+			b.m.startReconnect(pb, b.m.now())
+		}
+		b.m.mu.Unlock()
+		pump(t, b, a)
+	}
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	queued := 0
+	for _, aw := range a.m.st.Awaiting {
+		for _, e := range a.m.st.Outbox {
+			if e.ID == aw.RespOutbox && !e.Done {
+				queued++
+			}
+		}
+	}
+	if queued != 2 {
+		t.Fatalf("%d answers queued, want the rekey's and the reconnect's", queued)
+	}
+	a.m.dirty = true
+	if err := a.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctRequests, AcctFeed} {
+		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
+			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
+		}
+	}
+	if a.m.stateUsed() > a.m.stateLimit() {
+		t.Fatalf("content as counted at %d, past L %d", a.m.stateUsed(), a.m.stateLimit())
 	}
 }

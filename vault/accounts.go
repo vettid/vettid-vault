@@ -166,7 +166,7 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 			place(acct, peer, len(e))
 			r := reservedPart(field, acct, peer, e)
 			a.reserved[peer] += r
-			if field == "awaiting" {
+			if field == "awaiting" || field == "outbox" {
 				a.answers[peer] += r
 			}
 		}
@@ -178,7 +178,11 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 		for _, e := range arr {
 			acct, peer := m.entryAccount(field, "", e)
 			place(acct, peer, len(e))
-			a.reserved[peer] += reservedPart(field, acct, peer, e)
+			r := reservedPart(field, acct, peer, e)
+			a.reserved[peer] += r
+			if field == "awaiting" || field == "outbox" {
+				a.answers[peer] += r
+			}
 		}
 	default:
 		return fmt.Errorf("vault: %s is neither an object nor an array", field)
@@ -333,6 +337,14 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 	switch field {
 	case "issued", "awaiting":
 		return len(e)
+	case "outbox":
+		var ob struct {
+			Handshake bool `json:"handshake"`
+		}
+		if json.Unmarshal(e, &ob) == nil && ob.Handshake {
+			return len(e) // a contact's answer, queued: in its reservation
+		}
+		return 0
 	case "connections":
 		var rec struct {
 			Sessions struct {
@@ -354,8 +366,8 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 // more (a rotation is never refused for room), and the flat amount for
 // its standing upkeep (TestStateReserveMeasured measures each).
 const (
-	reserveRekey     = 1536             // 1,182 measured (TestStateReserveMeasured)
-	reserveReconnect = 3072             // 2,686 measured
+	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
+	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
 	stateFlatUpkeep  = 14 << 10         // 13,193 measured at the caps (TestStateStandingFlat)
 )

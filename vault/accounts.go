@@ -354,10 +354,10 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 // more (a rotation is never refused for room), and the flat amount for
 // its standing upkeep (TestStateReserveMeasured measures each).
 const (
-	reserveRekey     = 4 << 10
-	reserveReconnect = 7 << 10
-	reservePerRot    = 2400 // a rotation statement and a relay link, in each answer's chain
-	stateFlatUpkeep  = 12 << 10
+	reserveRekey     = 1536             // 1,182 measured (TestStateReserveMeasured)
+	reserveReconnect = 3072             // 2,686 measured
+	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
+	stateFlatUpkeep  = 14 << 10         // 13,193 measured at the caps (TestStateStandingFlat)
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat) + max(open

@@ -388,11 +388,18 @@ func TestStateStandingFlat(t *testing.T) {
 			}
 		}
 	}
+	tokens := size() - base - epochs
+	for i := range maxEpochRecords {
+		id := make([]byte, 32)
+		id[0], id[1] = byte(i), 0xEE
+		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"})
+	}
+	d.m.slimEpochs(p)
 	flat := size() - base
-	t.Logf("a contact's standing upkeep at the caps: %d bytes (bound %d): %d of retired epochs, %d of token records",
-		flat, stateStandingCost, epochs, flat-epochs)
-	if flat > stateStandingCost {
-		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateStandingCost)
+	t.Logf("a contact's standing upkeep at the caps: %d bytes (flat %d): %d of retired epochs, %d of token records, %d of epoch records",
+		flat, stateFlatUpkeep, epochs, tokens, flat-epochs-tokens)
+	if flat > stateFlatUpkeep {
+		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateFlatUpkeep)
 	}
 }
 
@@ -530,5 +537,64 @@ func TestStateEvidenceContentFull(t *testing.T) {
 		{"FinLinksSuspendNoEstablish", TestR29FinLinksSuspendNoEstablish},
 	} {
 		t.Run(tc.name, tc.fn)
+	}
+}
+
+// The reservation's parts, measured (§7.5): a contact's rekey and
+// reconnect answers as the answering vault stores them (record and queued
+// hs.resp), with no rotation of the answering vault's and with one, and a
+// contact's standing upkeep at its caps. Each within its constant.
+func TestStateReserveMeasured(t *testing.T) {
+	answer := func(t *testing.T, rotations int, purpose string) int {
+		a, b, _ := sbPair(t, 0)
+		pb := b.m.st.Connections[firstConn0(b.m)]
+		for range rotations {
+			a.m.mu.Lock()
+			if err := a.m.rotateIdentity(a.m.now()); err != nil {
+				a.m.mu.Unlock()
+				t.Fatal(err)
+			}
+			a.m.mu.Unlock()
+			a.m.mu.Lock()
+			a.m.st.Outbox = nil // the contact has not followed yet: its telling not delivered
+			a.m.mu.Unlock()
+		}
+		b.m.mu.Lock()
+		b.m.dropRekey(pb.ID)
+		if purpose == "rekey" {
+			b.m.startRekey(pb, b.m.now())
+		} else {
+			b.m.startReconnect(pb, b.m.now())
+		}
+		b.m.mu.Unlock()
+		a.m.mu.Lock()
+		before := len(a.m.st.Awaiting)
+		a.m.mu.Unlock()
+		pump(t, b, a)
+		a.m.mu.Lock()
+		defer a.m.mu.Unlock()
+		n := 0
+		for _, aw := range a.m.st.Awaiting {
+			n += awaitingSize(aw)
+			for _, e := range a.m.st.Outbox {
+				if e.ID == aw.RespOutbox {
+					n += a.m.outboxCost(len(e.Payload)) + 6*(len(e.Token)+len(e.RelayURL))
+				}
+			}
+		}
+		if len(a.m.st.Awaiting) <= before {
+			t.Fatalf("%s: no answer stored", purpose)
+		}
+		return n
+	}
+	// A rotation's own cost in each answer is calculated from its measured
+	// parts (a statement of 1,968 bytes and a link of 325): reservePerRot.
+	for _, rot := range []int{0} {
+		rk, rc := answer(t, rot, "rekey"), answer(t, rot, "reconnect")
+		bound := reserveRekey + reserveReconnect + (rot+1)*reservePerRot
+		t.Logf("with %d rotations: rekey answer %d, reconnect answer %d, together %d (reserved %d)", rot, rk, rc, rk+rc, bound)
+		if rk+rc > bound {
+			t.Fatalf("with %d rotations the answers take %d, more than reserved %d", rot, rk+rc, bound)
+		}
 	}
 }

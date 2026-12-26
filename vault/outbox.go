@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -24,15 +25,15 @@ import (
 // attempt (ClientRelay.onceClients): the outbox's backoff is the retry.
 const outboxMaxBackoff = 30 * time.Second
 
-func (m *Manager) queueDeposit(e *OutboxEntry, now time.Time) {
+func (m *Manager) queueDeposit(e *OutboxEntry, now time.Time) bool {
 	e.ID = m.newID(now)
 	e.Op = OpDeposit
 	e.Created = now
-	m.queue(e)
+	return m.queue(e)
 }
 
-func (m *Manager) queueRevoke(kind, value string, now time.Time) {
-	m.queue(&OutboxEntry{ID: m.newID(now), Op: OpRevoke, Kind: kind, Value: value, Created: now})
+func (m *Manager) queueRevoke(kind, value string, now time.Time) bool {
+	return m.queue(&OutboxEntry{ID: m.newID(now), Op: OpRevoke, Kind: kind, Value: value, Created: now, Acct: AcctOwn})
 }
 
 // queue adds e to the outbox. It is not sent before a state write stores
@@ -41,17 +42,46 @@ func (m *Manager) queueRevoke(kind, value string, now time.Time) {
 // passes it over and holds back the later deposits to its mailbox. A write
 // that fails leaves it unstored; the in-memory state it belongs to is
 // stored by the next write that succeeds, or never (a lock or crash first).
-func (m *Manager) queue(e *OutboxEntry) {
+//
+// §7.5: the queue is the door. e carries its account and contact (e.Acct,
+// e.For), or takes the class the code that makes it set (m.class); it is
+// stored only when taken, and queue reports whether it was.
+func (m *Manager) queue(e *OutboxEntry) bool {
 	if e.Op == OpDeposit && m.relayBlocked(e.PeerID) {
-		return // §3.4.1 rule C: nothing more is sent to a device with two relay successors
+		return false // §3.4.1 rule C: nothing more is sent to a device with two relay successors
 	}
+	if e.Acct == "" {
+		e.Acct, e.For = m.class.acct, m.class.peer
+	}
+	if e.Acct == "" {
+		m.unclassed++ // a path with no class: the tests fail on it; counted as content
+		m.unclassedTypes = append(m.unclassedTypes, fmt.Sprintf("%s/%s/%v", e.Op, e.Type, e.Handshake))
+		e.Acct, e.For = AcctContent, e.PeerID
+	}
+	n := m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
+	if !m.take(e.Acct, e.For, n) {
+		m.notTaken = true
+		return false
+	}
+	m.stateCharge(n)
 	m.st.Outbox = append(m.st.Outbox, e)
-	if m.admitting == "" || e.PeerID != m.admitting {
-		// §7.5: every stored entry counts where it is made; work admitted
-		// for its peer has taken its whole bound already (admit).
-		m.stateCharge(m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL)))
-	}
 	m.markUnstored(e)
+	return true
+}
+
+// msgClass is the account and contact what the current code queues goes
+// to (queue).
+type msgClass struct {
+	acct Account
+	peer string
+}
+
+// withClass sets the class of what fn queues.
+func (m *Manager) withClass(a Account, peer string, fn func()) {
+	prev := m.class
+	m.class = msgClass{acct: a, peer: peer}
+	defer func() { m.class = prev }()
+	fn()
 }
 
 // markUnstored marks e as not yet stored: a drain passes it over (and holds
@@ -98,8 +128,11 @@ func (m *Manager) sealAndQueueWake(p *Peer, in *envelope.Inner, wake string) str
 		return ""
 	}
 	te := m.registry[in.Type]
-	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Wake: wake, InnerID: in.ID,
-		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral, MessageID: deliverMessageID(in)}, m.now())
+	if !m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Wake: wake, InnerID: in.ID,
+		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral, MessageID: deliverMessageID(in)}, m.now()) {
+		suite.Wipe(raw)
+		return "" // §7.5: not taken
+	}
 	return in.ID
 }
 
@@ -124,21 +157,6 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
 	}
-	if !o.MemoryOnly && o.Call == "" {
-		// §7.5: above the ceiling C, a device's copy goes from memory, what
-		// must not be lost is stored within the margin and then owed, and
-		// anything else is refused (a feature's fan-out keeps it pending).
-		switch m.stateRoomFor(p, typ, m.outboxCost(len(body)+768), false) {
-		case "memory":
-			o.MemoryOnly = true
-		case "owe":
-			m.oweWithdrawal(p, typ, body, now)
-			return ""
-		case "refuse":
-			m.audit(now, "state_send_refused", p.ID)
-			return ""
-		}
-	}
 	if !m.holdDelivers(p, typ, body) {
 		return "" // the owner check's hold (§3.6.3): no fan-out
 	}
@@ -152,7 +170,26 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 		return in.ID
 	}
 	if !o.MemoryOnly {
-		return m.sealAndQueueWake(p, in, m.wakeClass(p, typ, body))
+		// §7.5: the door, with the message's class. Not taken: a device's
+		// copy goes from memory, a withdrawal is owed, and anything else is
+		// refused (a feature's fan-out keeps it pending and sends again).
+		cls := m.classify(p, typ)
+		var id string
+		m.notTaken = false
+		m.withClass(cls.acct, cls.peer, func() { id = m.sealAndQueueWake(p, in, m.wakeClass(p, typ, body)) })
+		if !m.notTaken {
+			return id
+		}
+		switch {
+		case p.Kind == KindApp || p.Kind == KindDesktop:
+			// from memory, below
+		case cls.acct == AcctWithdraw:
+			m.oweWithdrawal(p, typ, body, now)
+			return ""
+		default:
+			m.audit(now, "state_send_refused", p.ID)
+			return ""
+		}
 	}
 	kr := m.sessions[p.ID]
 	if kr == nil || kr.Current() == nil || p.Standing.Token == "" {

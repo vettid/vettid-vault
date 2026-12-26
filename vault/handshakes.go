@@ -2070,10 +2070,32 @@ func (m *Manager) recordOutgoing(ini *handshake.Initiator, peerID string, newPee
 	th1 := ini.Th1()
 	og := &OutgoingHS{ID: id, PeerID: peerID, New: newPeer, Purpose: purpose,
 		EphKid: kid[:], Th1: th1[:], Created: now, Init: s, Issued: issued, OwnChain: m.ownChainNow()}
+	// §7.5: the record store is a door too: a stranger's request in the
+	// requests' term, the vault's own handshake in own work (its class).
+	og.Acct, og.For = m.class.acct, m.class.peer
+	if newPeer != nil {
+		og.Acct, og.For = AcctRequests, ""
+	} else if og.Acct == "" {
+		m.unclassed++
+		m.unclassedTypes = append(m.unclassedTypes, "outgoing/"+string(purpose))
+		og.Acct, og.For = AcctOwn, peerID
+	}
+	b, _ := json.Marshal(og)
+	n := len(b)
+	suite.Wipe(b) // it holds the handshake's secrets
+	if !m.take(og.Acct, og.For, n) {
+		m.notTaken = true
+		s.Wipe()
+		return nil, errNotTaken
+	}
+	m.stateCharge(n)
 	m.st.Outgoing[id] = og
 	m.outgoing[id] = ini
 	return og, nil
 }
+
+// errNotTaken: the door did not take what was to be stored (§7.5).
+var errNotTaken = errors.New("vault: not taken")
 
 func (m *Manager) hasOutgoing(peerID string, purpose handshake.Purpose) bool {
 	for _, sortedK := range sortedKeys(m.st.Outgoing) {
@@ -2123,10 +2145,17 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 	}
 	og, err := m.recordOutgoing(ini, p.ID, nil, handshake.PurposeRekey, nil, now)
 	if err != nil {
+		if errors.Is(err, errNotTaken) {
+			m.oweWork(p, owedRekey, now) // §7.5: its real bytes did not fit
+		}
 		return
 	}
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: ini.Envelope(), Handshake: true}
-	m.queueDeposit(oe, now)
+	if !m.queueDeposit(oe, now) {
+		m.dropOutgoing(og.ID)
+		m.oweWork(p, owedRekey, now)
+		return
+	}
 	og.InitOutbox = oe.ID // so a rekey abandoned before the deposit sends nothing (restoreLive)
 	if m.relayRotation() {
 		og.RelaySub = encodeRelayKey(cfg.Relay.PK) // §3.4.1 S2: the key this hs.init announced
@@ -2229,11 +2258,18 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 	}
 	og, err := m.recordOutgoing(ini, p.ID, nil, handshake.PurposeReconnect, issued, now)
 	if err != nil {
-		return nil
+		if errors.Is(err, errNotTaken) {
+			m.oweWork(p, owedReconnect, now) // §7.5: its real bytes did not fit
+		}
+		return nil // its tokens never left the vault
 	}
 	oe := &OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox,
 		Token: p.Reconnect.Token, Payload: ini.Envelope(), Handshake: true}
-	m.queueDeposit(oe, now)
+	if !m.queueDeposit(oe, now) {
+		m.dropOutgoing(og.ID) // its tokens never left the vault
+		m.oweWork(p, owedReconnect, now)
+		return nil
+	}
 	og.InitOutbox = oe.ID // so a reconnect abandoned before the deposit sends nothing (§6.6, 0.72.1)
 	og.Named = append([]byte(nil), ctx...)
 	if m.relayRotation() {

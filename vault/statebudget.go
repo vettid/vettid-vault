@@ -194,11 +194,6 @@ func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) 
 	if m.stateUsed()+grown+n > lim {
 		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
 	}
-	if m.stateTotal()+n > m.stateCeiling() {
-		// §7.5: content needs the whole state within C too; refused below
-		// the limit while the vault's own work holds the room.
-		return false, false, false
-	}
 	if peer != "" && m.size.conn[peer]+m.size.connGrown[peer]+n > lim/4 {
 		return false, true, m.size.conn[peer]+n <= lim/4
 	}
@@ -209,6 +204,7 @@ func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) 
 		}
 		m.size.connGrown[peer] += n
 	}
+	m.acctGrow(AcctContent, peer, n) // §7.5: content's account
 	return true, false, false
 }
 

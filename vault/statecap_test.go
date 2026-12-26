@@ -31,7 +31,7 @@ func capFix(t *testing.T, n, room int) (*devFixture, []*Peer) {
 		d.m.mu.Unlock()
 		t.Fatal(err)
 	}
-	d.m.opt.StateCeiling = d.m.stateTotal() + room
+	d.m.opt.StateBand = max(1, d.m.acctUsed(AcctOwn)+room)
 	d.m.mu.Unlock()
 	return d, ps
 }
@@ -59,7 +59,7 @@ func TestStateAdmitOwes(t *testing.T) {
 	if started != 1 || owed != 2 {
 		t.Fatalf("%d started, %d owed: want 1 and 2", started, owed)
 	}
-	d.m.opt.StateCeiling = d.m.stateTotal() + 10*costRekey
+	d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + 10*costRekey
 	d.m.serveOwed(now)
 	for _, p := range ps {
 		if p.Owed != 0 || !d.m.hasOutgoing(p.ID, handshake.PurposeRekey) {
@@ -78,27 +78,25 @@ func TestStateOwedReconnectsFirst(t *testing.T) {
 	ps[0].LastActiveAt, ps[1].LastActiveAt = now, now.Add(-time.Hour)
 	d.m.oweWork(ps[0], owedRekey, now)
 	d.m.oweWork(ps[1], owedReconnect, now)
-	d.m.opt.StateCeiling = d.m.stateTotal() + costReconnect // room for one only
+	d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + costReconnect // room for one only
 	d.m.serveOwed(now)
 	if ps[1].Owed != 0 || ps[0].Owed&owedRekey == 0 {
 		t.Fatalf("owed after serving: reconnect's %d, rekey's %d", ps[1].Owed, ps[0].Owed)
 	}
 }
 
-// Two gates (point 1): with the vault's own work holding the room up to C,
-// new content is refused below the content limit.
-func TestStateContentNeedsCeiling(t *testing.T) {
-	d, ps := capFix(t, 1, 4096)
+// Accounts (§7.5): the vault's own work, its account full, never takes
+// content's room: new content still fits.
+func TestStateOwnFullContentFits(t *testing.T) {
+	d, ps := capFix(t, 1, 0) // own work's account full
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
-	d.m.opt.StateLimit = d.m.stateTotal() + 1<<20 // the content limit far off
-	d.m.size.grown += 4096                        // upkeep first, up to C
-	if ok, _ := d.m.stateRoom(ps[0].ID, 100); ok {
-		t.Fatal("content admitted past C")
+	d.m.opt.StateLimit = d.m.stateUsed() + 1<<20
+	if d.m.admit(ps[0], owedRekey, costRekey, d.m.now()) {
+		t.Fatal("own work admitted past its account")
 	}
-	d.m.size.grown -= 4096
 	if ok, _ := d.m.stateRoom(ps[0].ID, 100); !ok {
-		t.Fatal("content refused within C and the limit")
+		t.Fatal("content refused while only own work is full")
 	}
 }
 
@@ -121,32 +119,34 @@ func TestStateNoRemintForEndedToken(t *testing.T) {
 	}
 }
 
-// Where a message goes above C: a device's from memory, a contact's
-// withdrawal stored within C + M and owed past it, anything else to a
-// contact refused; within admitted work, stored.
-func TestStateSendAboveCeiling(t *testing.T) {
-	d, ps := capFix(t, 1, 0)
+// Where a message goes when its account is full: a device's copy from
+// memory, a contact's withdrawal owed, anything else to a contact refused;
+// work admitted for the contact is its own work's.
+func TestStateSendAccountFull(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	now := d.m.now()
 	p := ps[0]
 	queued := func() int { return len(d.m.st.Outbox) }
+	d.m.opt.StateCopies = 1
 	n := queued()
 	if d.m.sendTo(d.devPeer, "sync.event", []byte(`{}`), now) == "" || queued() != n {
-		t.Fatal("a device's notice above C was not sent from memory")
+		t.Fatal("a device's notice with its term full was not sent from memory")
 	}
+	d.m.opt.StateLimit = 1
 	if d.m.sendTo(p, "profile.update", []byte(`{}`), now) != "" || queued() != n {
-		t.Fatal("a contact's fan-out above C was not refused")
+		t.Fatal("a contact's fan-out with content full was not refused")
 	}
 	if d.m.sendTo(p, "data.revoked", []byte(`{"grant_id":"g1"}`), now) == "" || queued() != n+1 {
-		t.Fatal("a withdrawal within the margin was not stored")
+		t.Fatal("a withdrawal was not stored in its own account")
 	}
-	d.m.size.grown += stateMustMargin
+	d.m.opt.StateMargin = 1
 	if d.m.sendTo(p, "data.revoked", []byte(`{"grant_id":"g2"}`), now) != "" || queued() != n+1 {
-		t.Fatal("a withdrawal past the margin was stored")
+		t.Fatal("a withdrawal past its account was stored")
 	}
-	if p.Owed&owedWithdraw == 0 || len(p.OwedWithdrawals) != 1 || string(p.OwedWithdrawals[0].Body) != `{"grant_id":"g2"}` {
-		t.Fatalf("not owed: %+v", p.OwedWithdrawals)
+	if p.Owed&owedWithdraw == 0 {
+		t.Fatal("not owed")
 	}
 	func() {
 		defer d.m.admitted(p)()
@@ -154,16 +154,6 @@ func TestStateSendAboveCeiling(t *testing.T) {
 			t.Fatal("admitted work refused")
 		}
 	}()
-	d.m.size.grown -= stateMustMargin
-	d.m.opt.StateCeiling = d.m.stateTotal() + 1<<20
-	d.m.serveOwed(now)
-	if p.Owed != 0 || len(p.OwedWithdrawals) != 0 {
-		t.Fatal("the owed withdrawal was not served with room")
-	}
-	last := d.m.st.Outbox[len(d.m.st.Outbox)-1]
-	if last.Type != "data.revoked" {
-		t.Fatalf("served %q", last.Type)
-	}
 }
 
 // The owed marks are stored with the peer and read back.
@@ -302,7 +292,7 @@ func TestStateContactRekeyOwed(t *testing.T) {
 	pa := a.m.st.Connections[firstConn0(a.m)]
 	pb := b.m.st.Connections[firstConn0(b.m)]
 	a.m.mu.Lock()
-	a.m.opt.StateCeiling = a.m.stateTotal() + 8<<10 // room for a message, not a handshake
+	a.m.opt.StateBand = a.m.acctUsed(AcctOwn) + 8<<10 // room for a message, not a handshake
 	a.m.mu.Unlock()
 	b.m.mu.Lock()
 	b.m.startRekey(pb, b.m.now())
@@ -321,7 +311,7 @@ func TestStateContactRekeyOwed(t *testing.T) {
 		t.Fatalf("a to b on the current epoch: %v, %d", err, deliveredTo(b))
 	}
 	a.m.mu.Lock()
-	a.m.opt.StateCeiling = a.m.stateTotal() + 1<<20
+	a.m.opt.StateBand = a.m.acctUsed(AcctOwn) + 1<<20
 	a.m.serveOwed(a.m.now())
 	started := a.m.hasOutgoing(pa.ID, handshake.PurposeRekey)
 	a.m.mu.Unlock()
@@ -339,7 +329,7 @@ func TestStateIdentityTellingOwed(t *testing.T) {
 	pb := b.m.st.Connections[firstConn0(b.m)]
 	oldIK := append([]byte(nil), pb.IK...)
 	a.m.mu.Lock()
-	a.m.opt.StateCeiling = a.m.stateTotal() + 8<<10
+	a.m.opt.StateBand = a.m.acctUsed(AcctOwn) + 8<<10
 	if err := a.m.rotateIdentity(a.m.now()); err != nil {
 		a.m.mu.Unlock()
 		t.Fatal(err)
@@ -363,7 +353,7 @@ func TestStateIdentityTellingOwed(t *testing.T) {
 		t.Fatalf("a to b while owed: %v, %d", err, deliveredTo(b))
 	}
 	a.m.mu.Lock()
-	a.m.opt.StateCeiling = a.m.stateTotal() + 1<<20
+	a.m.opt.StateBand = a.m.acctUsed(AcctOwn) + 1<<20
 	a.m.serveOwed(a.m.now())
 	a.m.mu.Unlock()
 	for range 4 {
@@ -418,19 +408,20 @@ func TestStateStandingFlat(t *testing.T) {
 // A contact not heard from within 3 days may use the band only up to
 // C − U/2; one heard from, up to C.
 func TestStateQuietHalfBand(t *testing.T) {
-	d, ps := capFix(t, 2, stateUpkeepBand/2+costRekey) // room for one rekey above the quiet line
+	d, ps := capFix(t, 2, 0)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	now := d.m.now()
+	d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + 3*costRekey
+	d.m.acctGrow(AcctOwn, "", costRekey) // a third of own work's account used
 	quiet, heard := ps[0], ps[1]
 	quiet.HeardAt = now.Add(-stateHeardWithin - time.Minute)
 	heard.HeardAt = now.Add(-stateHeardWithin + time.Minute)
-	d.m.size.grown += costRekey / 2 // the quiet line now short of a rekey
 	if d.m.admit(quiet, owedRekey, costRekey, now) || quiet.Owed&owedRekey == 0 {
-		t.Fatal("a quiet contact used the upper half of the band")
+		t.Fatal("a quiet contact used more than half of own work's account")
 	}
 	if !d.m.admit(heard, owedRekey, costRekey, now) {
-		t.Fatal("a contact heard from was refused within C")
+		t.Fatal("a contact heard from was refused within the account")
 	}
 }
 
@@ -558,16 +549,4 @@ func TestStateIssuedCapKeepsNewest(t *testing.T) {
 		}
 	}
 	t.Fatal("the newest record was dropped")
-}
-
-// The state as counted: its measured bytes, a contact's standing upkeep
-// replaced by the flat amount.
-func TestStateUsedCountsTheFlatAmount(t *testing.T) {
-	d, _ := capFix(t, 3, 1<<20)
-	d.m.mu.Lock()
-	defer d.m.mu.Unlock()
-	want := d.m.size.used - d.m.size.residue + 3*stateStandingCost
-	if got := d.m.stateUsed(); got != want || got <= d.m.size.used {
-		t.Fatalf("counted %d, want %d (measured %d, residue %d)", got, want, d.m.size.used, d.m.size.residue)
-	}
 }

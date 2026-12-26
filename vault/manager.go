@@ -66,6 +66,8 @@ type Options struct {
 	StateMargin int
 	// StateBand replaces the own work's bound U (§7.5) when above 0 (tests).
 	StateBand int
+	// StateCopies replaces the copies' term (§7.5) when above 0 (tests).
+	StateCopies int
 	// Relay, if nil, is a ClientRelay built from the state's relay URL and
 	// key with HTTP as transport.
 	Relay func(baseURL string, key ed25519.PrivateKey) Relay
@@ -717,6 +719,12 @@ type Manager struct {
 	// acct: the state's accounts, measured at each write, and what the door
 	// took since (§7.5).
 	acct acctState
+	// class: the account of what the current code queues (withClass);
+	// unclassed counts entries queued with none (tests fail on it).
+	class     msgClass
+	unclassed      int
+	unclassedTypes []string // what had no class (tests)
+	notTaken  bool // the door's last answer was "not taken"
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool

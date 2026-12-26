@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"testing"
@@ -11,10 +12,10 @@ import (
 )
 
 // §7.5 (card GC #34225, test C): a random run over every producer of
-// stored work, with the ceiling close above the state so that it is
-// passed often. After every step, as soon as the state as counted is above
-// C, whatever the step queued must be on the list of what must not be
-// lost (or go from memory); and after every write the state fits C + M.
+// stored work, with content, own work's account and M close to full so
+// that they are passed often. After every step every account is within its
+// bound (the door), and after every write the accounts add up to the
+// encoded state and nothing was queued without a class.
 // This test, not a search of the code, is what finds the next path that
 // stores work outside the one question.
 func TestStateRandomProducers(t *testing.T) {
@@ -26,10 +27,6 @@ func TestStateRandomProducers(t *testing.T) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) { randomProducers(t, seed) })
 	}
 }
-
-// mayPassC are the types an outbox entry may have when it is queued with
-// the state as counted above C (§7.5's list of what must not be lost).
-var mayPassC = map[string]bool{"data.revoked": true, "location.stopped": true, "connection.approved": true, "connection.removed": true}
 
 func randomProducers(t *testing.T, seed uint64) {
 	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
@@ -46,9 +43,9 @@ func randomProducers(t *testing.T, seed uint64) {
 	if err := d.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	d.m.opt.StateLimit = d.m.stateTotal()
-	d.m.opt.StateCeiling = d.m.stateTotal() + 6*costReconnect // passed often
-	ceiling := d.m.opt.StateCeiling
+	d.m.opt.StateLimit = d.m.stateUsed() + 64<<10                     // content nearly full
+	d.m.opt.StateBand = max(1, d.m.acctUsed(AcctOwn)+6*costReconnect) // own work's account passed often
+	d.m.opt.StateMargin = 8 * d.m.outboxCost(1024)                    // and M
 	pick := func() *Peer { return ps[rng.IntN(len(ps))] }
 	producers := []struct {
 		name string
@@ -109,20 +106,12 @@ func randomProducers(t *testing.T, seed uint64) {
 	for step := range 600 {
 		clk = clk.Add(time.Duration(rng.IntN(120)) * time.Minute)
 		pr := producers[rng.IntN(len(producers))]
-		before := map[string]bool{}
-		for _, e := range d.m.st.Outbox {
-			before[e.ID] = true
-		}
-		pre := d.m.stateTotal()
 		pr.do()
-		// A producer that ran with the state already above C queues nothing
-		// but the list (handshakes included); work admitted below C may take
-		// the state past it, its own bound.
-		if pre > ceiling {
-			for _, e := range d.m.st.Outbox {
-				if !before[e.ID] && !e.Done && e.Op == OpDeposit && !mayPassC[e.Type] {
-					t.Fatalf("step %d (%s): queued %q with the state at %d, above C %d", step, pr.name, e.Type, pre, ceiling)
-				}
+		// The door keeps every account within its bound; after a write the
+		// accounts add up to the state.
+		for _, a := range []Account{AcctOwn, AcctWithdraw, AcctCopies} {
+			if d.m.acctUsed(a) > d.m.accountBound(a) {
+				t.Fatalf("step %d (%s): %s at %d, past its bound %d", step, pr.name, a, d.m.acctUsed(a), d.m.accountBound(a))
 			}
 		}
 		if step%10 == 0 {
@@ -130,8 +119,13 @@ func randomProducers(t *testing.T, seed uint64) {
 			if err := d.m.persist(context.Background(), false); err != nil {
 				t.Fatal(err)
 			}
-			if d.m.size.used > ceiling+stateMustMargin {
-				t.Fatalf("step %d: %d bytes stored, past C + M", step, d.m.size.used)
+			pt, _ := json.Marshal(d.m.st)
+			acc, err := d.m.measureAccounts(pt)
+			if err != nil || acc.sum() != len(pt) {
+				t.Fatalf("step %d: accounts %v (%v), state %d", step, acc, err, len(pt))
+			}
+			if d.m.unclassed != 0 {
+				t.Fatalf("step %d: %d entries queued with no class: %v", step, d.m.unclassed, d.m.unclassedTypes)
 			}
 		}
 	}

@@ -19,7 +19,6 @@ func TestStateDeletionNoticesOwed(t *testing.T) {
 		d.m.mu.Unlock()
 		t.Fatal(err)
 	}
-	d.m.opt.StateCeiling = d.m.stateTotal()        // above C from the start
 	d.m.opt.StateMargin = 5 * d.m.outboxCost(1024) // room in the margin for about 5 notices
 	d.m.mu.Unlock()
 	if err := d.m.Delete(context.Background()); err != nil {

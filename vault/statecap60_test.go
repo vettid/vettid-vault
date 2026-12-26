@@ -67,7 +67,7 @@ func ceiling60(t *testing.T, mode string) {
 	// A full vault: the limit at the state as counted now (its standing
 	// upkeep at the flat amount), the ceiling the real band above it.
 	d.m.opt.StateLimit = d.m.stateTotal()
-	d.m.opt.StateCeiling = d.m.stateTotal() + stateUpkeepBand
+	d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + stateUpkeepBand
 	for _, p := range ps {
 		p.Standing.Exp = start.Add(400 * 24 * time.Hour)
 		p.Reconnect.Exp = start.Add(400 * 24 * time.Hour)
@@ -291,7 +291,7 @@ func TestStateBothAway40Days(t *testing.T) {
 			t.Fatal(err)
 		}
 		d.m.opt.StateLimit = d.m.stateTotal()
-		d.m.opt.StateCeiling = d.m.stateTotal() + stateUpkeepBand
+		d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + stateUpkeepBand
 		d.m.relay.(*stubRelay).now = func() time.Time { return clk }
 		d.m.mu.Unlock()
 	}

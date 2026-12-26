@@ -79,10 +79,12 @@ func (m *Manager) stateCeiling() int {
 // its measured bytes (§7.5): it is never less than the real size, and the
 // standing upkeep counts under the limit, not in the band.
 func (m *Manager) stateUsed() int {
-	if m.st == nil {
+	if m.acct.measured == nil {
 		return m.size.used
 	}
-	return m.size.used - m.size.residue + len(m.st.Connections)*stateStandingCost
+	// §7.5: content's account, real bytes: the state less the other
+	// accounts as measured.
+	return m.size.used - (m.acct.measured.sum() - m.acct.measured.total[AcctContent])
 }
 
 // stateMargin is M.
@@ -107,13 +109,12 @@ func (m *Manager) admit(p *Peer, kind uint16, cost int, now time.Time) bool {
 	if m.admitting == p.ID {
 		return true // inside work already admitted for p (an identity's telling)
 	}
-	limit := m.stateCeiling()
+	limit := m.accountBound(AcctOwn)
 	if p.HeardAt.IsZero() || now.Sub(p.HeardAt) > stateHeardWithin {
-		limit -= stateUpkeepBand / stateQuietShare // not heard from lately: half the band
+		limit /= stateQuietShare // not heard from lately: half of own work's account
 	}
-	if m.stateTotal()+cost <= limit {
-		m.size.grown += cost
-		return true
+	if m.acctUsed(AcctOwn)+cost <= limit {
+		return true // a check: the door charges the work's real bytes as it is stored
 	}
 	m.oweWork(p, kind, now)
 	return false
@@ -137,9 +138,9 @@ func (m *Manager) heard(p *Peer, now time.Time) {
 //	if !m.admit(p, kind, cost, now) { return }
 //	defer m.admitted(p)()
 func (m *Manager) admitted(p *Peer) func() {
-	prev := m.admitting
-	m.admitting = p.ID
-	return func() { m.admitting = prev }
+	prev, prevClass := m.admitting, m.class
+	m.admitting, m.class = p.ID, msgClass{acct: AcctOwn, peer: p.ID}
+	return func() { m.admitting, m.class = prev, prevClass }
 }
 
 // oweWork marks p as owed kind. With m.mu held.
@@ -420,4 +421,25 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 	}
 	m.st.Issued, m.dirty = kept, true
 	return true
+}
+
+// withdrawTypes are the member's withdrawals and removals (M, §7.5).
+var withdrawTypes = map[string]bool{
+	"data.revoked": true, "location.stopped": true, "connection.approved": true, "connection.removed": true,
+}
+
+// classify is a message's class at the door (§7.5): a device's copy in the
+// copies term; work admitted for its peer in own work; a member's
+// withdrawal or removal in M; anything else to a contact or an agent in
+// that peer's content.
+func (m *Manager) classify(p *Peer, typ string) msgClass {
+	switch {
+	case p.Kind == KindApp || p.Kind == KindDesktop:
+		return msgClass{acct: AcctCopies}
+	case m.admitting == p.ID:
+		return msgClass{acct: AcctOwn, peer: p.ID}
+	case p.Kind == KindConnection && withdrawTypes[typ]:
+		return msgClass{acct: AcctWithdraw, peer: p.ID}
+	}
+	return msgClass{acct: AcctContent, peer: p.ID}
 }

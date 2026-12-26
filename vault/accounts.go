@@ -215,6 +215,9 @@ func (m *Manager) accountBound(a Account) int {
 	case AcctContent:
 		return m.stateLimit()
 	case AcctCopies:
+		if m.opt.StateCopies > 0 {
+			return m.opt.StateCopies
+		}
 		return MaxCopyDevices * m.outboxCost(245760+64)
 	case AcctRequests:
 		return MaxRequests * stateRequestCost
@@ -269,9 +272,18 @@ func (m *Manager) take(a Account, c string, n int) bool {
 	if a == AcctContent && c != "" && m.acctContact(c)+n > m.stateLimit()/4 {
 		return false
 	}
+	m.acctGrow(a, c, n)
+	return true
+}
+
+// acctGrow notes n bytes taken into account a for contact c, past the door
+// (take) or a check of its own (the gate's content).
+func (m *Manager) acctGrow(a Account, c string, n int) {
+	if m.acct.grown == nil {
+		m.acct.grown, m.acct.contactGrown = map[Account]int{}, map[string]int{}
+	}
 	m.acct.grown[a] += n
 	if a == AcctContent && c != "" {
 		m.acct.contactGrown[c] += n
 	}
-	return true
 }

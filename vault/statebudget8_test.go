@@ -118,7 +118,5 @@ func TestStateHeadroomTerms(t *testing.T) {
 	if got := StateHeadroom(); got != want {
 		t.Fatalf("StateHeadroom %d, its terms %d", got, want)
 	}
-	if got := (&Manager{}).stateCeiling(); got != StateLimit+want-stateMustMargin || got != 62469504 {
-		t.Fatalf("the ceiling is %d", got)
-	}
+
 }

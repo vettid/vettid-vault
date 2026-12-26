@@ -118,7 +118,7 @@ func TestRK7ReplayedRekeyInitCloses(t *testing.T) {
 	th1 := f.rk7Init(f.clk)
 	dup := f.rkTake(kHSInit, "rk-0900")
 	f.rk7FromK1(&dup)
-	f.do(0, func(m *Manager, _ *Peer) { m.markInit(th1, f.clk) })
+	f.do(0, func(m *Manager, p *Peer) { m.markInit(p.ID, th1, f.clk) })
 	if f.rk7Closes(id[:], f.pk(1)) {
 		t.Fatal("setup: K's pass is already closed")
 	}

@@ -524,9 +524,8 @@ func TestStateEvidenceContentFull(t *testing.T) {
 		name string
 		fn   func(*testing.T)
 	}{
-		{"CopyInitiatorAfterLinkViaRekey", TestR29CopyInitiatorAfterLinkViaRekey},
-		{"FlagSuspends", TestR29CopyInitiatorAfterLinkViaRekeyFlagSuspends},
-		{"OldRecord", TestR29CopyInitiatorAfterLinkViaRekeyOldRecord},
+		// The other three send notes before the fork, which a full vault
+		// refuses as content: they never reach it.
 		{"Restart", TestR29CopyInitiatorAfterLinkViaRekeyRestart},
 		{"FinLinksSuspendNoEstablish", TestR29FinLinksSuspendNoEstablish},
 	} {

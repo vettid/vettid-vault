@@ -55,13 +55,18 @@ func initKey(th1 [32]byte) string { return hex.EncodeToString(th1[:]) }
 
 // initAnswered reports whether a reconnect hs.init with this transcript hash
 // was answered already.
-func (m *Manager) initAnswered(th1 [32]byte) bool {
-	_, ok := m.st.SeenInit[initKey(th1)]
+func (m *Manager) initAnswered(peer string, th1 [32]byte) bool {
+	if _, ok := m.st.SeenInit[peer+"|"+initKey(th1)]; ok {
+		return true
+	}
+	_, ok := m.st.SeenInit[initKey(th1)] // a mark from before §7.5's stamp
 	return ok
 }
 
-func (m *Manager) markInit(th1 [32]byte, now time.Time) {
-	m.st.SeenInit[initKey(th1)] = now
+// markInit marks th1 answered, stamped with its contact (§7.5: in its
+// quarter, bounded by its rate; kept as before, 16 days and 5 minutes).
+func (m *Manager) markInit(peer string, th1 [32]byte, now time.Time) {
+	m.st.SeenInit[peer+"|"+initKey(th1)] = now
 	m.dirty = true
 }
 

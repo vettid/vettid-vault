@@ -82,7 +82,7 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		testPendingInitHook(pi)
 	}
 	body := pi.Init()
-	if body.Purpose == handshake.PurposeReconnect && m.initAnswered(pi.Th1()) {
+	if body.Purpose == handshake.PurposeReconnect && p != nil && m.initAnswered(p.ID, pi.Th1()) {
 		// §6.6 "Replay" (0.72.0): a reconnect hs.init already answered is
 		// refused first, before anything is done with it: dropped without
 		// an answer. An older ctx no longer stops a replay once the epoch
@@ -695,7 +695,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		resp.Abort()
 		return
 	}
-	m.markInit(th1, now)
+	m.markInit(p.ID, th1, now)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
 	m.capReconnectAnswers(p, now)
@@ -943,7 +943,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	if testPendingInitHook != nil {
 		testPendingInitHook(pi)
 	}
-	if m.initAnswered(pi.Th1()) {
+	if m.initAnswered(p.ID, pi.Th1()) {
 		// (0.88.2, the final review's F2) The same rekey hs.init again (I
 		// re-deposited it after a crash, under a new msg_id): answered once
 		// only, as a reconnect's (§6.6 "Replay"); a second answer would wait
@@ -1092,7 +1092,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		resp.Abort()
 		return ackAfterFlush
 	}
-	m.markInit(pi.Th1(), now) // answered once (the final review's F2)
+	m.markInit(p.ID, pi.Th1(), now) // answered once (the final review's F2)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
 	aw.RespOutbox = oe.ID
@@ -1587,6 +1587,12 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 	case actInstalled:
 	default:
 		kr.Activate(ep, now)
+	}
+	if p.Owed&(owedRekey|owedReconnect) != 0 {
+		p.Owed &^= owedRekey | owedReconnect // §7.5: a new epoch is what they were owed for
+		if p.Owed == 0 {
+			p.OwedAt = time.Time{}
+		}
 	}
 	id := ep.ID()
 	if !isNew && !m.restoring { // 0ee0078 handshakes.go:712: no such step

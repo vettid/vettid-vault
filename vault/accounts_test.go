@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -41,4 +42,15 @@ func TestAccountsAddUp(t *testing.T) {
 	if _, err := a.m.measureAccounts(pt); err == nil {
 		t.Fatal("an unplaced field was accepted")
 	}
+}
+
+// initAnsweredAny reports whether th1 is marked answered for any contact.
+func (m *Manager) initAnsweredAny(th1 [32]byte) bool {
+	k := initKey(th1)
+	for key := range m.st.SeenInit {
+		if key == k || strings.HasSuffix(key, "|"+k) {
+			return true
+		}
+	}
+	return false
 }

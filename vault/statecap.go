@@ -205,8 +205,8 @@ func (m *Manager) serveOwed(now time.Time) {
 		if ra, rb := a.Owed&owedReconnect != 0, b.Owed&owedReconnect != 0; ra != rb {
 			return ra
 		}
-		if !a.LastActiveAt.Equal(b.LastActiveAt) {
-			return a.LastActiveAt.After(b.LastActiveAt)
+		if !a.HeardAt.Equal(b.HeardAt) {
+			return a.HeardAt.After(b.HeardAt) // the clock admit judges by
 		}
 		return a.OwedAt.Before(b.OwedAt)
 	})
@@ -229,7 +229,7 @@ func (m *Manager) serveOwed(now time.Time) {
 }
 
 // owedOrder is the order in which one peer's owed kinds are served.
-var owedOrder = []uint16{owedReconnect, owedIdentity, owedRekey, owedTokens, owedRefresh, owedWithdraw}
+var owedOrder = []uint16{owedIdentity, owedReconnect, owedRekey, owedTokens, owedRefresh, owedWithdraw} // the new identity first, then the reconnect
 
 // serveKind runs the path of one owed kind for p.
 func (m *Manager) serveKind(p *Peer, k uint16, now time.Time) {

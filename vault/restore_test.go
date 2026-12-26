@@ -469,12 +469,12 @@ func TestReconnectReplayRefused(t *testing.T) {
 	th1 := ini.Th1()
 	f.d.m.mu.Lock()
 	defer f.d.m.mu.Unlock()
-	if !f.d.m.initAnswered(th1) {
+	if !f.d.m.initAnsweredAny(th1) {
 		t.Fatal("no mark")
 	}
 	f.at(5*time.Hour + InitMarkRetention - time.Second)
 	f.d.m.prune()
-	if !f.d.m.initAnswered(th1) {
+	if !f.d.m.initAnsweredAny(th1) {
 		t.Fatal("mark pruned early")
 	}
 	if InitMarkRetention != 16*24*time.Hour+5*time.Minute {
@@ -482,7 +482,7 @@ func TestReconnectReplayRefused(t *testing.T) {
 	}
 	f.at(5*time.Hour + InitMarkRetention + time.Second)
 	f.d.m.prune()
-	if f.d.m.initAnswered(th1) {
+	if f.d.m.initAnsweredAny(th1) {
 		t.Fatal("mark kept past 16 days + 5 minutes")
 	}
 }
@@ -965,7 +965,7 @@ func TestRotationConflictAfterReplayCheck(t *testing.T) {
 	}
 	f, ini = setup(t)
 	f.d.m.mu.Lock()
-	f.d.m.markInit(ini.Th1(), f.now()) // already answered
+	f.d.m.markInit(f.p.ID, ini.Th1(), f.now()) // already answered
 	f.d.m.mu.Unlock()
 	f.deliver(ini.Envelope(), "")
 	if f.p.Conflict != nil || f.awaiting() != 0 || !f.d.audited("reconnect_refused") {
@@ -1352,7 +1352,7 @@ func TestPendingReconnectSurvivesRestart(t *testing.T) {
 	for _, a := range m2.st.Awaiting {
 		aw = a
 	}
-	if aw == nil || aw.Reconnect == nil || !aw.Reconnect.Older || aw.Reconnect.Standing.Token == "" || !m2.initAnswered(ini.Th1()) {
+	if aw == nil || aw.Reconnect == nil || !aw.Reconnect.Older || aw.Reconnect.Standing.Token == "" || !m2.initAnsweredAny(ini.Th1()) {
 		t.Fatalf("the held reconnect or the th1 mark did not survive: %+v", aw)
 	}
 	f.sink.got = nil

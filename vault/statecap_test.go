@@ -413,8 +413,15 @@ func TestStateStandingFlat(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Chain = append(p.Chain, d.m.st.Rotations[len(d.m.st.Rotations)-1])
+	withLink := upkeep()
+	// And one link it was seen with (§7.5: the newest seen one fits too).
+	if err := d.m.rotateIdentity(now); err != nil {
+		t.Fatal(err)
+	}
+	p.Seen = append(p.Seen, d.m.st.Rotations[len(d.m.st.Rotations)-1])
 	flat := upkeep()
-	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d, one identity link %d",
+	t.Logf("of which one seen link %d", flat-withLink)
+	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d, its links %d",
 		flat, stateFlatUpkeep, record, base, epochs, tokens, beforeLink-record-epochs-tokens, flat-beforeLink)
 	if flat > stateFlatUpkeep {
 		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateFlatUpkeep)
@@ -673,7 +680,7 @@ func TestStateReserveHoldsBothAnswers(t *testing.T) {
 	if err := a.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctLinks, AcctRequests, AcctFeed} {
 		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
 			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
 		}
@@ -760,7 +767,7 @@ func TestStateSpareReconnectAnswer(t *testing.T) {
 	if err := a.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctLinks, AcctRequests, AcctFeed} {
 		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
 			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
 		}

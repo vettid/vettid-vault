@@ -488,17 +488,23 @@ const (
 
 // Peer is the record of one owner device or one connection (§3.3).
 type Peer struct {
-	ID        string            `json:"id"`
-	Kind      string            `json:"kind"`
-	Name      string            `json:"name,omitempty"`
-	State     string            `json:"state"`
-	IK        []byte            `json:"ik"`
-	KEM       []byte            `json:"kem"`
-	Relay     PeerRelay         `json:"relay"`
-	Chain     []json.RawMessage `json:"chain,omitempty"` // the peer's rotation chain
-	Profile   json.RawMessage   `json:"profile,omitempty"`
-	Suite     uint8             `json:"suite"` // pinned suite (§13.4)
-	CreatedAt time.Time         `json:"created_at"`
+	ID    string            `json:"id"`
+	Kind  string            `json:"kind"`
+	Name  string            `json:"name,omitempty"`
+	State string            `json:"state"`
+	IK    []byte            `json:"ik"`
+	KEM   []byte            `json:"kem"`
+	Relay PeerRelay         `json:"relay"`
+	Chain []json.RawMessage `json:"chain,omitempty"` // the peer's rotation chain
+	// LinkTerm counts the identity links just before the newest that are
+	// held in the link term (§7.5): followed with content full.
+	LinkTerm int `json:"link_term,omitempty"`
+	// SeenTerm counts the seen links just before the newest that are held
+	// in the link term (§7.5), with LinkTerm at most maxTermLinks.
+	SeenTerm  int             `json:"seen_term,omitempty"`
+	Profile   json.RawMessage `json:"profile,omitempty"`
+	Suite     uint8           `json:"suite"` // pinned suite (§13.4)
+	CreatedAt time.Time       `json:"created_at"`
 
 	Sessions    handshake.KeyringState `json:"sessions"`
 	LastEpochID []byte                 `json:"last_epoch_id,omitempty"`
@@ -867,6 +873,9 @@ type ForkWatch struct {
 // ForkSuspension marks a connection suspended on fork evidence (§6.6).
 type ForkSuspension struct {
 	At time.Time `json:"at"`
+	// Reason is "storage" for a suspension because a verified identity
+	// link found no room (§7.5): not fork evidence. Empty otherwise.
+	Reason string `json:"reason,omitempty"`
 }
 
 // suspended reports whether p sends nothing and accepts nothing: two

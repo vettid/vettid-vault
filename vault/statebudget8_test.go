@@ -114,7 +114,7 @@ func TestStateDeviceRelayMarksOnEarlyReturns(t *testing.T) {
 func TestStateHeadroomTerms(t *testing.T) {
 	m := &Manager{}
 	want := stateAllReserve + stateAppReserve + MaxCopyDevices*(m.outboxCost(245760+64)+stateDeviceRecord) + stateUnlockHeadroom +
-		MaxRequests*stateRequestCost + stateUpkeepBand + stateMustMargin + stateFeedTerm + stateEvidenceTerm + stateSpareTerm + stateAuditTerm
+		MaxRequests*stateRequestCost + stateUpkeepBand + stateMustMargin + stateFeedTerm + stateEvidenceTerm + stateSpareTerm + stateAuditTerm + stateLinkTerm
 	if got := StateHeadroom(); got != want {
 		t.Fatalf("StateHeadroom %d, its terms %d", got, want)
 	}

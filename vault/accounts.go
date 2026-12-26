@@ -51,6 +51,16 @@ const (
 	// AcctAudit is the audit log's own term: what the member looks at after
 	// something went wrong, displaced by nothing else.
 	AcctAudit Account = "audit"
+	// AcctLinks holds a contact's further identity links followed while
+	// content was full: at most maxTermLinks a contact, until there is room.
+	AcctLinks Account = "links"
+)
+
+// stateLinkTerm bounds the link term (about 250 links); maxTermLinks is
+// the most one contact may hold in it.
+const (
+	stateLinkTerm = 512 << 10
+	maxTermLinks  = 4
 )
 
 // stateAuditTerm bounds the audit log in bytes; its own oldest entries go
@@ -201,10 +211,17 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 				n++ // the comma before it
 			}
 			first = false
+			frame := n - len(e) // its key, quotes, colon and comma
+			if field == "connections" {
+				if t := linkTermBytes(e); t > 0 {
+					place(AcctLinks, "", t) // §7.5: its links held in the term
+					n -= t
+				}
+			}
 			place(acct, peer, n)
 			r := reservedPart(field, acct, peer, e)
 			if r > 0 {
-				r += n - len(e) // its framing with it
+				r += frame // its framing with it
 			}
 			if field == "seen_init" && acct == AcctContent && peer != "" {
 				r = n // a mark is its answer's
@@ -334,6 +351,11 @@ func (m *Manager) accountBound(a Account) int {
 			return m.opt.StateAudit
 		}
 		return stateAuditTerm
+	case AcctLinks:
+		if m.opt.StateLinks > 0 {
+			return m.opt.StateLinks
+		}
+		return stateLinkTerm
 	}
 	return 0
 }
@@ -424,15 +446,28 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		// a door, so its reservation holds it.
 		// A service's epoch history is content in its quarter too, at
 		// its own door (historyRoom).
+		// So are its identity links but the newest (one always fits in
+		// the flat amount) and the links it was seen with (their doors:
+		// followLinksF1, rotationConflictRec).
 		var rec struct {
-			Name    json.RawMessage `json:"name"`
-			Profile json.RawMessage `json:"profile"`
-			History json.RawMessage `json:"epoch_history"`
+			Name    json.RawMessage   `json:"name"`
+			Profile json.RawMessage   `json:"profile"`
+			History json.RawMessage   `json:"epoch_history"`
+			Chain   []json.RawMessage `json:"chain"`
+			Seen    []json.RawMessage `json:"seen_links"`
 		}
 		if json.Unmarshal(e, &rec) != nil {
 			return 0
 		}
-		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History)
+		links := 0
+		for _, ls := range [][]json.RawMessage{rec.Chain, rec.Seen} {
+			if n := len(ls); n > 1 {
+				for _, l := range ls[:n-1] {
+					links += len(l) + 1
+				}
+			}
+		}
+		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History) - links
 	}
 	return 0
 }
@@ -446,7 +481,7 @@ const (
 	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
-	stateFlatUpkeep  = 19 << 10         // 18,282 measured at the caps with its record and one identity link (TestStateStandingFlat)
+	stateFlatUpkeep  = 21 << 10         // 20,179 measured at the caps with its record, one identity link and one seen link (TestStateStandingFlat)
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat) + max(open
@@ -708,4 +743,96 @@ const contactReservation = stateFlatUpkeep + reserveRekey + reserveReconnect + r
 // committed to, before anything is kept for it.
 func (m *Manager) roomForContact() bool {
 	return m.acct.measured == nil || m.stateUsed()+contactReservation <= m.stateLimit()
+}
+
+// linkTermBytes is what a contact record's links in the link term take:
+// the LinkTerm links just before the newest.
+func linkTermBytes(e json.RawMessage) int {
+	var rec struct {
+		Chain    []json.RawMessage `json:"chain"`
+		Seen     []json.RawMessage `json:"seen_links"`
+		LinkTerm int               `json:"link_term"`
+		SeenTerm int               `json:"seen_term"`
+	}
+	if json.Unmarshal(e, &rec) != nil {
+		return 0
+	}
+	return termOf(rec.Chain, rec.LinkTerm) + termOf(rec.Seen, rec.SeenTerm)
+}
+
+// termOf is what the k links just before the newest of ls take.
+func termOf(ls []json.RawMessage, k int) int {
+	n := 0
+	for i := max(0, len(ls)-1-k); i < len(ls)-1; i++ {
+		n += len(ls[i]) + 1
+	}
+	return n
+}
+
+// termLinkBytes is p's links held in the link term now.
+func termLinkBytes(p *Peer) int { return termOf(p.Chain, p.LinkTerm) + termOf(p.Seen, p.SeenTerm) }
+
+// seenRoom is the door for a seen link about to be kept (§7.5), as
+// linkRoom for a followed one: the newest is in the reservation, the one
+// it pushes out is content, or with content full in the link term.
+func (m *Manager) seenRoom(p *Peer) bool {
+	if m.acct.measured == nil || len(p.Seen) == 0 {
+		return true
+	}
+	m.releaseTermLinks(p)
+	moved := len(p.Seen[len(p.Seen)-1]) + 1
+	if m.take(AcctContent, p.ID, moved) {
+		return true
+	}
+	if p.LinkTerm+p.SeenTerm+1 <= maxTermLinks && m.take(AcctLinks, "", moved) {
+		p.SeenTerm++
+		m.dirty = true
+		return true
+	}
+	return false
+}
+
+// linkRoom is the door for identity links about to be followed (§7.5): a
+// link that verifies is always followed at once. The newest is in the
+// contact's reservation; each one it pushes out of that place is content
+// in the contact's quarter, or, with content full, in the link term (at
+// most maxTermLinks a contact). Links held in the term go back to content
+// first when there is room. It reports false when neither has room: the
+// caller suspends the connection rather than follow.
+func (m *Manager) linkRoom(p *Peer, links []*handshake.Rotation) bool {
+	if m.acct.measured == nil || len(links) == 0 {
+		return true
+	}
+	m.releaseTermLinks(p)
+	moved, count := 0, 0
+	if n := len(p.Chain); n > 0 {
+		moved, count = len(p.Chain[n-1])+1, 1
+	}
+	for _, r := range links[:len(links)-1] {
+		moved += len(r.Marshal()) + 1
+		count++
+	}
+	if moved == 0 || m.take(AcctContent, p.ID, moved) {
+		return true
+	}
+	if p.LinkTerm+p.SeenTerm+count <= maxTermLinks && m.take(AcctLinks, "", moved) {
+		p.LinkTerm += count
+		m.dirty = true
+		return true
+	}
+	return false
+}
+
+// releaseTermLinks moves p's links held in the link term back to content
+// when there is room (§7.5).
+func (m *Manager) releaseTermLinks(p *Peer) {
+	if p.LinkTerm == 0 && p.SeenTerm == 0 {
+		return
+	}
+	n := termLinkBytes(p)
+	if m.take(AcctContent, p.ID, n) {
+		m.acctGrow(AcctLinks, "", -n)
+		p.LinkTerm, p.SeenTerm = 0, 0
+		m.dirty = true
+	}
 }

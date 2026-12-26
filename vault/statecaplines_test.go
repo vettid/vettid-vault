@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"fmt"
 	"slices"
 	"testing"
@@ -112,7 +113,7 @@ func TestStateRekeyLinesBounded(t *testing.T) {
 		if err := m.persist(t.Context(), false); err != nil {
 			t.Fatal(err)
 		}
-		for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
+		for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctLinks, AcctRequests, AcctFeed} {
 			if m.acctUsed(acct) > m.accountBound(acct) {
 				t.Fatalf("%s at %d, past its bound %d", acct, m.acctUsed(acct), m.accountBound(acct))
 			}
@@ -213,4 +214,128 @@ func (f *r29Fx) evidenceTh1s(s int) map[string]bool {
 		}
 	})
 	return out
+}
+
+// §7.5: identity links with content full. A contact's first further link
+// fits in its reservation, the next four go to the link term, the sixth
+// suspends it (storage, not fork evidence; a feed item names storage).
+// Two contacts: neither uses up the other's four.
+func TestStateLinkTerm(t *testing.T) {
+	d := newDevFixture(t)
+	a, b := d.addSessionConn(t, 0), d.addSessionConn(t, 1)
+	sink := sinkOf(d)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	var rots []*handshake.Rotation
+	for range 12 {
+		if err := d.m.rotateIdentity(now); err != nil {
+			t.Fatal(err)
+		}
+		r, err := handshake.ParseRotation(d.m.st.Rotations[len(d.m.st.Rotations)-1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		rots = append(rots, r)
+	}
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	d.m.opt.StateLimit = d.m.stateUsed() // content full
+	follow := func(p *Peer, r *handshake.Rotation) {
+		d.m.followLinks(p, []*handshake.Rotation{r}, nil, now)
+		d.m.dirty = true
+		if err := d.m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if d.m.stateUsed() > d.m.stateLimit() {
+			t.Fatalf("content at %d, past L %d", d.m.stateUsed(), d.m.stateLimit())
+		}
+		if d.m.acctUsed(AcctLinks) > d.m.accountBound(AcctLinks) {
+			t.Fatalf("the link term at %d, past %d", d.m.acctUsed(AcctLinks), d.m.accountBound(AcctLinks))
+		}
+	}
+	for i := range 5 {
+		follow(a, rots[i])
+		if a.Fork != nil || !bytes.Equal(a.IK, rots[i].NewIK) {
+			t.Fatalf("a's link %d not followed at once", i+1)
+		}
+	}
+	if a.LinkTerm != maxTermLinks {
+		t.Fatalf("a holds %d links in the term, want %d", a.LinkTerm, maxTermLinks)
+	}
+	for i := 5; i < 10; i++ { // b's own four, untouched by a's
+		follow(b, rots[i])
+		if b.Fork != nil || !bytes.Equal(b.IK, rots[i].NewIK) {
+			t.Fatalf("b's link %d not followed", i-4)
+		}
+	}
+	follow(a, rots[10])
+	if a.Fork == nil || a.Fork.Reason != "storage" || bytes.Equal(a.IK, rots[10].NewIK) {
+		t.Fatalf("a's sixth link: suspended %+v, followed %v", a.Fork, bytes.Equal(a.IK, rots[10].NewIK))
+	}
+	told := false
+	for _, it := range sink.got {
+		told = told || it.Kind == "connection.suspended_storage" && it.ConnectionID == a.ID
+	}
+	if !told {
+		t.Fatal("the member was not told of the storage suspension")
+	}
+	if b.Fork != nil {
+		t.Fatal("b was suspended for a's links")
+	}
+	// Room again: the term's links go back to content.
+	d.m.opt.StateLimit = d.m.stateUsed() + 64<<10
+	d.m.releaseTermLinks(b)
+	if b.LinkTerm != 0 {
+		t.Fatal("b's links stayed in the term with room in content")
+	}
+}
+
+// §7.5 through the real dispatch: Q full, P rotates twice. Q follows each
+// link at once (the first in P's reservation, the second pushing it into
+// the link term); once space is freed the pair goes on and the term is
+// free again. Every write checks the accounts.
+func TestStateLinksFollowedWhenFull(t *testing.T) {
+	checkEveryWrite(t)
+	f := newR29Fx(t)
+	f.longTokens()
+	f.do(1, func(m *Manager, _ *Peer) {
+		m.dirty = true
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		m.opt.StateLimit = m.stateUsed() // content full
+	})
+	for i := range 2 {
+		f.rotate(0)
+		f.settle()
+		var pIK []byte
+		f.do(0, func(m *Manager, _ *Peer) { pIK = m.keys.ik.Public().(ed25519.PublicKey) })
+		f.do(1, func(m *Manager, p *Peer) {
+			if p.Fork != nil || !bytes.Equal(p.IK, pIK) {
+				t.Fatalf("rotation %d: Q did not follow (suspended %+v)", i+1, p.Fork)
+			}
+			if i == 1 && p.LinkTerm != 1 {
+				t.Fatalf("Q holds %d of P's links in the term, want 1", p.LinkTerm)
+			}
+		})
+	}
+	// Space freed: the pair goes on, without a reconnect by hand, and P's
+	// links leave the term.
+	f.do(1, func(m *Manager, _ *Peer) { m.opt.StateLimit += 1 << 20 })
+	f.note(0, "after")
+	f.settle()
+	if !slices.Contains(f.got[1], `{"n":"after"}`) {
+		ev := auditEvents(f.m(1))
+		t.Fatalf("the pair does not go on after space was freed; Q audits %v", ev[max(0, len(ev)-8):])
+	}
+	f.tick(1)
+	f.do(1, func(m *Manager, p *Peer) {
+		m.releaseTermLinks(p)
+		if p.LinkTerm != 0 {
+			t.Fatal("P's links stayed in the term with room in content")
+		}
+	})
 }

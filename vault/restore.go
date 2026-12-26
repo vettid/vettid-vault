@@ -281,13 +281,25 @@ func (m *Manager) suspendFork(p *Peer, now time.Time) { m.suspendForkRef(p, "", 
 // feed item the app shows in the neutral wording ("<connection name> or
 // your vault may be running from an old copy. ..."), not §6.6's.
 func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
+	m.suspendWith(p, ref, "", now)
+}
+
+// suspendStorage suspends p because a verified identity link found no room
+// (§7.5): the same suspension as fork evidence (nothing sent or accepted,
+// handshakes abandoned, waiting messages told), with its own reason and
+// feed item; a new invitation replaces it, as any suspended connection.
+func (m *Manager) suspendStorage(p *Peer, now time.Time) {
+	m.suspendWith(p, "storage", "storage", now)
+}
+
+func (m *Manager) suspendWith(p *Peer, ref, reason string, now time.Time) {
 	if p.Fork != nil {
 		return
 	}
 	if p.Pending != nil {
 		m.abandonPending(p, "suspended", false, now)
 	}
-	p.Fork = &ForkSuspension{At: now.UTC()}
+	p.Fork = &ForkSuspension{At: now.UTC(), Reason: reason}
 	m.abandonHandshakes(p, true, true, now)
 	for _, e := range m.st.Outbox {
 		if e.PeerID == p.ID && !e.Done && p.Kind == KindConnection && memberDeposit(e) {
@@ -299,6 +311,10 @@ func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
 		}
 	}
 	m.dirty = true
+	if reason == "storage" {
+		m.record(Activity{Kind: "connection.suspended_storage", ConnectionID: p.ID, Ref: "storage", Audit: true, Feed: true, Priority: "high"}, now)
+		return
+	}
 	m.record(relayForkItem(p, Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: ref, Audit: true, Feed: true, Priority: "high"}), now)
 }
 

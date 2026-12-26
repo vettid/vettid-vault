@@ -63,7 +63,7 @@ func checkEveryWrite(t *testing.T) {
 			failed = true
 			t.Errorf("a write's accounts add up to %d, the state is %d", sum, len(pt))
 		}
-		for _, a := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
+		for _, a := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctLinks, AcctRequests, AcctFeed} {
 			if m.acctUsed(a) > m.accountBound(a) {
 				failed = true
 				t.Errorf("a write leaves %s at %d, past its bound %d", a, m.acctUsed(a), m.accountBound(a))

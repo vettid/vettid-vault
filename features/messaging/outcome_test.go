@@ -318,5 +318,63 @@ func TestOutcomeNotForAgentsNorPhotos(t *testing.T) {
 	if f.OutcomeEnded(sessAt(h, t0), "c1", "p1", vault.OutcomeNotDelivered) || f.OutcomeTried(sessAt(h, t0), "c1", "p1", true) {
 		t.Fatal("a photo got an outcome")
 	}
-	_ = envelope.FormatTS
+}
+
+// The upgrade's start survives a write before the first use: loaded from
+// a state before 0.101.3, saved, loaded again, then used: older messages
+// still make no feed item.
+func TestOutcomeUpgradeSurvivesEarlyWrite(t *testing.T) {
+	f, h := outFixture(t)
+	old := `{"c1":[{"id":"m1","dir":"out","text":"a","sent_at":"2026-10-01T12:00:00Z"}]}`
+	if err := f.Load(json.RawMessage(old)); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New()
+	if err := g.Load(raw); err != nil || !g.upgrade {
+		t.Fatalf("the upgrade was not kept: %s", raw)
+	}
+	if g.OutcomeConfirm(sessAt(h, t0), t0) || feedItems(h) != 0 {
+		t.Fatal("older messages told after an early write")
+	}
+}
+
+// 1,000 messages covered at once make one feed activity, counted, and
+// each is marked told for its deadline; a later 201 clears that.
+func TestOutcomeThousandOneNotice(t *testing.T) {
+	f, h := outFixture(t)
+	for i := range 1000 {
+		addOut(f, "m"+itoa3(i), t0.Add(time.Duration(i)*time.Second))
+	}
+	now := t0.Add(17 * day)
+	f.OutcomeConfirm(sessAt(h, now), now)
+	if len(h.Activities) != 1 || h.Activities[0].Count != 1000 {
+		t.Fatalf("%d activities (count %d)", len(h.Activities), h.Activities[0].Count)
+	}
+	if _, told, _ := f.OutcomeFact("c1", "m000a"); !told {
+		t.Fatal("not marked told")
+	}
+	f.OutcomeTried(sessAt(h, now), "c1", "m000a", true)
+	if _, told, _ := f.OutcomeFact("c1", "m000a"); told {
+		t.Fatal("still told after its deadline moved")
+	}
+}
+
+// The cache of the next deadline: a connection with nothing open, then a
+// message sent through the handler, is still covered later.
+func TestOutcomeNextCacheAfterSend(t *testing.T) {
+	f, h := outFixture(t)
+	f.OutcomeConfirm(sessAt(h, t0), t0)
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0C", Type: "message.send", TS: t0, Body: []byte(`{"connection_id":"c1","text":"hi"}`)}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, t0, in)
+	if _, err := f.Handle(context.Background(), s, in); err != nil {
+		t.Fatal(err)
+	}
+	now := t0.Add(17 * day)
+	if !f.OutcomeConfirm(sessAt(h, now), now) {
+		t.Fatal("the sent message was not covered")
+	}
 }

@@ -40,6 +40,9 @@ func deadline(m *Message) time.Time {
 	return m.SentAt.Add(vault.ConfirmWindow)
 }
 
+// farFuture stands for "no open message" in Feature.next.
+var farFuture = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
 // open reports whether m has neither a receipt nor a stored outcome.
 func open(m *Message) bool { return !m.Delivered && !m.Read && m.Outcome == "" }
 
@@ -113,14 +116,14 @@ func (f *Feature) OutcomeTried(s *vault.Session, conn, messageID string, accepte
 }
 
 // OutcomeFact implements vault.MessageOutcomes.
-func (f *Feature) OutcomeFact(conn, messageID string) (tried, known bool) {
+func (f *Feature) OutcomeFact(conn, messageID string) (tried, told, known bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := f.find(conn, messageID)
 	if !textOut(m) {
-		return false, false
+		return false, false, false
 	}
-	return m.Tried, true
+	return m.Tried, !m.Told.IsZero() && m.Told.Equal(deadline(m)), true
 }
 
 // OutcomeWaiting implements vault.MessageOutcomes.
@@ -172,12 +175,17 @@ func (f *Feature) applyReceipt(s *vault.Session, conn string, r *Receipt) bool {
 	if m == nil || m.Dir != DirOut {
 		return false
 	}
-	switch {
-	case !m.Delivered:
+	switch r.Kind {
+	case "delivered":
+		if m.Delivered {
+			return false
+		}
 		m.Delivered, m.Outcome = true, ""
-		m.Read = r.Kind == "read"
-	case r.Kind == "read" && !m.Read:
-		m.Read = true
+	case "read":
+		if m.Read {
+			return false
+		}
+		m.Delivered, m.Read, m.Outcome = true, true, ""
 	default:
 		return false
 	}
@@ -211,15 +219,31 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time) bool {
 		if !through.After(old) {
 			continue
 		}
-		var covered []string
+		if n, ok := f.next[conn]; ok && !through.After(n) {
+			continue // nothing open falls before through: no scan
+		}
+		var covered []*Message
+		var next time.Time
 		for _, m := range ms {
 			if !textOut(m) || !open(m) {
 				continue
 			}
-			if dl := deadline(m); !dl.Before(old) && dl.Before(through) {
-				covered = append(covered, m.ID)
+			dl := deadline(m)
+			switch {
+			case dl.Before(old):
+			case dl.Before(through):
+				covered = append(covered, m)
+			case next.IsZero() || dl.Before(next):
+				next = dl
 			}
 		}
+		if f.next == nil {
+			f.next = map[string]time.Time{}
+		}
+		if next.IsZero() {
+			next = farFuture
+		}
+		f.next[conn] = next
 		if len(covered) == 0 {
 			continue
 		}
@@ -229,9 +253,10 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time) bool {
 			continue
 		}
 		f.told[conn] = now
-		for _, id := range covered {
-			s.OutcomeNotice(conn, id)
+		for _, m := range covered {
+			m.Told = deadline(m)
 		}
+		s.OutcomeNotice(conn, covered[0].ID, len(covered)) // one activity, counted
 	}
 	return any
 }

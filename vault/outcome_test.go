@@ -21,6 +21,7 @@ import (
 // holds the messages it keeps (conn/id), with their fact.
 type outFake struct {
 	facts    map[string]bool
+	told     map[string]bool
 	tried    []string // conn/id:accepted
 	ended    []string // conn/id:outcome
 	waiting  []string
@@ -28,7 +29,9 @@ type outFake struct {
 	confirms []time.Time
 }
 
-func newOutFake() *outFake { return &outFake{facts: map[string]bool{}} }
+func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
+
+var _ MessageOutcomes = (*outFake)(nil)
 
 func (o *outFake) Name() string { return "outfake" }
 func (o *outFake) Types() []TypeSpec {
@@ -49,9 +52,9 @@ func (o *outFake) OutcomeTried(_ *Session, conn, id string, accepted bool) bool 
 	o.facts[k] = true
 	return ch
 }
-func (o *outFake) OutcomeFact(conn, id string) (bool, bool) {
+func (o *outFake) OutcomeFact(conn, id string) (bool, bool, bool) {
 	t, ok := o.facts[conn+"/"+id]
-	return t, ok
+	return t, o.told[conn+"/"+id], ok
 }
 func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	o.ended = append(o.ended, conn+"/"+id+":"+out)
@@ -134,7 +137,7 @@ func TestOutcomeFactFromAnswers(t *testing.T) {
 		{"429 relay", &relayclient.Error{Status: 429, Code: "rate_limited"}, false, false},
 		{"4xx relay", &relayclient.Error{Status: 400, Code: "bad_request"}, false, false},
 		{"replay_detected", &relayclient.Error{Status: 409, Code: CodeReplayDetected}, true, false},
-		{"4xx proxy", &relayclient.Error{Status: 403}, true, false},
+		{"4xx proxy", &relayclient.Error{Status: 403, Code: "http_403"}, true, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -314,5 +317,84 @@ func TestOutcomePhotoStoredEarly(t *testing.T) {
 	status(StatusStored)
 	if e.State != AttDelivered {
 		t.Fatalf("state %s after stored", e.State)
+	}
+}
+
+// Two copies of one message: the end of the first stores nothing while the
+// second waits; its end stores the outcome (§8.3: the end of one copy does
+// not end a message with another copy still open).
+func TestOutcomeOtherCopyOpen(t *testing.T) {
+	f, o := outFx(t)
+	e1, id := textMsg(f, o, false)
+	var e2 *OutboxEntry
+	f.do(0, func(m *Manager, p *Peer) {
+		c := *e1
+		c.ID = e1.ID + "-copy"
+		e2 = &c
+		m.st.Outbox = append(m.st.Outbox, e2)
+		m.notDelivered(e1, "undelivered_stale", f.clk)
+	})
+	if len(o.ended) != 0 {
+		t.Fatalf("stored %v while a copy waits", o.ended)
+	}
+	f.do(0, func(m *Manager, p *Peer) { m.notDelivered(e2, "undelivered_stale", f.clk) })
+	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + OutcomeNotDelivered}) {
+		t.Fatalf("stored %v after the last copy", o.ended)
+	}
+}
+
+// A message the computed case told for its deadline is not told again by
+// a real end (§8.3: at most once per deadline); its outcome is still
+// stored.
+func TestOutcomeToldNotToldAgain(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, true)
+	o.told[f.id[0]+"/"+id] = true
+	before := f.unconfirmedNotices(0)
+	f.do(0, func(m *Manager, p *Peer) { m.notDelivered(e, "undelivered_stale", f.clk) })
+	if f.unconfirmedNotices(0) != before || f.sink[0].has(NoticeNotDelivered) {
+		t.Fatal("told again")
+	}
+	if len(o.ended) != 1 {
+		t.Fatalf("stored %v", o.ended)
+	}
+}
+
+// The real removal: the member's own stores not_delivered for an untried
+// message and nothing for a tried one, and tells nothing; the contact's
+// removal tells the untried one.
+func TestOutcomeRealRemoval(t *testing.T) {
+	for _, dir := range []string{"out", "in"} {
+		t.Run(dir, func(t *testing.T) {
+			f, o := outFx(t)
+			_, untried := textMsg(f, o, false)
+			textMsg(f, o, true)
+			f.do(0, func(m *Manager, p *Peer) { m.removeConnection(p, dir, f.clk) })
+			if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + untried + ":" + OutcomeNotDelivered}) {
+				t.Fatalf("stored %v", o.ended)
+			}
+			if told := f.sink[0].has(NoticeNotDelivered); told != (dir == "in") {
+				t.Fatalf("told %v", told)
+			}
+		})
+	}
+}
+
+// The early path needs a live connection: not a stale one, not one
+// suspended.
+func TestOutcomeEarlyPathLiveOnly(t *testing.T) {
+	f, o := outFx(t)
+	body := strictjson.NewBuilder().String("message_id", "01JB2Z6V9K3M4N5P6Q7R9S0001").String("receipt", "delivered").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(0, func(m *Manager, p *Peer) {
+		p.State = PeerStale
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		p.State = PeerActive
+		p.Fork = &ForkSuspension{}
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		p.Fork = nil
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+	})
+	if o.receipts != 1 {
+		t.Fatalf("%d receipts taken, want 1 (the live one)", o.receipts)
 	}
 }

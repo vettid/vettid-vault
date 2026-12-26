@@ -862,6 +862,9 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
 	}
+	if m.outcomeTold(e) {
+		return // 0.101.3 §8.3: told already for its deadline by the computed case
+	}
 	m.notice(e, typ, m.outcomeKind(e, kind), ref, now) // 0.101.3: a text message's kind by its fact
 }
 

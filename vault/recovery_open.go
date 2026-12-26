@@ -443,6 +443,7 @@ func openState(ctx context.Context, p RecoveryOpenParams, hdr *Header, hver stor
 	m := newManager(p.Options, &st, &h, dek)
 	m.stateVer, m.headerVer = sver, hver
 	m.storedHeaderSeq = storedSeq
+	m.outcomeUncertain() // 0.101.3 §8.3: a recovery is not certainly of the newest state
 	if st.Deleting != nil {
 		// 0.51.0 (§12.5): a state that records deleting never runs; the
 		// deletion is finished instead and the open is answered as for a

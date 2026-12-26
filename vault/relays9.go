@@ -497,8 +497,9 @@ func (m *Manager) cutoffEnded(e *OutboxEntry, now time.Time) {
 		m.outcomeEnd(e, false, now) // 0.101.3 §8.3: RK14's cutoff
 	}
 	// One told message.delivery_unconfirmed at a late deposit is not told
-	// again (§8.3 "once per inner id").
-	m.cutoffTold(p, ref, typ, deleted || e.Unconfirmed, now)
+	// again (§8.3 "once per inner id"), (0.101.3) nor one the computed case
+	// told for its deadline.
+	m.cutoffTold(p, ref, typ, deleted || e.Unconfirmed || m.outcomeTold(e), now)
 }
 
 // cutoffTold tells or audits an entry that cannot be deposited again

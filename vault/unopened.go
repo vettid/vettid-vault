@@ -652,10 +652,11 @@ func (m *Manager) keepRemoveAt(p *Peer, i int) {
 // (never not_delivered: the notice proves one deposit failed, not all).
 func (m *Manager) unopenedEnded(p *Peer, e *KeptEntry, reason string, now time.Time) {
 	m.auditRef(now, reason, p.ID, e.InnerID)
+	oe := &OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}
 	if !e.Deleted {
-		m.outcomeEnd(&OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}, false, now) // 0.101.3 §8.3: case 10
+		m.outcomeEnd(oe, false, now) // 0.101.3 §8.3: case 10
 	}
-	if e.UnoTold || !keepTold(e) {
+	if e.UnoTold || !keepTold(e) || m.outcomeTold(oe) {
 		return
 	}
 	e.UnoTold = true

@@ -58,6 +58,9 @@ type Message struct {
 	// Deadline is set when a 201 came more than an hour after SentAt: that
 	// 201 plus ConfirmWindow. Otherwise the deadline is SentAt plus it.
 	Deadline time.Time `json:"deadline,omitzero"`
+	// Told is the deadline for which the computed case told the member of
+	// it (a message is told at most once per deadline).
+	Told time.Time `json:"told,omitzero"`
 }
 
 // RefusedAtt is what is kept of an attachment refused on arrival.
@@ -88,7 +91,12 @@ type Feature struct {
 	told map[string]time.Time
 	// upgrade: loaded from a state before 0.101.3; each connection's
 	// confirmed_through starts at the first time the feature is used.
+	// Stored until then, so that a write before it does not lose it.
 	upgrade bool
+	// next (not stored) is, per connection, the earliest deadline of an
+	// open message not yet covered, as last found: confirmed_through
+	// moving short of it covers nothing, so no scan.
+	next map[string]time.Time
 }
 
 // New returns an empty messaging feature.
@@ -103,6 +111,7 @@ type stored struct {
 	Convs     map[string][]*Message `json:"convs"`
 	Confirmed map[string]time.Time  `json:"confirmed_through,omitempty"`
 	Told      map[string]time.Time  `json:"told,omitempty"`
+	Upgrade   bool                  `json:"upgrade,omitempty"`
 }
 
 const storedV = 2
@@ -188,7 +197,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 	defer f.mu.Unlock()
 	var st stored
 	if err := json.Unmarshal(data, &st); err == nil && st.V == storedV {
-		f.convs, f.confirmed, f.told, f.upgrade = st.Convs, st.Confirmed, st.Told, false
+		f.convs, f.confirmed, f.told, f.upgrade, f.next = st.Convs, st.Confirmed, st.Told, st.Upgrade, nil
 		if f.convs == nil {
 			f.convs = map[string][]*Message{}
 		}
@@ -214,7 +223,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 			}
 		}
 	}
-	f.convs, f.confirmed, f.told, f.upgrade = c, map[string]time.Time{}, map[string]time.Time{}, true
+	f.convs, f.confirmed, f.told, f.upgrade, f.next = c, map[string]time.Time{}, map[string]time.Time{}, true, nil
 	return nil
 }
 
@@ -222,7 +231,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return json.Marshal(stored{V: storedV, Convs: f.convs, Confirmed: f.confirmed, Told: f.told})
+	return json.Marshal(stored{V: storedV, Convs: f.convs, Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
 }
 
 var errBad = vault.NewError("bad_request", "")
@@ -405,6 +414,7 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 		return nil, vault.NewError("connection_unavailable", "")
 	}
 	f.convs[conn] = append(f.convs[conn], m)
+	delete(f.next, conn) // a new deadline, maybe earlier than the one found
 	s.NotifyDevices("message.new", f.msgJSON(s, conn, m))
 	s.Record(vault.Activity{Kind: "message.sent", ConnectionID: conn, Ref: m.ID, Direction: DirOut, Audit: true})
 	return strictjson.NewBuilder().String("message_id", m.ID).String("sent_at", envelope.FormatTS(m.SentAt)).Bytes(), nil

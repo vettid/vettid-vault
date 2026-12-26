@@ -1,10 +1,8 @@
 package vault
 
 import (
+	"strings"
 	"time"
-
-	"github.com/vettid/vettid-vault/vms/envelope"
-	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
 // Each message's outcome (VAULT-MESSAGING 0.101.3 §8.3, card GC #33615).
@@ -52,9 +50,10 @@ type MessageOutcomes interface {
 	// OutcomeTried sets messageID's fact: a copy may have reached the
 	// relay; accepted when the relay answered 201 (its deadline moves).
 	OutcomeTried(s *Session, conn, messageID string, accepted bool) bool
-	// OutcomeFact reports messageID's fact, and whether the message is
-	// stored at all.
-	OutcomeFact(conn, messageID string) (tried, known bool)
+	// OutcomeFact reports messageID's fact, whether the computed case has
+	// told it for its current deadline, and whether the message is stored
+	// at all.
+	OutcomeFact(conn, messageID string) (tried, told, known bool)
 	// OutcomeEnded stores outcome for messageID, unless it has a receipt
 	// or a stored outcome.
 	OutcomeEnded(s *Session, conn, messageID, outcome string) bool
@@ -72,8 +71,8 @@ type MessageOutcomes interface {
 // OutcomeNotice records the computed case's feed item for conn:
 // message.delivery_unconfirmed under ref, named and batched as the other
 // notices of §8.3.
-func (s *Session) OutcomeNotice(conn, ref string) {
-	a := Activity{Kind: NoticeUnconfirmed, ConnectionID: conn, Ref: ref, Feed: true, Batch: NoticeWindow}
+func (s *Session) OutcomeNotice(conn, ref string, count int) {
+	a := Activity{Kind: NoticeUnconfirmed, ConnectionID: conn, Ref: ref, Feed: true, Batch: NoticeWindow, Count: count}
 	if s.m != nil {
 		a.Name = noticeName(s.m.peer(conn))
 	}
@@ -109,8 +108,15 @@ func factFromAnswer(err error) bool {
 	if mayHaveStored(err) {
 		return true
 	}
+	return RelayCode(err) == CodeReplayDetected || !relayOwnBody(err)
+}
+
+// relayOwnBody reports whether err carries the relay's own error body: a
+// code of its own, not the client's http_<status> for any other body (a
+// proxy's).
+func relayOwnBody(err error) bool {
 	code := RelayCode(err)
-	return code == CodeReplayDetected || code == ""
+	return code != "" && !strings.HasPrefix(code, "http_")
 }
 
 // outcomeDeposit records a deposit's answer on e's message. With m.mu held.
@@ -134,7 +140,7 @@ func (m *Manager) outcomeKind(e *OutboxEntry, kind string) string {
 	if o == nil {
 		return kind
 	}
-	if tried, known := o.OutcomeFact(e.PeerID, e.MessageID); known {
+	if tried, _, known := o.OutcomeFact(e.PeerID, e.MessageID); known {
 		if tried {
 			return NoticeUnconfirmed
 		}
@@ -143,43 +149,99 @@ func (m *Manager) outcomeKind(e *OutboxEntry, kind string) string {
 	return kind
 }
 
-// outcomeEnd stores the outcome of a real end of e's message: by its fact,
-// not_confirmed or not_delivered. At an ended connection (removed,
-// blocked, replaced) only an untried message's not_delivered is stored:
-// every other shows not_confirmed by the computed rule. With m.mu held.
+// outcomeEnd notes a real end of one copy of e's message: its outcome, by
+// its fact (not_confirmed or not_delivered), is stored once no other copy
+// of the message is open (outcomeSettle). At an ended connection
+// (removed, blocked, replaced) only an untried message's not_delivered is
+// stored: every other shows not_confirmed by the computed rule. With m.mu
+// held.
 func (m *Manager) outcomeEnd(e *OutboxEntry, ended bool, now time.Time) {
 	if !m.textMessage(e) {
 		return
 	}
-	o := m.outcomes()
-	if o == nil {
-		return
-	}
-	tried, known := o.OutcomeFact(e.PeerID, e.MessageID)
-	if !known {
-		return
-	}
-	out := OutcomeNotDelivered
-	if tried {
-		if ended {
-			return
-		}
-		out = OutcomeNotConfirmed
-	}
-	if o.OutcomeEnded(m.session(now), e.PeerID, e.MessageID, out) {
-		m.dirty = true
-	}
+	m.outcomeEnds = append(m.outcomeEnds, outcomeEnding{peer: e.PeerID, msg: e.MessageID, ended: ended})
 }
 
-// outcomeUnconfirmed stores not_confirmed for e's message: a deposit in the
-// late window, RK14's cutoff and its end without a telling. With m.mu held.
+// outcomeUnconfirmed notes not_confirmed for a message: a deposit in the
+// late window. With m.mu held.
 func (m *Manager) outcomeUnconfirmed(peer, messageID, typ string, now time.Time) {
 	if messageID == "" || typ != "message.deliver" {
 		return
 	}
-	if o := m.outcomes(); o != nil && o.OutcomeEnded(m.session(now), peer, messageID, OutcomeNotConfirmed) {
-		m.dirty = true
+	m.outcomeEnds = append(m.outcomeEnds, outcomeEnding{peer: peer, msg: messageID, late: true})
+}
+
+// outcomeEnding is a copy's end waiting for outcomeSettle.
+type outcomeEnding struct {
+	peer, msg   string
+	ended, late bool
+}
+
+// outcomeSettle stores the outcomes noted since the last write, each once
+// no copy of its message is open any more: none waiting in the outbox,
+// none in the keep (§8.3: the end of one copy does not end a message with
+// another copy still open). A deposit in the late window still goes: its
+// not_confirmed is stored at once. With m.mu held, before each write.
+func (m *Manager) outcomeSettle(now time.Time) {
+	ends := m.outcomeEnds
+	m.outcomeEnds = nil
+	o := m.outcomes()
+	if o == nil || len(ends) == 0 {
+		return
 	}
+	for _, x := range ends {
+		out := OutcomeNotConfirmed
+		if !x.late {
+			if m.copyOpen(x.peer, x.msg) {
+				continue
+			}
+			tried, _, known := o.OutcomeFact(x.peer, x.msg)
+			if !known {
+				continue
+			}
+			if !tried {
+				out = OutcomeNotDelivered
+			} else if x.ended {
+				continue
+			}
+		}
+		if o.OutcomeEnded(m.session(now), x.peer, x.msg, out) {
+			m.dirty = true
+		}
+	}
+}
+
+// copyOpen reports whether a copy of message msg to peer still waits in
+// the outbox or is kept (§3.4.2 RK14). With m.mu held.
+func (m *Manager) copyOpen(peer, msg string) bool {
+	for _, e := range m.st.Outbox {
+		if e != nil && !e.Done && e.PeerID == peer && e.MessageID == msg {
+			return true
+		}
+	}
+	if p := m.peer(peer); p != nil && p.Keep != nil {
+		for _, k := range p.Keep.Entries {
+			if k.MessageID == msg && !k.Deleted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// outcomeTold reports whether the computed case told e's message for its
+// current deadline: a real end of it is then not told again (§8.3: a
+// message is told at most once per deadline). With m.mu held.
+func (m *Manager) outcomeTold(e *OutboxEntry) bool {
+	if !m.textMessage(e) {
+		return false
+	}
+	o := m.outcomes()
+	if o == nil {
+		return false
+	}
+	_, told, _ := o.OutcomeFact(e.PeerID, e.MessageID)
+	return told
 }
 
 // outcomeReceipt is a receipt's early path, after §3.4.1's key and epoch
@@ -205,24 +267,15 @@ func (m *Manager) outcomeReceipt(p *Peer, typ string, body []byte, now time.Time
 // delivered, as the handler would, only when that changes it. With m.mu
 // held.
 func (m *Manager) attStoredEarly(conn string, body []byte, now time.Time) {
-	o, err := strictjson.ParseObject(body)
-	if err != nil {
-		return
-	}
-	msgID, err1 := o.String("message_id")
-	st, err2 := o.String("status")
-	at, err3 := o.String("at")
-	if err1 != nil || err2 != nil || err3 != nil || st != StatusStored || !envelope.ValidULID(msgID) {
-		return
-	}
-	if _, err := envelope.ParseTS(at); err != nil {
+	msgID, st, _, ok := parseAttStatus(body)
+	if !ok || st != StatusStored {
 		return
 	}
 	e := m.attByMsg(conn, msgID, DirOut)
 	if e == nil || e.Erasing {
 		return
 	}
-	if e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed {
+	if attStoredApplies(e) {
 		e.LatePending = false
 		m.attSet(e, AttDelivered, "", m.attNow())
 	}
@@ -255,7 +308,7 @@ func (m *Manager) outcomeCollected(c Collector, end time.Time) {
 	if start.After(end) {
 		start = end
 	}
-	if !start.After(m.openedAt) || heldDeposited(c, start) || m.s9OwedBy(start) {
+	if !start.After(m.openedAt) || heldDeposited(c, start.Add(DrainSkew)) || m.s9OwedBy(start.Add(DrainSkew)) {
 		return // not since this unlock, or something collected before it still waits
 	}
 	if o.OutcomeConfirm(m.session(end), start) {
@@ -283,6 +336,13 @@ func (m *Manager) outcomeOpened() {
 	if m.st.loadedClean {
 		return
 	}
+	m.outcomeUncertain()
+}
+
+// outcomeUncertain sets the fact on every waiting text message: the open
+// is not certainly of the newest state (a load without a clean end, a
+// recovery). With m.mu held, once the features are loaded.
+func (m *Manager) outcomeUncertain() {
 	o := m.outcomes()
 	if o == nil {
 		return

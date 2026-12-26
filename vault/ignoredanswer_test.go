@@ -15,7 +15,7 @@ import (
 // taken (§7.5): what the caller does next depends on it.
 var doorCalls = map[string]bool{
 	"queueDeposit": true, "tryRevoke": true, "queue": true, "queueReserved": true, "enqueueTaken": true,
-	"take": true, "takeReserved": true, "takeEvidence": true, "takeSpare": true,
+	"take": true, "takeReserved": true, "takeEvidence": true, "takeSpare": true, "finInRecordRoom": true,
 }
 
 // TestNoIgnoredDoorAnswer (round 6, A3): no code of the vault ignores a

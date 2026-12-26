@@ -900,15 +900,17 @@ func outgoingCost(id string, og *OutgoingHS) int {
 // replaces (removed in this write): taken without a door, so completing a
 // handshake is never refused for room. One larger than its record is
 // counted (finOverRecord; the tests hold it at none).
-func (m *Manager) finInRecordRoom(fin *OutboxEntry, acct Account, peer string, recordCost int, now time.Time) {
+func (m *Manager) finInRecordRoom(fin *OutboxEntry, acct Account, peer string, recordCost int, now time.Time) bool {
 	m.acctGrow(acct, peer, -recordCost) // the record goes in this write
 	n := m.outboxCost(len(fin.Payload)+len(fin.Held)) + 6*(len(fin.Token)+len(fin.RelayURL))
 	if n > recordCost {
 		finOverRecord.Add(1)
 	}
-	if m.enqueueTaken(fin, now) {
-		m.acctGrow(acct, peer, n)
+	if !m.enqueueTaken(fin, now) {
+		return false // a blocked relay (§3.4.1 rule C): nothing is sent
 	}
+	m.acctGrow(acct, peer, n)
+	return true
 }
 
 // finOverRecord counts hs.fin entries larger than the record they replace.

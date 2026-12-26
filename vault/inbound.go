@@ -1976,31 +1976,17 @@ func (m *Manager) rejectedEpochMessage(p *Peer, ep *handshake.Epoch, in *envelop
 	return true
 }
 
-// storageReturn tries a storage suspension's return with the links of an
-// identity.rotate or a rekey hs.init that opened under p's current epoch
-// (§7.5, storageResume; a reconnect hs.init's in respondReconnect). It
-// reports whether the suspension ended.
+// storageReturn tries a storage pause's return with the links of an
+// identity.rotate that opened under p's current epoch (§7.5,
+// storageResume; a reconnect's in respondReconnect and finishReconnect).
+// It reports whether the pause ended.
 func (m *Manager) storageReturn(p *Peer, in *envelope.Inner, ep *handshake.Epoch, now time.Time) bool {
 	kr := m.sessions[p.ID]
-	if p.Fork == nil || p.Fork.Reason != "storage" || ep == nil || kr == nil || kr.Current() != ep {
+	if p.Fork == nil || p.Fork.Reason != "storage" || ep == nil || kr == nil || kr.Current() != ep || in.Type != "identity.rotate" {
 		return false
 	}
-	var links []*handshake.Rotation
-	switch in.Type {
-	case "identity.rotate":
-		ls, err := rotateLinks(in.Body)
-		if err != nil {
-			return false
-		}
-		links = ls
-	case handshake.TypeInit:
-		b, err := handshake.ParseInit(in.Body)
-		if err != nil {
-			return false
-		}
-		links = b.Rotations
-		dropParsedInit(b) // the rotations are kept
-	default:
+	links, err := rotateLinks(in.Body)
+	if err != nil {
 		return false
 	}
 	id := ep.ID()

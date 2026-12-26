@@ -85,7 +85,7 @@ func TestStateRekeyAtTheDoor(t *testing.T) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := f.p(0)
-	p.HeardAt = f.clk.Add(-4 * 24 * time.Hour) // silent
+	p.HeardAt = f.clk.Add(-4 * 24 * time.Hour)            // silent
 	m.opt.StateBand = m.acctUsed(AcctOwn)*3/2 + costRekey // room for it, but past the silent half
 	m.startRekey(p, f.clk)
 	if m.hasOutgoing(p.ID, handshake.PurposeRekey) {

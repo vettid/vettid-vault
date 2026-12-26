@@ -173,11 +173,17 @@ func (m *Manager) outgoingEstablished(og *OutgoingHS, res *handshake.Result, ogA
 	if r.Expires.IsZero() {
 		r.Expires = og.Created.Add(OutgoingRequestTTL)
 	}
+	// §7.5: hs.fin in the room of the outgoing record it replaces (A2);
+	// the request is kept only with it queued.
+	if !m.finInRecordRoom(&OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: held.Token, Payload: res.Fin,
+		Acct: ogAcct, For: ogFor}, ogAcct, ogFor, ogCost, now) {
+		res.Epoch.Destroy()
+		m.denyPeerTokens(p, now)
+		m.audit(now, "hs_fin_not_queued", p.ID)
+		return
+	}
 	m.st.Requests[r.ID] = r
 	m.reqEpochs[r.ID] = res.Epoch
-	// §7.5: hs.fin in the room of the outgoing record it replaces (A2).
-	m.finInRecordRoom(&OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: held.Token, Payload: res.Fin,
-		Acct: ogAcct, For: ogFor}, ogAcct, ogFor, ogCost, now)
 	// ik: the invitation bundle's vault.ik, which hs.resp's signature was
 	// just checked against; sent only with the SAS (§10.4, 0.83.7).
 	b := strictjson.NewBuilder().String("connection_id", r.ID).String("sas", r.SAS).Base64("ik", res.ResponderIK).Bool("remote", r.Remote).

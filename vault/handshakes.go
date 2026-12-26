@@ -420,8 +420,11 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// refused, from the last one's new key (§7.5): it passes every check
 	// of an ordinary reconnect, and the pause ends only at its hs.fin, once
 	// sig_I proves that key (finishReconnect).
-	storageReturn := p.suspended() && m.storageReturnCandidate(p, body.Rotations, body.From.IK, now)
-	if p.suspended() && !storageReturn {
+	storageReturn := p.suspended() && m.storageReturnCandidate(p, body.Rotations, body.From.IK)
+	// A valid other successor of a refused link's old ik is evidence,
+	// applied after the sender checks below (§6.6 "Replay").
+	storageEvidence := p.suspended() && !storageReturn && m.storageReturnEvidence(p, body.Rotations)
+	if p.suspended() && !storageReturn && !storageEvidence {
 		if rk8 {
 			// acceptFrom step 1 with §3.4.2 RK12: the relay links that pass
 			// rule C are kept as seen.
@@ -435,6 +438,12 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// rotation) an earlier one; any other sender is foreign.
 	rstate := m.relayStateOf(p, sender)
 	if rstate == relayForeign {
+		m.audit(now, "reconnect_refused", p.ID)
+		pi.Discard()
+		return
+	}
+	if storageEvidence {
+		m.suspendForkRef(p, "storage_return", now) // replaces the reason storage (§7.5)
 		m.audit(now, "reconnect_refused", p.ID)
 		pi.Discard()
 		return
@@ -1413,10 +1422,14 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 		}
 	}
 	// §7.5: a return from a storage pause, sig_I verified with the last
-	// refused link's new key: the links are stored and the pause ends, all
-	// or nothing; otherwise it stays as it was.
-	if p.suspended() && aw.StorageReturn && !pend.Fork && suite.EqualPublic(pend.IK, aw.Signer) {
-		m.storageResume(p, parseRotations(pend.Rotations), nil, now)
+	// refused link's new key: the pause is lifted for the ordinary path
+	// below, with all its checks (strict F1 with the named epoch, rule U,
+	// the refused keys); it ends only if each refused link is then stored,
+	// otherwise the pause and the links are as they were.
+	if p.suspended() && aw.StorageReturn && !pend.Fork && suite.EqualPublic(pend.IK, aw.Signer) &&
+		m.storageReturnLinks(p, parseRotations(pend.Rotations)) {
+		end := m.storageTry(p, now)
+		defer func() { end() }()
 	}
 	if p.suspended() {
 		fr.Epoch.Destroy()
@@ -2064,7 +2077,11 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	// §7.5: hs.fin takes the room of the outgoing record it replaces, in
 	// the same write, in its account: completing a handshake is never
 	// refused (and the epoch is made pending only with its hs.fin queued).
-	m.finInRecordRoom(fin, ogAcct, ogFor, ogCost, now)
+	if !m.finInRecordRoom(fin, ogAcct, ogFor, ogCost, now) {
+		res.Epoch.Destroy() // no hs.fin, no pending epoch
+		m.audit(now, "hs_fin_not_queued", p.ID)
+		return ackAfterFlush
+	}
 	if og.Purpose == handshake.PurposeReconnect {
 		// §6.6 "Crossing reconnects" (0.72.1; between two persons 0.74.0,
 		// where our th1 was the lower): our reconnect completed first

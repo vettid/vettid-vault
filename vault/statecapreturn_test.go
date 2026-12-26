@@ -3,6 +3,8 @@ package vault
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"testing"
 	"time"
 
@@ -110,8 +112,10 @@ func TestStateStorageAndEvidenceEitherOrder(t *testing.T) {
 	})
 }
 
-// A copy that brings its own successor of the refused link's old ik as
-// the return: a second successor, fork evidence; the suspension stays.
+// A copy that brings its own successor of a refused link's old ik as the
+// return: a valid (signed) second successor is fork evidence and the pause
+// becomes a suspension on evidence; an unsigned one is nothing, and the
+// pause stays as it was.
 func TestStateStorageReturnCopysLink(t *testing.T) {
 	f := storageSuspended(t)
 	room(f)
@@ -119,13 +123,31 @@ func TestStateStorageReturnCopysLink(t *testing.T) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	p := f.p(1)
-	rl := p.Fork.Refused[0]
-	other := &handshake.Rotation{OldIK: rl.OldIK, NewIK: append([]byte{rl.NewIK[0] ^ 0xff}, rl.NewIK[1:]...)}
-	if q.storageResume(p, []*handshake.Rotation{other}, nil, f.clk) {
+	oldPub, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, honestPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, copyPriv, _ := ed25519.GenerateKey(rand.Reader)
+	kem := f.d[0].m.keys.kem.Public()
+	honest, err := handshake.NewRotation(oldPriv, honestPriv, kem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Fork.Refused = []RefusedLink{{OldIK: append([]byte(nil), oldPub...), NewIK: append([]byte(nil), honest.NewIK...)}}
+	unsigned := &handshake.Rotation{OldIK: oldPub, NewIK: copyPriv.Public().(ed25519.PublicKey)}
+	if q.storageResume(p, []*handshake.Rotation{unsigned}, nil, f.clk) {
+		t.Fatal("ended with an unsigned link")
+	}
+	if p.Fork == nil || p.Fork.Reason != "storage" {
+		t.Fatalf("an unsigned link changed the pause: %+v", p.Fork)
+	}
+	signed, err := handshake.NewRotation(oldPriv, copyPriv, kem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q.storageResume(p, []*handshake.Rotation{signed}, nil, f.clk) {
 		t.Fatal("ended with a copy's link")
 	}
 	if p.Fork == nil || p.Fork.Reason != "" {
-		t.Fatalf("a second successor is not evidence: %+v", p.Fork)
+		t.Fatalf("a valid second successor is not evidence: %+v", p.Fork)
 	}
 }
 
@@ -192,26 +214,26 @@ func TestStateStorageReturnLinksChecked(t *testing.T) {
 	rl := fk.Refused[len(fk.Refused)-1]
 	link := &handshake.Rotation{OldIK: rl.OldIK, NewIK: rl.NewIK}
 	unrelated := &handshake.Rotation{OldIK: append([]byte{0x01}, rl.NewIK[1:]...), NewIK: append([]byte{0x02}, rl.NewIK[1:]...)}
-	if q.storageReturnLinks(p, []*handshake.Rotation{unrelated}, f.clk) {
+	if q.storageReturnLinks(p, []*handshake.Rotation{unrelated}) {
 		t.Fatal("accepted without the refused link")
 	}
-	if !q.storageReturnLinks(p, []*handshake.Rotation{unrelated, link}, f.clk) {
+	if !q.storageReturnLinks(p, []*handshake.Rotation{unrelated, link}) {
 		t.Fatal("refused the refused link among others")
 	}
-	if q.storageReturnCandidate(p, []*handshake.Rotation{link}, unrelated.NewIK, f.clk) {
+	if q.storageReturnCandidate(p, []*handshake.Rotation{link}, unrelated.NewIK) {
 		t.Fatal("a reconnect answered from another key than the last refused link's")
 	}
-	if !q.storageReturnCandidate(p, []*handshake.Rotation{link}, rl.NewIK, f.clk) {
+	if !q.storageReturnCandidate(p, []*handshake.Rotation{link}, rl.NewIK) {
 		t.Fatal("a reconnect from the last refused link's key not answered")
 	}
 	p.State = PeerStale // only an active connection's pause ends this way
-	if q.storageReturnLinks(p, []*handshake.Rotation{link}, f.clk) {
+	if q.storageReturnLinks(p, []*handshake.Rotation{link}) {
 		t.Fatal("a stale connection's pause would end")
 	}
 	p.State = PeerActive
 	// Two refused links out of order.
 	fk.Refused = append([]RefusedLink{{OldIK: unrelated.OldIK, NewIK: unrelated.NewIK}}, fk.Refused...)
-	if q.storageReturnLinks(p, []*handshake.Rotation{link, unrelated}, f.clk) {
+	if q.storageReturnLinks(p, []*handshake.Rotation{link, unrelated}) {
 		t.Fatal("accepted the refused links out of order")
 	}
 	if p.Fork != fk || fk.Reason != "storage" {
@@ -244,5 +266,26 @@ func TestStateStorageReturnRoomGoneAtFin(t *testing.T) {
 	defer q.mu.Unlock()
 	if p.Fork == nil || p.Fork.Reason != "storage" || len(p.Chain) != chain || !bytes.Equal(p.IK, ik) {
 		t.Fatalf("not paused as before: fork %+v, chain %d->%d", p.Fork, chain, len(p.Chain))
+	}
+}
+
+// A link refused at the seen door is followed when it comes again (the
+// links that bring it follow it, and a followed link is no longer kept as
+// seen): it counts as stored, and the pause ends (round 7 review, H1).
+func TestStateStorageReturnSeenRefusedThenFollowed(t *testing.T) {
+	f := storageSuspended(t)
+	q := f.m(1)
+	q.mu.Lock()
+	for i := range f.p(1).Fork.Refused {
+		f.p(1).Fork.Refused[i].Seen = true // refused at the seen door
+	}
+	q.mu.Unlock()
+	room(f)
+	f.rekey(0)
+	f.settle()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if f.p(1).Fork != nil {
+		t.Fatalf("a pause refused at the seen door did not end; audits %v", auditEvents(q))
 	}
 }

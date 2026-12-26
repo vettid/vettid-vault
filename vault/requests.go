@@ -175,7 +175,7 @@ func (m *Manager) outgoingEstablished(og *OutgoingHS, res *handshake.Result, now
 	}
 	m.st.Requests[r.ID] = r
 	m.reqEpochs[r.ID] = res.Epoch
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: held.Token, Payload: res.Fin}, now)
+	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: held.Token, Payload: res.Fin, Acct: AcctRequests}, now)
 	// ik: the invitation bundle's vault.ik, which hs.resp's signature was
 	// just checked against; sent only with the SAS (§10.4, 0.83.7).
 	b := strictjson.NewBuilder().String("connection_id", r.ID).String("sas", r.SAS).Base64("ik", res.ResponderIK).Bool("remote", r.Remote).
@@ -218,7 +218,7 @@ func (m *Manager) approveRequest(r *Request, now time.Time) error {
 		return NewError("internal", "")
 	}
 	m.st.Issued = append(m.st.Issued, issued...)
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token, Payload: raw}, now)
+	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token, Payload: raw, Acct: AcctRequests}, now)
 	r.Approved = true
 	if r.Dir == ReqIn {
 		r.Expires = r.Created.Add(ApprovedRetention) // §6.4 retention after approval
@@ -328,7 +328,7 @@ func (m *Manager) sendEnded(r *Request, typ string, until time.Time, now time.Ti
 	}
 	p := r.Peer
 	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: tok.Token, Payload: raw,
-		NotAfter: until}, now)
+		NotAfter: until, Acct: AcctRequests}, now)
 }
 
 // declineRequest is our member's decline (or block) of a connection

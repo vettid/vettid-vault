@@ -284,39 +284,35 @@ func deliveredTo(d *devFixture) int {
 	return 0
 }
 
-// Point 3: a contact's own rekey with no room here stores nothing; the
-// current epoch carries messages both ways, and our own rekey is owed and
-// served once there is room.
-func TestStateContactRekeyOwed(t *testing.T) {
+// A contact's own rekey is answered within its reservation, with content
+// and own work's account both full (§7.5: work inside the reservation is
+// never refused); messages go on both ways.
+func TestStateContactRekeyInReservation(t *testing.T) {
 	a, b, _ := sbPair(t, 0)
-	pa := a.m.st.Connections[firstConn0(a.m)]
 	pb := b.m.st.Connections[firstConn0(b.m)]
 	a.m.mu.Lock()
-	a.m.opt.StateBand = a.m.acctUsed(AcctOwn) + 8<<10 // room for a message, not a handshake
+	a.m.opt.StateLimit = a.m.stateUsed() // content full
+	a.m.opt.StateBand = 1                // own work full
 	a.m.mu.Unlock()
 	b.m.mu.Lock()
 	b.m.startRekey(pb, b.m.now())
 	b.m.mu.Unlock()
 	pump(t, b, a)
 	a.m.mu.Lock()
-	owed, answered := pa.Owed&owedRekey != 0, len(a.m.st.Awaiting)
+	answered := len(a.m.st.Awaiting)
 	a.m.mu.Unlock()
-	if !owed || answered != 0 || sbAudits(a, "rekey_owed") != 1 {
-		t.Fatalf("owed %v, %d answers stored, %d audited", owed, answered, sbAudits(a, "rekey_owed"))
+	if answered != 1 {
+		t.Fatalf("%d answers stored: the contact's rekey was refused within its reservation", answered)
 	}
-	if err := sbSendText(t, b, a, 1, 10, "to-a"); err != nil || deliveredTo(a) != 1 {
-		t.Fatalf("b to a on the current epoch: %v, %d", err, deliveredTo(a))
+	for range 3 {
+		pump(t, a, b)
+		pump(t, b, a)
 	}
-	if err := sbSendText(t, a, b, 1, 10, "to-b"); err != nil || deliveredTo(b) != 1 {
-		t.Fatalf("a to b on the current epoch: %v, %d", err, deliveredTo(b))
-	}
-	a.m.mu.Lock()
-	a.m.opt.StateBand = a.m.acctUsed(AcctOwn) + 1<<20
-	a.m.serveOwed(a.m.now())
-	started := a.m.hasOutgoing(pa.ID, handshake.PurposeRekey)
-	a.m.mu.Unlock()
-	if !started || pa.Owed != 0 {
-		t.Fatalf("with room: rekey started %v, owed %d", started, pa.Owed)
+	b.m.mu.Lock()
+	rekeyed := !b.m.hasOutgoing(pb.ID, handshake.PurposeRekey)
+	b.m.mu.Unlock()
+	if !rekeyed {
+		t.Fatal("the contact's rekey did not complete")
 	}
 }
 

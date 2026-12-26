@@ -272,7 +272,7 @@ func TestStateHousekeepingExpiriesPastTheLimit(t *testing.T) {
 		r.Expires = past
 		a.m.st.Requests[r.ID] = &r
 	}
-	a.m.opt.StateLimit = 1   // past the limit
+	a.m.opt.StateLimit = 1  // past the limit
 	a.m.opt.StateCopies = 1 // and the copies' term full: the devices' notices go from memory
 	size := func() int {
 		b, _ := json.Marshal(a.m.st)

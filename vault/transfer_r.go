@@ -233,7 +233,7 @@ func (m *Manager) sendPendingUnlink(now time.Time) {
 		payload = append([]byte(nil), payload...)
 	}
 	e := &OutboxEntry{Op: OpDeposit, RelayURL: pu.RelayURL, Mailbox: pu.Mailbox, Token: pu.Token, Payload: payload,
-		BestEffort: true, Unlink: pu.TransferID}
+		BestEffort: true, Unlink: pu.TransferID, Acct: AcctContent}
 	m.queueDeposit(e, now)
 	pu.Queued = e.ID
 }

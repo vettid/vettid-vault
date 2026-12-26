@@ -312,7 +312,13 @@ func TestStateBothAway40Days(t *testing.T) {
 	defer a.m.mu.Unlock()
 	defer b.m.mu.Unlock()
 	if string(pa.LastEpochID) == string(epochs[a]) || string(pb.LastEpochID) == string(epochs[b]) {
-		t.Fatal("they did not make a new epoch")
+		var ev []string
+		for _, d := range []*devFixture{a, b} {
+			for _, x := range d.m.st.Audit {
+				ev = append(ev, x.Event)
+			}
+		}
+		t.Fatalf("they did not make a new epoch; audits %v; owed %d/%d", ev, pa.Owed, pb.Owed)
 	}
 	if pa.State != PeerActive || pb.State != PeerActive || pa.Owed != 0 || pb.Owed != 0 {
 		t.Fatalf("states %s/%s, owed %d/%d", pa.State, pb.State, pa.Owed, pb.Owed)

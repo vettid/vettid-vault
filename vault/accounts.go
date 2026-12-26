@@ -249,13 +249,13 @@ func (m *Manager) accountBound(a Account) int {
 // acctState is the accounts as last measured (at the last write) and what
 // the door took since, per account and per contact.
 type acctState struct {
-	measured     *accountsOf
-	unused       int // the contacts' reservations not yet used, at the write (reservedUnused)
+	measured *accountsOf
+	unused   int // the contacts' reservations not yet used, at the write (reservedUnused)
 	// reservedGrown: what the door took into each contact's reservation since
 	// the write (it does not grow content: unused reservation became used).
 	reservedGrown map[string]int
-	grown        map[Account]int
-	contactGrown map[string]int
+	grown         map[Account]int
+	contactGrown  map[string]int
 }
 
 // acctUsed is account a's bytes now, as far as known: measured plus taken.
@@ -397,7 +397,10 @@ func (m *Manager) queueReserved(p *Peer, e *OutboxEntry, now time.Time) bool {
 	if !m.takeReserved(p, n) {
 		return false
 	}
-	e.ID, e.Op, e.Created = m.newID(now), OpDeposit, now
+	if e.ID == "" {
+		e.ID = m.newID(now)
+	}
+	e.Op, e.Created = OpDeposit, now
 	if e.Op == OpDeposit && m.relayBlocked(e.PeerID) {
 		return false
 	}

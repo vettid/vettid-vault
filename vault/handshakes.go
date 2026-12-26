@@ -336,7 +336,7 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 	m.st.Awaiting[id] = &AwaitingHS{ID: id, PeerID: p.ID, New: p, Purpose: body.Purpose, Created: now, Resp: rs, Issued: issued,
 		InviteID: inv.ID, Remote: inv.Remote, IntroBy: inv.IntroBy, Expires: exp, Direct: direct, OwnChain: m.ownChainNow()}
 	m.awaiting[id] = resp
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: body.Token, Payload: env}, now)
+	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: body.Token, Payload: env, Acct: AcctRequests}, now)
 	if inv.Transfer {
 		m.transferStarted(inv.ID, id, exp, now)
 		// Release R: the new phone's secret, in memory only until the
@@ -667,7 +667,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	id := m.newID(now)
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: answerTo.URL, Mailbox: answerTo.Mailbox,
 		Token:   st.Token, // the standing token the hs.init brought: ours may have expired
-		Payload: env, Handshake: true, CarriedTok: true, Acct: AcctContent, For: p.ID}
+		Payload: env, Handshake: true, CarriedTok: true, Acct: AcctContent, For: p.ID, ID: m.newID(now)}
 	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
 		OwnChain: m.ownChainNow(), RespOutbox: oe.ID, Reconnect: pend, Th1: th1[:],
 		NamedConfirmed: namedConf, InitTS: pi.Inner().TS,
@@ -1930,7 +1930,10 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	// profile.update after an ik rotation, §10.8) follows it.
 	newID := res.Epoch.ID()
 	fin := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: res.Fin,
-		Handshake: true, FinEpoch: newID[:]}
+		Handshake: true, FinEpoch: newID[:], Acct: AcctOwn, For: p.ID}
+	if og.New != nil {
+		fin.Acct, fin.For = AcctRequests, "" // a stranger's: the requests' term
+	}
 	if carried != nil && carried.Standing.Token != "" {
 		fin.Token, fin.CarriedTok = carried.Standing.Token, true
 	}
@@ -2443,7 +2446,7 @@ func (m *Manager) acceptInvite(ctx context.Context, link, introBy string, now ti
 	og.Remote, og.Name, og.IntroBy = b.Remote, truncateUTF8(b.HintName, invite.MaxHintName), introBy
 	og.Expires = now.Add(OutgoingRequestTTL)
 	oe := &OutboxEntry{Op: OpDeposit, RelayURL: b.Vault.Relay.URL, Mailbox: b.Vault.Relay.Mailbox,
-		Token: b.Token, Payload: ini.Envelope()}
+		Token: b.Token, Payload: ini.Envelope(), Acct: AcctRequests}
 	m.queueDeposit(oe, now)
 	og.InitOutbox = oe.ID // so a request abandoned before the deposit sends nothing (restoreLive)
 	return og, nil
@@ -2543,7 +2546,7 @@ func (m *Manager) enrollApp(ctx context.Context, app *EnrollApp, now time.Time) 
 	if err != nil {
 		return err
 	}
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env}, now)
+	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env, Acct: AcctContent}, now)
 	return nil
 }
 

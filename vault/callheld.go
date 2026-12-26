@@ -69,7 +69,7 @@ func (m *Manager) holdCallMsg(p *Peer, in *envelope.Inner, call string, offer bo
 // payload, only its place in the mailbox's order.
 func (m *Manager) queueCallMarker(p *Peer, in *envelope.Inner, wake string, now time.Time) {
 	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Wake: wake,
-		InnerID: in.ID, Type: in.Type, CallHeld: true}, now)
+		InnerID: in.ID, Type: in.Type, CallHeld: true, Acct: AcctCopies}, now)
 }
 
 // callMsgLive reports whether cm may still go.

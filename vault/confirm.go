@@ -415,7 +415,7 @@ func (m *Manager) queueConfirm(p *Peer, now time.Time) {
 	if err != nil {
 		return
 	}
-	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Confirm: true}
+	e := &OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Confirm: true, Acct: AcctOwn, For: p.ID}
 	cid := kr.Current().ID()
 	if c := p.carriedFor(cid[:]); c != nil && !c.Discarded && c.Standing.Token != "" {
 		// 0.88.2 §6.3.1: on the standing token the handshake carried.

@@ -397,7 +397,7 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 		in := &envelope.Inner{ID: m.newID(now), Type: notice, TS: now, Body: body}
 		if raw, err := m.sealFor(p, kr.Current(), in); err == nil {
 			m.queueDeposit(&OutboxEntry{RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token,
-				Payload: raw, BestEffort: true}, now)
+				Payload: raw, BestEffort: true, Acct: AcctWithdraw, For: p.ID}, now)
 			sent = true
 		}
 	}

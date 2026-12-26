@@ -721,10 +721,10 @@ type Manager struct {
 	acct acctState
 	// class: the account of what the current code queues (withClass);
 	// unclassed counts entries queued with none (tests fail on it).
-	class     msgClass
+	class          msgClass
 	unclassed      int
 	unclassedTypes []string // what had no class (tests)
-	notTaken  bool // the door's last answer was "not taken"
+	notTaken       bool     // the door's last answer was "not taken"
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool

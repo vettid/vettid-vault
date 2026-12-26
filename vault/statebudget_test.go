@@ -548,7 +548,7 @@ func TestStateEstimateBoundsGrowth(t *testing.T) {
 func TestStateAtTheLimitUnlocksAgain(t *testing.T) {
 	a, b, ss := sbPair(t, 0)
 	b.m.mu.Lock()
-	lim := b.m.size.used + 96<<10
+	lim := b.m.stateUsed() + 96<<10 // content as counted (with the contact's reservation)
 	b.m.opt.StateLimit = lim
 	b.m.mu.Unlock()
 	ss.max = lim + lim/7
@@ -952,7 +952,7 @@ func TestStateEvictsAnswersFirst(t *testing.T) {
 	}
 	b.m.mu.Lock()
 	answers := len(b.m.st.Responses)
-	b.m.opt.StateLimit = b.m.size.used + 512 // room only once answers go
+	b.m.opt.StateLimit = b.m.stateUsed() + 512 // room only once answers go (content as counted)
 	b.m.mu.Unlock()
 	if answers == 0 {
 		t.Fatal("setup: no kept answers")

@@ -526,3 +526,48 @@ func TestStateResidueMeasured(t *testing.T) {
 		t.Fatalf("residue measured %d bytes", d.m.size.residue)
 	}
 }
+
+// The newest record is never dropped, even when it is the first one
+// eligible (denied, its denial confirmed).
+func TestStateIssuedCapKeepsNewest(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	d.m.st.Issued = nil
+	for i := range MaxIssuedPerKind {
+		_, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, now, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued[0].Denied = true
+		issued[0].Exp = now.Add(time.Duration(30-i) * 24 * time.Hour) // the first one minted ends last: the newest
+		d.m.st.Issued = append(d.m.st.Issued, issued...)
+	}
+	newest := d.m.st.Issued[0].JTI
+	d.m.mintStrict = true
+	defer func() { d.m.mintStrict = false }()
+	_, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.m.st.Issued = append(d.m.st.Issued, issued...)
+	for _, x := range d.m.st.Issued {
+		if x.JTI == newest {
+			return
+		}
+	}
+	t.Fatal("the newest record was dropped")
+}
+
+// The state as counted: its measured bytes, a contact's standing upkeep
+// replaced by the flat amount.
+func TestStateUsedCountsTheFlatAmount(t *testing.T) {
+	d, _ := capFix(t, 3, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	want := d.m.size.used - d.m.size.residue + 3*stateStandingCost
+	if got := d.m.stateUsed(); got != want || got <= d.m.size.used {
+		t.Fatalf("counted %d, want %d (measured %d, residue %d)", got, want, d.m.size.used, d.m.size.residue)
+	}
+}

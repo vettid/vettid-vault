@@ -10,6 +10,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
 // crashOpen ends side s without its last unwritten changes and opens it
@@ -245,7 +246,11 @@ func TestStateRemovalNoticeEnds(t *testing.T) {
 	if waiting() != 1 {
 		t.Fatalf("%d removal notices waiting, want 1", waiting())
 	}
-	d.m.dropRemovalNotices(&Peer{IK: ik, Relay: PeerRelay{PK: rpk}}, now)
+	// Added again: a new connection with the same identity activates.
+	again := &Peer{ID: "c9999", Kind: KindConnection, Name: "again", State: PeerActive, IK: ik, CreatedAt: now,
+		Relay: PeerRelay{URL: q.Relay.URL, Mailbox: q.Relay.Mailbox, PK: rpk}}
+	d.m.sessions[again.ID] = &handshake.Keyring{}
+	d.m.activate(again, freshEpoch(t, d.m, 7, now), handshake.PurposeConnection, nil, "", 0, actOpts{}, now)
 	if waiting() != 0 || !slices.Contains(auditEvents(d.m), "removal_notice_superseded") {
 		t.Fatal("the old notice did not go when the same person was added again")
 	}

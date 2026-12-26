@@ -382,3 +382,21 @@ func TestOutcomeNextCacheAfterSend(t *testing.T) {
 		t.Fatal("the sent message was not covered")
 	}
 }
+
+// Told at its late deposit (the vault stores not_confirmed then, and its
+// feed item is the deposit's), then its deadline passes: the computed case
+// tells it no second time, since the message knows its stored outcome.
+func TestOutcomeLateDepositToldOnce(t *testing.T) {
+	f, h := outFixture(t)
+	addOut(f, "m1", t0)
+	f.OutcomeTried(sessAt(h, t0.Add(3*day)), "c1", "m1", true) // the late deposit's 201
+	f.OutcomeEnded(sessAt(h, t0.Add(3*day)), "c1", "m1", vault.OutcomeNotConfirmed)
+	now := t0.Add(30 * day)
+	f.OutcomeConfirm(sessAt(h, now), now)
+	if n := feedItems(h); n != 0 {
+		t.Fatalf("%d computed items after the late deposit's own", n)
+	}
+	if got := shown(f, h, "m1", now); got != vault.OutcomeNotConfirmed {
+		t.Fatalf("shown %q", got)
+	}
+}

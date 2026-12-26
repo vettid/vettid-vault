@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -75,18 +76,20 @@ func TestStateDoorQuarter(t *testing.T) {
 	}
 }
 
-// startRekey asks own work's door: with it full, nothing is stored and the
-// contact is owed its rekey.
+// startRekey asks own work's door: a contact not heard from in 3 days
+// may use only half of own work, so with more than half used its rekey is
+// owed and nothing is stored (§7.5).
 func TestStateRekeyAtTheDoor(t *testing.T) {
 	f := newR29Fx(t)
 	m := f.m(0)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := f.p(0)
-	m.opt.StateBand = m.acctUsed(AcctOwn)
+	p.HeardAt = f.clk.Add(-4 * 24 * time.Hour) // silent
+	m.opt.StateBand = m.acctUsed(AcctOwn)*3/2 + costRekey // room for it, but past the silent half
 	m.startRekey(p, f.clk)
 	if m.hasOutgoing(p.ID, handshake.PurposeRekey) {
-		t.Fatal("a rekey stored with own work full")
+		t.Fatal("a silent contact's rekey stored past half of own work")
 	}
 	if p.Owed&owedRekey == 0 {
 		t.Fatal("the rekey not owed")
@@ -94,17 +97,23 @@ func TestStateRekeyAtTheDoor(t *testing.T) {
 }
 
 // An owed rekey mark goes at the activation of a new epoch, what it was
-// owed for.
+// owed for, also while own work is full and housekeeping cannot serve it.
 func TestStateOwedClearedAtActivation(t *testing.T) {
 	f := newR29Fx(t)
 	f.longTokens()
+	f.do(1, func(m *Manager, p *Peer) {
+		m.opt.StateBand = m.acctUsed(AcctOwn) // Q's own work full: the mark is not served
+		p.Owed |= owedRekey
+	})
 	f.rekey(0)
-	f.do(0, func(m *Manager, p *Peer) { p.Owed |= owedRekey })
 	f.settle()
-	m := f.m(0)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if f.p(0).Owed&owedRekey != 0 {
+	q := f.m(1)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !bytes.Equal(f.cur(0), f.cur(1)) {
+		t.Fatal("setup: the rekey did not complete")
+	}
+	if f.p(1).Owed&owedRekey != 0 {
 		t.Fatal("the owed rekey mark stayed after the new epoch")
 	}
 }

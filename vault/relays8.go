@@ -656,6 +656,9 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 // message.delivery_unconfirmed (a member message), else audited.
 func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 	m.auditRef(now, "keep_unconfirmed", p.ID, e.InnerID)
+	if !e.Deleted {
+		m.outcomeEnd(&OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}, false, now) // 0.101.3: RK14's end without a telling
+	}
 	if !keepTold(e) {
 		return
 	}

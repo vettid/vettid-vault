@@ -1,0 +1,318 @@
+package vault
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayclient"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
+)
+
+// VAULT-MESSAGING 0.101.3 §8.3 "Each message's outcome" (card GC #33615):
+// what the vault core tells the feature that keeps the messages. The
+// messaging side is tested in features/messaging.
+
+// outFake records what the core tells a MessageOutcomes feature. facts
+// holds the messages it keeps (conn/id), with their fact.
+type outFake struct {
+	facts    map[string]bool
+	tried    []string // conn/id:accepted
+	ended    []string // conn/id:outcome
+	waiting  []string
+	receipts int
+	confirms []time.Time
+}
+
+func newOutFake() *outFake { return &outFake{facts: map[string]bool{}} }
+
+func (o *outFake) Name() string { return "outfake" }
+func (o *outFake) Types() []TypeSpec {
+	return []TypeSpec{{Type: "message.receipt", From: []string{KindConnection}}, {Type: "message.deliver", From: []string{KindConnection}}}
+}
+func (o *outFake) Load(json.RawMessage) error     { return nil }
+func (o *outFake) Save() (json.RawMessage, error) { return nil, nil }
+func (o *outFake) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	return nil, nil
+}
+func (o *outFake) OutcomeTried(_ *Session, conn, id string, accepted bool) bool {
+	o.tried = append(o.tried, fmt.Sprintf("%s/%s:%v", conn, id, accepted))
+	k := conn + "/" + id
+	if _, ok := o.facts[k]; !ok {
+		return false
+	}
+	ch := !o.facts[k] || accepted
+	o.facts[k] = true
+	return ch
+}
+func (o *outFake) OutcomeFact(conn, id string) (bool, bool) {
+	t, ok := o.facts[conn+"/"+id]
+	return t, ok
+}
+func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
+	o.ended = append(o.ended, conn+"/"+id+":"+out)
+	return true
+}
+func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool { o.receipts++; return false }
+func (o *outFake) OutcomeConfirm(_ *Session, through time.Time) bool {
+	o.confirms = append(o.confirms, through)
+	return false
+}
+func (o *outFake) OutcomeWaiting(conn, id string) bool {
+	o.waiting = append(o.waiting, conn+"/"+id)
+	return true
+}
+
+// outFx is the two-vault fixture with an outFake on side 0.
+func outFx(t *testing.T) (*r29Fx, *outFake) {
+	t.Helper()
+	f := newR29Fx(t)
+	f.longTokens()
+	o := newOutFake()
+	f.m(0).features = append(f.m(0).features, o)
+	return f, o
+}
+
+var outIDn int
+
+// textMsg queues a message.deliver from side 0, known to o with fact.
+func textMsg(f *r29Fx, o *outFake, fact bool) (*OutboxEntry, string) {
+	outIDn++
+	id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8S%04d", outIDn)
+	o.facts[f.id[0]+"/"+id] = fact
+	var e *OutboxEntry
+	f.do(0, func(m *Manager, p *Peer) {
+		r := f.d[0].relay
+		r.mu.Lock()
+		r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: "rate_limited"}}
+		r.mu.Unlock()
+		body := strictjson.NewBuilder().String("message_id", id).String("text", "hi").String("sent_at", envelope.FormatTS(f.clk)).Bytes()
+		m.sendTo(p, "message.deliver", body, f.clk)
+		e = m.st.Outbox[len(m.st.Outbox)-1]
+	})
+	if e.MessageID != id {
+		f.t.Fatalf("setup: entry's message id %q", e.MessageID)
+	}
+	o.tried = nil
+	return e, id
+}
+
+// deposit releases side 0's waiting entries with the relay answering err
+// (nil: 201).
+func deposit(f *r29Fx, err error) {
+	r := f.d[0].relay
+	r.mu.Lock()
+	r.failMailbox = nil
+	if err != nil {
+		r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: err}
+	}
+	r.mu.Unlock()
+	f.release(0)
+	r.mu.Lock()
+	r.failMailbox = nil
+	r.mu.Unlock()
+}
+
+// E6: which deposit answers set the message's fact. No answer, a 5xx and a
+// 201 do; a 4xx with the relay's own body, 429 included, does not, except
+// replay_detected; a proxy's 4xx (no relay body) does. The entry's own
+// tried mark keeps its rule.
+func TestOutcomeFactFromAnswers(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		fact     bool
+		accepted bool
+	}{
+		{"201", nil, true, true},
+		{"5xx", &relayclient.Error{Status: 503}, true, false},
+		{"no answer", errors.New("connection reset"), true, false},
+		{"429 relay", &relayclient.Error{Status: 429, Code: "rate_limited"}, false, false},
+		{"4xx relay", &relayclient.Error{Status: 400, Code: "bad_request"}, false, false},
+		{"replay_detected", &relayclient.Error{Status: 409, Code: CodeReplayDetected}, true, false},
+		{"4xx proxy", &relayclient.Error{Status: 403}, true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, o := outFx(t)
+			e, id := textMsg(f, o, false)
+			f.do(0, func(m *Manager, p *Peer) { e.NotBefore, e.AwaitToken = time.Time{}, false })
+			deposit(f, c.err)
+			want := []string{}
+			if c.fact {
+				want = []string{fmt.Sprintf("%s/%s:%v", f.id[0], id, c.accepted)}
+			}
+			if fmt.Sprint(o.tried) != fmt.Sprint(want) {
+				t.Fatalf("told %v, want %v", o.tried, want)
+			}
+			if c.name == "4xx proxy" && e.Tried {
+				t.Fatal("the entry's own mark changed: a 4xx is not stored")
+			}
+		})
+	}
+}
+
+// E1 and the 0.100.32 rule: a text message's end is told and stored by
+// its fact, not by the entry's own tried mark. An untried copy (a held
+// re-deposit) of a message whose earlier copy reached the relay is told
+// "may not have been delivered" and stored not_confirmed; one never tried
+// is not_delivered.
+func TestOutcomeEndByFact(t *testing.T) {
+	for _, fact := range []bool{false, true} {
+		t.Run(fmt.Sprint(fact), func(t *testing.T) {
+			f, o := outFx(t)
+			e, id := textMsg(f, o, fact)
+			if e.Tried {
+				t.Fatal("setup: the entry is tried")
+			}
+			before := f.unconfirmedNotices(0)
+			f.do(0, func(m *Manager, p *Peer) { m.notDelivered(e, "undelivered_mailbox_unknown", f.clk) })
+			want, told := OutcomeNotDelivered, 0
+			if fact {
+				want, told = OutcomeNotConfirmed, 1
+			}
+			if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + want}) {
+				t.Fatalf("stored %v, want %s", o.ended, want)
+			}
+			if n := f.unconfirmedNotices(0) - before; n != told {
+				t.Fatalf("%d unconfirmed notices, want %d", n, told)
+			}
+			if got := f.sink[0].has(NoticeNotDelivered); got == fact {
+				t.Fatalf("not_delivered told: %v", got)
+			}
+		})
+	}
+}
+
+// Ended connections: a removal stores not_delivered for an untried
+// message only; a tried one shows not_confirmed by the computed rule, so
+// nothing is stored for it.
+func TestOutcomeRemovalStoresUntriedOnly(t *testing.T) {
+	f, o := outFx(t)
+	e1, untried := textMsg(f, o, false)
+	e2, tried := textMsg(f, o, true)
+	f.do(0, func(m *Manager, p *Peer) {
+		m.notDelivered(e1, "undelivered_removed", f.clk)
+		m.notDelivered(e2, "undelivered_removed", f.clk)
+	})
+	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + untried + ":" + OutcomeNotDelivered}) {
+		t.Fatalf("stored %v (tried %s)", o.ended, tried)
+	}
+}
+
+// The late window ("At deposit"): a deposit more than 2 days after its ts
+// stores not_confirmed.
+func TestOutcomeLateWindowStored(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, true)
+	f.do(0, func(m *Manager, p *Peer) { e.Tried = true })
+	f.advance(RestampAfter + time.Hour)
+	deposit(f, nil)
+	want := f.id[0] + "/" + id + ":" + OutcomeNotConfirmed
+	if len(o.ended) == 0 || o.ended[0] != want {
+		t.Fatalf("stored %v, want %s", o.ended, want)
+	}
+}
+
+// After an open that is not certainly of the newest state, the fact is
+// set on every waiting text message; after a clean one, on none.
+func TestOutcomeOpenedUnclean(t *testing.T) {
+	f, o := outFx(t)
+	_, id := textMsg(f, o, false)
+	f.do(0, func(m *Manager, p *Peer) {
+		m.st.loadedClean = true
+		m.outcomeOpened()
+	})
+	if len(o.waiting) != 0 {
+		t.Fatalf("a clean open set %v", o.waiting)
+	}
+	f.do(0, func(m *Manager, p *Peer) {
+		m.st.loadedClean = false
+		m.outcomeOpened()
+	})
+	if fmt.Sprint(o.waiting) != fmt.Sprint([]string{f.id[0] + "/" + id}) {
+		t.Fatalf("an unclean open set %v", o.waiting)
+	}
+}
+
+// The end without a complete collect is not judged in the first 240
+// seconds after an unlock; then it moves confirmed_through to now less 14
+// days.
+func TestOutcomeTickWaitsAfterUnlock(t *testing.T) {
+	f, o := outFx(t)
+	f.do(0, func(m *Manager, p *Peer) {
+		m.openedAt = f.clk
+		m.outcomeTick(f.clk.Add(ConfirmUnlockWait - time.Second))
+	})
+	if len(o.confirms) != 0 {
+		t.Fatal("judged within 240 seconds of the unlock")
+	}
+	at := f.clk.Add(ConfirmUnlockWait)
+	f.do(0, func(m *Manager, p *Peer) { m.outcomeTick(at) })
+	if len(o.confirms) != 1 || !o.confirms[0].Equal(at.Add(-ConfirmNoCollect)) {
+		t.Fatalf("confirms %v", o.confirms)
+	}
+}
+
+// A complete collect (every mailbox's short collect since the unlock, and
+// what was collected before it handled) moves confirmed_through to the
+// earliest such collect's start.
+func TestOutcomeCompleteCollectConfirms(t *testing.T) {
+	f, o := outFx(t)
+	f.advance(time.Minute)
+	f.tick(0)
+	if len(o.confirms) == 0 {
+		t.Fatal("a short collect of the only mailbox did not confirm")
+	}
+	last := o.confirms[len(o.confirms)-1]
+	if last.After(f.clk) || !last.After(f.m(0).openedAt) {
+		t.Fatalf("confirmed through %v (opened %v, now %v)", last, f.m(0).openedAt, f.clk)
+	}
+}
+
+// Receipts get through: 100 receipts in one drain each take the early
+// path, though §7.3's rate drops 40 of them.
+func TestOutcomeHundredReceiptsOneDrain(t *testing.T) {
+	f, o := outFx(t)
+	for i := range 100 {
+		id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R9S%04d", i)
+		body := strictjson.NewBuilder().String("message_id", id).String("receipt", "delivered").String("at", envelope.FormatTS(f.clk)).Bytes()
+		f.do(1, func(m *Manager, p *Peer) { m.sendTo(p, "message.receipt", body, f.clk) })
+	}
+	f.settle()
+	if o.receipts != 100 {
+		t.Fatalf("%d of 100 receipts took the early path", o.receipts)
+	}
+}
+
+// A message.attachment.status{stored} for the member's own photo takes the
+// receipt's early path (§8.3 "Each message's outcome"): it makes a photo
+// failed(unconfirmed) delivered even where no handler takes the status,
+// and only when that changes it.
+func TestOutcomePhotoStoredEarly(t *testing.T) {
+	f, _ := outFx(t)
+	msg := "01JB2Z6V9K3M4N5P6Q7R8S9P01"
+	var e *AttEntry
+	f.do(0, func(m *Manager, p *Peer) {
+		a := m.st.attach()
+		e = &AttEntry{Conn: p.ID, Msg: msg, Dir: DirOut, State: AttFailed, Reason: ReasonUnconfirmed}
+		a.Entries["att-early"] = e
+	})
+	status := func(st string) {
+		body := strictjson.NewBuilder().String("message_id", msg).String("status", st).String("at", envelope.FormatTS(f.clk)).Bytes()
+		f.do(1, func(m *Manager, p *Peer) { m.sendTo(p, TypeAttStatus, body, f.clk) })
+		f.settle()
+	}
+	status(StatusRefused)
+	if e.State != AttFailed || e.Reason != ReasonUnconfirmed {
+		t.Fatalf("a refusal took the early path: %s %s", e.State, e.Reason)
+	}
+	status(StatusStored)
+	if e.State != AttDelivered {
+		t.Fatalf("state %s after stored", e.State)
+	}
+}

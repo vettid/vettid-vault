@@ -134,7 +134,7 @@ func TestListPagesByBytes(t *testing.T) {
 			t.Fatalf("next_before %s, oldest %s", *p.NextBefore, ps[0])
 		}
 		// The next message would not have fitted.
-		if n+len(msgJSON("c1", f.convs["c1"][0]))+1 <= PageBytes {
+		if n+len(f.msgJSON(nil, "c1", f.convs["c1"][0]))+1 <= PageBytes {
 			t.Fatalf("page of %d bytes stopped early", n)
 		}
 		body = `{"connection_id":"c1","limit":500,"before":"` + *p.NextBefore + `"}`
@@ -184,7 +184,7 @@ func TestListAtLeastOne(t *testing.T) {
 	// The largest possible message (every character escaped) fits the
 	// real budget with room to spare.
 	m := &Message{ID: ids[0], Dir: DirOut, Text: strings.Repeat("\x01", MaxText), SentAt: time.Now(), Delivered: true, Read: true}
-	if n := len(msgJSON("c1", m)) + len(`{"messages":[]}`) + nextBeforeLen(ids[0]); n > PageBytes {
+	if n := len(msgView("c1", m, nil, "")) + len(`{"messages":[]}`) + nextBeforeLen(ids[0]); n > PageBytes {
 		t.Fatalf("largest message: %d bytes", n)
 	}
 }

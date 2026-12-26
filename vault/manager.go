@@ -1028,6 +1028,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		}
 		m.addFeature(f)
 	}
+	m.outcomeOpened() // 0.101.3 §8.3: the fact on every waiting text message after an unclean load
 	// Audited once per opening of the state (an unlock, a recovery open),
 	// by the features that record activity. The audit log is Required:
 	// when it does not read, nothing is opened and nothing recorded.

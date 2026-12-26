@@ -844,6 +844,9 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	m.quotaRefreshEnded(e)                 // a quota refresh's (#216): no answer can come
 	m.auditRef(now, reason, e.PeerID, ref) // ref: the message's inner id
 	m.dirty = true
+	// 0.101.3 §8.3 "Each message's outcome": stored by the message's fact;
+	// an ended connection stores only an untried one's not_delivered.
+	m.outcomeEnd(e, reason == "undelivered_removed", now)
 	if reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval {
 		return // the member's own removal: audited, not told (#7806)
 	}
@@ -859,7 +862,7 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
 	}
-	m.notice(e, typ, kind, ref, now)
+	m.notice(e, typ, m.outcomeKind(e, kind), ref, now) // 0.101.3: a text message's kind by its fact
 }
 
 // unconfirmedLate tells the member, once, that e may not have been
@@ -881,6 +884,7 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 		return
 	}
 	m.auditRef(now, "unconfirmed_late", e.PeerID, e.InnerID)
+	m.outcomeUnconfirmed(e.PeerID, e.MessageID, typ, now) // 0.101.3 §8.3: a deposit in the late window
 	m.notice(e, typ, NoticeUnconfirmed, e.InnerID, now)
 }
 

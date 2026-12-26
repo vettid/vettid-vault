@@ -988,6 +988,7 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	if mayHaveStored(err) {
 		e.Tried = true // 0.88.7 §8.3: it may have reached the relay
 	}
+	m.outcomeDeposit(e, err, now)                               // 0.101.3 §8.3: the message's fact, and a 201's deadline
 	m.tellingAttempt(p, e, err == nil, mayHaveStored(err), now) // §3.4.2 RK14 step 2: the dedupe's 76 days
 	if err == nil {
 		m.recordDepositTime(e, msgID, now)
@@ -1149,6 +1150,7 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
 func (m *Manager) housekeeping(now time.Time) {
+	m.outcomeTick(now) // 0.101.3 §8.3: the end without a complete collect
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {

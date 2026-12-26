@@ -178,6 +178,16 @@ func TestStateEvidenceTermDropsMost(t *testing.T) {
 		}
 	}
 	small1, small2 := put(b, 0, 100), put(b, 0, 101)
+	// A contact holding nothing sends one answer larger than all of b's:
+	// counted with it, it holds the most, so it is refused, not b's.
+	huge := mk(a, 102)
+	huge.Links = []json.RawMessage{json.RawMessage(`"` + strings.Repeat("x", 3*one) + `"`)}
+	if d.m.takeEvidence(a, awaitingSize(huge), now) {
+		t.Fatal("a's answer, larger than all of b's, was taken")
+	}
+	if d.m.st.Awaiting[small1] == nil || d.m.st.Awaiting[small2] == nil {
+		t.Fatal("b's answers were pushed out by a newcomer's larger one")
+	}
 	big := mk(a, 102)
 	big.Links = []json.RawMessage{json.RawMessage(`"` + strings.Repeat("x", one*5/4) + `"`)}
 	bigID := d.m.newID(now)

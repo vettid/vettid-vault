@@ -511,7 +511,7 @@ const (
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {
-	return stateTerms() + stateUpkeepBand + stateMustMargin
+	return stateTerms() + stateUpkeepBand + stateMustMargin + stateFeedTerm + stateEvidenceTerm
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the

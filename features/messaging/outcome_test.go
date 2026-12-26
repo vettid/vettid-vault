@@ -401,3 +401,47 @@ func TestOutcomeLateDepositToldOnce(t *testing.T) {
 		t.Fatalf("shown %q", got)
 	}
 }
+
+// A message covered, then a later 201 that moves its deadline past where
+// confirmed_through stands, is covered and told again once that passes
+// (the cached next deadline is found again).
+func TestOutcomeMovedDeadlineCoveredAgain(t *testing.T) {
+	f, h := outFixture(t)
+	addOut(f, "m1", t0)
+	now := t0.Add(17 * day)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
+	feedItems(h)
+	f.OutcomeTried(sessAt(h, now), "c1", "m1", true) // deadline now + 16 days
+	later := now.Add(17 * day)
+	if !f.OutcomeConfirm(sessAt(h, later), later, nil) || feedItems(h) != 1 {
+		t.Fatal("the moved deadline was not covered again")
+	}
+}
+
+// A confirmed_through left in the future (a clock that jumped forward and
+// back) is brought back to now, so a message sent since is told when its
+// deadline passes.
+func TestOutcomeClockBroughtBack(t *testing.T) {
+	f, h := outFixture(t)
+	f.confirmed["c1"] = t0.Add(30 * day)
+	addOut(f, "m1", t0)
+	f.OutcomeConfirm(sessAt(h, t0), t0, nil)
+	later := t0.Add(17 * day)
+	f.OutcomeConfirm(sessAt(h, later), later, nil)
+	if feedItems(h) != 1 {
+		t.Fatal("a message sent after the jump was not told")
+	}
+}
+
+// A connection whose message is still held is skipped.
+func TestOutcomeHeldSkipped(t *testing.T) {
+	f, h := outFixture(t)
+	addOut(f, "m1", t0)
+	now := t0.Add(17 * day)
+	if f.OutcomeConfirm(sessAt(h, now), now, map[string]bool{"c1": true}) {
+		t.Fatal("a held connection was judged")
+	}
+	if !f.OutcomeConfirm(sessAt(h, now), now, nil) {
+		t.Fatal("not judged once nothing is held")
+	}
+}

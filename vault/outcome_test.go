@@ -404,3 +404,17 @@ func TestOutcomeEarlyPathLiveOnly(t *testing.T) {
 		t.Fatalf("%d receipts taken, want 1 (the live one)", o.receipts)
 	}
 }
+
+// A kept entry with no mailbox is its own re-deposit on its way: once that
+// copy ends, nothing else is open, and the outcome is stored.
+func TestOutcomeRedepositKeptNotOpen(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, false)
+	f.do(0, func(m *Manager, p *Peer) {
+		p.Keep = &RelayKeep{Entries: []KeptEntry{{InnerID: "k1", MessageID: id, Type: "message.deliver"}}} // Mailbox "": the re-deposit
+		m.notDelivered(e, "undelivered_stale", f.clk)
+	})
+	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + OutcomeNotDelivered}) {
+		t.Fatalf("stored %v", o.ended)
+	}
+}

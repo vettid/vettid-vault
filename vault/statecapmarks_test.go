@@ -17,10 +17,10 @@ func TestStateRekeyMarksBounded(t *testing.T) {
 	checkEveryWrite(t)
 	q := f.m(1)
 	q.mu.Lock()
-	q.opt.StateLimit = q.acctUsed(AcctContent) + 8<<10 // little content room, a small quarter
+	q.opt.StateLimit = q.acctUsed(AcctContent) + 200<<10 // a quarter past the reservation, so marks reach content
 	q.mu.Unlock()
 	refused, marks := false, 0
-	for i := 0; i < 400 && !refused; i++ {
+	for i := 0; i < 800 && !refused; i++ {
 		f.advance(time.Minute)
 		f.rekey(0)
 		if f.deliver(0, 1, kHSInit) == 0 {
@@ -42,7 +42,15 @@ func TestStateRekeyMarksBounded(t *testing.T) {
 		q.mu.Unlock()
 	}
 	if !refused {
-		t.Fatalf("400 rekeys, %d marks kept, none refused", marks)
+		t.Fatalf("800 rekeys, %d marks kept, none refused", marks)
+	}
+	q.mu.Lock()
+	id := f.p(1).ID
+	r, an := q.acct.measured.reserved[id], q.acct.measured.answers[id]
+	past := r > q.reserveFor(f.p(1), r-an)
+	q.mu.Unlock()
+	if !past {
+		t.Fatalf("the contact's %d reserved bytes stayed within its reservation: its marks never reached content", r)
 	}
 	t.Logf("refused after %d marks", marks)
 }

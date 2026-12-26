@@ -77,6 +77,10 @@ func checkEveryWrite(t *testing.T) {
 		// Content within L, unused reservations counted; each contact
 		// within its quarter and its own reservation (taken without the
 		// quarter), so that no contact grows content without end.
+		if m.acct.unused < 0 {
+			failed = true
+			t.Errorf("a write counts %d bytes of unused reservations: a contact past its reservation lowered content", m.acct.unused)
+		}
 		if m.acctUsed(AcctContent) > m.accountBound(AcctContent) {
 			failed = true
 			var parts []string

@@ -1150,7 +1150,6 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
 func (m *Manager) housekeeping(now time.Time) {
-	m.outcomeTick(now) // 0.101.3 §8.3: the end without a complete collect
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {

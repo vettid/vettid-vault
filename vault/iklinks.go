@@ -857,7 +857,7 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	}
 	var tell *outcomeNotice
 	if !quiet {
-		tell = tellFor(e, typ, kind, ref)
+		tell = m.tellFor(e, typ, kind, ref)
 	}
 	// 0.101.3 §8.3 "Each message's outcome": a text message's outcome and
 	// notice are decided in one place (outcomeSettle); an ended connection
@@ -903,6 +903,12 @@ func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
 // inner id applied to once (none when once is empty). A drop record's ref
 // names its batch (its first dropped message), not each message in it.
 func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time.Time) {
+	m.noticeAsNamed(e, typ, kind, ref, once, noticeName(m.peer(e.PeerID)), now)
+}
+
+// noticeAsNamed is noticeAs with the connection's name as noted earlier
+// (its record may be gone by now: a removal).
+func (m *Manager) noticeAsNamed(e *OutboxEntry, typ, kind, ref, once, name string, now time.Time) {
 	p := m.peer(e.PeerID)
 	if (p != nil && p.Kind != KindConnection) || !memberMessage(e, typ) {
 		return
@@ -919,10 +925,9 @@ func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time
 			return // (0.100.4 §8.3) told already, by another copy of the same inner id
 		}
 	}
-	// The connection's name as the vault has it now (its display name, else
-	// its first and last name: noticeName), so that the app can name a
-	// connection that is gone (vault-local: the feed only).
-	name := noticeName(p)
+	// The connection's name as noted (its display name, else its first and
+	// last name: noticeName), so that the app can name a connection that is
+	// gone (vault-local: the feed only).
 	m.record(Activity{Kind: kind, ConnectionID: e.PeerID, Name: name, Ref: ref, Feed: true, Batch: NoticeWindow}, now)
 }
 

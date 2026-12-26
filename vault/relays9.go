@@ -512,7 +512,7 @@ func (m *Manager) cutoffToldMsg(p *Peer, ref, typ, msgID string, deleted, quiet 
 	k := KeptEntry{InnerID: ref, Type: typ, Deleted: deleted || quiet}
 	var tell *outcomeNotice
 	if keepTold(&k) {
-		tell = tellFor(&OutboxEntry{PeerID: p.ID, Type: typ}, typ, NoticeUnconfirmed, ref)
+		tell = m.tellFor(&OutboxEntry{PeerID: p.ID, Type: typ}, typ, NoticeUnconfirmed, ref)
 	}
 	if !deleted && msgID != "" && m.outcomeEndTell(&OutboxEntry{PeerID: p.ID, Type: typ, MessageID: msgID}, false, tell) {
 		return

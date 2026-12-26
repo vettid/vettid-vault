@@ -126,7 +126,19 @@ func (f *Feature) OutcomeFact(conn, messageID string) (tried, told, known bool) 
 	}
 	// Told: a stored outcome was told with it; the computed case marks the
 	// deadline it told.
-	return m.Tried, m.Outcome != "" || !m.Told.IsZero() && m.Told.Equal(deadline(m)), true
+	return m.Tried, m.Delivered || m.Read || m.Outcome != "" || !m.Told.IsZero() && m.Told.Equal(deadline(m)), true
+}
+
+// OutcomeMarkTold implements vault.MessageOutcomes.
+func (f *Feature) OutcomeMarkTold(conn, messageID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.find(conn, messageID)
+	if !textOut(m) || m.Told.Equal(deadline(m)) {
+		return false
+	}
+	m.Told = deadline(m)
+	return true
 }
 
 // OutcomeWaiting implements vault.MessageOutcomes.
@@ -222,6 +234,7 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time, skip map[s
 			// A clock that jumped forward and back: confirmed_through comes
 			// back to now, so that later messages are told when covered.
 			f.confirmed[conn], any = now, true
+			delete(f.next, conn) // what was found ahead of it no longer holds
 		}
 		old := f.confirmed[conn]
 		if !through.After(old) {
@@ -260,11 +273,20 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time, skip map[s
 		if t, ok := f.told[conn]; ok && now.Sub(t) < vault.ConfirmFeedEvery {
 			continue
 		}
-		f.told[conn] = now
+		var tell []*Message
 		for _, m := range covered {
+			if !m.Told.Equal(deadline(m)) { // covered and told are two questions
+				tell = append(tell, m)
+			}
+		}
+		if len(tell) == 0 {
+			continue
+		}
+		f.told[conn] = now
+		for _, m := range tell {
 			m.Told = deadline(m)
 		}
-		s.OutcomeNotice(conn, covered[0].ID, len(covered)) // one activity, counted
+		s.OutcomeNotice(conn, tell[0].ID, len(tell)) // one activity, counted
 	}
 	return any
 }

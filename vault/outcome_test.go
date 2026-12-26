@@ -65,6 +65,10 @@ func (o *outFake) OutcomeConfirm(_ *Session, through time.Time, _ map[string]boo
 	o.confirms = append(o.confirms, through)
 	return false
 }
+func (o *outFake) OutcomeMarkTold(conn, id string) bool {
+	o.told[conn+"/"+id] = true
+	return true
+}
 func (o *outFake) OutcomeWaiting(conn, id string) bool {
 	o.waiting = append(o.waiting, conn+"/"+id)
 	return true
@@ -271,9 +275,12 @@ func TestOutcomeCompleteCollectConfirms(t *testing.T) {
 	f.do(0, func(m *Manager, p *Peer) { m.openedAt = f.clk }) // as at an unlock
 	f.advance(time.Minute)
 	f.tick(0)
-	if len(o.confirms) != 0 {
-		t.Fatal("a collect within DrainPointAfter of the unlock confirmed")
+	for _, c := range o.confirms {
+		if c.After(f.clk.Add(-ConfirmLongPast)) {
+			t.Fatalf("a collect within DrainPointAfter of the unlock confirmed through %v", c)
+		}
 	}
+	o.confirms = nil
 	f.advance(DrainPointAfter)
 	f.tick(0)
 	if len(o.confirms) == 0 {
@@ -342,10 +349,13 @@ func TestOutcomeOtherCopyOpen(t *testing.T) {
 		m.st.Outbox = append(m.st.Outbox, e2)
 		m.notDelivered(e1, "undelivered_stale", f.clk)
 	})
-	if len(o.ended) != 0 {
-		t.Fatalf("stored %v while a copy waits", o.ended)
+	if len(o.ended) != 0 || f.sink[0].has(NoticeNotDelivered) {
+		t.Fatalf("stored %v, or told, while a copy waits", o.ended)
 	}
 	f.do(0, func(m *Manager, p *Peer) { m.notDelivered(e2, "undelivered_stale", f.clk) })
+	if n := countKind(f.sink[0].got, NoticeNotDelivered); n != 1 {
+		t.Fatalf("told %d times after the last copy", n)
+	}
 	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + OutcomeNotDelivered}) {
 		t.Fatalf("stored %v after the last copy", o.ended)
 	}
@@ -418,5 +428,87 @@ func TestOutcomeRedepositKeptNotOpen(t *testing.T) {
 	})
 	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + OutcomeNotDelivered}) {
 		t.Fatalf("stored %v", o.ended)
+	}
+}
+
+func countKind(as []Activity, kind string) int {
+	n := 0
+	for _, a := range as {
+		if a.Kind == kind && a.Feed {
+			n++
+		}
+	}
+	return n
+}
+
+// A removal with two waiting copies of one message tells it once, and the
+// notice names the contact although its record is gone by the settle.
+func TestOutcomeRemovalToldOnceNamed(t *testing.T) {
+	f, o := outFx(t)
+	e1, _ := textMsg(f, o, false)
+	f.do(0, func(m *Manager, p *Peer) {
+		p.Name = "Bob"
+		c := *e1
+		c.ID = e1.ID + "-copy"
+		m.st.Outbox = append(m.st.Outbox, &c)
+		m.removeConnection(p, "in", f.clk)
+	})
+	var named []string
+	for _, a := range f.sink[0].got {
+		if a.Kind == NoticeNotDelivered && a.Feed {
+			named = append(named, a.Name)
+		}
+	}
+	if len(named) != 1 || named[0] != "Bob" {
+		t.Fatalf("told %v", named)
+	}
+}
+
+// A late deposit of a message told for its deadline is not told again,
+// though its 201 moves the deadline before the settle.
+func TestOutcomeLateToldAlready(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, true)
+	o.told[f.id[0]+"/"+id] = true
+	f.do(0, func(m *Manager, p *Peer) { e.Tried = true })
+	f.advance(RestampAfter + time.Hour)
+	before := f.unconfirmedNotices(0)
+	deposit(f, nil)
+	if f.unconfirmedNotices(0) != before {
+		t.Fatal("told again at the late deposit")
+	}
+}
+
+// Owed messages (collected, not yet handled) hold back the judgment.
+func TestOutcomeOwedHoldsBack(t *testing.T) {
+	f, o := outFx(t)
+	f.do(0, func(m *Manager, p *Peer) {
+		m.openedAt = f.clk.Add(-time.Hour)
+		if m.s9Owed == nil {
+			m.s9Owed = map[string]time.Time{}
+		}
+		m.s9Owed["owed-1"] = f.clk.Add(-2 * time.Hour) // deposited before the collect began
+	})
+	f.tick(0)
+	for _, c := range o.confirms {
+		if c.After(f.clk.Add(-ConfirmNoCollect)) { // the 14-day end still runs
+			t.Fatalf("a collect judged through %v with a message owed", c)
+		}
+	}
+}
+
+// A message the member deleted, its re-deposit waiting, stays out of the
+// notice when the contact removes the connection, though the keep that
+// says so is cleared before the settle.
+func TestOutcomeDeletedQuietAfterRemoval(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, false)
+	f.do(0, func(m *Manager, p *Peer) {
+		e.Cutoff = f.clk.Add(30 * 24 * time.Hour) // a re-deposit
+		p.Keep = &RelayKeep{Deleted: map[string]time.Time{id: f.clk}}
+		m.removeConnection(p, "in", f.clk)
+	})
+	if f.sink[0].has(NoticeNotDelivered) || f.unconfirmedNotices(0) != 0 {
+		t.Fatal("a message the member deleted was told")
 	}
 }

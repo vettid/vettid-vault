@@ -158,3 +158,39 @@ func TestExtReceipt(t *testing.T) {
 		t.Fatalf("after the receipt: %+v", m)
 	}
 }
+
+// A vault only ever unlocked for a minute a week judges a message once it
+// is 17 days past its deadline (at day 33), not before.
+func TestExtShortUnlocks(t *testing.T) {
+	x := newExt(t)
+	id := x.send(t, "hi")
+	x.Release(0) // deposited; side 1 never collects it
+	for week := 1; week <= 5; week++ {
+		x.LockFor(0, 7*day)
+		x.Tick(0) // a minute's collect, right after the unlock
+		want := ""
+		if week*7 >= 16+17 {
+			want = vault.OutcomeNotConfirmed
+		}
+		if got := x.shown(t, id); got != want {
+			t.Fatalf("week %d: shown %q, want %q", week, got, want)
+		}
+	}
+}
+
+// A deadline moved by a 201 more than an hour after sent_at is stored and
+// read back after a restart.
+func TestExtDeadlineSaved(t *testing.T) {
+	x := newExt(t)
+	x.FailDeposits(0, &relayclient.Error{Status: 503})
+	id := x.send(t, "hi")
+	x.Release(0)
+	x.FailDeposits(0, nil)
+	x.Advance(2 * time.Hour)
+	x.Release(0) // the 201, two hours after sent_at
+	want := x.Now().Add(vault.ConfirmWindow)
+	x.Restart(0)
+	if got := x.out(t, id).Deadline; got.Sub(want).Abs() > time.Minute {
+		t.Fatalf("deadline %v after a restart, want about %v", got, want)
+	}
+}

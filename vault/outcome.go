@@ -39,6 +39,11 @@ const (
 	// ConfirmStoredAfter: a 201 moves a message's deadline, stored only
 	// when it came more than this after sent_at.
 	ConfirmStoredAfter = time.Hour
+	// ConfirmLongPast: a message this long past its deadline is judged at
+	// the first collect of any length, also within DrainPointAfter of an
+	// unlock (a vault only ever opened for short times): nothing about it
+	// can still wait at the relay.
+	ConfirmLongPast = 17 * 24 * time.Hour
 	// ConfirmFeedEvery: the computed case makes at most one
 	// message.delivery_unconfirmed feed item per connection in this time.
 	ConfirmFeedEvery = 24 * time.Hour
@@ -65,6 +70,9 @@ type MessageOutcomes interface {
 	// (or to s.Now(), if later), where it newly covers a message; not for
 	// the connections in skip (a message of theirs is still held).
 	OutcomeConfirm(s *Session, through time.Time, skip map[string]bool) bool
+	// OutcomeMarkTold notes that messageID was told for its current
+	// deadline (a real end's notice, with or without a stored outcome).
+	OutcomeMarkTold(conn, messageID string) bool
 	// OutcomeWaiting sets the fact on messageID after an open that is not
 	// certainly of the newest state.
 	OutcomeWaiting(conn, messageID string) bool
@@ -163,11 +171,19 @@ func (m *Manager) outcomeEndTell(e *OutboxEntry, ended bool, tell *outcomeNotice
 type outcomeNotice struct {
 	e              OutboxEntry
 	typ, kind, ref string
+	// What will be gone at the write's end is noted when the end is: the
+	// contact's name (its record may go, a removal) and whether the member
+	// deleted the message (the keep may be cleared). unoTold names the kept
+	// entry whose told mark is set once the notice goes.
+	name    string
+	deleted bool
+	unoTold string
 }
 
 // tellFor is the notice of e's end: its kind, ref and type.
-func tellFor(e *OutboxEntry, typ, kind, ref string) *outcomeNotice {
-	n := &outcomeNotice{e: *e, typ: typ, kind: kind, ref: ref}
+func (m *Manager) tellFor(e *OutboxEntry, typ, kind, ref string) *outcomeNotice {
+	p := m.peer(e.PeerID)
+	n := &outcomeNotice{e: *e, typ: typ, kind: kind, ref: ref, name: noticeName(p), deleted: m.deletedRedeposit(p, e)}
 	n.e.Payload, n.e.Held = nil, nil
 	return n
 }
@@ -179,8 +195,20 @@ func (m *Manager) outcomeUnconfirmed(e *OutboxEntry, typ string, now time.Time) 
 		return false
 	}
 	m.outcomeEnds = append(m.outcomeEnds, outcomeEnding{peer: e.PeerID, msg: e.MessageID, late: true,
-		tell: tellFor(e, typ, NoticeUnconfirmed, e.InnerID)})
+		tell: m.lateTell(e, typ)})
 	return true
+}
+
+// lateTell is a late deposit's notice, nil when the message was told for
+// its deadline already (asked when the end is noted: the deposit's 201
+// moves the deadline before the settle).
+func (m *Manager) lateTell(e *OutboxEntry, typ string) *outcomeNotice {
+	if o := m.outcomes(); o != nil {
+		if _, told, _ := o.OutcomeFact(e.PeerID, e.MessageID); told {
+			return nil
+		}
+	}
+	return m.tellFor(e, typ, NoticeUnconfirmed, e.InnerID)
 }
 
 // outcomeEnding is a copy's end waiting for outcomeSettle.
@@ -202,14 +230,26 @@ func (m *Manager) outcomeSettle(now time.Time) {
 	if o == nil || len(ends) == 0 {
 		return
 	}
-	// The one place that decides and tells: only once no copy of the
-	// message is open (a deposit in the late window is told at it), and at
-	// most once per message and deadline, whatever the path.
+	// The one place that decides and tells, once, at the write's end, from
+	// the final state: only once no copy of the message is open (a deposit
+	// in the late window is told at it), and at most once per message and
+	// deadline, whatever the path. An end whose message still has an open
+	// copy waits for the next write's settle (in memory: lost at a lock,
+	// when the computed case still covers the message).
+	var carry []outcomeEnding
+	toldNow, decided := map[string]bool{}, map[string]bool{}
 	for _, x := range ends {
 		if !x.late && m.copyOpen(x.peer, x.msg) {
-			continue // the last copy's end decides
+			carry = append(carry, x)
+			continue
 		}
+		key := x.peer + "|" + x.msg
+		if decided[key] {
+			continue // one decision per message in a settle
+		}
+		decided[key] = true
 		tried, told, known := o.OutcomeFact(x.peer, x.msg)
+		told = told || toldNow[key]
 		out, store := OutcomeNotConfirmed, known
 		if known && !x.late {
 			switch {
@@ -227,10 +267,36 @@ func (m *Manager) outcomeSettle(now time.Time) {
 					kind = NoticeUnconfirmed
 				}
 			}
-			m.notice(&x.tell.e, x.tell.typ, kind, x.tell.ref, now)
+			m.noticeNoted(x.tell, kind, now)
+			toldNow[x.peer+"|"+x.msg] = true
+			if known && o.OutcomeMarkTold(x.peer, x.msg) {
+				m.dirty = true
+			}
 		}
 		if store && o.OutcomeEnded(m.session(now), x.peer, x.msg, out) {
 			m.dirty = true
+		}
+	}
+	m.outcomeEnds = append(carry, m.outcomeEnds...)
+}
+
+// noticeNoted gives a notice outcomeSettle decided, with what was noted
+// when its end was (the contact's name, the member's delete), then sets
+// the kept entry's told mark it names.
+func (m *Manager) noticeNoted(n *outcomeNotice, kind string, now time.Time) {
+	p := m.peer(n.e.PeerID)
+	if n.deleted {
+		if p != nil && n.ref != "" {
+			m.resentSettled(p, n.ref) // §3.4.2 RK14 step 3: a deleted message's re-deposit stays out of the notice
+		}
+		return
+	}
+	m.noticeAsNamed(&n.e, n.typ, kind, n.ref, n.ref, n.name, now)
+	if n.unoTold != "" && p != nil && p.Keep != nil {
+		for i := range p.Keep.Entries {
+			if p.Keep.Entries[i].InnerID == n.unoTold {
+				p.Keep.Entries[i].UnoTold = true
+			}
 		}
 	}
 }
@@ -319,9 +385,15 @@ func (m *Manager) outcomeCollected(c Collector, end time.Time) {
 	if start.After(end) {
 		start = end
 	}
-	// Only from DrainPointAfter after the unlock: receipts can still be
-	// leased to the process before it.
-	if start.Before(m.openedAt.Add(DrainPointAfter)) || m.s9OwedBy(start.Add(DrainSkew)) {
+	// Only from DrainPointAfter after the unlock, since receipts can still
+	// be leased to the process before it; earlier, only for messages
+	// ConfirmLongPast past their deadline.
+	if start.Before(m.openedAt.Add(DrainPointAfter)) {
+		if lp := end.Add(-ConfirmLongPast); lp.Before(start) {
+			start = lp
+		}
+	}
+	if m.s9OwedBy(start.Add(DrainSkew)) {
 		return // not since this unlock, or something collected before it still waits
 	}
 	// A message held for a contact (§3.4.1 "Order of processing") holds

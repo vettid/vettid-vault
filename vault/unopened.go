@@ -656,13 +656,14 @@ func (m *Manager) unopenedEnded(p *Peer, e *KeptEntry, reason string, now time.T
 	quiet := e.UnoTold || !keepTold(e)
 	var tell *outcomeNotice
 	if !quiet {
-		tell = tellFor(oe, e.Type, NoticeUnconfirmed, e.InnerID)
-		e.UnoTold = true
+		tell = m.tellFor(oe, e.Type, NoticeUnconfirmed, e.InnerID)
+		tell.unoTold = e.InnerID // set once the notice goes
 	}
 	if !e.Deleted && m.outcomeEndTell(oe, false, tell) {
 		return // 0.101.3 §8.3: case 10, decided in one place
 	}
 	if !quiet {
+		e.UnoTold = true
 		m.notice(oe, e.Type, NoticeUnconfirmed, e.InnerID, now)
 	}
 }

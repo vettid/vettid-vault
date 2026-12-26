@@ -445,3 +445,41 @@ func TestOutcomeHeldSkipped(t *testing.T) {
 		t.Fatal("not judged once nothing is held")
 	}
 }
+
+// A message with a receipt counts as told: a real end of a copy of it
+// gives no notice.
+func TestOutcomeReceiptCountsAsTold(t *testing.T) {
+	f, h := outFixture(t)
+	m := addOut(f, "m1", t0)
+	m.Delivered = true
+	if _, told, _ := f.OutcomeFact("c1", "m1"); !told {
+		t.Fatal("a delivered message not told")
+	}
+	_ = h
+}
+
+// The clock jumps ahead, a collect covers and tells a message, the clock
+// comes back: the cached next deadline goes too, the message shows as
+// sent again, and once its real deadline passes it is covered without a
+// second notice (covered and told are two questions).
+func TestOutcomeClockJumpBackNext(t *testing.T) {
+	f, h := outFixture(t)
+	addOut(f, "m1", t0)
+	ahead := t0.Add(30 * day)
+	f.OutcomeConfirm(sessAt(h, ahead), ahead, nil)
+	if feedItems(h) != 1 {
+		t.Fatal("not told at the jump")
+	}
+	f.OutcomeConfirm(sessAt(h, t0.Add(day)), t0.Add(day), nil) // back
+	if got := shown(f, h, "m1", t0.Add(day)); got != "" {
+		t.Fatalf("shown %q after the clock came back", got)
+	}
+	later := t0.Add(17 * day)
+	f.OutcomeConfirm(sessAt(h, later), later, nil)
+	if got := shown(f, h, "m1", later); got != vault.OutcomeNotConfirmed {
+		t.Fatalf("shown %q past its real deadline", got)
+	}
+	if feedItems(h) != 0 {
+		t.Fatal("told a second time")
+	}
+}

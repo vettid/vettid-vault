@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/peerwire"
@@ -29,6 +30,7 @@ type outFake struct {
 	receipts int
 	calls    []string // receipt and confirm, in order
 	confirms []time.Time
+	skips    []map[string]bool // each confirm's
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -71,8 +73,9 @@ func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
 	o.calls = append(o.calls, "receipt")
 	return false
 }
-func (o *outFake) OutcomeConfirm(_ *Session, through time.Time, _ map[string]bool) bool {
+func (o *outFake) OutcomeConfirm(_ *Session, through time.Time, skip map[string]bool) bool {
 	o.confirms = append(o.confirms, through)
+	o.skips = append(o.skips, skip)
 	o.calls = append(o.calls, "confirm")
 	return false
 }
@@ -705,5 +708,39 @@ func TestOutcomeShortCollectOwedAtItsStart(t *testing.T) {
 	f.tick(0)
 	if len(o.confirms) != 0 {
 		t.Fatalf("judged through %v with a message owed from before the collect", o.confirms)
+	}
+}
+
+// 4: a message held for the contact, deposited before a short collect
+// began, holds back that contact's judgment, also when the collect judges
+// only messages long past their deadline.
+func TestOutcomeShortCollectHeldAtItsStart(t *testing.T) {
+	f, o := outFx(t)
+	f.do(0, func(m *Manager, p *Peer) { m.openedAt = f.clk }) // as at an unlock
+	f.advance(time.Minute)
+	m := f.m(0)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	const mb = "outcome-held-mailbox"
+	mc := &multiCollector{parts: []*collectPart{{mailbox: mb, main: true, short: true}}, from: map[string]*collectPart{},
+		now: func() time.Time { return f.clk }, stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	old := m.collector
+	m.collector = mc
+	defer func() { m.collector = old }()
+	if m.shortAt == nil {
+		m.shortAt = map[string]time.Time{}
+	}
+	m.shortAt[mb] = f.clk.Add(-10 * time.Second) // the collect's start
+	mc.held = append(mc.held, heldMsg{msg: Message{MsgID: "01JB2Z6V9K3M4N5P6Q7R8SHELD", Sender: relayauth.EncodeKey(f.p(0).Relay.PK),
+		DepositedAt: f.clk.Add(-2 * time.Hour).Format(time.RFC3339Nano)}}) // after end - 17 days, before the collect
+	o.confirms, o.skips = nil, nil
+	m.outcomeCollected(mc, f.clk)
+	if len(o.confirms) == 0 {
+		t.Fatal("setup: the collect judged nothing")
+	}
+	for i := range o.confirms {
+		if !o.skips[i][f.id[0]] {
+			t.Fatalf("judged through %v without holding back the contact (skip %v)", o.confirms[i], o.skips[i])
+		}
 	}
 }

@@ -522,15 +522,9 @@ func (m *Manager) freeAnswer(p *Peer, id string, now time.Time) {
 	if aw == nil {
 		return
 	}
-	n := awaitingSize(aw)
-	for _, e := range m.st.Outbox {
-		if e.ID == aw.RespOutbox && !e.Done {
-			n += m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
-		}
-	}
+	n := m.answerBytes(aw)
 	acct := aw.Acct
-	m.dropEvidenceMark(aw)
-	m.abandonAwaiting(id, now)
+	m.abandonAwaiting(id, now) // its mark, in a term, goes with it (forgetAwaiting)
 	if acct == AcctEvidence || acct == AcctSpare {
 		m.acctGrow(acct, "", -n)
 		return
@@ -580,17 +574,19 @@ func (m *Manager) enqueueTaken(e *OutboxEntry, now time.Time) bool {
 // takeEvidence is the door for an answer that is fork evidence (§7.5): the
 // evidence term, for all contacts. When it is full, the oldest answer of
 // the contact holding the most in it goes, with an audit entry.
-func (m *Manager) takeEvidence(n int, now time.Time) bool {
+func (m *Manager) takeEvidence(p *Peer, n int, now time.Time) bool {
 	for m.acctUsed(AcctEvidence)+n > m.accountBound(AcctEvidence) {
-		count := map[string]int{}
+		// By bytes, the incoming answer counted with its contact's: one
+		// contact's large answers push out its own before anyone else's.
+		held := map[string]int{p.ID: n}
 		for _, aw := range m.st.Awaiting {
 			if aw.Acct == AcctEvidence {
-				count[aw.PeerID]++
+				held[aw.PeerID] += m.answerBytes(aw)
 			}
 		}
 		most := ""
-		for c, k := range count {
-			if most == "" || k > count[most] || k == count[most] && c < most {
+		for c, b := range held {
+			if most == "" || b > held[most] || b == held[most] && c < most {
 				most = c
 			}
 		}
@@ -603,15 +599,26 @@ func (m *Manager) takeEvidence(n int, now time.Time) bool {
 				}
 			}
 		}
-		p := m.peer(most)
-		if oldest == "" || p == nil {
-			return false
+		q := m.peer(most)
+		if oldest == "" || q == nil {
+			return false // the incoming contact holds the most and has nothing more to give
 		}
 		m.audit(now, "evidence_answer_dropped", most)
-		m.freeAnswer(p, oldest, now)
+		m.freeAnswer(q, oldest, now)
 	}
 	m.acctGrow(AcctEvidence, "", n)
 	return true
+}
+
+// answerBytes is what an answer holds: its record and its queued hs.resp.
+func (m *Manager) answerBytes(aw *AwaitingHS) int {
+	n := awaitingSize(aw)
+	for _, e := range m.st.Outbox {
+		if e.ID == aw.RespOutbox && !e.Done {
+			n += m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
+		}
+	}
+	return n
 }
 
 // takeSpare lets p's newest reconnect answer past its reservation into the
@@ -644,20 +651,21 @@ func (m *Manager) markSize(acct Account, peer string, th1 [32]byte, now time.Tim
 	return markBytes(markKey(acct, peer, th1), t)
 }
 
-// dropEvidenceMark removes the replay mark of an answer leaving the
-// evidence term (§7.5, an exception to §6.6 "Replay"): a replayed hs.init
+// dropTermMark removes the replay mark of an answer leaving the evidence
+// or the spare term, however it ends (§7.5, an exception to §6.6
+// "Replay"), so that marks never clog a shared term: a replayed hs.init
 // then gets a new answer, which only the initiator's keys can finish (a
 // copy that does shows itself); an hs.fin to the dropped answer finds
 // nothing; a copy older than the mark's 16 days is refused by its time.
 // Only there: elsewhere a mark stays its full 16 days and 5 minutes.
-func (m *Manager) dropEvidenceMark(aw *AwaitingHS) {
-	if aw == nil || aw.Acct != AcctEvidence || len(aw.Th1) != 32 {
+func (m *Manager) dropTermMark(aw *AwaitingHS) {
+	if aw == nil || aw.Acct != AcctEvidence && aw.Acct != AcctSpare || len(aw.Th1) != 32 {
 		return
 	}
-	k := markKey(AcctEvidence, aw.PeerID, [32]byte(aw.Th1))
+	k := markKey(aw.Acct, aw.PeerID, [32]byte(aw.Th1))
 	if t, ok := m.st.SeenInit[k]; ok {
 		b, _ := json.Marshal(t)
-		m.acctGrow(AcctEvidence, "", -markBytes(k, b))
+		m.acctGrow(aw.Acct, "", -markBytes(k, b))
 		delete(m.st.SeenInit, k)
 		m.dirty = true
 	}

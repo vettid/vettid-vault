@@ -138,7 +138,7 @@ func TestStateEvidenceTermDropsMost(t *testing.T) {
 	put := func(p *Peer, _ int, at int) string {
 		aw := mk(p, at)
 		n := awaitingSize(aw)
-		if !d.m.takeEvidence(n, now) {
+		if !d.m.takeEvidence(p, n, now) {
 			t.Fatalf("an answer of %d bytes not taken at %d: used %d of %d", n, at, d.m.acctUsed(AcctEvidence), d.m.accountBound(AcctEvidence))
 		}
 		id := d.m.newID(now)

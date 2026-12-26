@@ -189,6 +189,15 @@ func (m *Manager) slimEpochs(p *Peer) {
 			named[string(og.Named)] = true
 		}
 	}
+	for _, aw := range m.st.Awaiting { // the contact's open answers name epochs too
+		if aw.PeerID != p.ID || aw.New != nil {
+			continue
+		}
+		named[string(aw.InitEpoch)] = true
+		if aw.Reconnect != nil {
+			named[string(aw.Reconnect.Named)] = true
+		}
+	}
 	newestUsable := -1
 	for i := range p.Epochs {
 		e := &p.Epochs[i]
@@ -202,7 +211,8 @@ func (m *Manager) slimEpochs(p *Peer) {
 			continue
 		}
 		if kr != nil && kr.Find(epochIDOf(e.ID)) != nil {
-			continue // its keys are held: it may judge a message under it
+			named[string(e.ID)] = true // its keys are held: it may judge a message under it, kept whole
+			continue
 		}
 		e.Signer, e.DestroyTS, e.DemotedMsg, e.DemotedAt = nil, time.Time{}, "", time.Time{}
 	}

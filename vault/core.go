@@ -392,6 +392,13 @@ func (m *Manager) removePeer(p *Peer, notice string, now time.Time) bool {
 // pending (§3.4.1 "After a demotion", §6.3.1: only handshake messages go
 // then); the caller audits a notice not sent.
 func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, now time.Time) (sent bool) {
+	// §7.5: its open answers go first (their responder secrets with them),
+	// so that its notice finds its reservation free, at any fill.
+	for _, id := range sortedKeys(m.st.Awaiting) {
+		if aw := m.st.Awaiting[id]; aw.New == nil && aw.PeerID == p.ID {
+			m.freeAnswer(p, id, now)
+		}
+	}
 	if kr := m.sessions[p.ID]; notice != "" && kr != nil && kr.Current() != nil && p.Standing.Token != "" && p.State == PeerActive &&
 		!m.pendingReconnectHold(p.ID) {
 		in := &envelope.Inner{ID: m.newID(now), Type: notice, TS: now, Body: body}

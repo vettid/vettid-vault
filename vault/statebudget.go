@@ -581,6 +581,11 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.st.StorageConvFed, id)
 	delete(m.st.StorageConvWarned, id)
 	delete(m.st.KeepMarks, id)
+	for k := range m.st.SeenInit { // its answered hs.inits' marks: a removed peer's are refused anyway
+		if strings.HasPrefix(k, pre) || strings.Contains(k, "|"+pre) {
+			delete(m.st.SeenInit, k)
+		}
+	}
 	for k, pid := range m.st.MsgIDPeer {
 		if pid == id {
 			delete(m.st.SeenMsgIDs, k)

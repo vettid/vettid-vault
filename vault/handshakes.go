@@ -686,12 +686,21 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// The answer, its queued hs.resp and its hs.init's mark (§7.5).
 	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL)) +
 		m.markSize(AcctEvidence, p.ID, th1, now)
+	if m.relayBlocked(p.ID) {
+		// Not queued whatever the room: decided before any door evicts or
+		// frees anything for it.
+		m.audit(now, "reconnect_not_taken", p.ID)
+		rs.Wipe()
+		resp.Abort()
+		deny()
+		return
+	}
 	taken := false
 	if pend.Fork {
 		// Fork evidence (a reconnect naming a forked epoch): the evidence
 		// term, so that a full vault still notices a copy.
 		aw.Acct, oe.Acct = AcctEvidence, AcctEvidence
-		taken = m.takeEvidence(size, now)
+		taken = m.takeEvidence(p, size, now)
 	}
 	for !taken && !pend.Fork {
 		if taken = m.takeReserved(p, size); !taken && !m.freeOldestReconnectAnswer(p, now) {
@@ -709,6 +718,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		m.audit(now, "reconnect_not_taken", p.ID)
 		rs.Wipe()
 		resp.Abort()
+		deny() // the tokens minted for it are never sent
 		return
 	}
 	m.markInit(aw.Acct, p.ID, th1, now)
@@ -1090,18 +1100,25 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		aw.Links = append(aw.Links, r.Marshal())
 	}
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: env, Handshake: true,
-		Acct: AcctContent, For: p.ID}
+		Acct: AcctContent, For: p.ID, ID: m.newID(now)}
+	aw.RespOutbox = oe.ID // set before it is measured, as it is stored
 	// §7.5: the contact's answer, as a whole, before anything of it is
 	// kept: its current line's in its reservation, another line's (fork
 	// evidence) in the evidence term.
 	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL)) +
 		m.markSize(AcctEvidence, p.ID, pi.Th1(), now)
+	if m.relayBlocked(p.ID) {
+		m.audit(now, "rekey_not_taken", p.ID) // decided before any door evicts for it
+		rs.Wipe()
+		resp.Abort()
+		return ackAfterFlush
+	}
 	var taken bool
 	if current {
 		taken = m.takeReserved(p, size)
 	} else {
 		aw.Acct, aw.For, oe.Acct, oe.For = AcctEvidence, p.ID, AcctEvidence, p.ID
-		taken = m.takeEvidence(size, now)
+		taken = m.takeEvidence(p, size, now)
 	}
 	if !taken || !m.enqueueTaken(oe, now) {
 		m.audit(now, "rekey_not_taken", p.ID)
@@ -1112,7 +1129,6 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	m.markInit(aw.Acct, p.ID, pi.Th1(), now) // answered once (the final review's F2)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
-	aw.RespOutbox = oe.ID
 	return ackAfterFlush
 }
 
@@ -2136,6 +2152,7 @@ func (m *Manager) forgetOutgoing(id string) {
 func (m *Manager) forgetAwaiting(id string) {
 	if aw := m.st.Awaiting[id]; aw != nil {
 		aw.Resp.Wipe()
+		m.dropTermMark(aw) // §7.5: a mark in the evidence or spare term goes with its answer, however it ends
 	}
 	delete(m.st.Awaiting, id)
 }

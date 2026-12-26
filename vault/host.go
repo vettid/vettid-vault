@@ -197,6 +197,9 @@ func (h managerHost) CreateIntroInvite(ctx context.Context, expectIK []byte, int
 }
 
 func (h managerHost) AcceptInviteLink(ctx context.Context, link, introBy string, now time.Time) (string, error) {
+	if !h.m.roomForContact() {
+		return "", LimitError("storage", h.m.stateLimit()) // §7.5: before anything is kept
+	}
 	og, err := h.m.acceptInvite(ctx, link, introBy, now)
 	if err != nil {
 		return "", err

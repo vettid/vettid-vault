@@ -657,13 +657,16 @@ func (m *Manager) keepTick(p *Peer, now time.Time) {
 func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 	m.auditRef(now, "keep_unconfirmed", p.ID, e.InnerID)
 	oe := &OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}
-	if !e.Deleted {
-		m.outcomeEnd(oe, false, now) // 0.101.3: RK14's end without a telling
+	var tell *outcomeNotice
+	if keepTold(e) {
+		tell = tellFor(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID)
 	}
-	if !keepTold(e) || m.outcomeTold(oe) {
-		return
+	if !e.Deleted && m.outcomeEndTell(oe, false, tell) {
+		return // 0.101.3: RK14's end without a telling, decided in one place
 	}
-	m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID, now)
+	if tell != nil {
+		m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID, now)
+	}
 }
 
 // expiredCopiesEnd ends each of p's copies waiting in the outbox whose exp

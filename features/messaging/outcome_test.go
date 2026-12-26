@@ -34,6 +34,7 @@ func sessAt(h *featuretest.Host, now time.Time) *vault.Session {
 func addOut(f *Feature, id string, at time.Time) *Message {
 	m := &Message{ID: id, Dir: DirOut, Text: "hi", SentAt: at}
 	f.convs["c1"] = append(f.convs["c1"], m)
+	f.byID = nil // built again at the next lookup
 	return m
 }
 
@@ -73,11 +74,11 @@ func TestOutcomeComputedOnlyWhenCovered(t *testing.T) {
 	f, h := outFixture(t)
 	addOut(f, "m1", t0)
 	now := t0.Add(15 * day)
-	if f.OutcomeConfirm(sessAt(h, now), now) || shown(f, h, "m1", now) != "" {
+	if f.OutcomeConfirm(sessAt(h, now), now, nil) || shown(f, h, "m1", now) != "" {
 		t.Fatal("covered before its deadline")
 	}
 	now = t0.Add(17 * day)
-	if !f.OutcomeConfirm(sessAt(h, now), now) {
+	if !f.OutcomeConfirm(sessAt(h, now), now, nil) {
 		t.Fatal("a collect after the deadline did not move confirmed_through")
 	}
 	if got := shown(f, h, "m1", now); got != vault.OutcomeNotConfirmed {
@@ -88,7 +89,7 @@ func TestOutcomeComputedOnlyWhenCovered(t *testing.T) {
 	}
 	for i := 1; i <= 10; i++ {
 		later := now.Add(time.Duration(i) * 25 * time.Second)
-		if f.OutcomeConfirm(sessAt(h, later), later) {
+		if f.OutcomeConfirm(sessAt(h, later), later, nil) {
 			t.Fatalf("poll %d wrote", i)
 		}
 	}
@@ -119,7 +120,7 @@ func TestOutcomeLater201MovesTheDeadline(t *testing.T) {
 		t.Fatalf("a 201 within the hour: tried %v, deadline %v", m.Tried, m.Deadline)
 	}
 	now := t0.Add(17 * day)
-	f.OutcomeConfirm(sessAt(h, now), now)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
 	if shown(f, h, "m1", now) != vault.OutcomeNotConfirmed {
 		t.Fatal("not computed")
 	}
@@ -196,7 +197,7 @@ func TestOutcomeStoredFinal(t *testing.T) {
 		t.Fatal("a second end changed it")
 	}
 	now := t0.Add(20 * day)
-	f.OutcomeConfirm(sessAt(h, now), now)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
 	if got := shown(f, h, "m1", now); got != vault.OutcomeNotDelivered {
 		t.Fatalf("shown %q", got)
 	}
@@ -216,7 +217,7 @@ func TestOutcomeConnectionGone(t *testing.T) {
 	if shown(f, h, "m1", t0) != vault.OutcomeNotConfirmed || shown(f, h, "m2", t0) != vault.OutcomeNotDelivered {
 		t.Fatal("wrong outcomes once the record is gone")
 	}
-	if f.OutcomeConfirm(sessAt(h, t0.Add(30*day)), t0.Add(30*day)) || feedItems(h) != 0 {
+	if f.OutcomeConfirm(sessAt(h, t0.Add(30*day)), t0.Add(30*day), nil) || feedItems(h) != 0 {
 		t.Fatal("an ended connection was told by the computed case")
 	}
 }
@@ -229,16 +230,16 @@ func TestOutcomeFeedOncePerDay(t *testing.T) {
 	addOut(f, "m2", t0.Add(2*time.Hour))
 	addOut(f, "m3", t0.Add(3*day))
 	now := t0.Add(16*day + time.Hour)
-	f.OutcomeConfirm(sessAt(h, now), now)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
 	if feedItems(h) != 1 {
 		t.Fatal("m1 not told")
 	}
 	now = t0.Add(16*day + 3*time.Hour)
-	if !f.OutcomeConfirm(sessAt(h, now), now) || feedItems(h) != 0 {
+	if !f.OutcomeConfirm(sessAt(h, now), now, nil) || feedItems(h) != 0 {
 		t.Fatal("m2 told within the day, or not covered")
 	}
 	now = t0.Add(19*day + time.Hour)
-	if !f.OutcomeConfirm(sessAt(h, now), now) || feedItems(h) != 1 {
+	if !f.OutcomeConfirm(sessAt(h, now), now, nil) || feedItems(h) != 1 {
 		t.Fatal("m3 not told a day later")
 	}
 }
@@ -251,7 +252,7 @@ func TestOutcomeThousandOneEvent(t *testing.T) {
 		addOut(f, "m"+itoa3(i), t0.Add(time.Duration(i)*time.Second))
 	}
 	now := t0.Add(17 * day)
-	f.OutcomeConfirm(sessAt(h, now), now)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
 	if n := events(h, "conversation.changed"); n != 1 {
 		t.Fatalf("%d events", n)
 	}
@@ -282,7 +283,7 @@ func TestOutcomeUpgrade(t *testing.T) {
 		t.Fatal("the fact at the upgrade")
 	}
 	now := t0
-	if f.OutcomeConfirm(sessAt(h, now), now) || feedItems(h) != 0 {
+	if f.OutcomeConfirm(sessAt(h, now), now, nil) || feedItems(h) != 0 {
 		t.Fatal("the upgrade told older messages")
 	}
 	if !f.confirmed["c1"].Equal(now) {
@@ -337,7 +338,7 @@ func TestOutcomeUpgradeSurvivesEarlyWrite(t *testing.T) {
 	if err := g.Load(raw); err != nil || !g.upgrade {
 		t.Fatalf("the upgrade was not kept: %s", raw)
 	}
-	if g.OutcomeConfirm(sessAt(h, t0), t0) || feedItems(h) != 0 {
+	if g.OutcomeConfirm(sessAt(h, t0), t0, nil) || feedItems(h) != 0 {
 		t.Fatal("older messages told after an early write")
 	}
 }
@@ -350,7 +351,7 @@ func TestOutcomeThousandOneNotice(t *testing.T) {
 		addOut(f, "m"+itoa3(i), t0.Add(time.Duration(i)*time.Second))
 	}
 	now := t0.Add(17 * day)
-	f.OutcomeConfirm(sessAt(h, now), now)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
 	if len(h.Activities) != 1 || h.Activities[0].Count != 1000 {
 		t.Fatalf("%d activities (count %d)", len(h.Activities), h.Activities[0].Count)
 	}
@@ -368,7 +369,7 @@ func TestOutcomeThousandOneNotice(t *testing.T) {
 func TestOutcomeNextCacheAfterSend(t *testing.T) {
 	f, h := outFixture(t)
 	addOut(f, "done", t0.Add(-20*day)).Delivered = true // the chat exists, nothing in it open
-	f.OutcomeConfirm(sessAt(h, t0), t0)
+	f.OutcomeConfirm(sessAt(h, t0), t0, nil)
 	if f.next["c1"] != farFuture {
 		t.Fatalf("setup: next %v", f.next["c1"])
 	}
@@ -378,7 +379,7 @@ func TestOutcomeNextCacheAfterSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := t0.Add(17 * day)
-	if !f.OutcomeConfirm(sessAt(h, now), now) {
+	if !f.OutcomeConfirm(sessAt(h, now), now, nil) {
 		t.Fatal("the sent message was not covered")
 	}
 }
@@ -392,7 +393,7 @@ func TestOutcomeLateDepositToldOnce(t *testing.T) {
 	f.OutcomeTried(sessAt(h, t0.Add(3*day)), "c1", "m1", true) // the late deposit's 201
 	f.OutcomeEnded(sessAt(h, t0.Add(3*day)), "c1", "m1", vault.OutcomeNotConfirmed)
 	now := t0.Add(30 * day)
-	f.OutcomeConfirm(sessAt(h, now), now)
+	f.OutcomeConfirm(sessAt(h, now), now, nil)
 	if n := feedItems(h); n != 0 {
 		t.Fatalf("%d computed items after the late deposit's own", n)
 	}

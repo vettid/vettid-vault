@@ -408,7 +408,7 @@ func (m *Manager) redeposit(p *Peer, e *KeptEntry, now time.Time) {
 	if id == "" {
 		// Nothing could be queued now (no epoch, suspended): told or
 		// audited at once, as at the cutoff (it cannot be deposited).
-		m.cutoffTold(p, e.InnerID, e.Type, e.Deleted || e.UnoTold, now)
+		m.cutoffToldMsg(p, e.InnerID, e.Type, e.MessageID, e.Deleted, e.UnoTold, now)
 		return
 	}
 	for _, o := range m.st.Outbox {
@@ -493,21 +493,31 @@ func (m *Manager) cutoffEnded(e *OutboxEntry, now time.Time) {
 	if p == nil {
 		return
 	}
-	if !deleted {
-		m.outcomeEnd(e, false, now) // 0.101.3 §8.3: RK14's cutoff
-	}
 	// One told message.delivery_unconfirmed at a late deposit is not told
-	// again (§8.3 "once per inner id"), (0.101.3) nor one the computed case
-	// told for its deadline.
-	m.cutoffTold(p, ref, typ, deleted || e.Unconfirmed || m.outcomeTold(e), now)
+	// again (§8.3 "once per inner id").
+	m.cutoffToldMsg(p, ref, typ, e.MessageID, deleted, e.Unconfirmed, now)
 }
 
 // cutoffTold tells or audits an entry that cannot be deposited again
 // within its cutoff.
 func (m *Manager) cutoffTold(p *Peer, ref, typ string, deleted bool, now time.Time) {
+	m.cutoffToldMsg(p, ref, typ, "", deleted, false, now)
+}
+
+// cutoffToldMsg is cutoffTold for message msgID; quiet: told already (a
+// late deposit's). (0.101.3 §8.3) A text message's outcome and notice are
+// decided in one place (outcomeSettle).
+func (m *Manager) cutoffToldMsg(p *Peer, ref, typ, msgID string, deleted, quiet bool, now time.Time) {
 	m.auditRef(now, "undelivered_cutoff", p.ID, ref)
-	k := KeptEntry{InnerID: ref, Type: typ, Deleted: deleted}
+	k := KeptEntry{InnerID: ref, Type: typ, Deleted: deleted || quiet}
+	var tell *outcomeNotice
 	if keepTold(&k) {
+		tell = tellFor(&OutboxEntry{PeerID: p.ID, Type: typ}, typ, NoticeUnconfirmed, ref)
+	}
+	if !deleted && msgID != "" && m.outcomeEndTell(&OutboxEntry{PeerID: p.ID, Type: typ, MessageID: msgID}, false, tell) {
+		return
+	}
+	if tell != nil {
 		m.notice(&OutboxEntry{PeerID: p.ID, Type: typ}, typ, NoticeUnconfirmed, ref, now)
 	}
 }

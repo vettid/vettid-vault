@@ -653,14 +653,18 @@ func (m *Manager) keepRemoveAt(p *Peer, i int) {
 func (m *Manager) unopenedEnded(p *Peer, e *KeptEntry, reason string, now time.Time) {
 	m.auditRef(now, reason, p.ID, e.InnerID)
 	oe := &OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}
-	if !e.Deleted {
-		m.outcomeEnd(oe, false, now) // 0.101.3 §8.3: case 10
+	quiet := e.UnoTold || !keepTold(e)
+	var tell *outcomeNotice
+	if !quiet {
+		tell = tellFor(oe, e.Type, NoticeUnconfirmed, e.InnerID)
+		e.UnoTold = true
 	}
-	if e.UnoTold || !keepTold(e) || m.outcomeTold(oe) {
-		return
+	if !e.Deleted && m.outcomeEndTell(oe, false, tell) {
+		return // 0.101.3 §8.3: case 10, decided in one place
 	}
-	e.UnoTold = true
-	m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type, MessageID: e.MessageID}, e.Type, NoticeUnconfirmed, e.InnerID, now)
+	if !quiet {
+		m.notice(oe, e.Type, NoticeUnconfirmed, e.InnerID, now)
+	}
 }
 
 // reserveResend is "the one resend is reserved": kept entry k goes back

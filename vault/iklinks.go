@@ -844,28 +844,28 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	m.quotaRefreshEnded(e)                 // a quota refresh's (#216): no answer can come
 	m.auditRef(now, reason, e.PeerID, ref) // ref: the message's inner id
 	m.dirty = true
-	// 0.101.3 §8.3 "Each message's outcome": stored by the message's fact;
-	// an ended connection stores only an untried one's not_delivered.
-	m.outcomeEnd(e, reason == "undelivered_removed", now)
-	if reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval {
-		return // the member's own removal: audited, not told (#7806)
-	}
-	if e.Unconfirmed {
-		// Told at its late deposit that it may not have been delivered: any
-		// end since is audited, not told again; "couldn't be delivered"
-		// would overstate it, as it may have arrived (lead, #7906).
-		return
-	}
+	// The member's own removal is audited, not told (#7806). One told at
+	// its late deposit that it may not have been delivered: any end since
+	// is audited, not told again; "couldn't be delivered" would overstate
+	// it, as it may have arrived (lead, #7906).
+	quiet := reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval || e.Unconfirmed
 	kind := NoticeNotDelivered
 	if reason == "undelivered_window" || e.Resend {
 		// (0.100.4 §8.3) An entry sent back by the peer's notice is told
 		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
 	}
-	if m.outcomeTold(e) {
-		return // 0.101.3 §8.3: told already for its deadline by the computed case
+	var tell *outcomeNotice
+	if !quiet {
+		tell = tellFor(e, typ, kind, ref)
 	}
-	m.notice(e, typ, m.outcomeKind(e, kind), ref, now) // 0.101.3: a text message's kind by its fact
+	// 0.101.3 §8.3 "Each message's outcome": a text message's outcome and
+	// notice are decided in one place (outcomeSettle); an ended connection
+	// stores only an untried one's not_delivered.
+	if m.outcomeEndTell(e, reason == "undelivered_removed", tell) || quiet {
+		return
+	}
+	m.notice(e, typ, kind, ref, now)
 }
 
 // unconfirmedLate tells the member, once, that e may not have been
@@ -887,7 +887,9 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 		return
 	}
 	m.auditRef(now, "unconfirmed_late", e.PeerID, e.InnerID)
-	m.outcomeUnconfirmed(e.PeerID, e.MessageID, typ, now) // 0.101.3 §8.3: a deposit in the late window
+	if m.outcomeUnconfirmed(e, typ, now) {
+		return // 0.101.3 §8.3: a text message's outcome and notice, in one place
+	}
 	m.notice(e, typ, NoticeUnconfirmed, e.InnerID, now)
 }
 

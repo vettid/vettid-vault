@@ -97,6 +97,9 @@ type Feature struct {
 	// open message not yet covered, as last found: confirmed_through
 	// moving short of it covers nothing, so no scan.
 	next map[string]time.Time
+	// byID (not stored) indexes each chat's messages by id: a lookup in a
+	// removal or an outcome hook holds the vault's lock (§8.3).
+	byID map[string]map[string]*Message
 }
 
 // New returns an empty messaging feature.
@@ -197,7 +200,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 	defer f.mu.Unlock()
 	var st stored
 	if err := json.Unmarshal(data, &st); err == nil && st.V == storedV {
-		f.convs, f.confirmed, f.told, f.upgrade, f.next = st.Convs, st.Confirmed, st.Told, st.Upgrade, nil
+		f.convs, f.confirmed, f.told, f.upgrade, f.next, f.byID = st.Convs, st.Confirmed, st.Told, st.Upgrade, nil, nil
 		if f.convs == nil {
 			f.convs = map[string][]*Message{}
 		}
@@ -223,7 +226,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 			}
 		}
 	}
-	f.convs, f.confirmed, f.told, f.upgrade, f.next = c, map[string]time.Time{}, map[string]time.Time{}, true, nil
+	f.convs, f.confirmed, f.told, f.upgrade, f.next, f.byID = c, map[string]time.Time{}, map[string]time.Time{}, true, nil, nil
 	return nil
 }
 
@@ -277,12 +280,32 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 }
 
 func (f *Feature) find(conn, id string) *Message {
-	for _, m := range f.convs[conn] {
-		if m.ID == id {
-			return m
+	if f.byID == nil {
+		f.reindex()
+	}
+	return f.byID[conn][id]
+}
+
+// reindex builds the index by message id (find), at a load.
+func (f *Feature) reindex() {
+	f.byID = map[string]map[string]*Message{}
+	for conn, ms := range f.convs {
+		for _, m := range ms {
+			f.index(conn, m)
 		}
 	}
-	return nil
+}
+
+// index adds m to the index by message id.
+func (f *Feature) index(conn string, m *Message) {
+	if f.byID == nil {
+		f.reindex()
+		return // m is in convs already
+	}
+	if f.byID[conn] == nil {
+		f.byID[conn] = map[string]*Message{}
+	}
+	f.byID[conn][m.ID] = m
 }
 
 func (f *Feature) msgJSON(s *vault.Session, conn string, m *Message) []byte {
@@ -414,6 +437,7 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 		return nil, vault.NewError("connection_unavailable", "")
 	}
 	f.convs[conn] = append(f.convs[conn], m)
+	f.index(conn, m)
 	delete(f.next, conn) // a new deadline, maybe earlier than the one found
 	s.NotifyDevices("message.new", f.msgJSON(s, conn, m))
 	s.Record(vault.Activity{Kind: "message.sent", ConnectionID: conn, Ref: m.ID, Direction: DirOut, Audit: true})
@@ -478,6 +502,7 @@ func (f *Feature) sendAttachment(s *vault.Session, conn string, o strictjson.Obj
 	}
 	m.AttID = attID
 	f.convs[conn] = append(f.convs[conn], m)
+	f.index(conn, m)
 	f.notifyNew(s, conn, m, d.Thumb, true)
 	return strictjson.NewBuilder().String("message_id", m.ID).String("sent_at", envelope.FormatTS(m.SentAt)).
 		String("att_id", attID).Bytes(), nil
@@ -542,6 +567,7 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 		m.AttID, thumb = attID, v.Thumb
 	}
 	f.convs[conn] = append(f.convs[conn], m)
+	f.index(conn, m)
 	f.notifyNew(s, conn, m, thumb, false)
 	s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
 	return s.SendToConnection(conn, "message.receipt", receiptJSON(id, "delivered", s.Now()))
@@ -620,6 +646,7 @@ func (f *Feature) deliver(s *vault.Session, body []byte) error {
 	if f.find(conn, d.MessageID) == nil {
 		m := &Message{ID: d.MessageID, Dir: DirIn, Text: d.Text, SentAt: d.SentAt}
 		f.convs[conn] = append(f.convs[conn], m)
+		f.index(conn, m)
 		s.NotifyAllDevices("message.new", f.msgJSON(s, conn, m))
 		s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
 	}
@@ -811,6 +838,7 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 				return nil, errNotFound // not there for an agent (§10.5.1 "Agents")
 			}
 			f.convs[conn] = append(ms[:i:i], ms[i+1:]...)
+			delete(f.byID[conn], id)
 			if s != nil && m.Dir == DirOut {
 				s.KeptDeleted(conn, id) // §8.3 "A local delete": a copy kept for a rotation's telling stays
 			}

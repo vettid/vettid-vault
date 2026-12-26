@@ -61,7 +61,7 @@ func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	return true
 }
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool { o.receipts++; return false }
-func (o *outFake) OutcomeConfirm(_ *Session, through time.Time) bool {
+func (o *outFake) OutcomeConfirm(_ *Session, through time.Time, _ map[string]bool) bool {
 	o.confirms = append(o.confirms, through)
 	return false
 }
@@ -266,7 +266,13 @@ func TestOutcomeTickWaitsAfterUnlock(t *testing.T) {
 // earliest such collect's start.
 func TestOutcomeCompleteCollectConfirms(t *testing.T) {
 	f, o := outFx(t)
+	f.do(0, func(m *Manager, p *Peer) { m.openedAt = f.clk }) // as at an unlock
 	f.advance(time.Minute)
+	f.tick(0)
+	if len(o.confirms) != 0 {
+		t.Fatal("a collect within DrainPointAfter of the unlock confirmed")
+	}
+	f.advance(DrainPointAfter)
 	f.tick(0)
 	if len(o.confirms) == 0 {
 		t.Fatal("a short collect of the only mailbox did not confirm")

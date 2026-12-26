@@ -109,6 +109,7 @@ func (f *Feature) OutcomeTried(s *vault.Session, conn, messageID string, accepte
 	}
 	before := f.outcomeOf(s, conn, m)
 	m.Deadline = dl
+	delete(f.next, conn) // the deadline moved: find the next one again
 	if before != f.outcomeOf(s, conn, m) {
 		changed(s, conn) // shown as sent again: the only way back
 	}
@@ -123,7 +124,9 @@ func (f *Feature) OutcomeFact(conn, messageID string) (tried, told, known bool) 
 	if !textOut(m) {
 		return false, false, false
 	}
-	return m.Tried, !m.Told.IsZero() && m.Told.Equal(deadline(m)), true
+	// Told: a stored outcome was told with it; the computed case marks the
+	// deadline it told.
+	return m.Tried, m.Outcome != "" || !m.Told.IsZero() && m.Told.Equal(deadline(m)), true
 }
 
 // OutcomeWaiting implements vault.MessageOutcomes.
@@ -201,7 +204,7 @@ func (f *Feature) applyReceipt(s *vault.Session, conn string, r *Receipt) bool {
 // message.delivery_unconfirmed item per connection in ConfirmFeedEvery,
 // counting the messages it newly covers. A message is told at most once
 // per deadline: confirmed_through only moves forward.
-func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time) bool {
+func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time, skip map[string]bool) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.upgraded(s)
@@ -212,8 +215,13 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time) bool {
 	through = through.UTC()
 	any := false
 	for conn, ms := range f.convs {
-		if _, ok := s.Connection(conn); !ok {
-			continue // ended: every open message shows not_confirmed already
+		if _, ok := s.Connection(conn); !ok || skip[conn] {
+			continue // ended: every open message shows not_confirmed already; or held
+		}
+		if f.confirmed[conn].After(now) {
+			// A clock that jumped forward and back: confirmed_through comes
+			// back to now, so that later messages are told when covered.
+			f.confirmed[conn], any = now, true
 		}
 		old := f.confirmed[conn]
 		if !through.After(old) {

@@ -150,6 +150,15 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark,
 		residue: residue}
+	// §7.5: the accounts, from the encoding itself; what the door took since
+	// the last write is in it now.
+	acc, err := m.measureAccounts(pt)
+	if err != nil {
+		// A field with no account (the tests fail on it): placed in content,
+		// so nothing goes uncounted.
+		acc = &accountsOf{total: map[Account]int{AcctContent: len(pt)}, contact: map[string]int{}}
+	}
+	m.acct = acctState{measured: acc}
 }
 
 // seenEntrySize bounds a dedupe mark's stored size: "key":"time", in a

@@ -997,6 +997,10 @@ const (
 
 // IssuedToken is one entry of the issued-token registry (§7, §3.3).
 type IssuedToken struct {
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct   Account   `json:"acct,omitempty"`
+	For    string    `json:"for,omitempty"`
 	JTI    string    `json:"jti"`
 	Kind   string    `json:"kind"`
 	Sub    string    `json:"sub"` // base64 relay key, "*" for open tokens
@@ -1056,6 +1060,10 @@ type Invite struct {
 // Peer is the record that becomes active (new principals) or the existing
 // peer id (rekey, reconnect).
 type AwaitingHS struct {
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct    Account                  `json:"acct,omitempty"`
+	For     string                   `json:"for,omitempty"`
 	ID      string                   `json:"id"`
 	PeerID  string                   `json:"peer_id"`
 	New     *Peer                    `json:"new,omitempty"`
@@ -1138,6 +1146,10 @@ type PendingReconnect struct {
 
 // OutgoingHS is a handshake the vault initiated, awaiting hs.resp.
 type OutgoingHS struct {
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct    Account                  `json:"acct,omitempty"`
+	For     string                   `json:"for,omitempty"`
 	ID      string                   `json:"id"`
 	PeerID  string                   `json:"peer_id"`
 	New     *Peer                    `json:"new,omitempty"`
@@ -1242,11 +1254,15 @@ type DepositTimes struct {
 // at deposit time from the peer's record unless Token is set (open and
 // reconnect tokens, best-effort notices to removed peers).
 type OutboxEntry struct {
-	ID       string `json:"id"`
-	Op       string `json:"op"`
-	PeerID   string `json:"peer_id,omitempty"`
-	RelayURL string `json:"relay_url,omitempty"`
-	Mailbox  string `json:"mailbox,omitempty"`
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct     Account `json:"acct,omitempty"`
+	For      string  `json:"for,omitempty"`
+	ID       string  `json:"id"`
+	Op       string  `json:"op"`
+	PeerID   string  `json:"peer_id,omitempty"`
+	RelayURL string  `json:"relay_url,omitempty"`
+	Mailbox  string  `json:"mailbox,omitempty"`
 	// ByMailbox is the vault mailbox whose key signs a claim's deletion
 	// (OpDeleteClaim, OpDeletePairCode): the one that put the claim; ""
 	// for the current one.

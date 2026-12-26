@@ -1,0 +1,277 @@
+package vault
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"sort"
+)
+
+// The state's accounts (VAULT-MESSAGING §7.5, card GC #34225): every
+// stored byte is in exactly one account, each held to a bound of its own,
+// so that the sum fits by arithmetic. measureAccounts finds them in the
+// encoded state itself, field by field: the accounts add up to the
+// measured state, and a field this file does not place is an error (the
+// tests fail on it), never a silent byte.
+
+// Account is one of the state's accounts.
+type Account string
+
+const (
+	// AcctContent is L: the member's own data and messages, everything a
+	// contact causes (each contact in its quarter), each contact's
+	// reservation, and the vault's own records.
+	AcctContent Account = "content"
+	// AcctCopies is the fixed term for one admitted message's copies to
+	// the member's devices.
+	AcctCopies Account = "copies"
+	// AcctRequests is the fixed term for strangers' pending requests, each
+	// with its answer, tokens, records and feed item.
+	AcctRequests Account = "requests"
+	// AcctFeed is the fixed term for the feed's items (capped by count and
+	// bytes).
+	AcctFeed Account = "feed"
+	// AcctOwn is U: the vault's own work in flight.
+	AcctOwn Account = "own"
+	// AcctWithdraw is M: the member's withdrawals and removals on their way.
+	AcctWithdraw Account = "withdraw"
+)
+
+// accountsOf is a measured split of the encoded state: each account's
+// bytes, and each contact's share of content.
+type accountsOf struct {
+	total   map[Account]int
+	contact map[string]int // content caused by a contact (its quarter), by peer id
+}
+
+func (a *accountsOf) add(acct Account, peer string, n int) {
+	a.total[acct] += n
+	if acct == AcctContent && peer != "" {
+		a.contact[peer] += n
+	}
+}
+
+// sum is the accounts' total.
+func (a *accountsOf) sum() int {
+	n := 0
+	for _, v := range a.total {
+		n += v
+	}
+	return n
+}
+
+// fieldAccount places each top-level field of the state: a whole field in
+// one account (its peer, if any, is ""), or split entry by entry (split).
+var fieldAccount = map[string]Account{
+	"v": AcctContent, "vault_id": AcctContent, "user_guid": AcctContent, "state_seq": AcctContent,
+	"messaging_release": AcctContent, "clean_end": AcctContent, "outbox_tried": AcctContent, "relay": AcctContent,
+	"ik_seed": AcctContent, "kem_seed": AcctContent, "retired_kems": AcctContent, "rotations": AcctContent,
+	"rotated_at": AcctContent, "wake_seed": AcctContent, "rotation_owed": AcctContent, "devices": AcctContent,
+	"app_document_told": AcctContent, "app_document_pending": AcctContent, "denied_subs": AcctContent,
+	"invites": AcctContent, "requests": AcctRequests, "deferred": AcctContent, "storage_warned": AcctContent,
+	"storage_full_fed": AcctContent, "storage_conv_fed": AcctContent, "storage_conv_warned": AcctContent,
+	"keep_marks": AcctContent, "deposit_times": AcctContent, "audit": AcctContent, "settings": AcctContent,
+	"blocks": AcctContent, "access_requests": AcctContent, "held": AcctContent, "pair_code_issued": AcctContent,
+	"pair_code_seen": AcctContent, "pair_code_attempts": AcctContent, "transfer": AcctContent, "deleting": AcctContent,
+	"sealed_release": AcctContent, "release_move": AcctContent, "announced_release": AcctContent, "account": AcctContent,
+	"name_request": AcctContent, "name_seq": AcctContent, "owner_check": AcctContent, "push": AcctContent,
+	"push_pending": AcctContent, "push_regs": AcctContent, "device_tokens_marked": AcctContent, "attach": AcctContent,
+	"recovery_attempts": AcctContent, "recovery_used": AcctContent, "recovered_generation": AcctContent,
+	"recovered_attempt": AcctContent, "recovery_counter_notice": AcctContent, "pending_unlink": AcctContent,
+	"held_key_rotation": AcctContent, "recovered_signer": AcctContent, "kept_signer": AcctContent,
+	"pending_succeed": AcctContent, "present_pending": AcctContent,
+}
+
+// splitFields are split entry by entry (accountsSplit).
+var splitFields = map[string]bool{
+	"connections": true, "issued": true, "outbox": true, "outgoing": true, "awaiting": true,
+	"seen_msg_ids": true, "msg_id_peer": true, "seen_inner": true, "seen_init": true, "responses": true,
+	"features": true,
+}
+
+// measureAccounts splits the encoded state pt into its accounts. It fails
+// on a top-level field it does not place.
+func (m *Manager) measureAccounts(pt []byte) (*accountsOf, error) {
+	a := &accountsOf{total: map[Account]int{}, contact: map[string]int{}}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(pt, &top); err != nil {
+		return nil, err
+	}
+	// The object's own framing: braces, keys, colons and commas. Each
+	// value's bytes are placed below.
+	frame := len(pt)
+	keys := make([]string, 0, len(top))
+	for k := range top {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := top[k]
+		frame -= len(v)
+		if splitFields[k] {
+			if err := m.accountsSplit(a, k, v); err != nil {
+				return nil, fmt.Errorf("%s: %w", k, err)
+			}
+			continue
+		}
+		acct, ok := fieldAccount[k]
+		if !ok {
+			return nil, fmt.Errorf("vault: state field %q has no account", k)
+		}
+		a.add(acct, "", len(v))
+	}
+	a.add(AcctContent, "", frame)
+	return a, nil
+}
+
+// accountsSplit places a split field's entries; its own framing is content.
+func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) error {
+	if bytes.Equal(v, []byte("null")) {
+		a.add(AcctContent, "", len(v))
+		return nil
+	}
+	used := 0
+	place := func(acct Account, peer string, n int) {
+		a.add(acct, peer, n)
+		used += n
+	}
+	switch v[0] {
+	case '{':
+		var mm map[string]json.RawMessage
+		if err := json.Unmarshal(v, &mm); err != nil {
+			return err
+		}
+		for key, e := range mm {
+			acct, peer := m.entryAccount(field, key, e)
+			place(acct, peer, len(e))
+		}
+	case '[':
+		var arr []json.RawMessage
+		if err := json.Unmarshal(v, &arr); err != nil {
+			return err
+		}
+		for _, e := range arr {
+			acct, peer := m.entryAccount(field, "", e)
+			place(acct, peer, len(e))
+		}
+	default:
+		return fmt.Errorf("vault: %s is neither an object nor an array", field)
+	}
+	a.add(AcctContent, "", len(v)-used) // keys, brackets and commas
+	return nil
+}
+
+// entryAccount places one entry of a split field (its key, for a map, and
+// its encoding).
+func (m *Manager) entryAccount(field, key string, e json.RawMessage) (Account, string) {
+	var stamp struct {
+		Acct   Account `json:"acct"`
+		For    string  `json:"for"`
+		PeerID string  `json:"peer_id"`
+		New    *struct {
+			ID string `json:"id"`
+		} `json:"new"`
+	}
+	switch field {
+	case "connections":
+		return AcctContent, key // the contact's record: its quarter
+	case "features":
+		if key == "feed" {
+			return AcctFeed, ""
+		}
+		return AcctContent, "" // a feature's part (a conversation is the contact's: §7.5's ConnSizer)
+	case "issued", "outbox", "outgoing", "awaiting":
+		_ = json.Unmarshal(e, &stamp)
+		if stamp.Acct != "" {
+			return stamp.Acct, stamp.For
+		}
+		if stamp.New != nil {
+			return AcctRequests, "" // a stranger's handshake
+		}
+		if field == "outgoing" && stamp.PeerID != "" {
+			return AcctOwn, "" // the vault's own handshake with a known peer
+		}
+		if _, ok := m.st.Connections[stamp.PeerID]; ok {
+			return AcctContent, stamp.PeerID
+		}
+		return AcctContent, ""
+	}
+	// Marks keyed "<peer>|...": the peer's.
+	if i := bytes.IndexByte([]byte(key), '|'); i > 0 {
+		if _, ok := m.st.Connections[key[:i]]; ok {
+			return AcctContent, key[:i]
+		}
+	}
+	return AcctContent, ""
+}
+
+// stateFeedTerm is the feed's fixed term in bytes: MaxItems items of at
+// most 1 KiB as stored (the feed drops its oldest past it).
+const stateFeedTerm = 1000 << 10
+
+// accountBound is each account's bound; content's is L.
+func (m *Manager) accountBound(a Account) int {
+	switch a {
+	case AcctContent:
+		return m.stateLimit()
+	case AcctCopies:
+		return MaxCopyDevices * m.outboxCost(245760+64)
+	case AcctRequests:
+		return MaxRequests * stateRequestCost
+	case AcctFeed:
+		return stateFeedTerm
+	case AcctOwn:
+		if m.opt.StateBand > 0 {
+			return m.opt.StateBand
+		}
+		return stateUpkeepBand
+	case AcctWithdraw:
+		return m.stateMargin()
+	}
+	return 0
+}
+
+// acctState is the accounts as last measured (at the last write) and what
+// the door took since, per account and per contact.
+type acctState struct {
+	measured     *accountsOf
+	grown        map[Account]int
+	contactGrown map[string]int
+}
+
+// acctUsed is account a's bytes now, as far as known: measured plus taken.
+func (m *Manager) acctUsed(a Account) int {
+	n := m.acct.grown[a]
+	if m.acct.measured != nil {
+		n += m.acct.measured.total[a]
+	}
+	return n
+}
+
+// acctContact is contact c's share of content now, as far as known.
+func (m *Manager) acctContact(c string) int {
+	n := m.acct.contactGrown[c]
+	if m.acct.measured != nil {
+		n += m.acct.measured.contact[c]
+	}
+	return n
+}
+
+// take is the door (§7.5): n bytes into account a, for contact c ("" for
+// none), taken or not. Nothing is stored that was not taken.
+func (m *Manager) take(a Account, c string, n int) bool {
+	if m.acct.grown == nil {
+		m.acct.grown, m.acct.contactGrown = map[Account]int{}, map[string]int{}
+	}
+	if m.acctUsed(a)+n > m.accountBound(a) {
+		return false
+	}
+	if a == AcctContent && c != "" && m.acctContact(c)+n > m.stateLimit()/4 {
+		return false
+	}
+	m.acct.grown[a] += n
+	if a == AcctContent && c != "" {
+		m.acct.contactGrown[c] += n
+	}
+	return true
+}

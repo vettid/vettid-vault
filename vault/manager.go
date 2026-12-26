@@ -64,6 +64,8 @@ type Options struct {
 	StateCeiling int
 	// StateMargin replaces the margin M (§7.5) when above 0 (tests).
 	StateMargin int
+	// StateBand replaces the own work's bound U (§7.5) when above 0 (tests).
+	StateBand int
 	// Relay, if nil, is a ClientRelay built from the state's relay URL and
 	// key with HTTP as transport.
 	Relay func(baseURL string, key ed25519.PrivateKey) Relay
@@ -712,6 +714,9 @@ type Manager struct {
 	// admitting: the peer whose work admit has taken already (an
 	// identity's telling: its reconnect and rekey come with it).
 	admitting string
+	// acct: the state's accounts, measured at each write, and what the door
+	// took since (§7.5).
+	acct acctState
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool

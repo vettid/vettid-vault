@@ -983,6 +983,42 @@ type ResponseObserver interface {
 	Response(s *Session, in *envelope.Inner) bool
 }
 
+// ReferralReturner is a policy feature that counts an agent's referrals:
+// ReferralNotHeld gives one back when the vault did not hold the request
+// it referred (§7.5: no room).
+type ReferralReturner interface {
+	ReferralNotHeld(s *Session)
+}
+
+// WithdrawMatcher is a feature that takes a contact's withdrawals (a grant
+// revoked, a share stopped, a challenge withdrawn, an introduction closed):
+// Withdraws reports whether typ is one of them and, if so, whether its body
+// names something the feature still holds for the sender. VAULT-MESSAGING
+// §7.5: a withdrawal that matches always passes the state's limit; one
+// that does not is dropped and leaves nothing. Called with no lock of the
+// feature's held.
+type WithdrawMatcher interface {
+	Withdraws(s *Session, typ string, body []byte) (is, matches bool)
+}
+
+// HeldAnswerFor reports whether the connection conn has a held answer of
+// type typ for ref (§10.4.1).
+func (s *Session) HeldAnswerFor(conn, typ, ref string) bool {
+	if s == nil || s.m == nil {
+		return false
+	}
+	p := s.m.st.Connections[conn]
+	if p == nil || p.Asks == nil {
+		return false
+	}
+	for _, h := range p.Asks.Held {
+		if h.Type == typ && h.Ref == ref {
+			return true
+		}
+	}
+	return false
+}
+
 // TickObserver is implemented by features with work that is due by the
 // clock (the vote feature's sending schedule, its checks). Tick is called
 // each time the vault processes a batch, held included, locked never, and

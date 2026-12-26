@@ -48,11 +48,13 @@ type HolderPruner interface {
 // NoHolderBody is the body of credential_required from a vault with a
 // credential but no holder (§3.5.7, §3.5.9, §10.1; 0.52.0). A vault
 // without a credential sends no body.
-var NoHolderBody = json.RawMessage(`{"reason":"no_holder"}`)
+// It is a constant, so that each answer carries a copy of its own: an
+// answer's body is wiped once it is sealed and sent from memory (§7.5).
+const NoHolderBody = `{"reason":"no_holder"}`
 
 // NoHolderError is credential_required{reason: "no_holder"}.
 func NoHolderError() error {
-	return &HandlerError{Code: "credential_required", Body: NoHolderBody}
+	return &HandlerError{Code: "credential_required", Body: json.RawMessage(NoHolderBody)}
 }
 
 // spendPresented spends the UTK a request presents (§3.5.4, 0.52.0).

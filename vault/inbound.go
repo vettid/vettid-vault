@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -112,6 +113,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.batchedAt = time.Now()
 	m.attLateAtUnlock(m.attNow())
 	m.relayOwedAtUnlock(now) // §3.4.1 "The gate": checked again at each unlock, the key stored by this write
+	m.stateTrimAtUnlock()    // §7.5: past the limit, the kept answers go first
 	if err := m.persist(ctx, false); err != nil {
 		return err
 	}
@@ -206,7 +208,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 		// A lock meanwhile ends the wait: the next Step reports it. The
 		// batch's housekeeping does not wait for a collect that succeeds
 		// (waitWithHousekeeping).
-		ok, werr := m.waitWithHousekeeping(ctx, wake, collectWait(refused, err), &pace)
+		ok, werr := m.waitWithHousekeeping(ctx, wake, m.loopWait(refused, err), &pace)
 		if werr != nil {
 			return werr // §12.3: the bound's write found another writer
 		}
@@ -766,6 +768,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		// taken before the handler may change the current one.
 		mb := m.collectedFrom()
 		d := m.handleMessage(ctx, msg, now)
+		m.size.selfMark = 0 // §7.5: its own mark, only while it is judged
 		switch d {
 		case ackAfterFlush:
 			durable = append(durable, msg.MsgID)
@@ -839,7 +842,22 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		_ = c.Ack(ctx, id)
 	}
 	if len(msgs) > 0 || m.dirty || m.headerBehind {
-		if err := m.persist(ctx, false); err != nil {
+		var err error
+		if m.unsavedFails > 0 && m.now().Before(m.nextWriteTry) && !m.lockPending && !m.deletePending && !m.stateTryWrite {
+			// §7.5: after a refused write the batch's own write waits for
+			// its backoff; the batch is not acked and comes again. Answers
+			// sent from memory (pure reads) go out now: a drain sends only
+			// what a write stored, and those.
+			err = errUnsavedWait
+			m.drainOutbox(ctx)
+		} else {
+			err = m.persist(ctx, false)
+		}
+		m.stateTryWrite = false
+		if err != nil {
+			if m.lockPending {
+				return m.lockLocked(ctx) // §7.5: a lock goes at once, write or not
+			}
 			// The host reports (alarms, app_key, the name) stay pending:
 			// the in-memory state they describe is stored by the next
 			// write that succeeds, and they are sent after it.
@@ -887,7 +905,14 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	if _, seen := m.st.SeenMsgIDs[msg.MsgID]; seen {
 		return ackAfterFlush // relay msg_id dedupe (§8.2 layer 1)
 	}
-	m.st.SeenMsgIDs[msg.MsgID] = now
+	// §7.5: every input is counted where it comes in. Past the state's
+	// limit a message leaves no msg_id mark (the inner id's dedupe still
+	// holds for one handled), so that drops cannot grow the state.
+	m.size.selfMark = 0
+	if ok, _ := m.stateRoom("", stateMarkCost); ok {
+		m.size.selfMark = stateMarkCost // its own, left out when it is judged (never held back by itself)
+		m.st.SeenMsgIDs[msg.MsgID] = now
+	}
 	m.relayAt, m.msgID, m.msgJTI = time.Time{}, msg.MsgID, msg.JTI
 	if t, err := time.Parse(time.RFC3339Nano, msg.DepositedAt); err == nil {
 		m.relayAt = t.UTC()
@@ -903,6 +928,28 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 		return ackAfterFlush
 	}
 	p := m.peerByRelayKey(sender)
+	if _, marked := m.st.SeenMsgIDs[msg.MsgID]; marked && p != nil && p.Kind != KindConnection {
+		// §7.5: a device's or an agent's relay mark stays only with an
+		// inner mark of the message (whatever path it took: an early
+		// refusal, a stale ts, a handshake, a decryption that failed), and
+		// is kept with its sender, counted in its part, removed with it.
+		m.innerMarkKept = false
+		mid, pid := msg.MsgID, p.ID
+		defer func() {
+			if !m.innerMarkKept {
+				delete(m.st.SeenMsgIDs, mid)
+				delete(m.st.MsgIDPeer, mid)
+				return
+			}
+			if _, ok := m.st.SeenMsgIDs[mid]; ok {
+				if m.st.MsgIDPeer == nil {
+					m.st.MsgIDPeer = map[string]string{}
+				}
+				m.st.MsgIDPeer[mid] = pid
+			}
+			m.innerMarkKept = false
+		}()
+	}
 	// §7.1 (0.10.3): a request token covers only the rest of a handshake
 	// that awaits approval and connection.approved.
 	if m.issuedKind(msg.JTI) == TokRequest {
@@ -1050,6 +1097,8 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
+	defer func() { m.stateNoCache, m.gateKeepPast, m.gateCharge, m.gateChargeGrownOnly = false, false, 0, false }() // §7.5: set for this message only
+	keepMark := false                                                                                               // §7.5: the request was held or handed to its handler
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
@@ -1211,7 +1260,14 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 		key := p.ID + "|" + in.ID
 		if _, dup := m.ephemeralSeen[key]; dup {
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID) // §7.5: a copy keeps no relay mark of its own
+			}
 			return ackNow
+		}
+		// §7.5: the one admission point, before anything is stored.
+		if d, done := m.gateIn(p, in, te, raw, true, now); done {
+			return d
 		}
 		m.ephemeralSeen[key] = ephemeralKeep(now, in.Exp, m.relayRotation())
 	}
@@ -1220,11 +1276,25 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush
 	}
 	key := p.ID + "|" + in.ID
+	if p.Kind != KindConnection {
+		// §7.5: tells handleMessage whether the message's inner mark
+		// stays (its relay mark stays only then).
+		defer func() {
+			_, marked := m.st.SeenInner[key]
+			m.innerMarkKept = marked && !eph
+		}()
+	}
 	// Volatile responses (§8.2) also to an agent whose grant covers the
 	// type (LEASH decides below): an agent's answer is never cached either.
 	volatile := te != nil && te.spec.Volatile && te.spec.Request && in.Re == "" && (te.allows(p.Kind) || p.Kind == KindAgent)
+	// §7.5: a pure read from a device or an agent is always volatile: no
+	// mark, no kept answer (a copy runs it again, which changes nothing).
+	volatile = volatile || te != nil && te.spec.Request && in.Re == "" && p.Kind != KindConnection && stateReadOnly[in.Type]
 	if !eph {
 		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID) // §7.5: a copy keeps no relay mark of its own
+			}
 			// §8.2 layer 2: a retransmission. Re-send a cached response, in a
 			// new envelope; never re-execute. A volatile request is seen
 			// only while it is held for an approval.
@@ -1233,12 +1303,34 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			}
 			return ackAfterFlush
 		}
+		// §7.5 (0.101.2): the one admission point, before anything is
+		// stored for the message (no mark, no hold, no handler).
+		if d, done := m.gateIn(p, in, te, raw, false, now); done {
+			return d
+		}
 		if !volatile {
 			m.st.SeenInner[key] = now
 			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
+
+			if p.Kind != KindConnection {
+				// §7.5: a device's or an agent's request refused before
+				// its handler (an unknown type, one it may not send, a
+				// missing session) leaves no mark and no kept answer: a
+				// copy is refused again, and nothing grows.
+				defer func() {
+					if !keepMark {
+						delete(m.st.SeenInner, key)
+						if cr, ok := m.st.Responses[key]; ok {
+							suite.Wipe(cr.Inner)
+							delete(m.st.Responses, key)
+						}
+					}
+				}()
+			}
 		}
 	}
 	m.s1Heard(p, now) // §3.4.2 RK13: past dedupe and the ts window, under an epoch
+	m.heard(p, now)   // §7.5: anything of theirs that opened
 	// rkey is the key the answers below are cached under: none for a
 	// volatile request, errors included (§8.2), so that no answer to its id
 	// is ever resent from a cache.
@@ -1302,7 +1394,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		if req {
 			var body json.RawMessage
 			if m.credentialExists() {
-				body = NoHolderBody
+				body = json.RawMessage(NoHolderBody)
 			}
 			m.respondErrorBody(p, in, rkey, "credential_required", "", body, now)
 		} else {
@@ -1405,6 +1497,31 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	if ask {
 		if req && !eph {
+			// §7.5: a request to be held is admitted on the reserve at its
+			// held size, whatever its type's class; no room, or 8 held:
+			// limit, and nothing is left.
+			v := m.holdRoom(p, in)
+			if v != holdOK && p.Kind == KindAgent {
+				for _, f := range m.features {
+					if r, ok := f.(ReferralReturner); ok {
+						r.ReferralNotHeld(s)
+					}
+				}
+			}
+			switch v {
+			case holdLater:
+				m.heldBackMark(p, in, now)
+				return noAck
+			case holdFull:
+				m.stateNoCache = true
+				m.respondErrorBody(p, in, rkey, "limit", "", limitBody("storage", m.stateLimit(), -1), now)
+				return disp(eph)
+			case holdTooMany:
+				m.stateNoCache = true
+				m.respondErrorBody(p, in, rkey, "limit", "", limitBody("held_approvals", MaxHeldPerDevice, -1), now)
+				return disp(eph)
+			}
+			keepMark = true // held: its mark is its dedupe while it waits
 			m.hold(p, in, key, volatile, held, now)
 		} else {
 			m.audit(now, "approval_required", p.ID)
@@ -1412,9 +1529,21 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return disp(eph)
 	}
 	handled = true
+	keepMark = true
+	if m.gateKeepPast && !volatile {
+		m.gateKeepMark(p.ID, key) // §7.5: a keep request past the quarter: its mark is one of the bounded ones
+		if m.msgID != "" {
+			delete(m.st.SeenMsgIDs, m.msgID) // its inner mark, bounded, is its dedupe; no relay mark beside it
+		}
+	}
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
 	body, herr := te.handler.Handle(ctx, s, in)
+	var lim *HandlerError
+	if errors.As(herr, &lim) && lim.Code == "limit" && strings.Contains(string(lim.Body), `"storage"`) {
+		keepMark = false      // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
+		m.stateNoCache = true // and its answer is not kept
+	}
 	if herr != nil && !errors.Is(herr, ErrDeferred) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
 		// DEK replacement changes nothing more: the `next` part is dropped
@@ -1553,11 +1682,26 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 		c.Body = cached
 		keep = &c
 	}
-	if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
-		if old, ok := m.st.Responses[key]; ok {
-			suite.Wipe(old.Inner) // replaced: the older answer's plaintext goes
+	// §7.5: an answer is kept for copies only while it fits under the
+	// state's limit (counted then); one that does not fit, or any answer
+	// past the limit to a request on the list of what still goes through,
+	// is neither kept nor stored in the outbox: it is sent once from memory.
+	fromMemory := m.stateNoCache
+	if !fromMemory && m.stateRoomFor(p, out.Type, m.outboxCost(len(out.Body)+768), true) == "memory" {
+		fromMemory = true // §7.5: above the ceiling an answer goes once from memory
+	}
+	if !fromMemory {
+		if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq
+			if !m.stateFits(responseEntrySize(key, CachedResponse{Inner: j}) + m.outboxCost(len(j))) {
+				suite.Wipe(j)
+				fromMemory = true
+			} else {
+				if old, ok := m.st.Responses[key]; ok {
+					suite.Wipe(old.Inner) // replaced: the older answer's plaintext goes
+				}
+				m.st.Responses[key] = CachedResponse{Inner: j, Expires: now.Add(ResponseRetention)}
+			}
 		}
-		m.st.Responses[key] = CachedResponse{Inner: j, Expires: now.Add(ResponseRetention)}
 	}
 	if keep != out && sentOnce {
 		// The answer holds what the vault must never keep (a pairing code,
@@ -1577,6 +1721,10 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 		// retransmission gets the cache's copy. The handler's bytes are
 		// wiped either way (above; holdCallMsg keeps a copy).
 		m.holdCallMsg(p, out, holdCall, false, "", now)
+		return
+	}
+	if fromMemory {
+		m.depositOnce(p, out)
 		return
 	}
 	m.sealAndQueue(p, out)
@@ -1708,6 +1856,7 @@ func (m *Manager) auditRef(now time.Time, event, peer, ref string) {
 // auditPeer is auditRef for a peer the caller says is a connection or not
 // (one not active yet is not in the connections).
 func (m *Manager) auditPeer(now time.Time, event, peer, ref string, conn bool) {
+	m.auditRoom(AuditEntry{At: now, Event: event, PeerID: peer, Ref: ref})
 	m.st.Audit = append(m.st.Audit, AuditEntry{At: now, Event: event, PeerID: peer, Ref: ref})
 	if k := auditKind(event); k != "" {
 		a := Activity{Kind: k, Audit: true, Ref: ref}
@@ -1732,6 +1881,14 @@ type rateWindow struct {
 // PeerRateLimit is the durable-message limit per peer per minute (§7.3).
 const PeerRateLimit = 60
 
+// rateRefund gives back the token a message took that is held back to come
+// again (§7.5).
+func (m *Manager) rateRefund(peer string) {
+	if w := m.rates[peer]; w != nil && w.n > 0 {
+		w.n--
+	}
+}
+
 func (m *Manager) rateAllow(peer string, now time.Time) bool {
 	w := m.rates[peer]
 	if w == nil || now.Sub(w.start) >= time.Minute {
@@ -1748,6 +1905,11 @@ func (m *Manager) prune() {
 	for k, t := range m.st.SeenMsgIDs {
 		if now.Sub(t) > DedupeRetention {
 			delete(m.st.SeenMsgIDs, k)
+		}
+	}
+	for k := range m.st.MsgIDPeer {
+		if _, ok := m.st.SeenMsgIDs[k]; !ok {
+			delete(m.st.MsgIDPeer, k) // its mark gone (expired, or dropped at the unlock)
 		}
 	}
 	for k, d := range m.st.DepositTimes {

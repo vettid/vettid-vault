@@ -1224,7 +1224,7 @@ func (m *Manager) ownerFetchRefusal(p *Peer, typ string) string {
 // Under m.mu.
 func (m *Manager) refusalBody(code string) json.RawMessage {
 	if code == "credential_required" && m.credentialExists() {
-		return NoHolderBody
+		return json.RawMessage(NoHolderBody)
 	}
 	return nil
 }

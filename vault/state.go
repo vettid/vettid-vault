@@ -75,6 +75,21 @@ type State struct {
 	Deferred map[string]*DeferredMsg `json:"deferred,omitempty"`
 
 	SeenMsgIDs map[string]time.Time `json:"seen_msg_ids"` // relay msg_id dedupe (16 d)
+	// MsgIDPeer: the device or agent each of its relay msg_id marks came
+	// from (§7.5): counted in its part, removed with it.
+	MsgIDPeer map[string]string `json:"msg_id_peer,omitempty"`
+	// §7.5 (0.101.2): StorageWarned while the state is past 80% of its
+	// limit (the warning came); when the full notices last came, for the
+	// vault and for a connection.
+	StorageWarned  bool                 `json:"storage_warned,omitempty"`
+	StorageFullFed time.Time            `json:"storage_full_fed,omitzero"`
+	StorageConvFed map[string]time.Time `json:"storage_conv_fed,omitempty"`
+	// StorageConvWarned: the connections past 80% of their quarter (the
+	// warning came; §7.5).
+	StorageConvWarned map[string]bool `json:"storage_conv_warned,omitempty"`
+	// KeepMarks: per sender, the marks of keep requests admitted past its
+	// reserve, oldest first, at most gateKeepMarks (§7.5).
+	KeepMarks map[string][]string `json:"keep_marks,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,
 	// vote.status), the relay's times of its deposits: the msg_id the relay
 	// returned for each, as milliseconds, kept across retries and restarts
@@ -473,17 +488,23 @@ const (
 
 // Peer is the record of one owner device or one connection (§3.3).
 type Peer struct {
-	ID        string            `json:"id"`
-	Kind      string            `json:"kind"`
-	Name      string            `json:"name,omitempty"`
-	State     string            `json:"state"`
-	IK        []byte            `json:"ik"`
-	KEM       []byte            `json:"kem"`
-	Relay     PeerRelay         `json:"relay"`
-	Chain     []json.RawMessage `json:"chain,omitempty"` // the peer's rotation chain
-	Profile   json.RawMessage   `json:"profile,omitempty"`
-	Suite     uint8             `json:"suite"` // pinned suite (§13.4)
-	CreatedAt time.Time         `json:"created_at"`
+	ID    string            `json:"id"`
+	Kind  string            `json:"kind"`
+	Name  string            `json:"name,omitempty"`
+	State string            `json:"state"`
+	IK    []byte            `json:"ik"`
+	KEM   []byte            `json:"kem"`
+	Relay PeerRelay         `json:"relay"`
+	Chain []json.RawMessage `json:"chain,omitempty"` // the peer's rotation chain
+	// LinkTerm counts the identity links just before the newest that are
+	// held in the link term (§7.5): followed with content full.
+	LinkTerm int `json:"link_term,omitempty"`
+	// SeenTerm counts the seen links just before the newest that are held
+	// in the link term (§7.5), with LinkTerm at most maxTermLinks.
+	SeenTerm  int             `json:"seen_term,omitempty"`
+	Profile   json.RawMessage `json:"profile,omitempty"`
+	Suite     uint8           `json:"suite"` // pinned suite (§13.4)
+	CreatedAt time.Time       `json:"created_at"`
 
 	Sessions    handshake.KeyringState `json:"sessions"`
 	LastEpochID []byte                 `json:"last_epoch_id,omitempty"`
@@ -573,6 +594,16 @@ type Peer struct {
 	// (§6.6): it sends nothing and accepts nothing until a new invitation
 	// replaces it.
 	Fork *ForkSuspension `json:"fork_suspension,omitempty"`
+	// Owed is the work owed to this peer for want of room (§7.5): a
+	// reconnect, a rekey, tokens, a refresh, an identity rotation's
+	// telling, a deletion's notice; OwedAt is the oldest mark's
+	// time. Served by housekeeping while there is room.
+	// HeardAt is when anything of this peer's last opened (§7.5): a
+	// message under an epoch, an hs.init, hs.resp or hs.fin; to the
+	// minute.
+	HeardAt time.Time `json:"heard_at,omitzero"`
+	Owed    uint16    `json:"owed,omitempty"`
+	OwedAt  time.Time `json:"owed_at,omitzero"`
 
 	// Heard: a device or agent has sent the vault a message (R29-D4 judges
 	// only such a device); UpdateNoticed: device.update_needed was shown
@@ -842,6 +873,9 @@ type ForkWatch struct {
 // ForkSuspension marks a connection suspended on fork evidence (§6.6).
 type ForkSuspension struct {
 	At time.Time `json:"at"`
+	// Reason is "storage" for a suspension because a verified identity
+	// link found no room (§7.5): not fork evidence. Empty otherwise.
+	Reason string `json:"reason,omitempty"`
 }
 
 // suspended reports whether p sends nothing and accepts nothing: two
@@ -971,6 +1005,10 @@ const (
 
 // IssuedToken is one entry of the issued-token registry (§7, §3.3).
 type IssuedToken struct {
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct   Account   `json:"acct,omitempty"`
+	For    string    `json:"for,omitempty"`
 	JTI    string    `json:"jti"`
 	Kind   string    `json:"kind"`
 	Sub    string    `json:"sub"` // base64 relay key, "*" for open tokens
@@ -988,6 +1026,9 @@ type IssuedToken struct {
 	// Prompt: re-minted at a reconnect's confirmation, the prompt to adopt
 	// (§6.3.1); the quota refresh spares the newest one too.
 	Prompt bool `json:"prompt,omitempty"`
+	// RevokeOwed (§7.5): denied, its revocation not yet taken by the queue
+	// (no room): sent again at housekeeping; the record is kept until it is.
+	RevokeOwed bool `json:"revoke_owed,omitempty"`
 }
 
 // Invite is an outstanding connection invitation or device pairing (§6.4,
@@ -1030,6 +1071,10 @@ type Invite struct {
 // Peer is the record that becomes active (new principals) or the existing
 // peer id (rekey, reconnect).
 type AwaitingHS struct {
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct    Account                  `json:"acct,omitempty"`
+	For     string                   `json:"for,omitempty"`
 	ID      string                   `json:"id"`
 	PeerID  string                   `json:"peer_id"`
 	New     *Peer                    `json:"new,omitempty"`
@@ -1112,6 +1157,10 @@ type PendingReconnect struct {
 
 // OutgoingHS is a handshake the vault initiated, awaiting hs.resp.
 type OutgoingHS struct {
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct    Account                  `json:"acct,omitempty"`
+	For     string                   `json:"for,omitempty"`
 	ID      string                   `json:"id"`
 	PeerID  string                   `json:"peer_id"`
 	New     *Peer                    `json:"new,omitempty"`
@@ -1216,11 +1265,15 @@ type DepositTimes struct {
 // at deposit time from the peer's record unless Token is set (open and
 // reconnect tokens, best-effort notices to removed peers).
 type OutboxEntry struct {
-	ID       string `json:"id"`
-	Op       string `json:"op"`
-	PeerID   string `json:"peer_id,omitempty"`
-	RelayURL string `json:"relay_url,omitempty"`
-	Mailbox  string `json:"mailbox,omitempty"`
+	// Acct and For are the account this record is in and the contact it is
+	// for (§7.5), stamped when it is made and never changed.
+	Acct     Account `json:"acct,omitempty"`
+	For      string  `json:"for,omitempty"`
+	ID       string  `json:"id"`
+	Op       string  `json:"op"`
+	PeerID   string  `json:"peer_id,omitempty"`
+	RelayURL string  `json:"relay_url,omitempty"`
+	Mailbox  string  `json:"mailbox,omitempty"`
 	// ByMailbox is the vault mailbox whose key signs a claim's deletion
 	// (OpDeleteClaim, OpDeletePairCode): the one that put the claim; ""
 	// for the current one.
@@ -1230,13 +1283,19 @@ type OutboxEntry struct {
 	// Type is the message's inner type, recorded at queue time (card GC
 	// #6875: the member's "not delivered" notice covers the member's own
 	// messages, not the vault's upkeep). Empty for an entry queued before.
-	Type       string    `json:"type,omitempty"`
-	BestEffort bool      `json:"best_effort,omitempty"`
-	Kind       string    `json:"kind,omitempty"`  // revoke: "jti" | "sub"
-	Value      string    `json:"value,omitempty"` // revoke value, claim id
-	Created    time.Time `json:"created"`
-	Attempts   int       `json:"attempts"`
-	NotBefore  time.Time `json:"not_before,omitempty"`
+	Type       string `json:"type,omitempty"`
+	BestEffort bool   `json:"best_effort,omitempty"`
+	// RemovedIK and RemovedRelayPK name the removed contact a
+	// connection.removed is for (§7.4): it is tried as any outbox entry,
+	// up to removalNoticeLife, and goes when the member adds the same
+	// person again.
+	RemovedIK      []byte    `json:"removed_ik,omitempty"`
+	RemovedRelayPK []byte    `json:"removed_relay_pk,omitempty"`
+	Kind           string    `json:"kind,omitempty"`  // revoke: "jti" | "sub"
+	Value          string    `json:"value,omitempty"` // revoke value, claim id
+	Created        time.Time `json:"created"`
+	Attempts       int       `json:"attempts"`
+	NotBefore      time.Time `json:"not_before,omitempty"`
 	// NotAfter ends the retries of a best-effort deposit (0.10.5:
 	// connection.declined, device.pair.rejected); zero: no limit.
 	NotAfter time.Time `json:"not_after,omitempty"`

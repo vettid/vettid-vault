@@ -17,21 +17,23 @@ import (
 // EpochState is the persistent form of an Epoch.
 type EpochState struct {
 	suite.Redacted
-	ID               []byte    `json:"id"`
-	Role             Role      `json:"role"`
-	Suite            uint8     `json:"suite"`
-	Policy           Policy    `json:"policy"`
-	Created          time.Time `json:"created"`
-	SendKey          []byte    `json:"send_key,omitempty"` // nil once retired
-	SendSenderKid    []byte    `json:"send_sender_kid"`
-	SendRecipientKid []byte    `json:"send_recipient_kid"`
-	RecvKey          []byte    `json:"recv_key"`
-	RecvKid          []byte    `json:"recv_kid"`
-	RecvSenderKid    []byte    `json:"recv_sender_kid"`
-	RK               []byte    `json:"rk,omitempty"` // nil once retired
-	LastSeq          uint64    `json:"last_seq"`
-	Sent             uint64    `json:"sent"`
-	Received         uint64    `json:"received"`
+	ID      []byte    `json:"id"`
+	Role    Role      `json:"role"`
+	Suite   uint8     `json:"suite"`
+	Policy  Policy    `json:"policy,omitzero"`
+	Created time.Time `json:"created,omitzero"`
+	SendKey []byte    `json:"send_key,omitempty"` // nil once retired
+	// The send kids are absent from a retired epoch's slim form (Keyring.
+	// Export): with no send key nothing is sealed or read back under them.
+	SendSenderKid    []byte `json:"send_sender_kid,omitempty"`
+	SendRecipientKid []byte `json:"send_recipient_kid,omitempty"`
+	RecvKey          []byte `json:"recv_key"`
+	RecvKid          []byte `json:"recv_kid"`
+	RecvSenderKid    []byte `json:"recv_sender_kid"`
+	RK               []byte `json:"rk,omitempty"` // nil once retired
+	LastSeq          uint64 `json:"last_seq"`
+	Sent             uint64 `json:"sent,omitempty"`
+	Received         uint64 `json:"received,omitempty"`
 }
 
 // Wipe wipes the state's keys (send, receive and rk), for a snapshot
@@ -86,11 +88,14 @@ func ImportEpoch(s EpochState) (*Epoch, error) {
 		lastSeq: s.LastSeq, sent: s.Sent, received: s.Received}
 	copy(e.id[:], s.ID)
 	var err error
-	if e.sendSenderKid, err = kidOf(s.SendSenderKid); err != nil {
-		return nil, err
-	}
-	if e.sendRecipientKid, err = kidOf(s.SendRecipientKid); err != nil {
-		return nil, err
+	if s.SendKey != nil || s.RK != nil || s.SendSenderKid != nil || s.SendRecipientKid != nil {
+		// A slim retired epoch has none of these (slim); any other has both kids.
+		if e.sendSenderKid, err = kidOf(s.SendSenderKid); err != nil {
+			return nil, err
+		}
+		if e.sendRecipientKid, err = kidOf(s.SendRecipientKid); err != nil {
+			return nil, err
+		}
 	}
 	if e.recvKid, err = kidOf(s.RecvKid); err != nil {
 		return nil, err
@@ -141,8 +146,20 @@ func (k *Keyring) Export() KeyringState {
 		s.Pending = &p
 	}
 	for _, r := range k.retired {
-		s.Retired = append(s.Retired, RetiredState{Epoch: r.e.Export(), Until: r.until})
+		s.Retired = append(s.Retired, RetiredState{Epoch: slim(r.e.Export()), Until: r.until})
 	}
+	return s
+}
+
+// slim is a retired epoch's stored form (VAULT-MESSAGING §7.5): one that
+// keeps neither its send key nor its rk is only read with, so what
+// receiving does not use (its policy, its time made, its send kids and
+// counters) is left out. One that keeps either is stored whole.
+func slim(s EpochState) EpochState {
+	if s.SendKey != nil || s.RK != nil {
+		return s
+	}
+	s.Policy, s.Created, s.SendSenderKid, s.SendRecipientKid, s.Sent, s.Received = Policy{}, time.Time{}, nil, nil, 0, 0
 	return s
 }
 

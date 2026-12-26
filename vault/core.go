@@ -208,6 +208,11 @@ func (m *Manager) hPairCreate(ctx context.Context, s *Session, in *envelope.Inne
 		// answers as for any unknown role.
 		return nil, errBadRequest
 	}
+	if (role == KindApp || role == KindDesktop) && m.copyDevices() >= MaxCopyDevices {
+		// §7.5: every message is copied to each app and desktop, so their
+		// number bounds what one message adds to the state.
+		return nil, LimitError("devices", MaxCopyDevices)
+	}
 	if role == KindApp {
 		// One app per vault (§6.7, 0.9.0): a new phone takes over by a
 		// direct transfer (§6.7.1), never as a second app.
@@ -255,6 +260,12 @@ func (m *Manager) hPairApprove(ctx context.Context, s *Session, in *envelope.Inn
 	}
 	if m.isTransferRequest(r.ID) {
 		return nil, errNotFound
+	}
+	if (r.Peer.Kind == KindApp || r.Peer.Kind == KindDesktop) && m.pairedCopyDevices() >= MaxCopyDevices {
+		// §7.5: checked again when the pairing completes (another may
+		// have completed meanwhile); a vault that has more already keeps
+		// them, and takes no further one.
+		return nil, LimitError("devices", MaxCopyDevices)
 	}
 	// An initial access session for a desktop or agent may come with the
 	// pairing approval (§6.8), and an agent's initial LEASH grants
@@ -381,13 +392,28 @@ func (m *Manager) removePeer(p *Peer, notice string, now time.Time) bool {
 // pending (§3.4.1 "After a demotion", §6.3.1: only handshake messages go
 // then); the caller audits a notice not sent.
 func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, now time.Time) (sent bool) {
+	// §7.5: its open answers go first (their responder secrets with them),
+	// so that its notice finds its reservation free, at any fill.
+	for _, id := range sortedKeys(m.st.Awaiting) {
+		if aw := m.st.Awaiting[id]; aw.New == nil && aw.PeerID == p.ID {
+			m.freeAnswer(p, id, now)
+		}
+	}
 	if kr := m.sessions[p.ID]; notice != "" && kr != nil && kr.Current() != nil && p.Standing.Token != "" && p.State == PeerActive &&
 		!m.pendingReconnectHold(p.ID) {
 		in := &envelope.Inner{ID: m.newID(now), Type: notice, TS: now, Body: body}
 		if raw, err := m.sealFor(p, kr.Current(), in); err == nil {
-			m.queueDeposit(&OutboxEntry{RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token,
-				Payload: raw, BestEffort: true}, now)
-			sent = true
+			// §7.5: sealed before the keys go, into the removed contact's
+			// reservation (its envelope, address and token), at any fill.
+			// A connection's removal notice (a block's too) is tried as any
+			// outbox entry, not once (§7.4): its envelope, address and token
+			// are kept, no key of the old session.
+			e := &OutboxEntry{RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token,
+				Payload: raw, BestEffort: p.Kind != KindConnection, Type: notice, Created: now, Acct: AcctContent, For: p.ID}
+			if p.Kind == KindConnection {
+				e.RemovedIK, e.RemovedRelayPK = append([]byte(nil), p.IK...), append([]byte(nil), p.Relay.PK...)
+			}
+			sent = m.queueReserved(p, e, now)
 		}
 	}
 	if p.Kind == KindConnection {
@@ -415,6 +441,7 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 		kr.Destroy()
 	}
 	delete(m.sessions, p.ID)
+	m.forgetPeerMarks(p.ID) // §7.5: a removed peer's dedupe marks and kept answers go with it
 	for _, id := range sortedKeys(m.st.Outgoing) {
 		og, sortedOK := m.st.Outgoing[id]
 		if !sortedOK {
@@ -441,6 +468,11 @@ func (m *Manager) hInviteCreate(ctx context.Context, s *Session, in *envelope.In
 	secs, err := o.Uint("ttl_seconds", 1, 30*24*3600)
 	if err != nil {
 		return nil, errBadRequest
+	}
+	if !m.roomForContact() {
+		// §7.5: no room for another contact's reservation, so no
+		// invitation whose answer could never come.
+		return nil, LimitError("storage", m.stateLimit())
 	}
 	inv, link, err := m.createInvite(ctx, KindConnection, time.Duration(secs)*time.Second, s.peer.ID, s.now)
 	if err != nil {
@@ -514,6 +546,9 @@ func (m *Manager) hInviteAccept(ctx context.Context, s *Session, in *envelope.In
 	link, err := str(o, "link")
 	if err != nil {
 		return nil, err
+	}
+	if !m.roomForContact() {
+		return nil, LimitError("storage", m.stateLimit()) // §7.5: before anything is kept
 	}
 	og, err := m.acceptInvite(ctx, link, "", s.now)
 	if err != nil {
@@ -626,7 +661,12 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 		m.st.attach().Renewed[s.peer.ID] = s.now
 		m.dirty = true
 	}
+	m.mintStrict = true
 	tok, issued, err := m.mintStanding(s.peer, s.now, nil)
+	m.mintStrict = false
+	if errors.Is(err, errIssuedFull) {
+		return nil, tooSoon(s.now.Add(RenewEvery)) // §7.5: every record still needed (the relay not reached)
+	}
 	if err != nil {
 		return nil, NewError("relay_error", "")
 	}
@@ -871,29 +911,8 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 			// pending epoch with p are abandoned; its answers awaiting
 			// hs.fin are dropped.
 			reconnect := m.s5(p, now)
-			// S8 (0.86.0): `rotations` carries the whole chain since the
-			// signer of the epoch it travels in, `rotation` the newest link.
-			body := m.identityRotateBody(p)
-			if body == nil {
-				body = strictjson.NewBuilder().Raw("rotation", rot.Marshal()).Bytes()
-			}
-			m.sendTo(p, "identity.rotate", body, now)
-			if reconnect {
-				m.startReconnect(p, now) // again, under the new ik, after identity.rotate
-			}
-			// Every session rekeys under the new keys (§3.4): a rekey
-			// started under the old ones (each unlock starts the devices')
-			// is replaced, after identity.rotate. It is dropped even when
-			// startRekey cannot start one now (no current epoch, no standing
-			// token, a suspended peer): one under the old keys could not
-			// finish anyway (RestoreInitiator refuses it after a lock), and
-			// the next unlock or NeedsRekey starts one under the new keys.
-			// This is what keeps a rekey from signing with the old ik
-			// after the rotation. A reconnect or connection handshake
-			// begun before it still signs its hs.fin with the old ik its
-			// hs.init named, which the responder verifies; that is fine.
 			m.dropRekey(p.ID)
-			m.startRekey(p, now)
+			m.tellRotation(p, reconnect, now)
 		}
 	}
 	m.rotateWakeKey(now)

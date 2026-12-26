@@ -387,6 +387,12 @@ func (m *Manager) followLinksF1(p *Peer, app []*handshake.Rotation, msgEpoch, f1
 	if len(app) == 0 {
 		return
 	}
+	if !m.linkRoom(p, app) {
+		// §7.5: no room for the links that verify. Not followed and not
+		// left on the old key either: the connection is suspended.
+		m.suspendStorage(p, now)
+		return
+	}
 	for _, r := range app {
 		p.IK, p.KEM = append([]byte(nil), r.NewIK...), r.NewKEM.Bytes()
 		p.Chain = append(p.Chain, r.Marshal())

@@ -133,18 +133,21 @@ type Item struct {
 // Grant is a grant given (the member's side) or received (the asking
 // side's mirror).
 type Grant struct {
-	ID        string           `json:"id"`
-	Conn      string           `json:"conn"`
-	Direction string           `json:"direction"` // "given" or "received"
-	RequestID string           `json:"request_id"`
-	Kind      string           `json:"kind"`
-	Ref       string           `json:"ref"`
-	Fields    []string         `json:"fields,omitempty"`
-	Label     string           `json:"label,omitempty"`
-	RuleID    string           `json:"rule_id,omitempty"`
-	Name      string           `json:"name"`
-	Category  string           `json:"category"`
-	Labels    []itemspec.Label `json:"labels,omitempty"` // received side: the granted fields' labels
+	// RevokeUntold (§7.5): its data.revoked was not taken by the queue (the
+	// vault had no room); sent again by RetryWithdrawals until it is.
+	RevokeUntold bool             `json:"revoke_untold,omitempty"`
+	ID           string           `json:"id"`
+	Conn         string           `json:"conn"`
+	Direction    string           `json:"direction"` // "given" or "received"
+	RequestID    string           `json:"request_id"`
+	Kind         string           `json:"kind"`
+	Ref          string           `json:"ref"`
+	Fields       []string         `json:"fields,omitempty"`
+	Label        string           `json:"label,omitempty"`
+	RuleID       string           `json:"rule_id,omitempty"`
+	Name         string           `json:"name"`
+	Category     string           `json:"category"`
+	Labels       []itemspec.Label `json:"labels,omitempty"` // received side: the granted fields' labels
 	// Uses is 0 for a rule grant without a limit; Expires is zero for one
 	// without an expiry.
 	Uses    uint64    `json:"uses"`
@@ -1754,9 +1757,35 @@ func (f *Feature) revoke(s *vault.Session, body []byte) (json.RawMessage, error)
 
 func (f *Feature) revokeGrant(s *vault.Session, g *Grant) {
 	g.end(StateRevoked, s.Now().UTC())
-	_ = s.SendToConnection(g.Conn, "data.revoked", strictjson.NewBuilder().String("grant_id", g.ID).Bytes())
+	g.RevokeUntold = s.SendToConnection(g.Conn, "data.revoked", strictjson.NewBuilder().String("grant_id", g.ID).Bytes()) != nil
 	s.Record(vault.Activity{Kind: "grant.revoked", ConnectionID: g.Conn, Ref: g.ID, Direction: "out", Audit: true})
 	syncChanged(s, g)
+}
+
+// Withdraws implements vault.WithdrawMatcher: data.revoked matches a grant
+// with the sender not yet revoked (§7.5).
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+	if typ != "data.revoked" {
+		return false, false
+	}
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return true, false
+	}
+	id, err := ulid(o, "grant_id")
+	if err != nil {
+		return true, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	conn := s.From().ID
+	g := f.d.Received[conn+"|"+id]
+	if g == nil {
+		if gv := f.d.Given[id]; gv != nil && gv.Conn == conn {
+			g = gv
+		}
+	}
+	return true, g != nil && g.State != StateRevoked
 }
 
 func (f *Feature) dataRevoked(s *vault.Session, body []byte) {
@@ -1864,4 +1893,25 @@ func (f *Feature) Given() []Grant {
 		out = append(out, *f.d.Given[k])
 	}
 	return out
+}
+
+// RetryWithdrawals implements vault.WithdrawRetrier (§7.5): each revoked
+// grant whose data.revoked the queue did not take is sent again; its mark
+// goes once the queue took it, or the connection is gone.
+func (f *Feature) RetryWithdrawals(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, g := range f.d.Given {
+		if !g.RevokeUntold {
+			continue
+		}
+		if _, ok := s.Connection(g.Conn); !ok {
+			g.RevokeUntold = false // no one left to tell
+			continue
+		}
+		if s.SendToConnection(g.Conn, "data.revoked", strictjson.NewBuilder().String("grant_id", g.ID).Bytes()) == nil {
+			g.RevokeUntold = false
+			s.StateChanged()
+		}
+	}
 }

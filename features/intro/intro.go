@@ -759,6 +759,22 @@ func (f *Feature) link(s *vault.Session, body []byte) {
 	f.connecting(s, r)
 }
 
+// Withdraws implements vault.WithdrawMatcher: intro.closed matches an
+// introduction from the sender not yet closed (§7.5).
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+	if typ != "intro.closed" {
+		return false, false
+	}
+	id, err := ParseID(body)
+	if err != nil {
+		return true, false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.fromIntroducer(s, id)
+	return true, r != nil && r.State != StateClosed
+}
+
 // closed: the introducer ended the introduction (no reason given).
 func (f *Feature) closed(s *vault.Session, body []byte) {
 	id, err := ParseID(body)

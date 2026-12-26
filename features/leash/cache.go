@@ -23,7 +23,7 @@ import (
 func getCached(answer []byte) json.RawMessage {
 	o, err := strictjson.ParseObject(answer)
 	if err != nil {
-		return withheldOnly // never the answer itself
+		return withheldOnly() // never the answer itself
 	}
 	b := strictjson.NewBuilder()
 	for _, k := range []string{"item_id", "name", "category"} {
@@ -34,7 +34,7 @@ func getCached(answer []byte) json.RawMessage {
 	if raw, ok := o["fields"]; ok {
 		fields, err := strictjson.AsArray(raw)
 		if err != nil {
-			return withheldOnly
+			return withheldOnly()
 		}
 		// Each field's members as sent, in the answer's order, without
 		// value: raw members, so nothing is re-encoded.
@@ -42,7 +42,7 @@ func getCached(answer []byte) json.RawMessage {
 		for i, fr := range fields {
 			f, err := strictjson.AsObject(fr)
 			if err != nil {
-				return withheldOnly
+				return withheldOnly()
 			}
 			if i > 0 {
 				arr = append(arr, ',')
@@ -68,4 +68,4 @@ func runCached(item, field string) json.RawMessage {
 
 // withheldOnly is the copy kept when no other can be made: it still says
 // the request was handled and its value withheld.
-var withheldOnly = json.RawMessage(`{"withheld":true}`)
+func withheldOnly() json.RawMessage { return json.RawMessage(`{"withheld":true}`) } // a copy each time

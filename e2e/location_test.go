@@ -185,7 +185,7 @@ func TestLocationHistory(t *testing.T) {
 	if err != nil || !strings.Contains(string(g["snapshot"]), `"lat":48.865`) || strings.Contains(string(g["snapshot"]), "48.8614") {
 		t.Fatalf("snapshot at the default precision (approximate): %v %v", g, err)
 	}
-	if n, err := a.app.LocationHistoryDelete(ctx, time.Time{}, time.Time{}); err != nil || n != 3 {
+	if n, err := a.app.LocationHistoryDelete(ctx, time.Time{}, time.Time{}, time.Now()); err != nil || n != 3 {
 		t.Fatalf("delete: %d %v", n, err)
 	}
 }

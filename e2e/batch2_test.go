@@ -30,7 +30,7 @@ func TestBlockRefusesPeer(t *testing.T) {
 	r := relaytest.Start(t, nil)
 	var dropNotices atomic.Bool
 	a := newTestVault(t, r.URL, "a", func(o *vault.Options) {
-		o.Hooks.DropDeposit = func(e *vault.OutboxEntry) bool { return e.BestEffort && dropNotices.Load() }
+		o.Hooks.DropDeposit = func(e *vault.OutboxEntry) bool { return e.RemovedIK != nil && dropNotices.Load() }
 	})
 	b := newTestVault(t, r.URL, "b", nil)
 	ctx := ctxT(t, 120*time.Second)

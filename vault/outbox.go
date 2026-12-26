@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"time"
@@ -24,15 +25,15 @@ import (
 // attempt (ClientRelay.onceClients): the outbox's backoff is the retry.
 const outboxMaxBackoff = 30 * time.Second
 
-func (m *Manager) queueDeposit(e *OutboxEntry, now time.Time) {
+func (m *Manager) queueDeposit(e *OutboxEntry, now time.Time) bool {
 	e.ID = m.newID(now)
 	e.Op = OpDeposit
 	e.Created = now
-	m.queue(e)
+	return m.queue(e)
 }
 
-func (m *Manager) queueRevoke(kind, value string, now time.Time) {
-	m.queue(&OutboxEntry{ID: m.newID(now), Op: OpRevoke, Kind: kind, Value: value, Created: now})
+func (m *Manager) queueRevoke(kind, value string, now time.Time) bool {
+	return m.queue(&OutboxEntry{ID: m.newID(now), Op: OpRevoke, Kind: kind, Value: value, Created: now, Acct: AcctOwn})
 }
 
 // queue adds e to the outbox. It is not sent before a state write stores
@@ -41,12 +42,46 @@ func (m *Manager) queueRevoke(kind, value string, now time.Time) {
 // passes it over and holds back the later deposits to its mailbox. A write
 // that fails leaves it unstored; the in-memory state it belongs to is
 // stored by the next write that succeeds, or never (a lock or crash first).
-func (m *Manager) queue(e *OutboxEntry) {
+//
+// §7.5: the queue is the door. e carries its account and contact (e.Acct,
+// e.For), or takes the class the code that makes it set (m.class); it is
+// stored only when taken, and queue reports whether it was.
+func (m *Manager) queue(e *OutboxEntry) bool {
 	if e.Op == OpDeposit && m.relayBlocked(e.PeerID) {
-		return // §3.4.1 rule C: nothing more is sent to a device with two relay successors
+		return false // §3.4.1 rule C: nothing more is sent to a device with two relay successors
 	}
+	if e.Acct == "" {
+		e.Acct, e.For = m.class.acct, m.class.peer
+	}
+	if e.Acct == "" {
+		m.unclassed++ // a path with no class: the tests fail on it; counted as content
+		m.unclassedTypes = append(m.unclassedTypes, fmt.Sprintf("%s/%s/%v", e.Op, e.Type, e.Handshake))
+		e.Acct, e.For = AcctContent, e.PeerID
+	}
+	n := m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
+	if !m.take(e.Acct, e.For, n) {
+		m.notTaken = true
+		return false
+	}
+	m.stateCharge(n)
 	m.st.Outbox = append(m.st.Outbox, e)
 	m.markUnstored(e)
+	return true
+}
+
+// msgClass is the account and contact what the current code queues goes
+// to (queue).
+type msgClass struct {
+	acct Account
+	peer string
+}
+
+// withClass sets the class of what fn queues.
+func (m *Manager) withClass(a Account, peer string, fn func()) {
+	prev := m.class
+	m.class = msgClass{acct: a, peer: peer}
+	defer func() { m.class = prev }()
+	fn()
 }
 
 // markUnstored marks e as not yet stored: a drain passes it over (and holds
@@ -93,8 +128,11 @@ func (m *Manager) sealAndQueueWake(p *Peer, in *envelope.Inner, wake string) str
 		return ""
 	}
 	te := m.registry[in.Type]
-	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Wake: wake, InnerID: in.ID,
-		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral, MessageID: deliverMessageID(in)}, m.now())
+	if !m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, Wake: wake, InnerID: in.ID,
+		Type: in.Type, Ephemeral: te != nil && te.spec.Ephemeral, MessageID: deliverMessageID(in)}, m.now()) {
+		suite.Wipe(raw)
+		return "" // §7.5: not taken
+	}
 	return in.ID
 }
 
@@ -113,6 +151,9 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if p.RelayConflict != nil {
 		return "" // §3.4.1 rule C: a device with two relay successors is sent nothing more
 	}
+	if typ == "message.receipt" && p.Kind == KindConnection && m.connPastQuarter(p.ID) {
+		return "" // §7.5: past its quarter, no receipts are queued to a connection
+	}
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
 	}
@@ -129,7 +170,32 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 		return in.ID
 	}
 	if !o.MemoryOnly {
-		return m.sealAndQueueWake(p, in, m.wakeClass(p, typ, body))
+		// §7.5: the door, with the message's class. Not taken: a device's
+		// copy goes from memory, a withdrawal is owed, and anything else is
+		// refused (a feature's fan-out keeps it pending and sends again).
+		cls := m.classify(p, typ)
+		var id string
+		m.notTaken = false
+		m.withClass(cls.acct, cls.peer, func() { id = m.sealAndQueueWake(p, in, m.wakeClass(p, typ, body)) })
+		if !m.notTaken {
+			return id
+		}
+		switch {
+		case p.Kind == KindApp || p.Kind == KindDesktop:
+			// from memory, below
+		case cls.acct == AcctWithdraw:
+			// §7.5: nothing is stored; the record that's there anyway (the
+			// grant, the share, the request) keeps its "not told" mark and
+			// its feature sends again (WithdrawRetrier). A deletion's notice
+			// marks its recipient (deliverOwed).
+			if m.st.Deleting != nil {
+				m.oweWork(p, owedWithdraw, now)
+			}
+			return ""
+		default:
+			m.audit(now, "state_send_refused", p.ID)
+			return ""
+		}
 	}
 	kr := m.sessions[p.ID]
 	if kr == nil || kr.Current() == nil || p.Standing.Token == "" {
@@ -171,9 +237,20 @@ func (m *Manager) notifyDevices(typ string, body json.RawMessage, except string,
 }
 
 func (m *Manager) notifyDevicesWith(typ string, body json.RawMessage, except string, o SendOptions, now time.Time) {
+	queued := 0
 	for _, p := range m.ownerDevices() {
 		if p.ID != except && (o.Kind == "" || o.Kind == p.Kind) {
-			m.sendWith(p, typ, body, o, now)
+			po := o
+			if queued >= MaxCopyDevices && !m.stateFits(0) {
+				// §7.5: a vault from before the cap with more than 16 apps
+				// and desktops queues copies for 16 of them; the others get
+				// theirs from memory and read the conversation again at
+				// their next opening.
+				po.MemoryOnly = true
+			} else if !o.MemoryOnly {
+				queued++
+			}
+			m.sendWith(p, typ, body, po, now)
 		}
 	}
 }
@@ -1149,6 +1226,11 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
 func (m *Manager) housekeeping(now time.Time) {
+	m.endRemovalNotices(now) // §7.4: a removal notice's end
+	m.serveOwed(now)         // §7.5: what is owed, while there is room
+	m.retryWithdrawals(now)  // §7.5: withdrawals whose record says "not told"
+	m.retryOwedRevokes(now)  // §7.5: denials whose record says "not taken"
+	m.stateWarn(now)         // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {
@@ -1198,6 +1280,7 @@ func (m *Manager) housekeeping(now time.Time) {
 			}
 		}
 	}
+	rekeys := []*Peer{}
 	for _, p := range m.allPeers() {
 		m.tickDemoted(p, now)
 		m.tickFallback(p, now) // 0.100.4 §6.3.1: a deferred fallback, once its hold ends
@@ -1217,10 +1300,28 @@ func (m *Manager) housekeeping(now time.Time) {
 			continue
 		}
 		if kr := m.sessions[p.ID]; kr != nil && kr.Current() != nil && kr.Current().NeedsRekey(now) {
-			m.startRekey(p, now)
+			rekeys = append(rekeys, p)
 		}
 	}
+	// §7.5: each is admitted within the ceiling or owed: the contacts heard
+	// from most recently first (they answer and free the room soonest),
+	// among equals the longest overdue. Reconnects first (a contact whose
+	// token ended cannot be reached; one waiting for a rekey still can),
+	// then the rekeys.
 	m.refreshHeld(now)
+	sort.SliceStable(rekeys, func(i, j int) bool {
+		a, b := rekeys[i], rekeys[j]
+		if !a.LastActiveAt.Equal(b.LastActiveAt) {
+			return a.LastActiveAt.After(b.LastActiveAt)
+		}
+		return m.sessions[a.ID].Current().Created().Before(m.sessions[b.ID].Current().Created())
+	})
+	for _, p := range rekeys {
+		if p.Kind == KindConnection && (p.Standing.Token == "" || !now.Before(p.Standing.Exp)) {
+			continue // its reconnect makes the new epoch
+		}
+		m.startRekey(p, now) // §7.5: admitted there, or owed
+	}
 	if !m.holdAnswers {
 		m.sendHeldAnswers(now) // §10.4.1: the neutral answers that are due
 	}
@@ -1535,4 +1636,37 @@ func (m *Manager) dropHeldVolatile(p *Peer) {
 		m.volatile[i] = nil
 	}
 	m.volatile = kept
+}
+
+// removalNoticeLife is how long a connection.removed is tried (§7.4): the
+// outbox's usual end.
+const removalNoticeLife = 14 * 24 * time.Hour
+
+// endRemovalNotices ends the removal notices tried for removalNoticeLife
+// without reaching the relay, audited undelivered_removed (§7.4, §8.3).
+func (m *Manager) endRemovalNotices(now time.Time) {
+	for _, e := range m.st.Outbox {
+		if e.Done || e.RemovedIK == nil || now.Sub(e.Created) <= removalNoticeLife {
+			continue
+		}
+		e.Done, e.Payload = true, nil
+		m.audit(now, "undelivered_removed", "")
+		m.dirty = true
+	}
+}
+
+// dropRemovalNotices drops the removal notices still waiting for p's
+// person (its identity or relay key) when the member adds it again: the
+// old notice must not end the new connection (§7.4).
+func (m *Manager) dropRemovalNotices(p *Peer, now time.Time) {
+	for _, e := range m.st.Outbox {
+		if e.Done || e.RemovedIK == nil {
+			continue
+		}
+		if suite.EqualPublic(e.RemovedIK, p.IK) || suite.EqualPublic(e.RemovedRelayPK, p.Relay.PK) {
+			e.Done, e.Payload = true, nil
+			m.audit(now, "removal_notice_superseded", p.ID)
+			m.dirty = true
+		}
+	}
 }

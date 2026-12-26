@@ -442,7 +442,7 @@ func TestHistoryLog(t *testing.T) {
 		t.Fatal("snapshot from another connection accepted")
 	}
 	// Delete a range, then everything by turning the log off.
-	o = ft.Call(f, h, t0.Add(10*time.Minute), "app", "location.history.delete", `{"to":"`+envelope.FormatTS(t0.Add(time.Minute))+`"}`).Obj(t)
+	o = ft.Call(f, h, t0.Add(10*time.Minute), "app", "location.history.delete", `{"to":"`+envelope.FormatTS(t0.Add(time.Minute))+`","through":"`+envelope.FormatTS(t0.Add(time.Hour))+`"}`).Obj(t)
 	if n, _ := o.Uint("deleted", 0, 100); n != 2 || len(f.d.Log) != 3 {
 		t.Fatal("range delete")
 	}

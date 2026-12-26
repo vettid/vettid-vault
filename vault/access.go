@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -333,7 +334,86 @@ func (m *Manager) endAccess(ctx context.Context, p *Peer, notify bool, reason, e
 // approval's id, or the error code the request was answered with instead
 // (limit, internal).
 func (m *Manager) hold(p *Peer, in *envelope.Inner, key string, volatile bool, a Approval, now time.Time) (id, code string) {
-	return m.holdAs(p, in, nil, key, volatile, a, now)
+	return m.holdAs(p, in, nil, key, volatile, a, now) // its room taken by holdRoom (§7.5)
+}
+
+// holdRoom's verdicts.
+const (
+	holdOK = iota
+	holdLater
+	holdFull
+	holdTooMany
+)
+
+// holdRoom admits a request about to be held on the sender's reserve, at
+// its held size (§7.5), and takes that room: holdLater when only the
+// estimate refuses (it comes again after the write).
+func (m *Manager) holdRoom(p *Peer, in *envelope.Inner) int {
+	n := 0
+	for _, h := range m.st.Held {
+		if h.DeviceID == p.ID {
+			n++
+		}
+	}
+	if n >= MaxHeldPerDevice {
+		return holdTooMany
+	}
+	// The gate has taken this message's own cost already: the hold is
+	// judged without it (so it is never counted twice, and a copy that
+	// comes again after the write is judged as the first was), and only
+	// the held copy's cost beyond it is taken.
+	held := m.stateInCostN(len(in.Body)) + stateMarkCost
+	inPart := m.size.connGrown != nil && !m.gateChargeGrownOnly // the gate charged its part too
+	m.size.grown -= m.gateCharge
+	if inPart {
+		m.size.connGrown[p.ID] -= m.gateCharge
+	}
+	ok, _, later := m.stateRoomReservePeek(p.ID, held)
+	m.size.grown += m.gateCharge
+	if inPart {
+		m.size.connGrown[p.ID] += m.gateCharge
+	}
+	if extra := max(held-m.gateCharge, 0); ok && extra > 0 {
+		m.stateCharge(extra)
+		if m.size.connGrown == nil {
+			m.size.connGrown = map[string]int{}
+		}
+		m.size.connGrown[p.ID] += extra
+	}
+	switch {
+	case ok:
+		return holdOK
+	case later:
+		return holdLater
+	}
+	return holdFull
+}
+
+// gateMeasured is the gate for what an approval starts (§7.5): its class,
+// its sender, its own size (its body as stored, at most, and its mark),
+// less the held copy it releases (held: its stored bytes), at least a
+// mark; taken when it fits. Only the estimate refusing does not stop it.
+// Past the limit its answer goes from memory.
+func (m *Manager) gateMeasured(p *Peer, in *envelope.Inner, held int) bool {
+	if !m.stateFits(0) {
+		m.stateNoCache = true
+	}
+	n := max(m.stateInCostN(len(in.Body))+stateMarkCost-(base64.StdEncoding.EncodedLen(held)+256), stateMarkCost)
+	var ok, later bool
+	switch gateClassIn(p.Kind, in, false, true) { // its own class: a step-up was held as a hold, it runs as itself
+	case gateKeep, gateRead:
+		m.stateCharge(n)
+		return true
+	case gateReserve:
+		ok, _, later = m.stateRoomReserve(p.ID, n)
+	default:
+		ok, _, later = m.stateRoomLater(p.ID, n)
+	}
+	if !ok && later {
+		m.stateCharge(n)
+		return true
+	}
+	return ok
 }
 
 // holdAs is hold with the request's stored bytes given: [stored] when not
@@ -507,6 +587,10 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 		code = "session_required"
 	case !m.credentialReady():
 		code = "credential_required"
+	case !m.gateMeasured(p, in, len(h.Inner)):
+		// §7.5: what an approval starts goes through the gate anew.
+		code = "limit"
+		m.stateNoCache = true // §7.5: a refusal for room is answered from memory
 	}
 	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), ctx: ctx, now: now, inner: in, approved: true}
 	if p.Kind == KindAgent {
@@ -518,7 +602,10 @@ func (m *Manager) runHeld(ctx context.Context, h *HeldRequest, now time.Time) st
 	if code != "" {
 		var body json.RawMessage
 		if code == "credential_required" && m.credentialExists() {
-			body = NoHolderBody // a credential without a live holder (§3.5.9, 0.52.0)
+			body = json.RawMessage(NoHolderBody) // a credential without a live holder (§3.5.9, 0.52.0)
+		}
+		if code == "limit" {
+			body = limitBody("storage", m.stateLimit(), -1)
 		}
 		m.respondErrorBody(p, in, key, code, "", body, now)
 		return code

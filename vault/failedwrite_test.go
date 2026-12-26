@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"slices"
 	"testing"
 	"time"
 
@@ -127,7 +128,7 @@ func TestFailedWriteThenLaterWriteSendsStored(t *testing.T) {
 	d := newDevFixture(t)
 	_ = d.responses(t)
 	failWrites(d, 1)
-	if err := d.send("vault.status", []byte(`{}`)); err == nil {
+	if err := d.send("settings.set", []byte(`{}`)); err == nil {
 		t.Fatal("the batch's write did not fail")
 	}
 	d.m.mu.Lock()
@@ -136,11 +137,14 @@ func TestFailedWriteThenLaterWriteSendsStored(t *testing.T) {
 	if got := d.responses(t); len(got) != 0 {
 		t.Fatalf("sent before a write stored it: %v", typesOf(got))
 	}
+	d.m.mu.Lock()
+	d.m.nextWriteTry = time.Time{} // §7.5: the write's backoff over
+	d.m.mu.Unlock()
 	if err := d.send("device.list", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	got := typesOf(d.responses(t))
-	if len(got) != 2 || got[0] != "vault.status" || got[1] != "device.list" {
+	if len(got) != 2 || got[0] != "settings.set" || got[1] != "device.list" {
 		t.Fatalf("after the later write: %v", got)
 	}
 	d.m.mu.Lock()
@@ -224,6 +228,9 @@ func TestFailedLockReportsStoredHeader(t *testing.T) {
 				t.Fatal("the write did not fail")
 			}
 			h := d.storedHeader()
+			// §7.5: a refused write is reported to the host at once
+			// (alarm.state_unsaved); the rest waits as before.
+			evs = slices.DeleteFunc(evs, func(ev LifecycleEvent) bool { return ev.Event == "alarm.state_unsaved" })
 			if len(evs) != 1 || evs[0].Event != "locked" {
 				t.Fatalf("lifecycle %+v", evs)
 			}
@@ -253,14 +260,14 @@ func TestFailedWriteThenDeleteSendsAllQueued(t *testing.T) {
 	d := newDevFixture(t)
 	_ = d.responses(t)
 	failWrites(d, 1<<20)
-	if err := d.send("vault.status", []byte(`{}`)); err == nil {
+	if err := d.send("settings.set", []byte(`{}`)); err == nil {
 		t.Fatal("the batch's write did not fail")
 	}
 	if err := d.m.Delete(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := typesOf(d.responses(t))
-	if len(got) != 2 || got[0] != "vault.status" || got[1] != "device.unlinked" {
+	if len(got) != 2 || got[0] != "settings.set" || got[1] != "device.unlinked" {
 		t.Fatalf("sent at the deletion: %v", got)
 	}
 }
@@ -404,14 +411,14 @@ func TestLockStoresAndSendsBeforeLocking(t *testing.T) {
 	d := newDevFixture(t)
 	_ = d.responses(t)
 	failWrites(d, 1)
-	if err := d.send("vault.status", []byte(`{}`)); err == nil {
+	if err := d.send("settings.set", []byte(`{}`)); err == nil {
 		t.Fatal("the batch's write did not fail")
 	}
 	if err := d.m.Lock(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	got := typesOf(d.responses(t))
-	if len(got) != 2 || got[0] != "vault.status" || got[1] != "vault.locking" {
+	if len(got) != 2 || got[0] != "settings.set" || got[1] != "vault.locking" {
 		t.Fatalf("sent by the lock: %v", got)
 	}
 }
@@ -442,6 +449,9 @@ func TestFailedWriteKeepsReportsPending(t *testing.T) {
 			d.m.opt.Store = fs
 			early := false
 			d.m.opt.Lifecycle = func(ev LifecycleEvent) {
+				if ev.Event == "alarm.state_unsaved" {
+					return // §7.5: a refused write is reported at once, by design
+				}
 				count[ev.Event]++
 				if ev.Event == EventAppKey {
 					keys = append(keys, ev.AppKey)
@@ -468,9 +478,14 @@ func TestFailedWriteKeepsReportsPending(t *testing.T) {
 				if err := d.m.Lock(context.Background()); err != nil {
 					t.Fatal(err)
 				}
-			} else if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
-				// An idle batch: nothing collected, the write is still owed.
-				t.Fatal(err)
+			} else {
+				d.m.mu.Lock()
+				d.m.nextWriteTry = time.Time{} // §7.5: the write's backoff over
+				d.m.mu.Unlock()
+				if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, nil); err != nil {
+					// An idle batch: nothing collected, the write is still owed.
+					t.Fatal(err)
+				}
 			}
 			alarm := "alarm." + AlarmCredentialClone
 			if count[EventAppKey] != 1 || !bytes.Equal(keys[0], k) || count[alarm] != 1 || count[EventAccountName] != 1 {

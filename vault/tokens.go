@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -60,6 +61,11 @@ func (m *Manager) mintReconnect(p *Peer, now time.Time, acc []IssuedToken) (stri
 }
 
 func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth.Quota, now time.Time, acc []IssuedToken) (string, []IssuedToken, error) {
+	if !m.issuedRoom(p, kind, acc, now) && m.mintStrict {
+		// §7.5: at most MaxIssuedPerKind records a peer and kind; only a
+		// peer's own refresh is refused for it (too_soon).
+		return "", acc, errIssuedFull
+	}
 	jti := m.newID(now)
 	// §7.1 (0.32.0, release A): the standing tokens of the vault's own
 	// app carry owner_device; no other token does (not a request,
@@ -164,17 +170,38 @@ func (m *Manager) latestIssued(peer, kind string) *IssuedToken {
 // (§7.2 "On unlock" steps 1-2; also run periodically).
 func (m *Manager) remintIssued(now time.Time) {
 	for _, p := range m.allPeers() {
-		if p.State != PeerActive {
-			continue
-		}
-		if t := m.latestIssued(p.ID, TokStanding); t == nil || t.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow {
-			m.issueTo(p, TokStanding, now)
-		}
-		if p.Kind == KindConnection {
-			if t := m.latestIssued(p.ID, TokReconnect); t == nil || handshake.ReconnectRemintDue(t.Exp, now) {
-				m.issueTo(p, TokReconnect, now)
-			}
-		}
+		m.remintFor(p, now)
+	}
+}
+
+// remintFor re-mints p's tokens that are due (remintIssued), admitted
+// within the ceiling or owed (§7.5). None for a contact whose token from
+// it has ended: it cannot be reached until its reconnect, which mints
+// them anew.
+func (m *Manager) remintFor(p *Peer, now time.Time) {
+	if p.State != PeerActive {
+		return
+	}
+	if p.Kind == KindConnection && (p.Standing.Token == "" || !now.Before(p.Standing.Exp)) {
+		return
+	}
+	standing := func() bool {
+		t := m.latestIssued(p.ID, TokStanding)
+		return t == nil || t.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow
+	}()
+	reconnect := p.Kind == KindConnection && func() bool {
+		t := m.latestIssued(p.ID, TokReconnect)
+		return t == nil || handshake.ReconnectRemintDue(t.Exp, now)
+	}()
+	if !standing && !reconnect || !m.admit(p, owedTokens, costTokens, now) {
+		return
+	}
+	defer m.admitted(p)()
+	if standing {
+		m.issueTo(p, TokStanding, now)
+	}
+	if reconnect {
+		m.issueTo(p, TokReconnect, now)
 	}
 }
 
@@ -206,26 +233,49 @@ func (m *Manager) issueToMarked(p *Peer, kind string, prompt bool, now time.Time
 // refreshHeld asks peers for fresh standing tokens when ours have < 3 days
 // left (§7.2), and starts reconnects for connections whose token expired.
 func (m *Manager) refreshHeld(now time.Time) {
-	for _, p := range m.allPeers() {
+	// §7.5: the contacts heard from most recently first (past the limit
+	// they take the places first).
+	peers := m.allPeers()
+	sort.SliceStable(peers, func(i, j int) bool { return peers[i].LastActiveAt.After(peers[j].LastActiveAt) })
+	for _, p := range peers {
 		if p.State != PeerActive || p.Standing.Token == "" && p.Kind != KindConnection || m.bWaitsFor(p, now) {
 			continue // B waits for the batch's messages (tickPendingB) and decides first
 		}
 		if p.Standing.Token == "" || !now.Before(p.Standing.Exp) {
 			// Expired, or (0.88.2 §8.6) none held after a token_revoked;
-			// not while carried tokens wait (0.88.2 §6.3.1).
+			// not while carried tokens wait (0.88.2 §6.3.1). §7.5: its
+			// reconnect is admitted, or owed.
 			if p.Kind == KindConnection {
 				m.noStandingReconnect(p, now)
 			}
 			continue
 		}
-		if p.Standing.Exp.Sub(now) < HolderRefreshBelow && m.quotaWaits(p.ID) {
-			m.askQuotaRefresh(p, now) // the refresh that passes the quota wait (§8.6)
-		} else if p.Standing.Exp.Sub(now) < HolderRefreshBelow && !m.requestPending(p.ID, tokenRefreshType) {
-			if id := m.sendTo(p, tokenRefreshType, peerwire.TokenRefreshBody(), now); id != "" {
-				m.requests[id] = p.ID
-				m.requestTypes[id] = tokenRefreshType
-			}
+		if p.Standing.Exp.Sub(now) >= HolderRefreshBelow {
+			continue
 		}
+		m.refreshFor(p, now)
+	}
+}
+
+// refreshFor asks p for a fresh standing token (refreshHeld), admitted
+// within the ceiling or owed (§7.5).
+func (m *Manager) refreshFor(p *Peer, now time.Time) {
+	if p.State != PeerActive || p.Standing.Token == "" || !now.Before(p.Standing.Exp) {
+		return
+	}
+	waits := m.quotaWaits(p.ID)
+	if !waits && m.requestPending(p.ID, tokenRefreshType) {
+		return
+	}
+	if !m.admit(p, owedRefresh, costRefresh, now) {
+		return
+	}
+	defer m.admitted(p)()
+	if waits {
+		m.askQuotaRefresh(p, now) // the refresh that passes the quota wait (§8.6)
+	} else if id := m.sendTo(p, tokenRefreshType, peerwire.TokenRefreshBody(), now); id != "" {
+		m.requests[id] = p.ID
+		m.requestTypes[id] = tokenRefreshType
 	}
 }
 
@@ -437,19 +487,31 @@ func (m *Manager) subDenied(pk ed25519.PublicKey) bool {
 
 // denyJTI revokes one token (§7.4: invites and pairings).
 func (m *Manager) denyJTI(jti string, now time.Time) {
+	taken := m.queueRevoke("jti", jti, now)
 	for i := range m.st.Issued {
 		if m.st.Issued[i].JTI == jti {
 			m.st.Issued[i].Denied = true
+			m.st.Issued[i].RevokeOwed = !taken // §7.5: the record's mark counts until the queue takes it
 		}
 	}
-	m.queueRevoke("jti", jti, now)
+}
+
+// retryOwedRevokes queues again each revocation the queue did not take
+// (§7.5). With m.mu held, at housekeeping.
+func (m *Manager) retryOwedRevokes(now time.Time) {
+	for i := range m.st.Issued {
+		if t := &m.st.Issued[i]; t.RevokeOwed && m.queueRevoke("jti", t.JTI, now) {
+			t.RevokeOwed = false
+			m.dirty = true
+		}
+	}
 }
 
 // pruneIssued drops registry entries long past expiry.
 func (m *Manager) pruneIssued(now time.Time) {
 	kept := m.st.Issued[:0]
 	for _, t := range m.st.Issued {
-		if now.Sub(t.Exp) < 30*24*time.Hour {
+		if now.Sub(t.Exp) < 30*24*time.Hour || t.RevokeOwed { // §7.5: not before the relay has its denial
 			kept = append(kept, t)
 		}
 	}

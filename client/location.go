@@ -167,8 +167,10 @@ func (d *Device) LocationHistoryList(ctx context.Context, from, to time.Time, af
 
 // LocationHistoryDelete deletes the log's positions in a range (zero
 // bounds: open; both zero: everything) and returns how many.
-func (d *Device) LocationHistoryDelete(ctx context.Context, from, to time.Time) (uint64, error) {
-	o, err := d.Op(ctx, "location.history.delete", historyRange(from, to, "", 0, ""))
+func (d *Device) LocationHistoryDelete(ctx context.Context, from, to, through time.Time) (uint64, error) {
+	b := historyRange(from, to, "", 0, "")
+	b["through"] = envelope.FormatTS(through) // VAULT-MESSAGING §7.5: the newest sample listed
+	o, err := d.Op(ctx, "location.history.delete", b)
 	defer wipeParsed(o) // the response body, parsed: nothing here keeps a slice of it
 	if err != nil {
 		return 0, err

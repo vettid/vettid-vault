@@ -1,0 +1,448 @@
+package vault
+
+import (
+	"context"
+	"errors"
+	"github.com/vettid/vettid-vault/vms/peerwire"
+	"sort"
+	"strconv"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/strictjson"
+)
+
+// One ceiling on the whole state (VAULT-MESSAGING §7.5, card GC #34225).
+//
+// The state, as the gate estimates it (as last measured, plus everything
+// taken in since, queued work included), has one ceiling, C: the
+// member's content limit, the fixed terms (the reserves, the copies for
+// the devices, the strangers' requests) and the upkeep band U. Content is
+// gated at the limit and at C. Work the vault starts or fans out by
+// itself is stored only while the total stays within C (admit);
+// otherwise the contact or device gets an owed mark, a few bytes,
+// served by housekeeping while there is room. What a device can read
+// again goes from memory above C. What must not be lost is stored within
+// the margin M above C, and past it becomes an owed mark too.
+
+const (
+	// stateUpkeepBand (U) is what the vault's own work may use above the
+	// content limit and the terms.
+	stateUpkeepBand = 3 << 20
+	// stateMustMargin (M) is what must not be lost may use above C.
+	stateMustMargin = 3 << 20
+	// stateHeardWithin: a contact heard from within this may use the whole
+	// band; any other only up to C − U/2 (stateQuietShare of it), so that
+	// silent contacts hold at most half the band and are still tried.
+	stateHeardWithin = 3 * 24 * time.Hour
+	stateQuietShare  = 2 // U / stateQuietShare is kept from the others
+)
+
+// The kinds of owed work, in Peer.Owed.
+const (
+	owedReconnect uint16 = 1 << iota
+	owedRekey
+	owedTokens
+	owedRefresh
+	owedIdentity
+	owedWithdraw
+)
+
+// The bounds of each kind of work as stored, answers included
+// (TestStateWorkCosts measures each).
+const (
+	costRekey     = 22 << 10
+	costReconnect = 24 << 10
+	costPeerHS    = 24 << 10 // a contact's own rekey or reconnect, answered here
+	costTokens    = 8 << 10
+	costRefresh   = 4 << 10
+	costIdentity  = 34 << 10
+)
+
+// stateTerms are the fixed terms above the content limit.
+func stateTerms() int {
+	m := &Manager{}
+	return stateAllReserve + stateAppReserve + MaxCopyDevices*(m.outboxCost(245760+64)+stateDeviceRecord) + stateUnlockHeadroom +
+		MaxRequests*stateRequestCost
+}
+
+// stateCeiling is C.
+func (m *Manager) stateCeiling() int {
+	if m.opt.StateCeiling > 0 {
+		return m.opt.StateCeiling
+	}
+	return m.stateLimit() + stateTerms() + stateUpkeepBand
+}
+
+// stateUsed is the state as last measured, a contact's standing upkeep
+// (retired epochs, token records) counted as stateStandingCost a contact
+// instead of
+// its measured bytes (§7.5): it is never less than the real size, and the
+// standing upkeep counts under the limit, not in the band.
+func (m *Manager) stateUsed() int {
+	if m.acct.measured == nil {
+		return m.size.used
+	}
+	// §7.5: content's account, real bytes: the state less the other
+	// accounts as measured.
+	return m.size.used - (m.acct.measured.sum() - m.acct.measured.total[AcctContent]) + m.acct.unused
+}
+
+// stateMargin is M.
+func (m *Manager) stateMargin() int {
+	if m.opt.StateMargin > 0 {
+		return m.opt.StateMargin
+	}
+	return stateMustMargin
+}
+
+// stateTotal is the gate's estimate of the whole state, as counted.
+func (m *Manager) stateTotal() int { return m.stateUsed() + m.size.grown }
+
+// admit is the one question every path asks before it stores work the
+// vault starts or fans out by itself, or a contact's own rekey or
+// reconnect: true, with cost taken, while the total stays within C;
+// otherwise p is owed kind and nothing is stored. With m.mu held.
+func (m *Manager) admit(p *Peer, kind uint16, cost int, now time.Time) bool {
+	if p == nil {
+		return true
+	}
+	if m.admitting == p.ID {
+		return true // inside work already admitted for p (an identity's telling)
+	}
+	limit := m.accountBound(AcctOwn)
+	if p.HeardAt.IsZero() || now.Sub(p.HeardAt) > stateHeardWithin {
+		limit /= stateQuietShare // not heard from lately: half of own work's account
+	}
+	if m.acctUsed(AcctOwn)+cost <= limit {
+		return true // a check: the door charges the work's real bytes as it is stored
+	}
+	m.oweWork(p, kind, now)
+	return false
+}
+
+// heard notes that something of p's opened (§7.5), to the minute.
+func (m *Manager) heard(p *Peer, now time.Time) {
+	if p == nil {
+		return
+	}
+	if t := now.UTC().Truncate(time.Minute); !t.Equal(p.HeardAt) {
+		p.HeardAt = t
+		m.dirty = true
+	}
+}
+
+// admitted marks the work for p admitted until the returned function
+// runs: within it, what the work stores for p (its tokens, its messages,
+// its nested rekey or reconnect) is not judged again. Use:
+//
+//	if !m.admit(p, kind, cost, now) { return }
+//	defer m.admitted(p)()
+func (m *Manager) admitted(p *Peer) func() {
+	prev, prevClass := m.admitting, m.class
+	m.admitting, m.class = p.ID, msgClass{acct: AcctOwn, peer: p.ID}
+	return func() { m.admitting, m.class = prev, prevClass }
+}
+
+// oweWork marks p as owed kind. With m.mu held.
+func (m *Manager) oweWork(p *Peer, kind uint16, now time.Time) {
+	if p.Owed&kind == kind {
+		return
+	}
+	p.Owed |= kind
+	if p.OwedAt.IsZero() {
+		p.OwedAt = now.UTC()
+	}
+	m.dirty = true
+}
+
+// mustStore are the messages that must not be lost: stored within C + M,
+// and past it owed (withdrawals) or, for a removal, stored always.
+var mustStore = map[string]bool{
+	"data.revoked": true, "location.stopped": true, "connection.approved": true,
+}
+
+// stateRoomFor decides where a message of typ to p goes (sendWith): ""
+// to store it, "memory" to send it from memory, "owe" to owe it,
+// "refuse" not to send it (a feature's fan-out keeps it pending and
+// tries again: its own owed mark).
+func (m *Manager) stateRoomFor(p *Peer, typ string, cost int, answer bool) string {
+	if m.admitting == p.ID || m.stateTotal()+cost <= m.stateCeiling() {
+		return "" // within C, or part of work admitted already
+	}
+	switch {
+	case p.Kind != KindConnection || answer:
+		return "memory" // a device or an agent can read it again; an answer is sent once
+	case typ == "connection.removed" && (m.st == nil || m.st.Deleting == nil):
+		return "" // stored always: the removal frees more than it takes
+	case (mustStore[typ] || typ == "connection.removed") && p.Kind == KindConnection:
+		// A deletion's notices too: past C + M they are owed, and its
+		// delivery step sends them from memory (deliverOwed).
+		if m.stateTotal()+cost <= m.stateCeiling()+m.stateMargin() {
+			return ""
+		}
+		return "owe"
+	}
+	return "refuse"
+}
+
+// serveOwed serves the owed marks while there is room: reconnects first,
+// then the contacts heard from most recently, then the oldest marks.
+// Each kind runs its own path, which asks admit again; a peer whose work
+// does not fit keeps the rest owed, and the next is tried (one heard from
+// may fit where a quiet one does not). With m.mu held, at housekeeping.
+func (m *Manager) serveOwed(now time.Time) {
+	var owed []*Peer
+	for _, p := range m.allPeers() {
+		if p.Owed != 0 {
+			owed = append(owed, p)
+		}
+	}
+	if len(owed) == 0 {
+		return
+	}
+	sort.SliceStable(owed, func(i, j int) bool {
+		a, b := owed[i], owed[j]
+		if ra, rb := a.Owed&owedReconnect != 0, b.Owed&owedReconnect != 0; ra != rb {
+			return ra
+		}
+		if !a.HeardAt.Equal(b.HeardAt) {
+			return a.HeardAt.After(b.HeardAt) // the clock admit judges by
+		}
+		return a.OwedAt.Before(b.OwedAt)
+	})
+	for _, p := range owed {
+		rest, since := p.Owed, p.OwedAt
+		p.Owed, p.OwedAt, m.dirty = 0, time.Time{}, true
+		for _, k := range owedOrder {
+			if rest&k == 0 {
+				continue
+			}
+			rest &^= k
+			m.serveKind(p, k, now)
+			if p.Owed&k != 0 {
+				p.Owed |= rest // no room: this and what is left stay owed
+				p.OwedAt = since
+				break
+			}
+		}
+	}
+}
+
+// owedOrder is the order in which one peer's owed kinds are served.
+var owedOrder = []uint16{owedIdentity, owedReconnect, owedRekey, owedTokens, owedRefresh, owedWithdraw} // the new identity first, then the reconnect
+
+// serveKind runs the path of one owed kind for p.
+func (m *Manager) serveKind(p *Peer, k uint16, now time.Time) {
+	switch k {
+	case owedReconnect:
+		if p.Kind == KindConnection && p.State != PeerPending {
+			m.startReconnect(p, now)
+		}
+	case owedIdentity:
+		m.tellRotation(p, false, now)
+	case owedRekey:
+		m.startRekey(p, now)
+	case owedTokens:
+		m.remintFor(p, now)
+	case owedRefresh:
+		m.refreshFor(p, now)
+	case owedWithdraw:
+		// A deletion's notice, marked: sent by its delivery step
+		// (deliverOwed), never here.
+		p.Owed |= owedWithdraw
+	}
+}
+
+// deliverOwed is a deletion's step 2 for what is owed (§12.5, §7.5): the
+// withdrawals and notices that did not fit go from memory, nothing being
+// stored any more, then the outbox is drained again; within the step's
+// own bound (step2Context). With m.mu held.
+func (m *Manager) deliverOwed(ctx context.Context) {
+	now := m.now()
+	sent := false
+	for _, p := range m.allPeers() {
+		if p.Owed&owedWithdraw == 0 || p.Kind != KindConnection {
+			continue
+		}
+		if m.sendWith(p, peerwire.TypeConnectionRemoved, peerwire.ConnectionRemovedBody(), SendOptions{MemoryOnly: true}, now) != "" {
+			sent = true
+		}
+		p.Owed &^= owedWithdraw
+	}
+	if sent {
+		m.drainOutbox(ctx)
+	}
+}
+
+// tellRotation tells p of the vault's identity rotation (§3.4, S5, S8):
+// identity.rotate, then a reconnect again if S5 abandoned one, then a
+// rekey under the new keys, admitted together within the ceiling or owed
+// (§7.5). Until p is told, its current epoch carries messages both ways
+// as before: nothing toward it is signed with the new identity key, and
+// its rekey waits with the mark. A rekey started under the old keys was
+// dropped already (S5): one under the old keys could not finish, and
+// this is what keeps a rekey from signing with the old ik after the
+// rotation. A reconnect or connection handshake begun before it still
+// signs its hs.fin with the old ik its hs.init named, which the responder
+// verifies; that is fine. With m.mu held.
+func (m *Manager) tellRotation(p *Peer, reconnect bool, now time.Time) {
+	if p.State != PeerActive {
+		return
+	}
+	if !m.admit(p, owedIdentity, costIdentity, now) {
+		if reconnect {
+			m.oweWork(p, owedReconnect, now)
+		}
+		return
+	}
+	defer m.admitted(p)()
+	// S8 (0.86.0): `rotations` carries the whole chain since the signer of
+	// the epoch it travels in, `rotation` the newest link.
+	body := m.identityRotateBody(p)
+	if body == nil && len(m.st.Rotations) > 0 {
+		body = strictjson.NewBuilder().Raw("rotation", m.st.Rotations[len(m.st.Rotations)-1]).Bytes()
+	}
+	if body != nil {
+		m.sendTo(p, "identity.rotate", body, now)
+	}
+	if reconnect {
+		m.startReconnect(p, now) // again, under the new ik, after identity.rotate
+	}
+	m.startRekey(p, now)
+}
+
+// noteRetiredCapped counts the retired epochs the keyrings dropped at
+// handshake.MaxRetired (§7.5), without naming the contact: one internal
+// note per write that saw any, its count in the ref. With m.mu held.
+func (m *Manager) noteRetiredCapped(now time.Time) {
+	n := 0
+	for _, kr := range m.sessions {
+		n += kr.TakeCapped()
+	}
+	if n > 0 && m.st != nil {
+		m.st.Audit = append(m.st.Audit, AuditEntry{At: now, Event: "retired_epoch_capped", Ref: strconv.Itoa(n)})
+		if l := len(m.st.Audit); l > AuditMax {
+			m.st.Audit = append([]AuditEntry(nil), m.st.Audit[l-AuditMax:]...)
+		}
+	}
+}
+
+// MaxIssuedPerKind is the most token records the vault keeps for one peer
+// and kind (§7.5): it bounds what a peer that asks for fresh tokens as
+// often as it may can make the vault keep.
+const MaxIssuedPerKind = 4
+
+// errIssuedFull: a peer's records of a kind are all still needed; no new
+// token is minted (a refresh is answered too_soon).
+var errIssuedFull = errors.New("vault: token records full")
+
+// issuedRoom makes room for a token of kind for p (with acc, minted in the
+// same step and not yet recorded), on every path (§7.5): at most
+// MaxIssuedPerKind live records a peer and kind. Records that ended, and
+// denied ones whose denial the relay has (none queued or owed), are
+// dropped; past the cap the oldest live one is denied, never one §6.3.1
+// protects (of an open handshake, of the newest handshake, the newest
+// re-mint). Only a peer's own refresh (mintStrict) is refused when nothing
+// can be denied. With m.mu held.
+func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.Time) bool {
+	pending := map[string]bool{}
+	for _, e := range m.st.Outbox {
+		if e != nil && !e.Done && e.Op == OpRevoke && e.Kind == "jti" {
+			pending[e.Value] = true
+		}
+	}
+	open := map[string]bool{}
+	for _, og := range m.st.Outgoing {
+		for _, t := range og.Issued {
+			open[t.JTI] = true
+		}
+	}
+	for _, aw := range m.st.Awaiting {
+		for _, t := range aw.Issued {
+			open[t.JTI] = true
+		}
+	}
+	kept := m.st.Issued[:0]
+	for _, t := range m.st.Issued {
+		gone := t.PeerID == p.ID && t.Kind == kind &&
+			(!now.Before(t.Exp) && !t.RevokeOwed || t.Denied && !pending[t.JTI] && !t.RevokeOwed)
+		if !gone {
+			kept = append(kept, t)
+		}
+	}
+	if len(kept) != len(m.st.Issued) {
+		m.st.Issued, m.dirty = kept, true
+	}
+	live, newestHS, newestRemint := []int{}, -1, -1
+	for i, t := range m.st.Issued {
+		if t.PeerID != p.ID || t.Kind != kind || t.Denied {
+			continue
+		}
+		live = append(live, i)
+		if t.Handshake {
+			if newestHS < 0 || t.Exp.After(m.st.Issued[newestHS].Exp) {
+				newestHS = i
+			}
+		} else if newestRemint < 0 || t.Exp.After(m.st.Issued[newestRemint].Exp) {
+			newestRemint = i
+		}
+	}
+	n := len(live)
+	for _, t := range acc {
+		if t.PeerID == p.ID && t.Kind == kind {
+			n++
+		}
+	}
+	sort.Slice(live, func(a, b int) bool { return m.st.Issued[live[a]].Exp.Before(m.st.Issued[live[b]].Exp) })
+	for _, i := range live {
+		if n < MaxIssuedPerKind {
+			return true
+		}
+		t := m.st.Issued[i]
+		if i == newestHS || i == newestRemint || open[t.JTI] {
+			continue // §6.3.1 protects it
+		}
+		m.denyJTI(t.JTI, now)
+		n--
+	}
+	return n < MaxIssuedPerKind || !m.mintStrict
+}
+
+// withdrawTypes are the member's withdrawals and removals (M, §7.5).
+var withdrawTypes = map[string]bool{
+	"data.revoked": true, "location.stopped": true, "connection.approved": true, "connection.removed": true,
+}
+
+// classify is a message's class at the door (§7.5): a device's copy in the
+// copies term; work admitted for its peer in own work; a member's
+// withdrawal or removal in M; anything else to a contact or an agent in
+// that peer's content.
+func (m *Manager) classify(p *Peer, typ string) msgClass {
+	switch {
+	case p.Kind == KindApp || p.Kind == KindDesktop:
+		return msgClass{acct: AcctCopies}
+	case m.admitting == p.ID:
+		return msgClass{acct: AcctOwn, peer: p.ID}
+	case p.Kind == KindConnection && withdrawTypes[typ]:
+		return msgClass{acct: AcctWithdraw, peer: p.ID}
+	}
+	return msgClass{acct: AcctContent, peer: p.ID}
+}
+
+// WithdrawRetrier is implemented by features that keep a "not told" mark
+// on a record whose withdrawal the queue did not take (§7.5): a grant's
+// revocation, a share's stop. RetryWithdrawals sends them again and
+// clears each mark only once the queue took its notice.
+type WithdrawRetrier interface {
+	RetryWithdrawals(s *Session)
+}
+
+// retryWithdrawals asks each WithdrawRetrier to send what it owes. With
+// m.mu held, at housekeeping.
+func (m *Manager) retryWithdrawals(now time.Time) {
+	for _, f := range m.features {
+		if r, ok := f.(WithdrawRetrier); ok {
+			r.RetryWithdrawals(m.session(now))
+		}
+	}
+}

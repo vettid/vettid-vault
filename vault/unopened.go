@@ -258,7 +258,7 @@ func (m *Manager) queueUnopened(p *Peer, now time.Time) bool {
 	}
 	ep := kr.Current().ID()
 	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, InnerID: in.ID,
-		Type: unopenedType, Unopened: &UnopenedNotice{Mailbox: mb, IDs: ids, Epoch: slices.Clone(ep[:])}}, now)
+		Type: unopenedType, Unopened: &UnopenedNotice{Mailbox: mb, IDs: ids, Epoch: slices.Clone(ep[:])}, Acct: AcctContent, For: p.ID}, now)
 	u.Owed = rest
 	for _, o := range ids {
 		u.Told = append(u.Told, UnopenedID{Mailbox: o.Mailbox, MsgID: o.MsgID, At: now.UTC()})
@@ -714,6 +714,7 @@ func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.T
 	} else {
 		e.Payload = raw
 	}
+	e.Acct, e.For = AcctContent, p.ID // a resend is content (§7.5)
 	m.queueDeposit(e, now)
 	m.auditRef(now, "unopened_resend", p.ID, k.InnerID)
 }

@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -55,13 +56,31 @@ func initKey(th1 [32]byte) string { return hex.EncodeToString(th1[:]) }
 
 // initAnswered reports whether a reconnect hs.init with this transcript hash
 // was answered already.
-func (m *Manager) initAnswered(th1 [32]byte) bool {
-	_, ok := m.st.SeenInit[initKey(th1)]
+func (m *Manager) initAnswered(peer string, th1 [32]byte) bool {
+	for _, acct := range []Account{AcctContent, AcctSpare, AcctEvidence} {
+		if _, ok := m.st.SeenInit[markKey(acct, peer, th1)]; ok {
+			return true
+		}
+	}
+	_, ok := m.st.SeenInit[initKey(th1)] // a mark from before §7.5's stamp
 	return ok
 }
 
-func (m *Manager) markInit(th1 [32]byte, now time.Time) {
-	m.st.SeenInit[initKey(th1)] = now
+// markKey is the mark's key: its contact, and the account of its answer
+// unless that is the contact's reservation.
+func markKey(acct Account, peer string, th1 [32]byte) string {
+	k := peer + "|" + initKey(th1)
+	if acct == AcctSpare || acct == AcctEvidence {
+		k = string(acct) + "|" + k
+	}
+	return k
+}
+
+// markInit marks th1 answered (kept as before, 16 days and 5 minutes),
+// in its answer's account (§7.5): the contact's reservation, the spare or
+// the evidence term. Its door took markSize with the answer.
+func (m *Manager) markInit(acct Account, peer string, th1 [32]byte, now time.Time) {
+	m.st.SeenInit[markKey(acct, peer, th1)] = now
 	m.dirty = true
 }
 
@@ -74,11 +93,37 @@ func (m *Manager) recordEpoch(p *Peer, id []byte, ownChain int, now time.Time) {
 		p.History = nil
 		return
 	}
+	before := historyBytes(p.History)
 	if n := len(p.History); n > 0 && p.History[n-1].Superseded.IsZero() {
 		p.History[n-1].Superseded = now
 	}
 	p.History = append(p.History, EpochRecord{ID: append([]byte(nil), id...), Activated: now, OwnChain: ownChain})
 	pruneHistory(p, now)
+	m.historyRoom(p, before)
+}
+
+// historyBytes is a history's size as stored.
+func historyBytes(h []EpochRecord) int {
+	b, _ := json.Marshal(h)
+	return len(b)
+}
+
+// historyRoom is a service's epoch history's door (§7.5): content in the
+// contact's quarter. What it grew by since before is taken, or the oldest
+// entries make room (the cap costs availability only, §6.6); the current
+// one is never dropped.
+func (m *Manager) historyRoom(p *Peer, before int) {
+	if m.acct.measured == nil {
+		return
+	}
+	grow := historyBytes(p.History) - before
+	if grow <= 0 || m.take(AcctContent, p.ID, grow) {
+		return
+	}
+	for len(p.History) > 1 && historyBytes(p.History) > before {
+		p.History = append([]EpochRecord(nil), p.History[1:]...)
+	}
+	m.acctGrow(AcctContent, p.ID, historyBytes(p.History)-before)
 }
 
 // pruneHistory drops the epochs superseded 35 days ago or more, the oldest
@@ -236,13 +281,25 @@ func (m *Manager) suspendFork(p *Peer, now time.Time) { m.suspendForkRef(p, "", 
 // feed item the app shows in the neutral wording ("<connection name> or
 // your vault may be running from an old copy. ..."), not §6.6's.
 func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
+	m.suspendWith(p, ref, "", now)
+}
+
+// suspendStorage suspends p because a verified identity link found no room
+// (§7.5): the same suspension as fork evidence (nothing sent or accepted,
+// handshakes abandoned, waiting messages told), with its own reason and
+// feed item; a new invitation replaces it, as any suspended connection.
+func (m *Manager) suspendStorage(p *Peer, now time.Time) {
+	m.suspendWith(p, "storage", "storage", now)
+}
+
+func (m *Manager) suspendWith(p *Peer, ref, reason string, now time.Time) {
 	if p.Fork != nil {
 		return
 	}
 	if p.Pending != nil {
 		m.abandonPending(p, "suspended", false, now)
 	}
-	p.Fork = &ForkSuspension{At: now.UTC()}
+	p.Fork = &ForkSuspension{At: now.UTC(), Reason: reason}
 	m.abandonHandshakes(p, true, true, now)
 	for _, e := range m.st.Outbox {
 		if e.PeerID == p.ID && !e.Done && p.Kind == KindConnection && memberDeposit(e) {
@@ -254,6 +311,10 @@ func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
 		}
 	}
 	m.dirty = true
+	if reason == "storage" {
+		m.record(Activity{Kind: "connection.suspended_storage", ConnectionID: p.ID, Ref: "storage", Audit: true, Feed: true, Priority: "high"}, now)
+		return
+	}
 	m.record(relayForkItem(p, Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: ref, Audit: true, Feed: true, Priority: "high"}), now)
 }
 

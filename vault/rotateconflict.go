@@ -92,6 +92,13 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 		// key (another would be the conflict above); only links from the
 		// current ik, an ancestor, or a key a seen link reaches, and at
 		// most MaxSeen of them.
+		if !m.seenRoom(p) {
+			// §7.5: no room to keep it, and since it could be what shows a
+			// second successor later, the connection is suspended (fail
+			// secure).
+			m.suspendStorage(p, now)
+			return false
+		}
 		p.Seen = append(p.Seen, r.Marshal())
 		m.dirty = true
 	}
@@ -122,6 +129,7 @@ func pruneSeen(p *Peer) {
 		}
 	}
 	p.Seen = kept
+	p.SeenTerm = min(p.SeenTerm, max(0, len(p.Seen)-1)) // §7.5: those just before the newest
 }
 
 func rejectedLink(p *Peer, r *handshake.Rotation) bool {

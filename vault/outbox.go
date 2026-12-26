@@ -1306,6 +1306,9 @@ func (m *Manager) housekeeping(now time.Time) {
 			continue
 		}
 		m.tickPending(p, now)
+		if p.Kind == KindConnection {
+			m.releaseTermLinks(p) // §7.5: the link term's links back to content once there is room
+		}
 		m.sweepCarried(p, now) // 0.88.2 §6.3.1: the carried tokens' bound
 		m.tickConfirm(p, now)
 		m.pruneEpochs(p, now)

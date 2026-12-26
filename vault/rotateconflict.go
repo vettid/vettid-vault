@@ -96,7 +96,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 			// §7.5: no room to keep it, and since it could be what shows a
 			// second successor later, the connection is suspended (fail
 			// secure).
-			m.suspendStorage(p, now)
+			m.suspendStorage(p, now, true, r)
 			return false
 		}
 		p.Seen = append(p.Seen, r.Marshal())

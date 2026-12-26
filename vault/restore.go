@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -288,12 +289,35 @@ func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
 // (§7.5): the same suspension as fork evidence (nothing sent or accepted,
 // handshakes abandoned, waiting messages told), with its own reason and
 // feed item; a new invitation replaces it, as any suspended connection.
-func (m *Manager) suspendStorage(p *Peer, now time.Time) {
+func (m *Manager) suspendStorage(p *Peer, now time.Time, seen bool, refused ...*handshake.Rotation) {
+	if m.resumeTry {
+		m.resumeFailed = true // a return that finds no room: the suspension it tried to end stays
+		return
+	}
+	had := p.Fork != nil
 	m.suspendWith(p, "storage", "storage", now)
+	if f := p.Fork; f != nil && f.Reason == "storage" && !had {
+		for _, r := range refused {
+			if len(f.Refused) < maxRefusedLinks {
+				f.Refused = append(f.Refused, RefusedLink{OldIK: append([]byte(nil), r.OldIK...), NewIK: append([]byte(nil), r.NewIK...), Seen: seen})
+			}
+		}
+	}
 }
+
+// maxRefusedLinks bounds the links a storage suspension names.
+const maxRefusedLinks = 8
 
 func (m *Manager) suspendWith(p *Peer, ref, reason string, now time.Time) {
 	if p.Fork != nil {
+		if p.Fork.Reason == "storage" && reason != "storage" {
+			// §7.5: evidence replaces the reason storage, never the other
+			// way round, whatever order they come in: no longer a
+			// suspension that can end by itself.
+			p.Fork.Reason, p.Fork.Refused = reason, nil
+			m.dirty = true
+			m.record(relayForkItem(p, Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: ref, Audit: true, Feed: true, Priority: "high"}), now)
+		}
 		return
 	}
 	if p.Pending != nil {
@@ -312,7 +336,8 @@ func (m *Manager) suspendWith(p *Peer, ref, reason string, now time.Time) {
 	}
 	m.dirty = true
 	if reason == "storage" {
-		m.record(Activity{Kind: "connection.suspended_storage", ConnectionID: p.ID, Ref: "storage", Audit: true, Feed: true, Priority: "high"}, now)
+		m.record(Activity{Kind: "connection.suspended_storage", ConnectionID: p.ID, Ref: "storage", Audit: true, Feed: true, Priority: "high",
+			Key: "storage", Replace: storageItems}, now)
 		return
 	}
 	m.record(relayForkItem(p, Activity{Kind: "connection.fork_suspected", ConnectionID: p.ID, Ref: ref, Audit: true, Feed: true, Priority: "high"}), now)
@@ -444,4 +469,75 @@ func (m *Manager) dropOutboxEntry(id string) {
 			e.Done = true
 		}
 	}
+}
+
+// storageItems are the feed kinds a contact's storage suspension and its
+// end replace in place (§7.5): turns of both are one item, not one a turn.
+const storageItems = "connection.suspended_storage connection.resumed_storage"
+
+// storageResume is the return from a storage suspension (§7.5): only one
+// for storage (no conflict, no fork evidence), when the contact's links
+// come again under its current epoch (identity.rotate, a rekey hs.init).
+// Every link it refused must be among them; another successor of a
+// refused link's old ik is fork evidence. The links pass the same checks
+// as ever (applyIDLinks); only when each refused link is then stored, in
+// this write, with nothing else found, does the suspension end; else what
+// the try stored is undone and the suspension stays.
+func (m *Manager) storageResume(p *Peer, links []*handshake.Rotation, ep []byte, now time.Time) bool {
+	f := p.Fork
+	if p.Kind != KindConnection || f == nil || f.Reason != "storage" || p.Conflict != nil || p.RelayConflict != nil || len(f.Refused) == 0 {
+		return false
+	}
+	for _, r := range links {
+		for _, rl := range f.Refused {
+			if bytes.Equal(r.OldIK, rl.OldIK) && !bytes.Equal(r.NewIK, rl.NewIK) {
+				m.suspendForkRef(p, "storage_return", now) // a second successor: evidence
+				return false
+			}
+		}
+	}
+	for _, rl := range f.Refused {
+		if !slices.ContainsFunc(links, func(r *handshake.Rotation) bool {
+			return bytes.Equal(r.OldIK, rl.OldIK) && bytes.Equal(r.NewIK, rl.NewIK)
+		}) {
+			return false // not the missing links
+		}
+	}
+	saved := struct {
+		ik, kem            []byte
+		chain, seen        []json.RawMessage
+		linkTerm, seenTerm int
+	}{slices.Clone(p.IK), slices.Clone(p.KEM), slices.Clone(p.Chain), slices.Clone(p.Seen), p.LinkTerm, p.SeenTerm}
+	p.Fork = nil
+	m.resumeTry, m.resumeFailed = true, false
+	m.applyIDLinks(p, links, ep, now)
+	m.resumeTry = false
+	failed := m.resumeFailed
+	m.resumeFailed = false
+	if p.Fork != nil || p.Conflict != nil {
+		return false // evidence on the way: it stands
+	}
+	stored := func(rl RefusedLink) bool {
+		ls := p.Chain // a link to follow: followed
+		if rl.Seen {
+			ls = p.Seen // a seen link: kept as seen
+		}
+		for _, raw := range ls {
+			if r, err := handshake.ParseRotation(raw); err == nil && bytes.Equal(r.OldIK, rl.OldIK) && bytes.Equal(r.NewIK, rl.NewIK) {
+				return true
+			}
+		}
+		return false
+	}
+	if failed || slices.ContainsFunc(f.Refused, func(rl RefusedLink) bool { return !stored(rl) }) {
+		p.IK, p.KEM, p.Chain, p.Seen, p.LinkTerm, p.SeenTerm = saved.ik, saved.kem, saved.chain, saved.seen, saved.linkTerm, saved.seenTerm
+		p.Fork = f
+		m.dirty = true
+		return false
+	}
+	m.dirty = true
+	m.audit(now, "storage_resumed", p.ID)
+	m.record(Activity{Kind: "connection.resumed_storage", ConnectionID: p.ID, Ref: "storage", Audit: true, Feed: true,
+		Key: "storage", Replace: storageItems}, now)
+	return true
 }

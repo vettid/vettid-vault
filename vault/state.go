@@ -879,6 +879,19 @@ type ForkSuspension struct {
 	// Reason is "storage" for a suspension because a verified identity
 	// link found no room (§7.5): not fork evidence. Empty otherwise.
 	Reason string `json:"reason,omitempty"`
+	// Refused are, for a storage suspension, the verified links that found
+	// no room (their old and new ik; at most maxRefusedLinks): the return
+	// needs each again, and another successor of one of their old iks is
+	// fork evidence (§7.5).
+	Refused []RefusedLink `json:"refused,omitempty"`
+}
+
+// RefusedLink names a link a storage suspension refused.
+type RefusedLink struct {
+	OldIK []byte `json:"old_ik"`
+	NewIK []byte `json:"new_ik"`
+	// Seen: refused as a seen link (rule C); otherwise as one to follow.
+	Seen bool `json:"seen,omitempty"`
 }
 
 // suspended reports whether p sends nothing and accepts nothing: two

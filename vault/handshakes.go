@@ -415,8 +415,10 @@ func profileName(raw json.RawMessage) string {
 func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed25519.PublicKey, now time.Time) {
 	body := pi.Init()
 	rk8 := m.rk8Applies(p, body.RelayLinks)
-	// A suspended connection answers nothing (§3.4, §6.6).
-	if p.suspended() {
+	// A suspended connection answers nothing (§3.4, §6.6); one suspended
+	// for storage only takes its return first (§7.5): the links it refused
+	// verify by their own signatures, whoever carries them again.
+	if p.suspended() && !m.storageResume(p, body.Rotations, nil, now) {
 		if rk8 {
 			// acceptFrom step 1 with §3.4.2 RK12: the relay links that pass
 			// rule C are kept as seen.

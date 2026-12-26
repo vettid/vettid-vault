@@ -1112,9 +1112,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// successor is refused here (conflict).
 		return ackAfterFlush
 	}
-	if p.Kind == KindConnection && p.Fork != nil {
+	if p.Kind == KindConnection && p.Fork != nil && !m.storageReturn(p, in, ep, now) {
 		// §6.6 (0.72.0): a connection suspended on fork evidence accepts
-		// nothing, identity.rotate included.
+		// nothing, identity.rotate included; one suspended for storage only
+		// its return (§7.5), then all as usual.
 		m.audit(now, "fork_suspended_drop", p.ID)
 		return ackAfterFlush
 	}
@@ -1973,4 +1974,35 @@ func (m *Manager) rejectedEpochMessage(p *Peer, ep *handshake.Epoch, in *envelop
 		m.refusePeerKey(p, "rejected_ik", now)
 	}
 	return true
+}
+
+// storageReturn tries a storage suspension's return with the links of an
+// identity.rotate or a rekey hs.init that opened under p's current epoch
+// (§7.5, storageResume; a reconnect hs.init's in respondReconnect). It
+// reports whether the suspension ended.
+func (m *Manager) storageReturn(p *Peer, in *envelope.Inner, ep *handshake.Epoch, now time.Time) bool {
+	kr := m.sessions[p.ID]
+	if p.Fork == nil || p.Fork.Reason != "storage" || ep == nil || kr == nil || kr.Current() != ep {
+		return false
+	}
+	var links []*handshake.Rotation
+	switch in.Type {
+	case "identity.rotate":
+		ls, err := rotateLinks(in.Body)
+		if err != nil {
+			return false
+		}
+		links = ls
+	case handshake.TypeInit:
+		b, err := handshake.ParseInit(in.Body)
+		if err != nil {
+			return false
+		}
+		links = b.Rotations
+		dropParsedInit(b) // the rotations are kept
+	default:
+		return false
+	}
+	id := ep.ID()
+	return m.storageResume(p, links, id[:], now)
 }

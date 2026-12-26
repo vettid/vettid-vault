@@ -731,6 +731,10 @@ type Manager struct {
 	unclassed      int
 	unclassedTypes []string // what had no class (tests)
 	notTaken       bool     // the door's last answer was "not taken"
+	// resumeTry: a storage suspension's return is being tried
+	// (storageResume): a refusal for room then fails the try
+	// (resumeFailed) instead of suspending again.
+	resumeTry, resumeFailed bool
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool

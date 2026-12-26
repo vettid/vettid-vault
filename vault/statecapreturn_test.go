@@ -1,0 +1,180 @@
+package vault
+
+import (
+	"bytes"
+	"context"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/handshake"
+)
+
+// storageSuspended suspends side 0 on side 1 for storage: P's second
+// rotation pushes its first link out of Q's newest place with no room in
+// content nor in the link term. It returns the link Q refused.
+func storageSuspended(t *testing.T) *r29Fx {
+	t.Helper()
+	f := newR29Fx(t)
+	f.longTokens()
+	f.rotate(0)
+	f.settle() // the first link: followed, no room needed
+	q := f.m(1)
+	q.mu.Lock()
+	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1
+	q.mu.Unlock()
+	f.rotate(0)
+	f.settle()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if fk := f.p(1).Fork; fk == nil || fk.Reason != "storage" || len(fk.Refused) == 0 {
+		t.Fatalf("setup: not suspended for storage: %+v; audits %v", fk, auditEvents(q))
+	}
+	return f
+}
+
+// room gives side 1 room again, and lets P's rekey that was dropped
+// while suspended lapse, so that P rekeys again.
+func room(f *r29Fx) {
+	f.advance(HandshakeTTL + time.Minute)
+	f.tick(0)
+	q := f.m(1)
+	q.mu.Lock()
+	q.opt.StateLimit, q.opt.StateLinks = 0, 0
+	q.mu.Unlock()
+}
+
+// §7.5 (round 6, A5): a storage suspension ends by itself once there is
+// room and the contact's links come again under its current epoch (a
+// rekey hs.init), checked as ever; the rekey then completes, and the
+// member's feed has one storage item, replaced in place.
+func TestStateStorageReturn(t *testing.T) {
+	f := storageSuspended(t)
+	room(f)
+	f.rekey(0)
+	f.settle()
+	q := f.m(1)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if f.p(1).Fork != nil {
+		t.Fatalf("still suspended; audits %v", auditEvents(q))
+	}
+	if !bytes.Equal(f.cur(0), f.cur(1)) {
+		t.Fatalf("the handshake that brought the return did not complete: %x / %x", f.cur(0), f.cur(1))
+	}
+	items := 0
+	for _, a := range f.sink[1].got {
+		if a.Feed && (a.Kind == "connection.suspended_storage" || a.Kind == "connection.resumed_storage") {
+			items++
+			if a.Key != "storage" || a.Replace != storageItems {
+				t.Fatalf("a storage item that does not replace the last: %+v", a)
+			}
+		}
+	}
+	if items != 2 {
+		t.Fatalf("%d storage items recorded, want the suspension's and the return's", items)
+	}
+}
+
+// Evidence replaces the reason storage, never the other way round, in
+// either order; a suspension for evidence never ends by itself.
+func TestStateStorageAndEvidenceEitherOrder(t *testing.T) {
+	t.Run("storage then evidence", func(t *testing.T) {
+		f := storageSuspended(t)
+		q := f.m(1)
+		q.mu.Lock()
+		q.suspendForkRef(f.p(1), "epoch", f.clk)
+		reason := f.p(1).Fork.Reason
+		q.mu.Unlock()
+		if reason != "" {
+			t.Fatalf("evidence after storage left the reason %q", reason)
+		}
+		room(f)
+		f.rekey(0)
+		f.settle()
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if f.p(1).Fork == nil {
+			t.Fatal("a suspension for evidence ended by itself")
+		}
+	})
+	t.Run("evidence then storage", func(t *testing.T) {
+		f := newR29Fx(t)
+		q := f.m(1)
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.suspendForkRef(f.p(1), "epoch", f.clk)
+		q.suspendStorage(f.p(1), f.clk, false)
+		if fk := f.p(1).Fork; fk == nil || fk.Reason != "" || len(fk.Refused) != 0 {
+			t.Fatalf("storage after evidence changed it: %+v", fk)
+		}
+	})
+}
+
+// A copy that brings its own successor of the refused link's old ik as
+// the return: a second successor, fork evidence; the suspension stays.
+func TestStateStorageReturnCopysLink(t *testing.T) {
+	f := storageSuspended(t)
+	room(f)
+	q := f.m(1)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := f.p(1)
+	rl := p.Fork.Refused[0]
+	other := &handshake.Rotation{OldIK: rl.OldIK, NewIK: append([]byte{rl.NewIK[0] ^ 0xff}, rl.NewIK[1:]...)}
+	if q.storageResume(p, []*handshake.Rotation{other}, nil, f.clk) {
+		t.Fatal("ended with a copy's link")
+	}
+	if p.Fork == nil || p.Fork.Reason != "" {
+		t.Fatalf("a second successor is not evidence: %+v", p.Fork)
+	}
+}
+
+// Room for only some of the missing links: the link door takes them all
+// at once, so none is stored and the suspension stays, with nothing of
+// the try left (one write).
+func TestStateStorageReturnPartialRoom(t *testing.T) {
+	f := storageSuspended(t)
+	q := f.m(1)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1 // content and the link term full again
+	p := f.p(1)
+	fk := p.Fork
+	chain, seen, ik := len(p.Chain), len(p.Seen), append([]byte(nil), p.IK...)
+	links := []*handshake.Rotation{{OldIK: fk.Refused[0].OldIK, NewIK: fk.Refused[0].NewIK}}
+	if q.storageResume(p, links, nil, f.clk) {
+		t.Fatal("ended without room")
+	}
+	if p.Fork != fk || len(p.Chain) != chain || len(p.Seen) != seen || !bytes.Equal(p.IK, ik) {
+		t.Fatalf("a failed return left changes: fork %v, chain %d->%d, seen %d->%d", p.Fork == fk, chain, len(p.Chain), seen, len(p.Seen))
+	}
+}
+
+// The return after a restart: the suspension and the links it refused are
+// in the stored state.
+func TestStateStorageReturnAfterRestart(t *testing.T) {
+	f := storageSuspended(t)
+	f.restart(1)
+	q := f.m(1)
+	q.mu.Lock()
+	n := 0
+	if fk := f.p(1).Fork; fk != nil {
+		n = len(fk.Refused)
+	}
+	q.mu.Unlock()
+	if n == 0 {
+		t.Fatal("the refused links not kept across the restart")
+	}
+	room(f)
+	f.rekey(0)
+	f.settle()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if f.p(1).Fork != nil {
+		t.Fatalf("not ended after the restart; audits %v", auditEvents(q))
+	}
+}

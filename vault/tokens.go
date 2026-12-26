@@ -61,8 +61,10 @@ func (m *Manager) mintReconnect(p *Peer, now time.Time, acc []IssuedToken) (stri
 }
 
 func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth.Quota, now time.Time, acc []IssuedToken) (string, []IssuedToken, error) {
-	if !m.issuedRoom(p, kind, acc, now) {
-		return "", acc, errIssuedFull // §7.5: at most MaxIssuedPerKind records a peer and kind
+	if !m.issuedRoom(p, kind, acc, now) && m.mintStrict {
+		// §7.5: at most MaxIssuedPerKind records a peer and kind; only a
+		// peer's own refresh is refused for it (too_soon).
+		return "", acc, errIssuedFull
 	}
 	jti := m.newID(now)
 	// §7.1 (0.32.0, release A): the standing tokens of the vault's own

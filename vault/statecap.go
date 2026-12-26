@@ -348,8 +348,11 @@ const MaxIssuedPerKind = 4
 // token is minted (a refresh is answered too_soon).
 var errIssuedFull = errors.New("vault: token records full")
 
-// issuedRoom reports whether a token of kind may be minted for p (with acc,
-// minted in the same step and not yet recorded), making room if it can:
+// issuedRoom reports whether a token of kind fits p's records (with acc,
+// minted in the same step and not yet recorded), making room if it can
+// (only a peer's own refresh is refused when it does not, mintStrict; the
+// vault's own handshakes and re-mints come through the relay the denials
+// go to, so their records are freed as the relay confirms):
 // the records that ended go first, then those denied once the relay has
 // confirmed the denial (none queued for their jti), oldest first; never
 // the newest, nor one not denied. With m.mu held.

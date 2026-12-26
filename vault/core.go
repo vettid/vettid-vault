@@ -638,7 +638,9 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 		m.st.attach().Renewed[s.peer.ID] = s.now
 		m.dirty = true
 	}
+	m.mintStrict = true
 	tok, issued, err := m.mintStanding(s.peer, s.now, nil)
+	m.mintStrict = false
 	if errors.Is(err, errIssuedFull) {
 		return nil, tooSoon(s.now.Add(RenewEvery)) // §7.5: every record still needed (the relay not reached)
 	}

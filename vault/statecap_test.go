@@ -452,6 +452,8 @@ func TestStateIssuedCap(t *testing.T) {
 		return out
 	}
 	d.m.st.Issued = nil
+	d.m.mintStrict = true // as a peer's own refresh
+	defer func() { d.m.mintStrict = false }()
 	mint := func(at time.Time) error {
 		_, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, at, nil)
 		d.m.st.Issued = append(d.m.st.Issued, issued...)

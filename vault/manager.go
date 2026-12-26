@@ -710,6 +710,9 @@ type Manager struct {
 	// admitting: the peer whose work admit has taken already (an
 	// identity's telling: its reconnect and rekey come with it).
 	admitting string
+	// mintStrict: a peer's own token refresh is minting (§7.5: refused
+	// when its records are all still needed).
+	mintStrict bool
 	// innerMarkKept: the message being handled, from a device or an agent,
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool

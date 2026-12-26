@@ -25,7 +25,7 @@ func TestStateRandomProducers(t *testing.T) {
 	}
 	writes := checkRawSplit(t) // the accounts' raw split, on every write
 	defer func() {
-		if !t.Failed() && writes.Load() < 300 {
+		if floor := int64(300 * len(seeds) / 8); !t.Failed() && writes.Load() < floor {
 			t.Errorf("only %d writes compared", writes.Load())
 		}
 	}()

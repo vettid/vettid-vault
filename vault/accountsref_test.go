@@ -293,11 +293,16 @@ func TestAccountsRawMatchesReference(t *testing.T) {
 	t.Run("agent", func(t *testing.T) {
 		d := newDevFixture(t)
 		ag := d.addDevice(t, "agent1", KindAgent, 0x82)
-		d.asConnection(t, "c1", 0x83)
+		c := d.asConnection(t, "c1", 0x83)
 		d.m.mu.Lock()
+		// Links in the link term, of both kinds (unequal, so each counts).
+		c.peer.Chain = []json.RawMessage{json.RawMessage(`{"l":1}`), json.RawMessage(`{"l":22}`), json.RawMessage(`{"l":3}`)}
+		c.peer.Seen = []json.RawMessage{json.RawMessage(`{"s":4444}`), json.RawMessage(`{"s":5}`)}
+		c.peer.LinkTerm, c.peer.SeenTerm = 2, 1
 		d.m.dirty = true
 		err := d.m.persist(context.Background(), false)
-		agents := len(d.m.acct.measured.total) > 0 && d.m.size.conn[ag.peer.ID] > 0
+		agents := len(d.m.acct.measured.total) > 0 && d.m.size.conn[ag.peer.ID] > 0 &&
+			d.m.acct.measured.total[AcctLinks] == termLinkBytes(c.peer)
 		d.m.mu.Unlock()
 		if err != nil || !agents {
 			t.Fatalf("the agent's record not measured: %v", err)

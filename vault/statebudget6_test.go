@@ -57,6 +57,9 @@ var gateBoundSkip = map[string]bool{
 	"device.session.end": true,
 }
 
+// gateBoundFiller lengthens a padding key.
+var gateBoundFiller = strings.Repeat("f", 200)
+
 // D: the bound of every core type's gate entry, through dispatch, for each
 // kind of sender that may send it, measured as stored: 300 of each, past
 // the whole reserve, and past the sender's quarter (its reserve free).
@@ -64,9 +67,6 @@ var gateBoundSkip = map[string]bool{
 //   - reserve: none past the whole reserve (the app: within its own), at
 //     most the sender's reserve past its quarter;
 //   - keep: at most its bounded marks.
-// gateBoundFiller lengthens a padding key.
-var gateBoundFiller = strings.Repeat("f", 200)
-
 func TestStateGateBoundThroughDispatch(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long")

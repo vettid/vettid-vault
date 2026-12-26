@@ -25,7 +25,7 @@ func (r *retrierFake) Handle(context.Context, *Session, *envelope.Inner) (json.R
 }
 func (r *retrierFake) RetryWithdrawals(*Session) { r.calls++ }
 
-// §7.5 (round 6, C): housekeeping serves what is owed: revocations the
+// §7.5: housekeeping serves what is owed: revocations the
 // queue did not take, the features' withdrawals, and the end of removal
 // notices past their 14 days.
 func TestStateHousekeepingServesOwed(t *testing.T) {
@@ -118,7 +118,7 @@ func TestStateOwedClearedAtActivation(t *testing.T) {
 	}
 }
 
-// §7.2 at the cap (round 6, C): past MaxIssuedPerKind the oldest live
+// §7.2 at the cap: past MaxIssuedPerKind the oldest live
 // record is denied, never one §6.3.1 protects: an open handshake's, the
 // newest handshake's, the newest re-mint.
 func TestStateIssuedCapProtects(t *testing.T) {
@@ -173,7 +173,7 @@ func TestStateIssuedCapProtects(t *testing.T) {
 }
 
 // A link to keep as seen (rule C) that finds no room pauses the contact
-// for storage, the link named as seen (round 6, C): what could later show
+// for storage, the link named as seen: what could later show
 // a second successor is never dropped silently.
 func TestStateSeenLinkNoRoomPauses(t *testing.T) {
 	f := newR29Fx(t)
@@ -206,7 +206,7 @@ func TestStateSeenLinkNoRoomPauses(t *testing.T) {
 }
 
 // One rekey answer per line: an older hs.init (by its inner time) never
-// replaces the answer to a later one of its line (round 6, C).
+// replaces the answer to a later one of its line.
 func TestStateOlderRekeyInitDoesNotReplace(t *testing.T) {
 	f := newR29Fx(t)
 	f.longTokens()

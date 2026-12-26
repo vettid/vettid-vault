@@ -700,7 +700,7 @@ func FuzzPeerMessage(f *testing.F) {
 	})
 }
 
-// §7.5 (round 6, A3): a denial whose data.decided the queue does not take
+// §7.5: a denial whose data.decided the queue does not take
 // is owed and sent again at housekeeping, once there is room.
 func TestDenyOwedWhenNotTaken(t *testing.T) {
 	a, b := pair()
@@ -725,7 +725,7 @@ func TestDenyOwedWhenNotTaken(t *testing.T) {
 	}
 }
 
-// §7.5 (round 6, A3): a rule grant's data.shared the queue does not take
+// §7.5: a rule grant's data.shared the queue does not take
 // is owed and sent again at housekeeping once there is room; a grant no
 // longer active is not shared.
 func TestShareOwedWhenNotTaken(t *testing.T) {

@@ -45,7 +45,7 @@ func room(f *r29Fx) {
 	q.mu.Unlock()
 }
 
-// §7.5 (round 6, A5): a storage suspension ends by itself once there is
+// §7.5: a storage suspension ends by itself once there is
 // room and the contact's links come again under its current epoch (a
 // rekey hs.init), checked as ever; the rekey then completes, and the
 // member's feed has one storage item, replaced in place.
@@ -203,7 +203,7 @@ func TestStateStorageReturnAfterRestart(t *testing.T) {
 
 // The return's links: each refused link exactly and in order, and for a
 // reconnect, from the last refused link's new key; otherwise nothing
-// changes (round 7, A5).
+// changes.
 func TestStateStorageReturnLinksChecked(t *testing.T) {
 	f := storageSuspended(t)
 	q := f.m(1)
@@ -271,7 +271,7 @@ func TestStateStorageReturnRoomGoneAtFin(t *testing.T) {
 
 // A link refused at the seen door is followed when it comes again (the
 // links that bring it follow it, and a followed link is no longer kept as
-// seen): it counts as stored, and the pause ends (round 7 review, H1).
+// seen): it counts as stored, and the pause ends.
 func TestStateStorageReturnSeenRefusedThenFollowed(t *testing.T) {
 	f := storageSuspended(t)
 	q := f.m(1)

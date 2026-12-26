@@ -10,7 +10,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
-// §7.5 (round 6, A3): a revocation the queue does not take is owed, on
+// §7.5: a revocation the queue does not take is owed, on
 // its token's record (an open token, recorded nowhere, gets one) or in
 // owed_subs, and queued at housekeeping once there is room.
 func TestStateRevocationOwed(t *testing.T) {
@@ -73,7 +73,7 @@ func fillRequests(d *devFixture) {
 
 // A request, a first contact's answer and an approval that find no room
 // in the requests' term are refused and leave nothing behind: no outgoing
-// record, no answer awaiting (the member told), no approval (round 6, A3).
+// record, no answer awaiting (the member told), no approval.
 func TestStateRequestsFullRefused(t *testing.T) {
 	t.Run("accept", func(t *testing.T) {
 		// From no room to room for the record but not its hs.init: a
@@ -147,7 +147,7 @@ func TestStateRequestsFullRefused(t *testing.T) {
 	})
 }
 
-// §7.5 (round 6, A6): the unlock's trim compares content with L, not the
+// §7.5: the unlock's trim compares content with L, not the
 // whole state: with content under L and the other terms making the state
 // larger than L, nothing is dropped.
 func TestStateTrimAtUnlockContentOnly(t *testing.T) {
@@ -177,7 +177,7 @@ func TestStateTrimAtUnlockContentOnly(t *testing.T) {
 	}
 }
 
-// §7.5 (round 6, A4): a link's door measures before a final no: counts
+// §7.5: a link's door measures before a final no: counts
 // since the last write that overstate content do not suspend a contact.
 func TestStateLinkDoorMeasuresFirst(t *testing.T) {
 	f := newR29Fx(t)

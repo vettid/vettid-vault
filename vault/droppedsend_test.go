@@ -23,7 +23,7 @@ var sendCalls = map[string]bool{
 // droppedSends lists, by file, function and message type, each send whose
 // answer is dropped, and why that is right: what was not queued is not
 // lost, or its loss is bounded and named. A new one fails the test until
-// it is handled or added here (§7.5, round 6, A3).
+// it is handled or added here (§7.5).
 var droppedSends = map[string]string{
 	"./access.go endAccess device.session.ended":                 "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
 	"./access.go hSessionApprove device.session.granted":         "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",

@@ -530,7 +530,7 @@ func TestAnAnswerAfterTheStateIsReadBack(t *testing.T) {
 	}
 }
 
-// §7.5 (round 6, A3): an intro.closed the queue does not take is owed,
+// §7.5: an intro.closed the queue does not take is owed,
 // sent again at housekeeping once there is room, and its introduction is
 // not pruned before.
 func TestCloseOwedWhenNotTaken(t *testing.T) {

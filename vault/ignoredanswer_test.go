@@ -18,7 +18,7 @@ var doorCalls = map[string]bool{
 	"take": true, "takeReserved": true, "takeEvidence": true, "takeSpare": true, "finInRecordRoom": true,
 }
 
-// TestNoIgnoredDoorAnswer (round 6, A3): no code of the vault ignores a
+// TestNoIgnoredDoorAnswer: no code of the vault ignores a
 // door's answer: a call to one of doorCalls is never a statement of its
 // own, nor assigned to _. Where room is not taken, the caller must not go
 // on as if it were (keep a record without its message, set a time, drop

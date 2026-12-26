@@ -10,7 +10,7 @@ import (
 // §7.5: a contact's replay marks (each answered hs.init's, kept 16 days
 // and 5 minutes) are in its reservation up to reserveMarks; past it they
 // are content, at content's door, so that a contact rekeying over and
-// over never grows content without end (round 6, A1): its answer is
+// over never grows content without end: its answer is
 // refused once neither the reservation nor its quarter holds it.
 func TestStateRekeyMarksBounded(t *testing.T) {
 	f := newR29Fx(t)
@@ -74,7 +74,7 @@ func TestStateMarkSize(t *testing.T) {
 	}
 }
 
-// §7.5 (round 6, A2): completing a handshake is never refused for room.
+// §7.5: completing a handshake is never refused for room.
 // With the initiator's own work full once its hs.init is out, its hs.fin
 // still goes (in the room of the outgoing record it replaces), and both
 // sides reach the new epoch, through the real dispatch.

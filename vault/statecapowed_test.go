@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -142,4 +144,34 @@ func TestStateRequestsFullRefused(t *testing.T) {
 			}
 		}
 	})
+}
+
+// §7.5 (round 6, A6): the unlock's trim compares content with L, not the
+// whole state: with content under L and the other terms making the state
+// larger than L, nothing is dropped.
+func TestStateTrimAtUnlockContentOnly(t *testing.T) {
+	d := newDevFixture(t)
+	d.addDevice(t, "desk1", KindDesktop, 0x81)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	for i := range 50 {
+		d.m.st.SeenInner[fmt.Sprintf("p|mark%03d", i)] = now
+	}
+	d.m.st.Responses["p|r1"] = CachedResponse{Expires: now.Add(time.Hour), Inner: []byte("answer")}
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if other := d.m.size.used - d.m.stateUsed(); other < 2048 {
+		t.Fatalf("setup: the other terms hold %d bytes", other)
+	}
+	d.m.opt.StateLimit = d.m.stateUsed() + 1024 // content under L, the state over it
+	if d.m.size.used <= d.m.stateLimit() {
+		t.Fatal("setup: the state is within L")
+	}
+	d.m.stateTrimAtUnlock()
+	if len(d.m.st.SeenInner) < 50 || len(d.m.st.Responses) != 1 {
+		t.Fatalf("dropped with content under L: %d marks, %d answers", len(d.m.st.SeenInner), len(d.m.st.Responses))
+	}
 }

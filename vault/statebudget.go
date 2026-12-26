@@ -419,11 +419,12 @@ func (m *Manager) stateTrimAtUnlock() {
 	}
 	m.measureState(pt)
 	suite.Wipe(pt) // the state's plaintext: wiped as persistState wipes its copy
+	// §7.5: content against L (the other accounts have their own terms).
 	lim := m.stateLimit()
-	if m.size.used <= lim {
+	if m.stateUsed() <= lim {
 		return
 	}
-	over := m.size.used - lim
+	over := m.stateUsed() - lim
 	for k, r := range m.st.Responses {
 		over -= responseEntrySize(k, r)
 		suite.Wipe(r.Inner)

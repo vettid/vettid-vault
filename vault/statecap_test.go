@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -827,5 +828,50 @@ func TestStateAuditTerm(t *testing.T) {
 	}
 	if d.m.acctUsed(AcctAudit) > d.m.accountBound(AcctAudit) {
 		t.Fatalf("measured, the log at %d, past its term %d", d.m.acctUsed(AcctAudit), d.m.accountBound(AcctAudit))
+	}
+}
+
+// §6.6 "Epoch history" (0.101.2): at most maxEpochRecords a contact, the
+// oldest superseded first, never one still named; a superseded record
+// whose keys are gone is slim.
+func TestStateEpochRecordsCapped(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addSessionConn(t, 0)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	mk := func(i int, at time.Time) []byte {
+		id := make([]byte, 32)
+		id[0], id[1] = byte(i), 0xEF
+		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: at, EstAt: at, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
+			Signer: bytes.Repeat([]byte{1}, 32), DemotedMsg: "x"})
+		return id
+	}
+	named := mk(0, now.Add(-time.Hour)) // the oldest, but confirmed
+	p.Confirmed = named
+	for i := 1; i < maxEpochRecords+8; i++ {
+		mk(i, now.Add(time.Duration(i)*time.Second))
+	}
+	d.m.slimEpochs(p)
+	if len(p.Epochs) != maxEpochRecords {
+		t.Fatalf("%d epoch records, want %d", len(p.Epochs), maxEpochRecords)
+	}
+	kept := map[byte]bool{}
+	for _, e := range p.Epochs {
+		if len(e.ID) != 32 || e.ID[1] != 0xEF {
+			continue // the connection's own current record
+		}
+		kept[e.ID[0]] = true
+		if e.ID[0] != 0 && (e.Signer != nil || e.DemotedMsg != "") { // a named one stays whole
+			t.Fatalf("a superseded record without keys is not slim: %+v", e)
+		}
+	}
+	if !kept[0] {
+		t.Fatal("the confirmed epoch's record was dropped")
+	}
+	for i := 1; i <= 8+len(p.Epochs)-len(kept)-1; i++ {
+		if kept[byte(i)] {
+			t.Fatalf("record %d kept, an older one than the newest %d", i, maxEpochRecords-1)
+		}
 	}
 }

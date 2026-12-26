@@ -10,6 +10,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
@@ -62,6 +63,7 @@ func (o *outFake) OutcomeFact(conn, id string) (bool, bool, bool) {
 }
 func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	o.ended = append(o.ended, conn+"/"+id+":"+out)
+	o.calls = append(o.calls, "ended")
 	return true
 }
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
@@ -575,5 +577,133 @@ func TestOutcomeToldMarkAcrossWrites(t *testing.T) {
 	})
 	if first != 1 || f.unconfirmedNotices(0) != first {
 		t.Fatalf("told %d then %d", first, f.unconfirmedNotices(0))
+	}
+}
+
+// The keep half of copyOpen: a kept copy with a mailbox is open, so an end
+// of the message's other copy waits; one the member deleted is not, nor
+// is a kept copy of another message.
+func TestOutcomeKeptCopyOpen(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, false)
+	var k *KeptEntry
+	f.do(0, func(m *Manager, p *Peer) {
+		p.Keep = &RelayKeep{Entries: []KeptEntry{
+			{InnerID: "k0", MessageID: "01JB2Z6V9K3M4N5P6Q7R8SOTHR", Mailbox: "old-mailbox", Type: "message.deliver"},
+			{InnerID: "k1", MessageID: id, Mailbox: "old-mailbox", Type: "message.deliver"},
+		}}
+		k = &p.Keep.Entries[1]
+		m.notDelivered(e, "undelivered_stale", f.clk)
+	})
+	if len(o.ended) != 0 || f.sink[0].has(NoticeNotDelivered) {
+		t.Fatalf("stored %v, or told, while a kept copy is open", o.ended)
+	}
+	f.do(0, func(m *Manager, p *Peer) {
+		k.Deleted = true
+		m.dirty = true
+	})
+	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + OutcomeNotDelivered}) {
+		t.Fatalf("stored %v once the kept copy was deleted", o.ended)
+	}
+}
+
+// 1: a definite end and the computed case in one batch. The end is
+// decided first, so the computed case skips the message it decided (the
+// row and the feed then say the same).
+func TestOutcomeEndsSettledBeforeTheComputedCase(t *testing.T) {
+	f, o := outFx(t)
+	e, _ := textMsg(f, o, false)
+	m := f.m(0)
+	m.mu.Lock()
+	m.openedAt = f.clk.Add(-time.Hour)
+	m.notDelivered(e, "undelivered_stale", f.clk) // noted in the batch, not yet written
+	c := m.collector
+	m.mu.Unlock()
+	o.calls = nil
+	if err := m.ProcessBatch(context.Background(), c, nil); err != nil {
+		t.Fatal(err)
+	}
+	ended, confirm := -1, -1
+	for i, call := range o.calls {
+		if call == "ended" && ended < 0 {
+			ended = i
+		}
+		if call == "confirm" && confirm < 0 {
+			confirm = i
+		}
+	}
+	if ended < 0 || confirm < 0 || ended > confirm {
+		t.Fatalf("calls in order %v: the end must be decided before the computed case", o.calls)
+	}
+}
+
+// 2: the member's own removal is quiet also for an end noted before it,
+// still waiting for another copy; the contact's removal tells it.
+func TestOutcomeOwnRemovalQuietForAnEarlierEnd(t *testing.T) {
+	for _, dir := range []string{"out", "in"} {
+		t.Run(dir, func(t *testing.T) {
+			f, o := outFx(t)
+			e1, _ := textMsg(f, o, true)
+			f.do(0, func(m *Manager, p *Peer) {
+				c := *e1
+				c.ID = e1.ID + "-copy"
+				m.st.Outbox = append(m.st.Outbox, &c)
+				m.notDelivered(e1, "undelivered_stale", f.clk) // carried: the copy is open
+			})
+			if f.unconfirmedNotices(0) != 0 {
+				t.Fatal("setup: told while a copy was open")
+			}
+			f.do(0, func(m *Manager, p *Peer) { m.removeConnection(p, dir, f.clk) })
+			if told := f.unconfirmedNotices(0) > 0 || f.sink[0].has(NoticeNotDelivered); told != (dir == "in") {
+				t.Fatalf("told %v", told)
+			}
+		})
+	}
+}
+
+// 3: the contact says it processed the kept copy (its telling, §3.4.2
+// RK14 step 5): the end of the message's other copy waiting for the settle
+// goes, untold and unstored.
+func TestOutcomeProcessedKeptCopyEndsTheWait(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, true)
+	const msgID = "01JB2Z6V9K3M4N5P6Q7R8S9M01"
+	var old string
+	f.do(0, func(m *Manager, p *Peer) {
+		old = "x" + p.Relay.Mailbox[1:] // a mailbox P followed Q away from
+		p.Keep = &RelayKeep{
+			Entries: []KeptEntry{{InnerID: "k1", MessageID: id, Mailbox: old, MsgID: msgID, Type: "message.deliver", Inner: []byte("sealed")}},
+			Pins:    map[string]time.Time{old: f.clk},
+		}
+		m.notDelivered(e, "undelivered_stale", f.clk) // carried: the kept copy is open
+	})
+	if len(o.ended) != 0 {
+		t.Fatal("setup: decided while the kept copy was open")
+	}
+	f.do(0, func(m *Manager, p *Peer) {
+		m.tellingReceived(p, &peerwire.MailboxClosed{Mailbox: old, LastMsgID: msgID}, f.clk, f.clk)
+	})
+	if len(o.ended) != 0 || f.unconfirmedNotices(0) != 0 || f.sink[0].has(NoticeNotDelivered) {
+		t.Fatalf("stored %v, or told, for a message the contact processed", o.ended)
+	}
+}
+
+// 4: a collect within DrainPointAfter of the unlock judges only messages
+// long past their deadline, but what is owed is asked of the collect's
+// real start: a message owed from before it holds the judgment back.
+func TestOutcomeShortCollectOwedAtItsStart(t *testing.T) {
+	f, o := outFx(t)
+	f.do(0, func(m *Manager, p *Peer) {
+		m.openedAt = f.clk // as at an unlock
+		if m.s9Owed == nil {
+			m.s9Owed = map[string]time.Time{}
+		}
+		m.s9Owed["owed-1"] = f.clk.Add(-2 * time.Hour) // after end - 17 days, before the collect
+	})
+	f.advance(time.Minute)
+	o.confirms = nil
+	f.tick(0)
+	if len(o.confirms) != 0 {
+		t.Fatalf("judged through %v with a message owed from before the collect", o.confirms)
 	}
 }

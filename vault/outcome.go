@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"slices"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -41,8 +42,9 @@ const (
 	ConfirmStoredAfter = time.Hour
 	// ConfirmLongPast: a message this long past its deadline is judged at
 	// the first collect of any length, also within DrainPointAfter of an
-	// unlock (a vault only ever opened for short times): nothing about it
-	// can still wait at the relay.
+	// unlock (a vault only ever opened for short times): the message can no
+	// longer wait at the relay, though its receipt can. not_confirmed says
+	// only that no confirmation came, and a later receipt always wins.
 	ConfirmLongPast = 17 * 24 * time.Hour
 	// ConfirmFeedEvery: the computed case makes at most one
 	// message.delivery_unconfirmed feed item per connection in this time.
@@ -280,6 +282,18 @@ func (m *Manager) outcomeSettle(now time.Time) {
 	m.outcomeEnds = append(carry, m.outcomeEnds...)
 }
 
+// outcomeProcessed: the contact says it processed a kept copy of msg (its
+// telling, §3.4.2 RK14 step 5), so an end of the message's other copies
+// waiting for the settle goes. With m.mu held.
+func (m *Manager) outcomeProcessed(peer, msg string) {
+	if msg == "" {
+		return
+	}
+	m.outcomeEnds = slices.DeleteFunc(m.outcomeEnds, func(x outcomeEnding) bool {
+		return x.peer == peer && x.msg == msg
+	})
+}
+
 // noticeNoted gives a notice outcomeSettle decided, with what was noted
 // when its end was (the contact's name, the member's delete), then sets
 // the kept entry's told mark it names.
@@ -387,10 +401,12 @@ func (m *Manager) outcomeCollected(c Collector, end time.Time) {
 	}
 	// Only from DrainPointAfter after the unlock, since receipts can still
 	// be leased to the process before it; earlier, only for messages
-	// ConfirmLongPast past their deadline.
+	// ConfirmLongPast past their deadline. That only selects the messages:
+	// what is owed or held is asked of the collect's real start.
+	through := start
 	if start.Before(m.openedAt.Add(DrainPointAfter)) {
-		if lp := end.Add(-ConfirmLongPast); lp.Before(start) {
-			start = lp
+		if lp := end.Add(-ConfirmLongPast); lp.Before(through) {
+			through = lp
 		}
 	}
 	if m.s9OwedBy(start.Add(DrainSkew)) {
@@ -415,7 +431,7 @@ func (m *Manager) outcomeCollected(c Collector, end time.Time) {
 			skip[p.ID] = true
 		}
 	}
-	if o.OutcomeConfirm(m.session(end), start, skip) {
+	if o.OutcomeConfirm(m.session(end), through, skip) {
 		m.dirty = true
 	}
 }

@@ -483,3 +483,17 @@ func TestOutcomeClockJumpBackNext(t *testing.T) {
 		t.Fatal("told a second time")
 	}
 }
+
+// The time of the connection's last feed item comes back with the clock,
+// as confirmed_through does: a message covered after a clock that jumped
+// forward and back is told, not held for a day that has not come.
+func TestOutcomeToldTimeBroughtBack(t *testing.T) {
+	f, h := outFixture(t)
+	f.told["c1"] = t0.Add(30 * day) // told while the clock was ahead
+	addOut(f, "m1", t0)
+	later := t0.Add(17 * day)
+	f.OutcomeConfirm(sessAt(h, later), later, nil)
+	if feedItems(h) != 1 {
+		t.Fatal("a message covered after the clock came back was not told")
+	}
+}

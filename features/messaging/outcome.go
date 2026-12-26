@@ -270,6 +270,9 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time, skip map[s
 		}
 		f.confirmed[conn], any = through, true
 		changed(s, conn)
+		if f.told[conn].After(now) {
+			delete(f.told, conn) // the told time comes back with the clock, as confirmed_through does
+		}
 		if t, ok := f.told[conn]; ok && now.Sub(t) < vault.ConfirmFeedEvery {
 			continue
 		}

@@ -325,6 +325,7 @@ func (m *Manager) tellingReceived(p *Peer, c *peerwire.MailboxClosed, depositedA
 		}
 		if !above(e.MsgID) {
 			wipeBytes(e.Inner) // P processed it: dropped
+			m.outcomeProcessed(p.ID, e.MessageID)
 			return true
 		}
 		if len(e.Inner) == 0 {

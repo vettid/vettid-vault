@@ -818,6 +818,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	}
 	m.bWaits = nil
 	m.s9Boundary(c, end)       // §3.4.1 S9: its 24 hours start at its boundary, after the drain
+	m.outcomeSettle(m.now())   // 0.101.3 §8.3: the batch's definite ends first, so the computed case skips what they decide
 	m.outcomeTick(end)         // 0.101.3 §8.3: the end without a complete collect, after the batch's receipts
 	m.outcomeCollected(c, end) // 0.101.3 §8.3: a complete collect moves confirmed_through
 	// The stream once the drain is complete and no S9 wait is left (not

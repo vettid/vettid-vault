@@ -164,6 +164,10 @@ func TestStateNewContactNeedsRoom(t *testing.T) {
 		d.m.mu.Unlock()
 		t.Fatalf("an accept without room: %v, want limit storage", err)
 	}
+	if _, err := (managerHost{d.m}).AcceptInviteLink(context.Background(), "https://example.invalid/x", "intro", now); !limitCode(err) {
+		d.m.mu.Unlock()
+		t.Fatalf("an introduction's accept without room: %v, want limit storage", err)
+	}
 	r := &Request{ID: "r1", Peer: &Peer{ID: "new", Kind: KindConnection}}
 	if err := d.m.approveRequest(r, now); !limitCode(err) {
 		d.m.mu.Unlock()
@@ -191,7 +195,12 @@ func TestStateRemovalFreesReservation(t *testing.T) {
 	if d.m.roomForContact() {
 		t.Fatal("setup: room for a contact in a full vault")
 	}
+	// An open answer of its own, with its responder state, is there.
+	d.m.st.Awaiting["aw-open"] = &AwaitingHS{ID: "aw-open", PeerID: ps[0].ID, Purpose: handshake.PurposeRekey, Created: d.m.now(), Acct: AcctContent, For: ps[0].ID}
 	d.m.removeConnection(ps[0], "out", d.m.now())
+	if d.m.st.Awaiting["aw-open"] != nil {
+		t.Fatal("the removed contact's open answer stayed")
+	}
 	d.m.dirty = true
 	if err := d.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)

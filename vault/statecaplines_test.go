@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +169,30 @@ func TestStateEvidenceTermDropsMost(t *testing.T) {
 		if _, ok := d.m.st.Awaiting[keep]; !ok {
 			t.Fatalf("replay %d pushed out another contact's evidence", i)
 		}
+	}
+	// By bytes, not by count: a contact with one large answer pushes out its
+	// own, not another's two small ones.
+	for _, id := range sortedKeys(d.m.st.Awaiting) {
+		if aw := d.m.st.Awaiting[id]; aw.Acct == AcctEvidence {
+			d.m.freeAnswer(d.m.peer(aw.PeerID), id, now)
+		}
+	}
+	small1, small2 := put(b, 0, 100), put(b, 0, 101)
+	big := mk(a, 102)
+	big.Links = []json.RawMessage{json.RawMessage(`"` + strings.Repeat("x", one*5/4) + `"`)}
+	bigID := d.m.newID(now)
+	if !d.m.takeEvidence(a, awaitingSize(big), now) {
+		t.Fatalf("a's large answer not taken: used %d of %d, big %d, one %d", d.m.acctUsed(AcctEvidence), d.m.accountBound(AcctEvidence), awaitingSize(big), one)
+	}
+	d.m.st.Awaiting[bigID] = big
+	if !d.m.takeEvidence(a, awaitingSize(big), now) { // a's next large one: a holds the most bytes
+		t.Fatal("a's second large answer not taken")
+	}
+	if _, ok := d.m.st.Awaiting[bigID]; ok {
+		t.Fatal("a's own large answer stayed while it held the most bytes")
+	}
+	if d.m.st.Awaiting[small1] == nil || d.m.st.Awaiting[small2] == nil {
+		t.Fatal("b's smaller answers were pushed out by a's larger one")
 	}
 }
 

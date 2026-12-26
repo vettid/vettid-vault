@@ -5,6 +5,7 @@ package vault
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -242,49 +243,74 @@ func linkTermBytesRef(e json.RawMessage) int {
 	return termOf(rec.Chain, rec.LinkTerm) + termOf(rec.Seen, rec.SeenTerm)
 }
 
-// checkRawSplit makes every write's measure a check that the raw split
-// places each byte where json.Unmarshal's split did; it returns the count
-// of writes compared.
+// compareRaw checks one write: the raw split places each byte where
+// json.Unmarshal's split did, and the records' sizes read from the
+// encoding are those of each record encoded alone.
+func compareRaw(t *testing.T, m *Manager, pt []byte, err error, w int64) {
+	ref, rerr := m.measureAccountsRef(pt)
+	if (err == nil) != (rerr == nil) {
+		t.Errorf("write %d: raw error %v, reference error %v", w, err, rerr)
+		return
+	}
+	if err == nil && !reflect.DeepEqual(m.acct.measured, ref) {
+		t.Errorf("write %d: raw %+v\nreference %+v", w, m.acct.measured, ref)
+	}
+	rs, ok := m.stateRecordSizes(pt)
+	conn := map[string]int{}
+	residue := m.stateRecordSizesMarshal(conn)
+	agents := map[string]int{}
+	for id, n := range conn {
+		if _, c := m.st.Connections[id]; !c {
+			agents[id] = n
+			delete(conn, id)
+		}
+	}
+	if !ok || !reflect.DeepEqual(rs.conns, conn) || !reflect.DeepEqual(rs.agents, agents) || rs.residue != residue {
+		t.Errorf("write %d: record sizes %v %+v, encoded alone %v %v %d", w, ok, rs, conn, agents, residue)
+	}
+}
+
+// checkRawSplit makes every write's measure a compareRaw; it returns the
+// count of writes compared.
 func checkRawSplit(t *testing.T) *atomic.Int64 {
 	var writes atomic.Int64
 	testAfterMeasure = func(m *Manager, pt []byte, err error) {
-		w := writes.Add(1)
-		ref, rerr := m.measureAccountsRef(pt)
-		if (err == nil) != (rerr == nil) {
-			t.Errorf("write %d: raw error %v, reference error %v", w, err, rerr)
-			return
-		}
-		if err == nil && !reflect.DeepEqual(m.acct.measured, ref) {
-			t.Errorf("write %d: raw %+v\nreference %+v", w, m.acct.measured, ref)
-		}
-		// And the records' sizes, read from the encoding as encoded alone.
-		rs, ok := m.stateRecordSizes(pt)
-		conn := map[string]int{}
-		residue := m.stateRecordSizesMarshal(conn)
-		agents := map[string]int{}
-		for id, n := range conn {
-			if _, c := m.st.Connections[id]; !c {
-				agents[id], conn[id] = n, 0
-				delete(conn, id)
-			}
-		}
-		if !ok || !reflect.DeepEqual(rs.conns, conn) || !reflect.DeepEqual(rs.agents, agents) || rs.residue != residue {
-			t.Errorf("write %d: record sizes %v %+v, encoded alone %v %v %d", w, ok, rs, conn, agents, residue)
-		}
+		compareRaw(t, m, pt, err, writes.Add(1))
 	}
 	t.Cleanup(func() { testAfterMeasure = nil })
 	return &writes
 }
 
-// TestAccountsRawMatchesReference: on every write of a scenario with
-// handshakes on many lines, the raw split matches the reference (the
-// random producers check it on every write too: TestStateRandomProducers).
+// rawCheckAlso makes checkEveryWrite's checks compareRaw too.
+var rawCheckAlso atomic.Bool
+
+// TestAccountsRawMatchesReference: the raw split matches the reference on
+// every write of scenarios with an agent, handshakes on many lines and
+// links in the link term (the random producers check it on every write
+// too: TestStateRandomProducers).
 func TestAccountsRawMatchesReference(t *testing.T) {
 	writes := checkRawSplit(t)
+	t.Run("agent", func(t *testing.T) {
+		d := newDevFixture(t)
+		ag := d.addDevice(t, "agent1", KindAgent, 0x82)
+		d.asConnection(t, "c1", 0x83)
+		d.m.mu.Lock()
+		d.m.dirty = true
+		err := d.m.persist(context.Background(), false)
+		agents := len(d.m.acct.measured.total) > 0 && d.m.size.conn[ag.peer.ID] > 0
+		d.m.mu.Unlock()
+		if err != nil || !agents {
+			t.Fatalf("the agent's record not measured: %v", err)
+		}
+	})
 	t.Run("lines", TestStateRekeyLinesBounded)
 	if writes.Load() < 50 {
 		t.Fatalf("only %d writes compared", writes.Load())
 	}
+	// Last: its checkEveryWrite takes the hook.
+	rawCheckAlso.Store(true)
+	defer rawCheckAlso.Store(false)
+	t.Run("links", TestStateLinksFollowedWhenFull)
 }
 
 // TestRawSplitMatchesUnmarshal: the splitter's pieces are json.Unmarshal's,

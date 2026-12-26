@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -50,7 +51,11 @@ func TestStateCeiling60DaysCI(t *testing.T) {
 func checkEveryWrite(t *testing.T) {
 	t.Helper()
 	failed := false
+	var writes atomic.Int64
 	testAfterMeasure = func(m *Manager, pt []byte, err error) {
+		if rawCheckAlso.Load() {
+			compareRaw(t, m, pt, err, writes.Add(1))
+		}
 		if failed {
 			return
 		}

@@ -56,17 +56,30 @@ func initKey(th1 [32]byte) string { return hex.EncodeToString(th1[:]) }
 // initAnswered reports whether a reconnect hs.init with this transcript hash
 // was answered already.
 func (m *Manager) initAnswered(peer string, th1 [32]byte) bool {
-	if _, ok := m.st.SeenInit[peer+"|"+initKey(th1)]; ok {
-		return true
+	for _, acct := range []Account{AcctContent, AcctSpare, AcctEvidence} {
+		if _, ok := m.st.SeenInit[markKey(acct, peer, th1)]; ok {
+			return true
+		}
 	}
 	_, ok := m.st.SeenInit[initKey(th1)] // a mark from before §7.5's stamp
 	return ok
 }
 
-// markInit marks th1 answered, stamped with its contact (§7.5: in its
-// quarter, bounded by its rate; kept as before, 16 days and 5 minutes).
-func (m *Manager) markInit(peer string, th1 [32]byte, now time.Time) {
-	m.st.SeenInit[peer+"|"+initKey(th1)] = now
+// markKey is the mark's key: its contact, and the account of its answer
+// unless that is the contact's reservation.
+func markKey(acct Account, peer string, th1 [32]byte) string {
+	k := peer + "|" + initKey(th1)
+	if acct == AcctSpare || acct == AcctEvidence {
+		k = string(acct) + "|" + k
+	}
+	return k
+}
+
+// markInit marks th1 answered (kept as before, 16 days and 5 minutes),
+// in its answer's account (§7.5): the contact's reservation, the spare or
+// the evidence term. Its door took markSize with the answer.
+func (m *Manager) markInit(acct Account, peer string, th1 [32]byte, now time.Time) {
+	m.st.SeenInit[markKey(acct, peer, th1)] = now
 	m.dirty = true
 }
 

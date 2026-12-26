@@ -965,7 +965,7 @@ func TestRotationConflictAfterReplayCheck(t *testing.T) {
 	}
 	f, ini = setup(t)
 	f.d.m.mu.Lock()
-	f.d.m.markInit(f.p.ID, ini.Th1(), f.now()) // already answered
+	f.d.m.markInit(AcctContent, f.p.ID, ini.Th1(), f.now()) // already answered
 	f.d.m.mu.Unlock()
 	f.deliver(ini.Envelope(), "")
 	if f.p.Conflict != nil || f.awaiting() != 0 || !f.d.audited("reconnect_refused") {

@@ -656,7 +656,94 @@ func TestStateReserveHoldsBothAnswers(t *testing.T) {
 	if err := a.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctRequests, AcctFeed} {
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctRequests, AcctFeed} {
+		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
+			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
+		}
+	}
+	if a.m.stateUsed() > a.m.stateLimit() {
+		t.Fatalf("content as counted at %d, past L %d", a.m.stateUsed(), a.m.stateLimit())
+	}
+}
+
+// "Nobody can start" (§7.5): content full, three rotations the contact has
+// not followed, a rekey answer of its open, the relay unreachable: its
+// reconnect is the only way in. Its answer goes past the reservation into
+// the spare term, so the pair comes together; a second contact in the same
+// place meanwhile waits, and every account stays within its bound.
+func TestStateSpareReconnectAnswer(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	pb := b.m.st.Connections[firstConn0(b.m)]
+	a.m.mu.Lock()
+	for range 3 {
+		if err := a.m.rotateIdentity(a.m.now()); err != nil {
+			a.m.mu.Unlock()
+			t.Fatal(err)
+		}
+	}
+	a.m.st.Outbox = nil // the contact has not followed: the tellings not delivered
+	// The contact's tokens have run out: the vault's own rekey and
+	// reconnect can't be deposited, and are given up.
+	for _, pa := range a.m.allPeers() {
+		a.m.s5(pa, a.m.now())
+		a.m.dropRekey(pa.ID)
+		pa.Owed, pa.OwedAt = 0, time.Time{}
+	}
+	// Its upkeep at the caps (TestStateStandingFlat): its tokens and epoch
+	// records leave no room in the flat amount.
+	now := a.m.now()
+	for _, pa := range a.m.st.Connections {
+		for _, kind := range []string{TokStanding, TokReconnect} {
+			for range MaxIssuedPerKind {
+				if _, issued, err := a.m.mint(pa, kind, 30*24*time.Hour, nil, now, nil); err == nil {
+					a.m.st.Issued = append(a.m.st.Issued, issued...)
+				}
+			}
+		}
+		for i := range maxEpochRecords {
+			id := make([]byte, 32)
+			id[0], id[1] = byte(i), 0xEE
+			pa.Epochs = append(pa.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"})
+		}
+	}
+	a.m.dirty = true
+	_ = a.m.persist(context.Background(), false)
+	a.m.opt.StateLimit = a.m.stateUsed() // content full to the last byte
+	a.m.mu.Unlock()
+	a.relay.mu.Lock()
+	a.relay.failMailbox = map[string]error{b.m.st.Relay.Mailbox: errors.New("relay unreachable")}
+	a.relay.mu.Unlock()
+	b.m.mu.Lock()
+	b.m.startRekey(pb, b.m.now())
+	b.m.mu.Unlock()
+	pump(t, b, a)
+	b.m.mu.Lock()
+	b.m.dropRekey(pb.ID)
+	b.m.startReconnect(pb, b.m.now())
+	b.m.mu.Unlock()
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	var spare, rekey int
+	for _, aw := range a.m.st.Awaiting {
+		switch {
+		case aw.Acct == AcctSpare && aw.Purpose == handshake.PurposeReconnect:
+			spare++
+		case aw.Purpose == handshake.PurposeRekey:
+			rekey++
+		}
+	}
+	if spare != 1 || rekey != 1 {
+		t.Fatalf("spare reconnect answers %d, rekey answers %d: want 1 and 1", spare, rekey)
+	}
+	if a.m.takeSpare(&Peer{ID: "another"}, 1, a.m.now()) {
+		t.Fatal("a second contact took the spare term while the first holds it")
+	}
+	a.m.dirty = true
+	if err := a.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctRequests, AcctFeed} {
 		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
 			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
 		}

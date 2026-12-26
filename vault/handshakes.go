@@ -676,7 +676,9 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// §7.5: the contact's answer goes into its reservation (the door), as a
 	// whole, before anything of it is kept. With content full, the newest
 	// takes the place of the oldest answers (H5's 4 while there is room).
-	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL))
+	// The answer, its queued hs.resp and its hs.init's mark (§7.5).
+	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL)) +
+		m.markSize(AcctEvidence, p.ID, th1, now)
 	taken := false
 	if pend.Fork {
 		// Fork evidence (a reconnect naming a forked epoch): the evidence
@@ -689,13 +691,20 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 			break
 		}
 	}
+	if !taken && !pend.Fork {
+		// Past its reservation (a chain longer than reserved): the newest
+		// answer may take the spare term, one contact at a time (§7.5).
+		if taken = m.takeSpare(p, size, now); taken {
+			aw.Acct, aw.For, oe.Acct, oe.For = AcctSpare, p.ID, AcctSpare, p.ID
+		}
+	}
 	if !taken || !m.enqueueTaken(oe, now) {
 		m.audit(now, "reconnect_not_taken", p.ID)
 		rs.Wipe()
 		resp.Abort()
 		return
 	}
-	m.markInit(p.ID, th1, now)
+	m.markInit(aw.Acct, p.ID, th1, now)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
 	m.capReconnectAnswers(p, now)
@@ -1078,7 +1087,8 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	// §7.5: the contact's answer, as a whole, before anything of it is
 	// kept: its current line's in its reservation, another line's (fork
 	// evidence) in the evidence term.
-	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL))
+	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL)) +
+		m.markSize(AcctEvidence, p.ID, pi.Th1(), now)
 	var taken bool
 	if current {
 		taken = m.takeReserved(p, size)
@@ -1092,7 +1102,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		resp.Abort()
 		return ackAfterFlush
 	}
-	m.markInit(p.ID, pi.Th1(), now) // answered once (the final review's F2)
+	m.markInit(aw.Acct, p.ID, pi.Th1(), now) // answered once (the final review's F2)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
 	aw.RespOutbox = oe.ID

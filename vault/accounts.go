@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/handshake"
@@ -42,7 +43,16 @@ const (
 	// contact's rekey of another line, a reconnect naming a forked epoch),
 	// for all contacts: a full vault still notices a copy.
 	AcctEvidence Account = "evidence"
+	// AcctSpare holds one contact's newest reconnect answer past its
+	// reservation, one contact at a time: a pair that nothing else could
+	// bring together (content full, its tokens run out, a chain longer
+	// than reserved) is not stuck until the member frees up space.
+	AcctSpare Account = "spare"
 )
+
+// stateSpareTerm is the spare answer's bound: a reconnect answer with a
+// chain of 8 rotations.
+const stateSpareTerm = 64 << 10
 
 // stateEvidenceTerm is the evidence term's bound, and the most further
 // rekey answers (other lines) one contact may hold in it.
@@ -163,10 +173,17 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 		}
 		for key, e := range mm {
 			acct, peer := m.entryAccount(field, key, e)
-			place(acct, peer, len(e))
+			n := len(e)
+			if field == "seen_init" {
+				n = markBytes(key, e) // its key too: a mark is its answer's
+			}
+			place(acct, peer, n)
 			r := reservedPart(field, acct, peer, e)
+			if field == "seen_init" && acct == AcctContent && peer != "" {
+				r = n
+			}
 			a.reserved[peer] += r
-			if field == "awaiting" || field == "outbox" {
+			if field == "awaiting" || field == "outbox" || field == "seen_init" {
 				a.answers[peer] += r
 			}
 		}
@@ -226,6 +243,14 @@ func (m *Manager) entryAccount(field, key string, e json.RawMessage) (Account, s
 		}
 		return AcctContent, ""
 	}
+	// An answered hs.init's mark is in its answer's account (markInit).
+	if field == "seen_init" {
+		for _, t := range []Account{AcctSpare, AcctEvidence} {
+			if strings.HasPrefix(key, string(t)+"|") {
+				return t, ""
+			}
+		}
+	}
 	// Marks keyed "<peer>|...": the peer's.
 	if i := bytes.IndexByte([]byte(key), '|'); i > 0 {
 		if _, ok := m.st.Connections[key[:i]]; ok {
@@ -265,6 +290,8 @@ func (m *Manager) accountBound(a Account) int {
 			return m.opt.StateEvidence
 		}
 		return stateEvidenceTerm
+	case AcctSpare:
+		return stateSpareTerm
 	}
 	return 0
 }
@@ -374,9 +401,12 @@ const (
 
 // reserveFor is contact p's reservation: max(upkeep, flat) + max(open
 // answers, the answers it would be sent now).
+//
+// The reservation is fixed (§7.5): one rotation the contact has not
+// followed, not as many as it has not, so that rotations in a row never
+// grow content past L; an answer past it waits, or takes the spare term.
 func (m *Manager) reserveFor(p *Peer, upkeep, answers int) int {
-	rots := len(m.ownRotationsSince(p.OwnChainAtEpoch)) + 1
-	ans := reserveRekey + reserveReconnect + rots*reservePerRot
+	ans := reserveRekey + reserveReconnect + reservePerRot
 	return max(upkeep, stateFlatUpkeep) + max(answers, ans)
 }
 
@@ -456,8 +486,8 @@ func (m *Manager) freeAnswer(p *Peer, id string, now time.Time) {
 	}
 	acct := aw.Acct
 	m.abandonAwaiting(id, now)
-	if acct == AcctEvidence {
-		m.acctGrow(AcctEvidence, "", -n)
+	if acct == AcctEvidence || acct == AcctSpare {
+		m.acctGrow(acct, "", -n)
 		return
 	}
 	if m.acct.reservedGrown == nil {
@@ -537,4 +567,34 @@ func (m *Manager) takeEvidence(n int, now time.Time) bool {
 	}
 	m.acctGrow(AcctEvidence, "", n)
 	return true
+}
+
+// takeSpare lets p's newest reconnect answer past its reservation into the
+// spare term (§7.5), if no other contact's answer is there: an older one of
+// p's own there gives way to it.
+func (m *Manager) takeSpare(p *Peer, n int, now time.Time) bool {
+	for _, id := range sortedKeys(m.st.Awaiting) {
+		if aw := m.st.Awaiting[id]; aw.Acct == AcctSpare {
+			if aw.PeerID != p.ID {
+				return false
+			}
+			m.freeAnswer(p, id, now)
+		}
+	}
+	if m.acctUsed(AcctSpare)+n > m.accountBound(AcctSpare) {
+		return false
+	}
+	m.acctGrow(AcctSpare, "", n)
+	m.audit(now, "reconnect_answer_spare", p.ID)
+	return true
+}
+
+// markBytes is what an answered hs.init's mark takes in the encoding: its
+// key, its time, the quotes, the colon and the comma.
+func markBytes(key string, e json.RawMessage) int { return len(key) + len(e) + 4 }
+
+// markSize is what markInit will add for p's hs.init th1, in acct.
+func (m *Manager) markSize(acct Account, peer string, th1 [32]byte, now time.Time) int {
+	t, _ := json.Marshal(now)
+	return markBytes(markKey(acct, peer, th1), t)
 }

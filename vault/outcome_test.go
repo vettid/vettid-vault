@@ -26,6 +26,7 @@ type outFake struct {
 	ended    []string // conn/id:outcome
 	waiting  []string
 	receipts int
+	calls    []string // receipt and confirm, in order
 	confirms []time.Time
 }
 
@@ -50,6 +51,9 @@ func (o *outFake) OutcomeTried(_ *Session, conn, id string, accepted bool) bool 
 	}
 	ch := !o.facts[k] || accepted
 	o.facts[k] = true
+	if accepted {
+		delete(o.told, k) // a 201 moves the deadline: told for the old one only
+	}
 	return ch
 }
 func (o *outFake) OutcomeFact(conn, id string) (bool, bool, bool) {
@@ -60,9 +64,14 @@ func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	o.ended = append(o.ended, conn+"/"+id+":"+out)
 	return true
 }
-func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool { o.receipts++; return false }
+func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
+	o.receipts++
+	o.calls = append(o.calls, "receipt")
+	return false
+}
 func (o *outFake) OutcomeConfirm(_ *Session, through time.Time, _ map[string]bool) bool {
 	o.confirms = append(o.confirms, through)
+	o.calls = append(o.calls, "confirm")
 	return false
 }
 func (o *outFake) OutcomeMarkTold(conn, id string) bool {
@@ -510,5 +519,61 @@ func TestOutcomeDeletedQuietAfterRemoval(t *testing.T) {
 	})
 	if f.sink[0].has(NoticeNotDelivered) || f.unconfirmedNotices(0) != 0 {
 		t.Fatal("a message the member deleted was told")
+	}
+}
+
+// An end put off while another copy was open is decided when that copy
+// leaves quietly (delivered), at the next write's settle.
+func TestOutcomeCarriedUntilTheCopyLeaves(t *testing.T) {
+	f, o := outFx(t)
+	e1, id := textMsg(f, o, false)
+	var e2 *OutboxEntry
+	f.do(0, func(m *Manager, p *Peer) {
+		c := *e1
+		c.ID = e1.ID + "-copy"
+		e2 = &c
+		m.st.Outbox = append(m.st.Outbox, e2)
+		m.notDelivered(e1, "undelivered_stale", f.clk)
+	})
+	if len(o.ended) != 0 {
+		t.Fatal("decided while a copy was open")
+	}
+	f.do(0, func(m *Manager, p *Peer) {
+		e2.Done = true // it leaves without an end of its own
+		m.dirty = true
+	})
+	if fmt.Sprint(o.ended) != fmt.Sprint([]string{f.id[0] + "/" + id + ":" + OutcomeNotDelivered}) {
+		t.Fatalf("stored %v after the copy left", o.ended)
+	}
+}
+
+// A batch's receipts are taken before the 14-day end judges anything.
+func TestOutcomeReceiptsBeforeTheTick(t *testing.T) {
+	f, o := outFx(t)
+	f.do(0, func(m *Manager, p *Peer) { m.openedAt = f.clk.Add(-time.Hour) })
+	body := strictjson.NewBuilder().String("message_id", "01JB2Z6V9K3M4N5P6Q7R9S0002").String("receipt", "delivered").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(1, func(m *Manager, p *Peer) { m.sendTo(p, "message.receipt", body, f.clk) })
+	o.calls = nil
+	f.settle()
+	if len(o.calls) < 2 || o.calls[0] != "receipt" {
+		t.Fatalf("calls in order %v: the receipt must come first", o.calls)
+	}
+}
+
+// A message told at one write's end is not told again by a later copy's
+// end at another write (the told mark is kept).
+func TestOutcomeToldMarkAcrossWrites(t *testing.T) {
+	f, o := outFx(t)
+	e1, _ := textMsg(f, o, true)
+	f.do(0, func(m *Manager, p *Peer) { m.notDelivered(e1, "undelivered_stale", f.clk) })
+	first := f.unconfirmedNotices(0)
+	f.do(0, func(m *Manager, p *Peer) {
+		c := *e1
+		c.ID, c.Done = e1.ID+"-later", false
+		m.st.Outbox = append(m.st.Outbox, &c)
+		m.notDelivered(&c, "undelivered_stale", f.clk)
+	})
+	if first != 1 || f.unconfirmedNotices(0) != first {
+		t.Fatalf("told %d then %d", first, f.unconfirmedNotices(0))
 	}
 }

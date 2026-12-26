@@ -465,7 +465,7 @@ func TestOutcomeReceiptCountsAsTold(t *testing.T) {
 func TestOutcomeClockJumpBackNext(t *testing.T) {
 	f, h := outFixture(t)
 	addOut(f, "m1", t0)
-	ahead := t0.Add(30 * day)
+	ahead := t0.Add(17 * day)
 	f.OutcomeConfirm(sessAt(h, ahead), ahead, nil)
 	if feedItems(h) != 1 {
 		t.Fatal("not told at the jump")
@@ -474,7 +474,7 @@ func TestOutcomeClockJumpBackNext(t *testing.T) {
 	if got := shown(f, h, "m1", t0.Add(day)); got != "" {
 		t.Fatalf("shown %q after the clock came back", got)
 	}
-	later := t0.Add(17 * day)
+	later := t0.Add(19 * day) // a day past the daily limit's window
 	f.OutcomeConfirm(sessAt(h, later), later, nil)
 	if got := shown(f, h, "m1", later); got != vault.OutcomeNotConfirmed {
 		t.Fatalf("shown %q past its real deadline", got)

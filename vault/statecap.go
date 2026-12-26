@@ -327,11 +327,6 @@ func (m *Manager) noteRetiredCapped(now time.Time) {
 	}
 }
 
-// stateStandingCost is the flat amount a contact's standing upkeep counts
-// under the content limit (§7.5): its retired epochs and token records at
-// their caps (TestStateStandingFlat measures it).
-const stateStandingCost = 7680 // 7,272 measured at the caps
-
 // MaxIssuedPerKind is the most token records the vault keeps for one peer
 // and kind (§7.5): it bounds what a peer that asks for fresh tokens as
 // often as it may can make the vault keep.

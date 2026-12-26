@@ -367,7 +367,11 @@ func TestOutcomeThousandOneNotice(t *testing.T) {
 // message sent through the handler, is still covered later.
 func TestOutcomeNextCacheAfterSend(t *testing.T) {
 	f, h := outFixture(t)
+	addOut(f, "done", t0.Add(-20*day)).Delivered = true // the chat exists, nothing in it open
 	f.OutcomeConfirm(sessAt(h, t0), t0)
+	if f.next["c1"] != farFuture {
+		t.Fatalf("setup: next %v", f.next["c1"])
+	}
 	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0C", Type: "message.send", TS: t0, Body: []byte(`{"connection_id":"c1","text":"hi"}`)}
 	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, t0, in)
 	if _, err := f.Handle(context.Background(), s, in); err != nil {

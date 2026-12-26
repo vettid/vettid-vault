@@ -68,6 +68,8 @@ type Options struct {
 	StateBand int
 	// StateCopies replaces the copies' term (§7.5) when above 0 (tests).
 	StateCopies int
+	// StateEvidence replaces the evidence term (§7.5) when above 0 (tests).
+	StateEvidence int
 	// Relay, if nil, is a ClientRelay built from the state's relay URL and
 	// key with HTTP as transport.
 	Relay func(baseURL string, key ed25519.PrivateKey) Relay

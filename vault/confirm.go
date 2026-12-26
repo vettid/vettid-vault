@@ -164,6 +164,63 @@ func (m *Manager) pruneEpochs(p *Peer, now time.Time) {
 		p.Epochs[i] = EpochMeta{}
 	}
 	p.Epochs = keep
+	m.slimEpochs(p)
+}
+
+// maxEpochRecords is the most epoch records a peer keeps (§7.5): past it
+// the oldest superseded record goes, never one still named.
+const maxEpochRecords = 32
+
+// slimEpochs slims and caps p's epoch records (§7.5). A superseded record
+// whose keys are gone keeps its id, flags and position (the order between
+// two ids), not its signer nor the details of a destruction or demotion,
+// which only judge a message opened under it. Past maxEpochRecords the
+// oldest superseded one goes, never one still named: the current, the
+// confirmed, a pending or abandoned-but-accepted one, one an open
+// handshake names, the newest usable one.
+func (m *Manager) slimEpochs(p *Peer) {
+	kr := m.sessions[p.ID]
+	named := map[string]bool{string(p.LastEpochID): true, string(p.Confirmed): true}
+	for _, a := range p.Abandoned {
+		named[string(a)] = true
+	}
+	for _, og := range m.st.Outgoing {
+		if og.PeerID == p.ID {
+			named[string(og.Named)] = true
+		}
+	}
+	newestUsable := -1
+	for i := range p.Epochs {
+		e := &p.Epochs[i]
+		if e.Pending {
+			named[string(e.ID)] = true
+		}
+		if !e.Demoted && !e.Rejected && !e.Destroyed && !e.Pending && !e.Abandoned {
+			newestUsable = i
+		}
+		if e.Superseded.IsZero() || named[string(e.ID)] || len(e.ID) != 32 {
+			continue
+		}
+		if kr != nil && kr.Find(epochIDOf(e.ID)) != nil {
+			continue // its keys are held: it may judge a message under it
+		}
+		e.Signer, e.DestroyTS, e.DemotedMsg, e.DemotedAt = nil, time.Time{}, "", time.Time{}
+	}
+	if newestUsable >= 0 {
+		named[string(p.Epochs[newestUsable].ID)] = true
+	}
+	for over := len(p.Epochs) - maxEpochRecords; over > 0; over-- {
+		drop := -1
+		for i, e := range p.Epochs {
+			if !e.Superseded.IsZero() && !named[string(e.ID)] && (drop < 0 || e.Superseded.Before(p.Epochs[drop].Superseded)) {
+				drop = i
+			}
+		}
+		if drop < 0 {
+			return
+		}
+		p.Epochs = append(p.Epochs[:drop], p.Epochs[drop+1:]...)
+	}
 }
 
 // --- the initiator half ---

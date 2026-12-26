@@ -514,3 +514,22 @@ func TestStateRevokeOwedKept(t *testing.T) {
 		t.Fatal("not taken once there was room")
 	}
 }
+
+// §7.5: the five fork scenarios with content full on both vaults: the
+// evidence term still lets a copy show itself.
+func TestStateEvidenceContentFull(t *testing.T) {
+	r29ContentFull = true
+	defer func() { r29ContentFull = false }()
+	for _, tc := range []struct {
+		name string
+		fn   func(*testing.T)
+	}{
+		{"CopyInitiatorAfterLinkViaRekey", TestR29CopyInitiatorAfterLinkViaRekey},
+		{"FlagSuspends", TestR29CopyInitiatorAfterLinkViaRekeyFlagSuspends},
+		{"OldRecord", TestR29CopyInitiatorAfterLinkViaRekeyOldRecord},
+		{"Restart", TestR29CopyInitiatorAfterLinkViaRekeyRestart},
+		{"FinLinksSuspendNoEstablish", TestR29FinLinksSuspendNoEstablish},
+	} {
+		t.Run(tc.name, tc.fn)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/vettid/vettid-vault/vms/recovery"
+	"sort"
 	"strings"
 	"time"
 
@@ -675,10 +676,16 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// §7.5: the contact's answer goes into its reservation (the door), as a
 	// whole, before anything of it is kept. With content full, the newest
 	// takes the place of the oldest answers (H5's 4 while there is room).
+	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL))
 	taken := false
-	for !taken {
-		if taken = m.takeReserved(p, awaitingSize(aw)+m.outboxCost(len(oe.Payload))+6*(len(oe.Token)+len(oe.RelayURL))); !taken &&
-			!m.freeOldestReconnectAnswer(p, now) {
+	if pend.Fork {
+		// Fork evidence (a reconnect naming a forked epoch): the evidence
+		// term, so that a full vault still notices a copy.
+		aw.Acct, oe.Acct = AcctEvidence, AcctEvidence
+		taken = m.takeEvidence(size, now)
+	}
+	for !taken && !pend.Fork {
+		if taken = m.takeReserved(p, size); !taken && !m.freeOldestReconnectAnswer(p, now) {
 			break
 		}
 	}
@@ -999,22 +1006,42 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		pi.Discard()
 		return ackAfterFlush
 	}
-	// §7.5: one open rekey answer per contact. A later hs.init (its inner
-	// time) replaces the earlier answer, once it is taken below; an older
-	// or equal one is not answered.
-	var earlier string
+	// §7.5: one open rekey answer per line (the hs.init's signer and the
+	// epoch it rekeys): a later hs.init replaces only within its line; an
+	// older or equal one is not answered. At most maxRekeyAnswers per
+	// contact, maxOtherLineAnswer of them on other lines than its current
+	// one: the oldest of the other lines goes first.
+	initIK := pi.Init().From.IK
+	current := suite.EqualPublic(initIK, p.IK) && bytes.Equal(epID[:], curID(m.sessions[p.ID]))
+	var same string
+	var others []string
 	for _, id := range sortedKeys(m.st.Awaiting) {
-		if aw := m.st.Awaiting[id]; aw.New == nil && aw.PeerID == p.ID && aw.Purpose == handshake.PurposeRekey {
+		aw := m.st.Awaiting[id]
+		if aw.New != nil || aw.PeerID != p.ID || aw.Purpose != handshake.PurposeRekey {
+			continue
+		}
+		if suite.EqualPublic(aw.Signer, initIK) && bytes.Equal(aw.InitEpoch, epID[:]) {
 			if !in.TS.After(aw.InitTS) {
 				m.audit(now, "rekey_init_not_later", p.ID)
 				pi.Discard()
 				return ackAfterFlush
 			}
-			earlier = id
+			same = id
+			continue
+		}
+		if aw.Acct == AcctEvidence {
+			others = append(others, id)
 		}
 	}
-	if earlier != "" {
-		m.freeAnswer(p, earlier, now)
+	if same != "" {
+		m.freeAnswer(p, same, now)
+	}
+	if !current {
+		sort.SliceStable(others, func(i, j int) bool { return m.st.Awaiting[others[i]].Created.Before(m.st.Awaiting[others[j]].Created) })
+		for len(others) >= maxOtherLineAnswer {
+			m.freeAnswer(p, others[0], now)
+			others = others[1:]
+		}
 	}
 	cfg := handshake.ResponderConfig{
 		Identity: m.keys.ik, Policy: policyFor(p.Kind), PinnedSuite: p.Suite,
@@ -1048,9 +1075,18 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	}
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: env, Handshake: true,
 		Acct: AcctContent, For: p.ID}
-	// §7.5: the contact's answer goes into its reservation (the door), as a
-	// whole, before anything of it is kept.
-	if !m.takeReserved(p, awaitingSize(aw)) || !m.queueReserved(p, oe, now) {
+	// §7.5: the contact's answer, as a whole, before anything of it is
+	// kept: its current line's in its reservation, another line's (fork
+	// evidence) in the evidence term.
+	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL))
+	var taken bool
+	if current {
+		taken = m.takeReserved(p, size)
+	} else {
+		aw.Acct, aw.For, oe.Acct, oe.For = AcctEvidence, p.ID, AcctEvidence, p.ID
+		taken = m.takeEvidence(size, now)
+	}
+	if !taken || !m.enqueueTaken(oe, now) {
 		m.audit(now, "rekey_not_taken", p.ID)
 		rs.Wipe()
 		resp.Abort()

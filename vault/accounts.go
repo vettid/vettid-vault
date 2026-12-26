@@ -38,6 +38,18 @@ const (
 	AcctOwn Account = "own"
 	// AcctWithdraw is M: the member's withdrawals and removals on their way.
 	AcctWithdraw Account = "withdraw"
+	// AcctEvidence is the fixed term for answers that are fork evidence (a
+	// contact's rekey of another line, a reconnect naming a forked epoch),
+	// for all contacts: a full vault still notices a copy.
+	AcctEvidence Account = "evidence"
+)
+
+// stateEvidenceTerm is the evidence term's bound, and the most further
+// rekey answers (other lines) one contact may hold in it.
+const (
+	stateEvidenceTerm  = 256 << 10
+	maxRekeyAnswers    = 4 // per contact, all lines
+	maxOtherLineAnswer = 3 // of them, other lines than the current one
 )
 
 // accountsOf is a measured split of the encoded state: each account's
@@ -244,6 +256,11 @@ func (m *Manager) accountBound(a Account) int {
 		return stateUpkeepBand
 	case AcctWithdraw:
 		return m.stateMargin()
+	case AcctEvidence:
+		if m.opt.StateEvidence > 0 {
+			return m.opt.StateEvidence
+		}
+		return stateEvidenceTerm
 	}
 	return 0
 }
@@ -425,7 +442,12 @@ func (m *Manager) freeAnswer(p *Peer, id string, now time.Time) {
 			n += m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
 		}
 	}
+	acct := aw.Acct
 	m.abandonAwaiting(id, now)
+	if acct == AcctEvidence {
+		m.acctGrow(AcctEvidence, "", -n)
+		return
+	}
 	if m.acct.reservedGrown == nil {
 		m.acct.reservedGrown = map[string]int{}
 	}
@@ -465,5 +487,42 @@ func (m *Manager) enqueueTaken(e *OutboxEntry, now time.Time) bool {
 	m.stateCharge(m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL)))
 	m.st.Outbox = append(m.st.Outbox, e)
 	m.markUnstored(e)
+	return true
+}
+
+// takeEvidence is the door for an answer that is fork evidence (§7.5): the
+// evidence term, for all contacts. When it is full, the oldest answer of
+// the contact holding the most in it goes, with an audit entry.
+func (m *Manager) takeEvidence(n int, now time.Time) bool {
+	for m.acctUsed(AcctEvidence)+n > m.accountBound(AcctEvidence) {
+		count := map[string]int{}
+		for _, aw := range m.st.Awaiting {
+			if aw.Acct == AcctEvidence {
+				count[aw.PeerID]++
+			}
+		}
+		most := ""
+		for c, k := range count {
+			if most == "" || k > count[most] || k == count[most] && c < most {
+				most = c
+			}
+		}
+		oldest := ""
+		for _, id := range sortedKeys(m.st.Awaiting) {
+			aw := m.st.Awaiting[id]
+			if aw.Acct == AcctEvidence && aw.PeerID == most {
+				if o := m.st.Awaiting[oldest]; oldest == "" || aw.Created.Before(o.Created) {
+					oldest = id
+				}
+			}
+		}
+		p := m.peer(most)
+		if oldest == "" || p == nil {
+			return false
+		}
+		m.audit(now, "evidence_answer_dropped", most)
+		m.freeAnswer(p, oldest, now)
+	}
+	m.acctGrow(AcctEvidence, "", n)
 	return true
 }

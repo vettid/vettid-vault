@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,8 +45,7 @@ func (f *r29Fx) crashOpen(s int) {
 // §7.5: an accepted withdrawal reaches its end through everything at once.
 // P removes Q with content full and the relay down; P crashes and opens
 // again; the relay comes back. Every token P issued Q is revoked at the
-// relay, and Q is told of the removal unless the notice's one try (best
-// effort, §7.4) met the outage. Checked after every write.
+// relay, and Q is told of the removal. Checked after every write.
 func TestStateWithdrawalsArrive(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
@@ -108,16 +108,13 @@ func withdrawalsArrive(t *testing.T, full, outage, crash bool) {
 		f.deliver(0, 1, kAny)
 		f.d[1].appInbox()
 	}
-	// The notice is best effort (§7.4): tried once, its end then. Without
-	// an outage that try reaches Q; through one, the removal's own audit
-	// entry stands for it, and the revocations below are what binds.
-	if !outage {
-		f.do(1, func(m *Manager, p *Peer) {
-			if p != nil && p.State != PeerStale {
-				t.Fatalf("Q was not told of the removal: its connection is %s", p.State)
-			}
-		})
-	}
+	// The notice is tried as any outbox entry (§7.4): it reaches Q after
+	// the outage, also across the crash.
+	f.do(1, func(m *Manager, p *Peer) {
+		if p != nil && p.State != PeerStale {
+			t.Fatalf("Q was not told of the removal: its connection is %s", p.State)
+		}
+	})
 	f.d[0].relay.mu.Lock()
 	revoked := slices.Clone(f.d[0].relay.revoked)
 	f.d[0].relay.mu.Unlock()
@@ -125,5 +122,131 @@ func withdrawalsArrive(t *testing.T, full, outage, crash bool) {
 		if !slices.Contains(revoked, "jti:"+j) {
 			t.Fatalf("token %s P issued Q is not revoked at the relay (revoked %v)", j, revoked)
 		}
+	}
+}
+
+// §7.5: a new connection without room for its reservation is refused
+// where it is committed to, before anything is kept: an invitation, the
+// vault's own accept, a request's approval (limit storage), and a
+// first-contact hs.init on an invitation made while there was room (not
+// answered; the member is told).
+func TestStateNewContactNeedsRoom(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		d.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	now := d.m.now()
+	s := d.m.session(now)
+	s.peer = d.devPeer
+	limitCode := func(err error) bool {
+		he, ok := err.(*HandlerError)
+		return ok && he.Code == "limit" && strings.Contains(string(he.Body), `"storage"`)
+	}
+	// With room: an invitation is made.
+	d.m.opt.StateLimit = d.m.stateUsed() + contactReservation
+	if _, err := d.m.hInviteCreate(context.Background(), s, &envelope.Inner{Type: "connection.invite.create", Body: []byte(`{"ttl_seconds":3600}`)}); err != nil {
+		d.m.mu.Unlock()
+		t.Fatalf("with room, an invitation is refused: %v", err)
+	}
+	// One byte short of a reservation: each place refuses.
+	d.m.dirty = true
+	_ = d.m.persist(context.Background(), false)
+	d.m.opt.StateLimit = d.m.stateUsed() + contactReservation - 1
+	if _, err := d.m.hInviteCreate(context.Background(), s, &envelope.Inner{Type: "connection.invite.create", Body: []byte(`{"ttl_seconds":3600}`)}); !limitCode(err) {
+		d.m.mu.Unlock()
+		t.Fatalf("an invitation without room: %v, want limit storage", err)
+	}
+	if _, err := d.m.hInviteAccept(context.Background(), s, &envelope.Inner{Type: "connection.invite.accept", Body: []byte(`{"link":"https://example.invalid/x"}`)}); !limitCode(err) {
+		d.m.mu.Unlock()
+		t.Fatalf("an accept without room: %v, want limit storage", err)
+	}
+	r := &Request{ID: "r1", Peer: &Peer{ID: "new", Kind: KindConnection}}
+	if err := d.m.approveRequest(r, now); !limitCode(err) {
+		d.m.mu.Unlock()
+		t.Fatalf("an approval without room: %v, want limit storage", err)
+	}
+	d.m.mu.Unlock()
+}
+
+// §7.5: a removal always works in a full vault, and frees the contact's
+// reservation (the member's way out with many contacts).
+func TestStateRemovalFreesReservation(t *testing.T) {
+	d := newDevFixture(t)
+	var ps []*Peer
+	for i := range 5 {
+		ps = append(ps, d.addSessionConn(t, i))
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	d.m.opt.StateLimit = d.m.stateUsed() // content full
+	before := d.m.stateUsed()
+	if d.m.roomForContact() {
+		t.Fatal("setup: room for a contact in a full vault")
+	}
+	d.m.removeConnection(ps[0], "out", d.m.now())
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := d.m.st.Connections[ps[0].ID]; ok {
+		t.Fatal("the removal did not go through in a full vault")
+	}
+	freed := before - d.m.stateUsed()
+	t.Logf("a removal in a full vault freed %d bytes of content (a reservation is %d)", freed, contactReservation)
+	if freed < contactReservation-4096 {
+		t.Fatalf("a removal freed %d bytes, want about a reservation (%d) less its queued notice", freed, contactReservation)
+	}
+}
+
+// §7.4: a removal notice that never reaches the relay ends at the
+// outbox's usual end, audited; one waiting when the member adds the same
+// person again goes, so that it does not end the new connection.
+func TestStateRemovalNoticeEnds(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addSessionConn(t, 0)
+	q := d.addSessionConn(t, 1)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.relay.mu.Lock()
+	d.relay.failWith = &relayclient.Error{Status: 503}
+	d.relay.mu.Unlock()
+	now := d.m.now()
+	ik, rpk := append([]byte(nil), p.IK...), append([]byte(nil), p.Relay.PK...)
+	d.m.removeConnection(p, "out", now)
+	waiting := func() (n int) {
+		for _, e := range d.m.st.Outbox {
+			if !e.Done && e.RemovedIK != nil {
+				n++
+			}
+		}
+		return
+	}
+	if waiting() != 1 {
+		t.Fatalf("%d removal notices waiting, want 1", waiting())
+	}
+	d.m.endRemovalNotices(now.Add(removalNoticeLife - time.Minute))
+	if waiting() != 1 {
+		t.Fatal("the notice ended before its time")
+	}
+	d.m.endRemovalNotices(now.Add(removalNoticeLife + time.Minute))
+	if waiting() != 0 || !slices.Contains(auditEvents(d.m), "undelivered_removed") {
+		t.Fatal("the notice did not end at its time, audited")
+	}
+	// Removed again, then the same person added again: the notice goes.
+	q.IK, q.Relay.PK = ik, rpk
+	d.m.removeConnection(q, "out", now)
+	if waiting() != 1 {
+		t.Fatalf("%d removal notices waiting, want 1", waiting())
+	}
+	d.m.dropRemovalNotices(&Peer{IK: ik, Relay: PeerRelay{PK: rpk}}, now)
+	if waiting() != 0 || !slices.Contains(auditEvents(d.m), "removal_notice_superseded") {
+		t.Fatal("the old notice did not go when the same person was added again")
 	}
 }

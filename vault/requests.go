@@ -200,6 +200,9 @@ func (m *Manager) approveRequest(r *Request, now time.Time) error {
 	if r.Approved {
 		return nil
 	}
+	if r.Peer != nil && r.Peer.Kind == KindConnection && !m.roomForContact() {
+		return LimitError("storage", m.stateLimit()) // §7.5: no room for its reservation
+	}
 	ep := m.reqEpochs[r.ID]
 	if ep == nil {
 		return errNotFound

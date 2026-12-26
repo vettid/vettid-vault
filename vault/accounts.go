@@ -684,3 +684,14 @@ func (m *Manager) auditRoom(e AuditEntry) {
 	}
 	m.acctGrow(AcctAudit, "", n-freed)
 }
+
+// contactReservation is what a new contact's reservation holds (§7.5): its
+// upkeep's flat amount and room for its open answers.
+const contactReservation = stateFlatUpkeep + reserveRekey + reserveReconnect + reservePerRot
+
+// roomForContact reports whether content, as counted, has room for one
+// more contact's reservation (§7.5): checked where a new connection is
+// committed to, before anything is kept for it.
+func (m *Manager) roomForContact() bool {
+	return m.acct.measured == nil || m.stateUsed()+contactReservation <= m.stateLimit()
+}

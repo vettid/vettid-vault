@@ -1274,13 +1274,19 @@ type OutboxEntry struct {
 	// Type is the message's inner type, recorded at queue time (card GC
 	// #6875: the member's "not delivered" notice covers the member's own
 	// messages, not the vault's upkeep). Empty for an entry queued before.
-	Type       string    `json:"type,omitempty"`
-	BestEffort bool      `json:"best_effort,omitempty"`
-	Kind       string    `json:"kind,omitempty"`  // revoke: "jti" | "sub"
-	Value      string    `json:"value,omitempty"` // revoke value, claim id
-	Created    time.Time `json:"created"`
-	Attempts   int       `json:"attempts"`
-	NotBefore  time.Time `json:"not_before,omitempty"`
+	Type       string `json:"type,omitempty"`
+	BestEffort bool   `json:"best_effort,omitempty"`
+	// RemovedIK and RemovedRelayPK name the removed contact a
+	// connection.removed is for (§7.4): it is tried as any outbox entry,
+	// up to removalNoticeLife, and goes when the member adds the same
+	// person again.
+	RemovedIK      []byte    `json:"removed_ik,omitempty"`
+	RemovedRelayPK []byte    `json:"removed_relay_pk,omitempty"`
+	Kind           string    `json:"kind,omitempty"`  // revoke: "jti" | "sub"
+	Value          string    `json:"value,omitempty"` // revoke value, claim id
+	Created        time.Time `json:"created"`
+	Attempts       int       `json:"attempts"`
+	NotBefore      time.Time `json:"not_before,omitempty"`
 	// NotAfter ends the retries of a best-effort deposit (0.10.5:
 	// connection.declined, device.pair.rejected); zero: no limit.
 	NotAfter time.Time `json:"not_after,omitempty"`

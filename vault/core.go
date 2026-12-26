@@ -398,8 +398,15 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 		if raw, err := m.sealFor(p, kr.Current(), in); err == nil {
 			// §7.5: sealed before the keys go, into the removed contact's
 			// reservation (its envelope, address and token), at any fill.
-			sent = m.queueReserved(p, &OutboxEntry{RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token,
-				Payload: raw, BestEffort: true, Acct: AcctContent, For: p.ID}, now)
+			// A connection's removal notice (a block's too) is tried as any
+			// outbox entry, not once (§7.4): its envelope, address and token
+			// are kept, no key of the old session.
+			e := &OutboxEntry{RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token,
+				Payload: raw, BestEffort: p.Kind != KindConnection, Type: notice, Created: now, Acct: AcctContent, For: p.ID}
+			if p.Kind == KindConnection {
+				e.RemovedIK, e.RemovedRelayPK = append([]byte(nil), p.IK...), append([]byte(nil), p.Relay.PK...)
+			}
+			sent = m.queueReserved(p, e, now)
 		}
 	}
 	if p.Kind == KindConnection {
@@ -454,6 +461,11 @@ func (m *Manager) hInviteCreate(ctx context.Context, s *Session, in *envelope.In
 	secs, err := o.Uint("ttl_seconds", 1, 30*24*3600)
 	if err != nil {
 		return nil, errBadRequest
+	}
+	if !m.roomForContact() {
+		// §7.5: no room for another contact's reservation, so no
+		// invitation whose answer could never come.
+		return nil, LimitError("storage", m.stateLimit())
 	}
 	inv, link, err := m.createInvite(ctx, KindConnection, time.Duration(secs)*time.Second, s.peer.ID, s.now)
 	if err != nil {
@@ -527,6 +539,9 @@ func (m *Manager) hInviteAccept(ctx context.Context, s *Session, in *envelope.In
 	link, err := str(o, "link")
 	if err != nil {
 		return nil, err
+	}
+	if !m.roomForContact() {
+		return nil, LimitError("storage", m.stateLimit()) // §7.5: before anything is kept
 	}
 	og, err := m.acceptInvite(ctx, link, "", s.now)
 	if err != nil {

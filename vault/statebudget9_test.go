@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -258,5 +259,44 @@ func TestStateCopiesKeepNoRelayMark(t *testing.T) {
 	}
 	if n > 1 {
 		t.Fatalf("%d relay marks for one message and its copies, want at most 1", n)
+	}
+}
+
+// §7.5: an invitation made while there was room, used after the room went:
+// the hs.init is not answered, the invitation stays unused, and the member
+// is told (storage.connection_refused).
+func TestStateFirstContactNoRoom(t *testing.T) {
+	a, b := newVaultPair(t)
+	sink := sinkOf(a)
+	inv, link := a.linkFor(t, time.Hour)
+	a.m.mu.Lock()
+	a.m.dirty = true
+	if err := a.m.persist(context.Background(), false); err != nil {
+		a.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	a.m.opt.StateLimit = a.m.stateUsed() + contactReservation - 1 // the room went
+	a.m.mu.Unlock()
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	if !slices.Contains(auditEvents(a.m), "connection_refused_storage") {
+		t.Fatalf("not refused for room; audits %v", auditEvents(a.m))
+	}
+	if a.m.st.Invites[inv.ID] == nil || a.m.st.Invites[inv.ID].Used {
+		t.Fatal("the invitation was used up")
+	}
+	for _, aw := range a.m.st.Awaiting {
+		if aw.New != nil && aw.New.Kind == KindConnection {
+			t.Fatal("an answer was kept for it")
+		}
+	}
+	told := false
+	for _, it := range sink.got {
+		told = told || it.Kind == "storage.connection_refused"
+	}
+	if !told {
+		t.Fatal("the member was not told")
 	}
 }

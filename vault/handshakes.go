@@ -221,6 +221,13 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		m.audit(now, "request_limit", "") // §10.4: at most MaxRequests (128) incoming requests; the invitation stays unused
 		return ackAfterFlush
 	}
+	if inv.Kind == KindConnection && !m.roomForContact() {
+		// §7.5: the room went between the invitation and its use. Not
+		// answered; the invitation stays unused, and the member is told.
+		m.audit(now, "connection_refused_storage", "")
+		m.record(Activity{Kind: "storage.connection_refused", Ref: "vault", Feed: true}, now)
+		return ackAfterFlush
+	}
 	inv.Used = true
 	if inv.OpenJTI != "" {
 		m.queueRevoke("jti", inv.OpenJTI, now)
@@ -1569,6 +1576,7 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 	rotated := !isNew && m.rotationPending(p)
 	if isNew {
 		if p.Kind == KindConnection {
+			m.dropRemovalNotices(p, now)
 			m.st.Connections[p.ID] = p
 		} else {
 			m.st.Devices[p.ID] = p

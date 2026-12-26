@@ -1226,10 +1226,11 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
 func (m *Manager) housekeeping(now time.Time) {
-	m.serveOwed(now)        // §7.5: what is owed, while there is room
-	m.retryWithdrawals(now) // §7.5: withdrawals whose record says "not told"
-	m.retryOwedRevokes(now) // §7.5: denials whose record says "not taken"
-	m.stateWarn(now)        // §7.5: each time the state passes 80% of its limit
+	m.endRemovalNotices(now) // §7.4: a removal notice's end
+	m.serveOwed(now)         // §7.5: what is owed, while there is room
+	m.retryWithdrawals(now)  // §7.5: withdrawals whose record says "not told"
+	m.retryOwedRevokes(now)  // §7.5: denials whose record says "not taken"
+	m.stateWarn(now)         // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
 		if !sortedOK {
@@ -1635,4 +1636,37 @@ func (m *Manager) dropHeldVolatile(p *Peer) {
 		m.volatile[i] = nil
 	}
 	m.volatile = kept
+}
+
+// removalNoticeLife is how long a connection.removed is tried (§7.4): the
+// outbox's usual end.
+const removalNoticeLife = 14 * 24 * time.Hour
+
+// endRemovalNotices ends the removal notices tried for removalNoticeLife
+// without reaching the relay, audited undelivered_removed (§7.4, §8.3).
+func (m *Manager) endRemovalNotices(now time.Time) {
+	for _, e := range m.st.Outbox {
+		if e.Done || e.RemovedIK == nil || now.Sub(e.Created) <= removalNoticeLife {
+			continue
+		}
+		e.Done, e.Payload = true, nil
+		m.audit(now, "undelivered_removed", "")
+		m.dirty = true
+	}
+}
+
+// dropRemovalNotices drops the removal notices still waiting for p's
+// person (its identity or relay key) when the member adds it again: the
+// old notice must not end the new connection (§7.4).
+func (m *Manager) dropRemovalNotices(p *Peer, now time.Time) {
+	for _, e := range m.st.Outbox {
+		if e.Done || e.RemovedIK == nil {
+			continue
+		}
+		if suite.EqualPublic(e.RemovedIK, p.IK) || suite.EqualPublic(e.RemovedRelayPK, p.Relay.PK) {
+			e.Done, e.Payload = true, nil
+			m.audit(now, "removal_notice_superseded", p.ID)
+			m.dirty = true
+		}
+	}
 }

@@ -109,3 +109,73 @@ func TestStateFinWithOwnWorkFull(t *testing.T) {
 		})
 	}
 }
+
+// hs.fin's door: the record it replaces is credited in the same write, so
+// what own work counts moves by the hs.fin less the record.
+func TestStateFinTakesTheRecordsRoom(t *testing.T) {
+	f := newR29Fx(t)
+	m := f.m(0)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := f.p(0)
+	m.opt.StateBand = m.acctUsed(AcctOwn) // full
+	before := m.acctUsed(AcctOwn)
+	fin := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: make([]byte, 600),
+		Handshake: true, Acct: AcctOwn}
+	const record = 5000
+	m.finInRecordRoom(fin, AcctOwn, "", record, f.clk)
+	n := m.outboxCost(len(fin.Payload)) + 6*(len(fin.Token)+len(fin.RelayURL))
+	if got := m.acctUsed(AcctOwn); got != before-record+n {
+		t.Fatalf("own work counts %d, want %d (before %d, record %d, hs.fin %d)", got, before-record+n, before, record, n)
+	}
+	if len(m.st.Outbox) == 0 || m.st.Outbox[len(m.st.Outbox)-1] != fin {
+		t.Fatal("hs.fin not queued with own work full")
+	}
+}
+
+// The responder's hs.confirm is in the contact's reservation: one that
+// finds no room is not queued and its time is not set, so it is tried
+// again; once there is room it goes.
+func TestStateConfirmNotTakenTriedAgain(t *testing.T) {
+	f := newR29Fx(t)
+	m := f.m(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := f.p(1)
+	at := p.ConfirmAt
+	m.opt.StateLimit = m.acctUsed(AcctContent) // content full
+	if m.acct.reservedGrown == nil {
+		m.acct.reservedGrown = map[string]int{}
+	}
+	m.acct.reservedGrown[p.ID] = contactReservation // its reservation full
+	m.queueConfirm(p, f.clk.Add(time.Hour))
+	if m.confirmQueued(p) || !p.ConfirmAt.Equal(at) {
+		t.Fatalf("hs.confirm queued (%v) or its time set (%v) without room", m.confirmQueued(p), p.ConfirmAt)
+	}
+	m.acct.reservedGrown[p.ID] = 0
+	m.queueConfirm(p, f.clk.Add(2*time.Hour))
+	if !m.confirmQueued(p) || !p.ConfirmAt.Equal(f.clk.Add(2*time.Hour)) {
+		t.Fatalf("hs.confirm not queued with room: queued %v, time %v", m.confirmQueued(p), p.ConfirmAt)
+	}
+}
+
+// An hs.confirm as stored is within reserveConfirm.
+func TestStateConfirmSize(t *testing.T) {
+	f := newR29Fx(t)
+	m := f.m(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := f.p(1)
+	m.queueConfirm(p, f.clk)
+	for _, e := range m.st.Outbox {
+		if e.PeerID == p.ID && e.Confirm {
+			n := m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
+			if n > reserveConfirm {
+				t.Fatalf("an hs.confirm takes %d bytes, more than reserveConfirm %d", n, reserveConfirm)
+			}
+			t.Logf("an hs.confirm takes %d bytes", n)
+			return
+		}
+	}
+	t.Fatal("no hs.confirm queued")
+}

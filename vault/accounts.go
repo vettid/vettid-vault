@@ -484,7 +484,7 @@ const (
 	reserveMarks   = 17 * reserveMarkMax
 	// reserveConfirm: the responder's hs.confirm, one queued at a time
 	// (confirmQueued), in the contact's reservation (TestStateConfirmSize).
-	reserveConfirm = 1536
+	reserveConfirm = 1792 // 1,682 as the door charges it
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat), its open

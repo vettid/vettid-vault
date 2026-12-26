@@ -152,8 +152,8 @@ func (m *Manager) outcomeDeposit(e *OutboxEntry, err error, now time.Time) {
 // stored: every other shows not_confirmed by the computed rule. It reports whether e is a text
 // message (its notice is then outcomeSettle's).
 func (m *Manager) outcomeEndTell(e *OutboxEntry, ended bool, tell *outcomeNotice) bool {
-	if !m.textMessage(e) {
-		return false
+	if !m.textMessage(e) || m.outcomes() == nil {
+		return false // no feature keeps outcomes: told at once, as before
 	}
 	m.outcomeEnds = append(m.outcomeEnds, outcomeEnding{peer: e.PeerID, msg: e.MessageID, ended: ended, tell: tell})
 	return true
@@ -175,7 +175,7 @@ func tellFor(e *OutboxEntry, typ, kind, ref string) *outcomeNotice {
 // outcomeUnconfirmed notes not_confirmed for a message: a deposit in the
 // late window. With m.mu held.
 func (m *Manager) outcomeUnconfirmed(e *OutboxEntry, typ string, now time.Time) bool {
-	if e.MessageID == "" || typ != "message.deliver" {
+	if e.MessageID == "" || typ != "message.deliver" || m.outcomes() == nil {
 		return false
 	}
 	m.outcomeEnds = append(m.outcomeEnds, outcomeEnding{peer: e.PeerID, msg: e.MessageID, late: true,

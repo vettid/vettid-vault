@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -92,11 +93,37 @@ func (m *Manager) recordEpoch(p *Peer, id []byte, ownChain int, now time.Time) {
 		p.History = nil
 		return
 	}
+	before := historyBytes(p.History)
 	if n := len(p.History); n > 0 && p.History[n-1].Superseded.IsZero() {
 		p.History[n-1].Superseded = now
 	}
 	p.History = append(p.History, EpochRecord{ID: append([]byte(nil), id...), Activated: now, OwnChain: ownChain})
 	pruneHistory(p, now)
+	m.historyRoom(p, before)
+}
+
+// historyBytes is a history's size as stored.
+func historyBytes(h []EpochRecord) int {
+	b, _ := json.Marshal(h)
+	return len(b)
+}
+
+// historyRoom is a service's epoch history's door (§7.5): content in the
+// contact's quarter. What it grew by since before is taken, or the oldest
+// entries make room (the cap costs availability only, §6.6); the current
+// one is never dropped.
+func (m *Manager) historyRoom(p *Peer, before int) {
+	if m.acct.measured == nil {
+		return
+	}
+	grow := historyBytes(p.History) - before
+	if grow <= 0 || m.take(AcctContent, p.ID, grow) {
+		return
+	}
+	for len(p.History) > 1 && historyBytes(p.History) > before {
+		p.History = append([]EpochRecord(nil), p.History[1:]...)
+	}
+	m.acctGrow(AcctContent, p.ID, historyBytes(p.History)-before)
 }
 
 // pruneHistory drops the epochs superseded 35 days ago or more, the oldest

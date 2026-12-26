@@ -356,6 +356,9 @@ func (m *Manager) acctUsed(a Account) int {
 	if m.acct.measured != nil {
 		n += m.acct.measured.total[a]
 	}
+	if a == AcctContent {
+		n += m.acct.unused // content counts each contact's whole reservation (stateUsed)
+	}
 	return n
 }
 
@@ -419,14 +422,17 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		// supplies (its name and profile, content in its quarter): its
 		// bookkeeping (times, marks, the protocol's records) is set without
 		// a door, so its reservation holds it.
+		// A service's epoch history is content in its quarter too, at
+		// its own door (historyRoom).
 		var rec struct {
 			Name    json.RawMessage `json:"name"`
 			Profile json.RawMessage `json:"profile"`
+			History json.RawMessage `json:"epoch_history"`
 		}
 		if json.Unmarshal(e, &rec) != nil {
 			return 0
 		}
-		return len(e) - len(rec.Name) - len(rec.Profile)
+		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History)
 	}
 	return 0
 }
@@ -440,7 +446,7 @@ const (
 	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
-	stateFlatUpkeep  = 17 << 10         // 16,278 measured at the caps with its record (TestStateStandingFlat)
+	stateFlatUpkeep  = 19 << 10         // 18,282 measured at the caps with its record and one identity link (TestStateStandingFlat)
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat) + max(open

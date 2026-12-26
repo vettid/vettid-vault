@@ -407,9 +407,15 @@ func TestStateStandingFlat(t *testing.T) {
 		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"})
 	}
 	d.m.slimEpochs(p)
+	beforeLink := upkeep()
+	// One identity link of the contact's, followed (§7.5: one always fits).
+	if err := d.m.rotateIdentity(now); err != nil {
+		t.Fatal(err)
+	}
+	p.Chain = append(p.Chain, d.m.st.Rotations[len(d.m.st.Rotations)-1])
 	flat := upkeep()
-	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d",
-		flat, stateFlatUpkeep, record, base, epochs, tokens, flat-record-epochs-tokens)
+	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d, one identity link %d",
+		flat, stateFlatUpkeep, record, base, epochs, tokens, beforeLink-record-epochs-tokens, flat-beforeLink)
 	if flat > stateFlatUpkeep {
 		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateFlatUpkeep)
 	}
@@ -873,5 +879,46 @@ func TestStateEpochRecordsCapped(t *testing.T) {
 		if kept[byte(i)] {
 			t.Fatalf("record %d kept, an older one than the newest %d", i, maxEpochRecords-1)
 		}
+	}
+}
+
+// §7.5: a service's epoch history is content in its quarter at its own
+// door: with content full, a new entry takes its room from the oldest, so
+// content stays within L; the newest and the current stay.
+func TestStateHistoryDoor(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addSessionConn(t, 0)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p.PeerKind = "service"
+	now := d.m.now()
+	for i := range 10 {
+		id := make([]byte, 32)
+		id[0], id[1] = byte(i), 0xAB
+		d.m.recordEpoch(p, id, 0, now.Add(time.Duration(i)*time.Minute))
+	}
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	d.m.opt.StateLimit = d.m.stateUsed() // content full
+	n0 := len(p.History)
+	for i := 10; i < 60; i++ {
+		id := make([]byte, 32)
+		id[0], id[1] = byte(i), 0xAB
+		d.m.recordEpoch(p, id, 0, now.Add(time.Duration(i)*time.Minute))
+		d.m.dirty = true
+		if err := d.m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		if d.m.stateUsed() > d.m.stateLimit() {
+			t.Fatalf("entry %d: content at %d, past L %d", i, d.m.stateUsed(), d.m.stateLimit())
+		}
+	}
+	if len(p.History) > n0+1 {
+		t.Fatalf("the history grew from %d to %d entries with content full", n0, len(p.History))
+	}
+	if last := p.History[len(p.History)-1]; last.ID[0] != 59 {
+		t.Fatalf("the newest entry is %d, want 59", last.ID[0])
 	}
 }

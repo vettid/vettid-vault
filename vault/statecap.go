@@ -84,7 +84,7 @@ func (m *Manager) stateUsed() int {
 	}
 	// §7.5: content's account, real bytes: the state less the other
 	// accounts as measured.
-	return m.size.used - (m.acct.measured.sum() - m.acct.measured.total[AcctContent])
+	return m.size.used - (m.acct.measured.sum() - m.acct.measured.total[AcctContent]) + m.acct.unused
 }
 
 // stateMargin is M.

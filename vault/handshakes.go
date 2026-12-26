@@ -614,14 +614,6 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// §3.4.2 RK8: deposited with an earlier key of the vault's (the carried
 	// token's sub), the answer announces the current key with the links.
 	cfg.Relay, cfg.RelayLinks = m.rk8Announce(m.depositSub(st.Token))
-	if !m.admit(p, owedReconnect, costPeerHS, now) {
-		// §7.5: no room for the contact's reconnect: nothing is stored; our
-		// own reconnect is owed, and the contact's next try comes too.
-		m.audit(now, "reconnect_owed", p.ID)
-		pi.Discard()
-		return
-	}
-	defer m.admitted(p)()
 	var issued []IssuedToken
 	var err error
 	if cfg.Token, issued, err = m.mintStanding(p, now, issued); err != nil {
@@ -672,16 +664,24 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 			pend.Rotations = append(pend.Rotations, r.Marshal())
 		}
 	}
-	m.markInit(th1, now)
 	id := m.newID(now)
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: answerTo.URL, Mailbox: answerTo.Mailbox,
 		Token:   st.Token, // the standing token the hs.init brought: ours may have expired
-		Payload: env, Handshake: true, CarriedTok: true}
-	m.queueDeposit(oe, now)
-	m.st.Awaiting[id] = &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
+		Payload: env, Handshake: true, CarriedTok: true, Acct: AcctContent, For: p.ID}
+	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
 		OwnChain: m.ownChainNow(), RespOutbox: oe.ID, Reconnect: pend, Th1: th1[:],
 		NamedConfirmed: namedConf, InitTS: pi.Inner().TS,
-		Signer: append([]byte(nil), body.From.IK...)}
+		Signer: append([]byte(nil), body.From.IK...), Acct: AcctContent, For: p.ID}
+	// §7.5: the contact's answer goes into its reservation (the door), as a
+	// whole, before anything of it is kept.
+	if !m.takeReserved(p, awaitingSize(aw)) || !m.queueReserved(p, oe, now) {
+		m.audit(now, "reconnect_not_taken", p.ID)
+		rs.Wipe()
+		resp.Abort()
+		return
+	}
+	m.markInit(th1, now)
+	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
 	m.capReconnectAnswers(p, now)
 	// §6.6 "Between two persons" (0.74.0): with our own reconnect open as
@@ -991,14 +991,6 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		pi.Discard()
 		return ackAfterFlush
 	}
-	if !m.admit(p, owedRekey, costPeerHS, now) {
-		// §7.5: no room for the peer's rekey: nothing is stored; the
-		// current epoch goes on, and our own rekey is owed.
-		m.audit(now, "rekey_owed", p.ID)
-		pi.Discard()
-		return ackAfterFlush
-	}
-	defer m.admitted(p)()
 	cfg := handshake.ResponderConfig{
 		Identity: m.keys.ik, Policy: policyFor(p.Kind), PinnedSuite: p.Suite,
 		CollectSender: sender, RecordRelayKey: m.recordRelayKey(p, sender), KnownInitiatorIK: p.IK,
@@ -1016,8 +1008,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		m.audit(now, "rekey_refused", p.ID)
 		return ackAfterFlush
 	}
-	m.heard(p, now)           // §7.5: a rekey of theirs opened
-	m.markInit(pi.Th1(), now) // answered once (the final review's F2)
+	m.heard(p, now) // §7.5: a rekey of theirs opened
 	rs, err := resp.Export()
 	if err != nil {
 		return ackAfterFlush
@@ -1025,14 +1016,24 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	id := m.newID(now)
 	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeRekey, Created: now, Resp: rs, OwnChain: m.ownChainNow(),
 		NamedConfirmed: namedConf, InitTS: in.TS, InitEpoch: append([]byte(nil), epID[:]...),
-		Signer: append([]byte(nil), body.From.IK...), Th1: func() []byte { t := pi.Th1(); return t[:] }()}
+		Signer: append([]byte(nil), body.From.IK...), Th1: func() []byte { t := pi.Th1(); return t[:] }(),
+		Acct: AcctContent, For: p.ID}
 	for _, r := range body.Rotations {
 		aw.Links = append(aw.Links, r.Marshal())
 	}
+	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: env, Handshake: true,
+		Acct: AcctContent, For: p.ID}
+	// §7.5: the contact's answer goes into its reservation (the door), as a
+	// whole, before anything of it is kept.
+	if !m.takeReserved(p, awaitingSize(aw)) || !m.queueReserved(p, oe, now) {
+		m.audit(now, "rekey_not_taken", p.ID)
+		rs.Wipe()
+		resp.Abort()
+		return ackAfterFlush
+	}
+	m.markInit(pi.Th1(), now) // answered once (the final review's F2)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
-	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: env, Handshake: true}
-	m.queueDeposit(oe, now)
 	aw.RespOutbox = oe.ID
 	return ackAfterFlush
 }

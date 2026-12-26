@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"time"
 )
 
 // The state's accounts (VAULT-MESSAGING §7.5, card GC #34225): every
@@ -42,6 +43,11 @@ const (
 type accountsOf struct {
 	total   map[Account]int
 	contact map[string]int // content caused by a contact (its quarter), by peer id
+	// reserved is, of each contact's content, what its reservation holds:
+	// its retired epochs and epoch records, its token records and its open
+	// answers (§7.5).
+	reserved map[string]int
+	answers  map[string]int // of reserved, the open answers
 }
 
 func (a *accountsOf) add(acct Account, peer string, n int) {
@@ -92,7 +98,7 @@ var splitFields = map[string]bool{
 // measureAccounts splits the encoded state pt into its accounts. It fails
 // on a top-level field it does not place.
 func (m *Manager) measureAccounts(pt []byte) (*accountsOf, error) {
-	a := &accountsOf{total: map[Account]int{}, contact: map[string]int{}}
+	a := &accountsOf{total: map[Account]int{}, contact: map[string]int{}, reserved: map[string]int{}, answers: map[string]int{}}
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(pt, &top); err != nil {
 		return nil, err
@@ -144,6 +150,11 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 		for key, e := range mm {
 			acct, peer := m.entryAccount(field, key, e)
 			place(acct, peer, len(e))
+			r := reservedPart(field, acct, peer, e)
+			a.reserved[peer] += r
+			if field == "awaiting" {
+				a.answers[peer] += r
+			}
 		}
 	case '[':
 		var arr []json.RawMessage
@@ -153,6 +164,7 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 		for _, e := range arr {
 			acct, peer := m.entryAccount(field, "", e)
 			place(acct, peer, len(e))
+			a.reserved[peer] += reservedPart(field, acct, peer, e)
 		}
 	default:
 		return fmt.Errorf("vault: %s is neither an object nor an array", field)
@@ -238,6 +250,10 @@ func (m *Manager) accountBound(a Account) int {
 // the door took since, per account and per contact.
 type acctState struct {
 	measured     *accountsOf
+	unused       int // the contacts' reservations not yet used, at the write (reservedUnused)
+	// reservedGrown: what the door took into each contact's reservation since
+	// the write (it does not grow content: unused reservation became used).
+	reservedGrown map[string]int
 	grown        map[Account]int
 	contactGrown map[string]int
 }
@@ -286,4 +302,107 @@ func (m *Manager) acctGrow(a Account, c string, n int) {
 	if a == AcctContent && c != "" {
 		m.acct.contactGrown[c] += n
 	}
+}
+
+// reservedPart is how much of a split field's entry, in a contact's
+// content, its reservation holds: a contact's record's retired epochs and
+// epoch records, its token records, its open answers.
+func reservedPart(field string, acct Account, peer string, e json.RawMessage) int {
+	if acct != AcctContent || peer == "" {
+		return 0
+	}
+	switch field {
+	case "issued", "awaiting":
+		return len(e)
+	case "connections":
+		var rec struct {
+			Sessions struct {
+				Retired json.RawMessage `json:"retired"`
+			} `json:"sessions"`
+			Epochs json.RawMessage `json:"epochs"`
+		}
+		if json.Unmarshal(e, &rec) != nil {
+			return 0
+		}
+		return len(rec.Sessions.Retired) + len(rec.Epochs)
+	}
+	return 0
+}
+
+// The reserve for a contact's open answers (§7.5): what the vault would
+// send it now, a rekey's and a reconnect's answer with their records,
+// carrying the vault's rotations since the contact's epoch signer and one
+// more (a rotation is never refused for room), and the flat amount for
+// its standing upkeep (TestStateReserveMeasured measures each).
+const (
+	reserveRekey     = 4 << 10
+	reserveReconnect = 7 << 10
+	reservePerRot    = 2400 // a rotation statement and a relay link, in each answer's chain
+	stateFlatUpkeep  = 12 << 10
+)
+
+// reserveFor is contact p's reservation: max(upkeep, flat) + max(open
+// answers, the answers it would be sent now).
+func (m *Manager) reserveFor(p *Peer, upkeep, answers int) int {
+	rots := len(m.ownRotationsSince(p.OwnChainAtEpoch)) + 1
+	ans := reserveRekey + reserveReconnect + rots*reservePerRot
+	return max(upkeep, stateFlatUpkeep) + max(answers, ans)
+}
+
+// reservedUnused is, summed over the contacts, what their reservations
+// hold but their measured bytes do not use yet: content counts it.
+func (m *Manager) reservedUnused() int {
+	if m.acct.measured == nil || m.st == nil {
+		return 0
+	}
+	n := 0
+	for id, p := range m.st.Connections {
+		r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]
+		n += m.reserveFor(p, r-a, a) - r
+	}
+	return n
+}
+
+// takeReserved is the door for what a contact's reservation holds (its
+// answers, its upkeep): taken within the reservation at any fill, since
+// content counts the whole reservation already; past it, as content.
+func (m *Manager) takeReserved(p *Peer, n int) bool {
+	if m.acct.measured == nil {
+		return m.take(AcctContent, p.ID, n)
+	}
+	r, a := m.acct.measured.reserved[p.ID], m.acct.measured.answers[p.ID]
+	if r+m.acct.reservedGrown[p.ID]+n <= m.reserveFor(p, r-a, a) {
+		if m.acct.reservedGrown == nil {
+			m.acct.reservedGrown = map[string]int{}
+		}
+		m.acct.reservedGrown[p.ID] += n
+		return true
+	}
+	return m.take(AcctContent, p.ID, n)
+}
+
+// awaitingSize is an answer record's encoded size.
+func awaitingSize(aw *AwaitingHS) int {
+	b, _ := json.Marshal(aw)
+	n := len(b)
+	for i := range b {
+		b[i] = 0 // it holds the handshake's secrets
+	}
+	return n
+}
+
+// queueReserved queues e (a contact's answer) into p's reservation.
+func (m *Manager) queueReserved(p *Peer, e *OutboxEntry, now time.Time) bool {
+	n := m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
+	if !m.takeReserved(p, n) {
+		return false
+	}
+	e.ID, e.Op, e.Created = m.newID(now), OpDeposit, now
+	if e.Op == OpDeposit && m.relayBlocked(e.PeerID) {
+		return false
+	}
+	m.stateCharge(n)
+	m.st.Outbox = append(m.st.Outbox, e)
+	m.markUnstored(e)
+	return true
 }

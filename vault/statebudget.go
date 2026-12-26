@@ -159,6 +159,7 @@ func (m *Manager) measureState(pt []byte) {
 		acc = &accountsOf{total: map[Account]int{AcctContent: len(pt)}, contact: map[string]int{}}
 	}
 	m.acct = acctState{measured: acc}
+	m.acct.unused = m.reservedUnused() // §7.5: content counts each contact's whole reservation
 }
 
 // seenEntrySize bounds a dedupe mark's stored size: "key":"time", in a

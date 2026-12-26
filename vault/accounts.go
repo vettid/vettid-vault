@@ -148,9 +148,13 @@ var splitFields = map[string]bool{
 // on a top-level field it does not place.
 func (m *Manager) measureAccounts(pt []byte) (*accountsOf, error) {
 	a := &accountsOf{total: map[Account]int{}, contact: map[string]int{}, reserved: map[string]int{}, answers: map[string]int{}}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(pt, &top); err != nil {
+	kvs, err := rawObject(pt)
+	if err != nil {
 		return nil, err
+	}
+	top := make(map[string]json.RawMessage, len(kvs))
+	for _, kv := range kvs {
+		top[rawKey(kv.key)] = kv.val
 	}
 	// The object's own framing: braces, keys, colons and commas. Each
 	// value's bytes are placed below.
@@ -199,12 +203,13 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 	}
 	switch v[0] {
 	case '{':
-		var mm map[string]json.RawMessage
-		if err := json.Unmarshal(v, &mm); err != nil {
+		kvs, err := rawObject(v)
+		if err != nil {
 			return err
 		}
 		first := true
-		for key, e := range mm {
+		for _, kv := range kvs { // in order: the first has no comma before it
+			key, e := rawKey(kv.key), json.RawMessage(kv.val)
 			acct, peer := m.entryAccount(field, key, e)
 			n := len(e) + len(key) + 3 // its key, quotes and colon
 			if !first {
@@ -232,8 +237,8 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 			}
 		}
 	case '[':
-		var arr []json.RawMessage
-		if err := json.Unmarshal(v, &arr); err != nil {
+		arr, err := rawArray(v)
+		if err != nil {
 			return err
 		}
 		for i, e := range arr {
@@ -262,14 +267,6 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 // entryAccount places one entry of a split field (its key, for a map, and
 // its encoding).
 func (m *Manager) entryAccount(field, key string, e json.RawMessage) (Account, string) {
-	var stamp struct {
-		Acct   Account `json:"acct"`
-		For    string  `json:"for"`
-		PeerID string  `json:"peer_id"`
-		New    *struct {
-			ID string `json:"id"`
-		} `json:"new"`
-	}
 	switch field {
 	case "connections":
 		return AcctContent, key // the contact's record: its quarter
@@ -279,20 +276,21 @@ func (m *Manager) entryAccount(field, key string, e json.RawMessage) (Account, s
 		}
 		return AcctContent, "" // a feature's part (a conversation is the contact's: §7.5's ConnSizer)
 	case "issued", "outbox", "outgoing", "awaiting":
-		_ = json.Unmarshal(e, &stamp)
-		if stamp.Acct != "" {
-			return stamp.Acct, stamp.For
+		f, _ := rawFields(e, "acct", "for", "peer_id", "new")
+		if acct := Account(rawStr(f[0])); acct != "" {
+			return acct, rawStr(f[1])
 		}
-		if stamp.New != nil {
+		if f[3] != nil && !bytes.Equal(f[3], []byte("null")) {
 			return AcctRequests, "" // a stranger's handshake
 		}
-		if field == "outgoing" && stamp.PeerID != "" {
+		peerID := rawStr(f[2])
+		if field == "outgoing" && peerID != "" {
 			return AcctOwn, "" // the vault's own handshake with a known peer
 		}
-		if _, ok := m.st.Connections[stamp.PeerID]; ok {
-			return AcctContent, stamp.PeerID
+		if _, ok := m.st.Connections[peerID]; ok {
+			return AcctContent, peerID
 		}
-		if _, ok := m.st.Devices[stamp.PeerID]; ok {
+		if _, ok := m.st.Devices[peerID]; ok {
 			return AcctCopies, "" // a device's: with its record (stateDeviceRecord)
 		}
 		return AcctContent, ""
@@ -432,10 +430,7 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 	case "issued", "awaiting":
 		return len(e)
 	case "outbox":
-		var ob struct {
-			Handshake bool `json:"handshake"`
-		}
-		if json.Unmarshal(e, &ob) == nil && ob.Handshake {
+		if f, err := rawFields(e, "handshake"); err == nil && bytes.Equal(f[0], []byte("true")) {
 			return len(e) // a contact's answer, queued: in its reservation
 		}
 		return 0
@@ -449,25 +444,23 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		// So are its identity links but the newest (one always fits in
 		// the flat amount) and the links it was seen with (their doors:
 		// followLinksF1, rotationConflictRec).
-		var rec struct {
-			Name    json.RawMessage   `json:"name"`
-			Profile json.RawMessage   `json:"profile"`
-			History json.RawMessage   `json:"epoch_history"`
-			Chain   []json.RawMessage `json:"chain"`
-			Seen    []json.RawMessage `json:"seen_links"`
-		}
-		if json.Unmarshal(e, &rec) != nil {
+		f, err := rawFields(e, "name", "profile", "epoch_history", "chain", "seen_links")
+		if err != nil {
 			return 0
 		}
 		links := 0
-		for _, ls := range [][]json.RawMessage{rec.Chain, rec.Seen} {
+		for _, raw := range f[3:] {
+			ls, err := rawArray(raw)
+			if err != nil {
+				return 0
+			}
 			if n := len(ls); n > 1 {
 				for _, l := range ls[:n-1] {
 					links += len(l) + 1
 				}
 			}
 		}
-		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History) - links
+		return len(e) - len(f[0]) - len(f[1]) - len(f[2]) - links
 	}
 	return 0
 }
@@ -748,16 +741,25 @@ func (m *Manager) roomForContact() bool {
 // linkTermBytes is what a contact record's links in the link term take:
 // the LinkTerm links just before the newest.
 func linkTermBytes(e json.RawMessage) int {
-	var rec struct {
-		Chain    []json.RawMessage `json:"chain"`
-		Seen     []json.RawMessage `json:"seen_links"`
-		LinkTerm int               `json:"link_term"`
-		SeenTerm int               `json:"seen_term"`
-	}
-	if json.Unmarshal(e, &rec) != nil {
+	f, err := rawFields(e, "chain", "seen_links", "link_term", "seen_term")
+	if err != nil {
 		return 0
 	}
-	return termOf(rec.Chain, rec.LinkTerm) + termOf(rec.Seen, rec.SeenTerm)
+	chain, err1 := rawArray(f[0])
+	seen, err2 := rawArray(f[1])
+	if err1 != nil || err2 != nil {
+		return 0
+	}
+	return termOf(asRaw(chain), rawInt(f[2])) + termOf(asRaw(seen), rawInt(f[3]))
+}
+
+// asRaw retypes split elements for termOf.
+func asRaw(ls [][]byte) []json.RawMessage {
+	out := make([]json.RawMessage, len(ls))
+	for i, l := range ls {
+		out[i] = l
+	}
+	return out
 }
 
 // termOf is what the k links just before the newest of ls take.

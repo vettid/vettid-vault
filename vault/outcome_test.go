@@ -138,6 +138,8 @@ func TestOutcomeFactFromAnswers(t *testing.T) {
 		{"4xx relay", &relayclient.Error{Status: 400, Code: "bad_request"}, false, false},
 		{"replay_detected", &relayclient.Error{Status: 409, Code: CodeReplayDetected}, true, false},
 		{"4xx proxy", &relayclient.Error{Status: 403, Code: "http_403"}, true, false},
+		{"4xx proxy own code", &relayclient.Error{Status: 403, Code: "AccessDenied"}, true, false},
+		{"relay code, wrong status", &relayclient.Error{Status: 403, Code: "bad_request"}, true, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

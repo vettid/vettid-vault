@@ -257,6 +257,20 @@ func checkRawSplit(t *testing.T) *atomic.Int64 {
 		if err == nil && !reflect.DeepEqual(m.acct.measured, ref) {
 			t.Errorf("write %d: raw %+v\nreference %+v", w, m.acct.measured, ref)
 		}
+		// And the records' sizes, read from the encoding as encoded alone.
+		rs, ok := m.stateRecordSizes(pt)
+		conn := map[string]int{}
+		residue := m.stateRecordSizesMarshal(conn)
+		agents := map[string]int{}
+		for id, n := range conn {
+			if _, c := m.st.Connections[id]; !c {
+				agents[id], conn[id] = n, 0
+				delete(conn, id)
+			}
+		}
+		if !ok || !reflect.DeepEqual(rs.conns, conn) || !reflect.DeepEqual(rs.agents, agents) || rs.residue != residue {
+			t.Errorf("write %d: record sizes %v %+v, encoded alone %v %v %d", w, ok, rs, conn, agents, residue)
+		}
 	}
 	t.Cleanup(func() { testAfterMeasure = nil })
 	return &writes

@@ -119,35 +119,19 @@ func (m *Manager) measureState(pt []byte) {
 			conn[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
 		}
 	}
-	for id, p := range m.st.Connections {
-		if b, err := json.Marshal(p); err == nil {
-			conn[id] += len(b)
-			suite.Wipe(b) // a record holds its epochs' keys
-		}
-	}
-	// §7.5: the standing upkeep as encoded, counted as a flat amount a peer.
+	// The records' sizes as encoded in pt (stateRecordSizes), else each
+	// encoded again.
 	residue := 0
-	for _, p := range m.st.Connections {
-		if b, err := json.Marshal(p.Sessions.Retired); err == nil {
-			residue += len(b)
-			suite.Wipe(b)
+	if rs, ok := m.stateRecordSizes(pt); ok {
+		for id, n := range rs.conns {
+			conn[id] += n
 		}
-	}
-	for _, it := range m.st.Issued {
-		if _, ok := m.st.Connections[it.PeerID]; ok {
-			if b, err := json.Marshal(it); err == nil {
-				residue += len(b) + 1 // and its comma
-			}
+		for id, n := range rs.agents {
+			conn[id] += n // an agent's record in its part (§7.5)
 		}
-	}
-	for id, p := range m.st.Devices {
-		if p.Kind != KindAgent {
-			continue
-		}
-		if b, err := json.Marshal(p); err == nil {
-			conn[id] += len(b) // an agent's record in its part (§7.5)
-			suite.Wipe(b)
-		}
+		residue = rs.residue
+	} else {
+		residue = m.stateRecordSizesMarshal(conn)
 	}
 	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark,
 		residue: residue}
@@ -742,4 +726,122 @@ var stateReadOnly = map[string]bool{
 	"share.rule.list": true, "tag.list": true, "vault.status": true, "vote.get": true, "vote.list": true,
 	"wallet.address.list": true, "wallet.balance": true, "wallet.get": true, "wallet.history": true,
 	"wallet.list": true,
+}
+
+// stateRecordSizesMarshal adds each contact's and agent's record, encoded,
+// to conn and returns the standing upkeep's residue (§7.5): the contacts'
+// retired epochs and their issued tokens, as encoded.
+func (m *Manager) stateRecordSizesMarshal(conn map[string]int) int {
+	for id, p := range m.st.Connections {
+		if b, err := json.Marshal(p); err == nil {
+			conn[id] += len(b)
+			suite.Wipe(b) // a record holds its epochs' keys
+		}
+	}
+	// §7.5: the standing upkeep as encoded, counted as a flat amount a peer.
+	residue := 0
+	for _, p := range m.st.Connections {
+		if b, err := json.Marshal(p.Sessions.Retired); err == nil {
+			residue += len(b)
+			suite.Wipe(b)
+		}
+	}
+	for _, it := range m.st.Issued {
+		if _, ok := m.st.Connections[it.PeerID]; ok {
+			if b, err := json.Marshal(it); err == nil {
+				residue += len(b) + 1 // and its comma
+			}
+		}
+	}
+	for id, p := range m.st.Devices {
+		if p.Kind != KindAgent {
+			continue
+		}
+		if b, err := json.Marshal(p); err == nil {
+			conn[id] += len(b) // an agent's record in its part (§7.5)
+			suite.Wipe(b)
+		}
+	}
+	return residue
+}
+
+// recordSizes are the sizes stateRecordSizesMarshal finds, read from the
+// encoding.
+type recordSizes struct {
+	conns, agents map[string]int
+	residue       int
+}
+
+// stateRecordSizes reads the records' sizes from pt, the state's encoding
+// just made: each record is there as json.Marshal encodes it alone.
+func (m *Manager) stateRecordSizes(pt []byte) (recordSizes, bool) {
+	rs := recordSizes{conns: map[string]int{}, agents: map[string]int{}}
+	top, err := rawFields(pt, "connections", "devices", "issued")
+	if err != nil {
+		return rs, false
+	}
+	conns, err := rawObject(orNull(top[0]))
+	if err != nil || len(conns) != len(m.st.Connections) {
+		return rs, false
+	}
+	for _, kv := range conns {
+		id := rawKey(kv.key)
+		p := m.st.Connections[id]
+		if p == nil {
+			return rs, false
+		}
+		rs.conns[id] += len(kv.val)
+		f, err := rawFields(kv.val, "sessions")
+		if err != nil {
+			return rs, false
+		}
+		ret := []byte(nil)
+		if f[0] != nil {
+			g, err := rawFields(f[0], "retired")
+			if err != nil {
+				return rs, false
+			}
+			ret = g[0]
+		}
+		switch {
+		case ret != nil:
+			rs.residue += len(ret)
+		case p.Sessions.Retired == nil:
+			rs.residue += len("null") // omitted, as json.Marshal encodes it alone
+		default:
+			rs.residue += len("[]")
+		}
+	}
+	devs, err := rawObject(orNull(top[1]))
+	if err != nil {
+		return rs, false
+	}
+	for _, kv := range devs {
+		id := rawKey(kv.key)
+		p := m.st.Devices[id]
+		if p == nil {
+			return rs, false
+		}
+		if p.Kind == KindAgent {
+			rs.agents[id] += len(kv.val)
+		}
+	}
+	issued, err := rawArray(top[2])
+	if err != nil || len(issued) != len(m.st.Issued) {
+		return rs, false
+	}
+	for i, it := range m.st.Issued {
+		if _, ok := m.st.Connections[it.PeerID]; ok {
+			rs.residue += len(issued[i]) + 1 // and its comma
+		}
+	}
+	return rs, true
+}
+
+// orNull is v, or an empty object for a member absent or null.
+func orNull(v []byte) []byte {
+	if len(v) == 0 || string(v) == "null" {
+		return []byte("{}")
+	}
+	return v
 }

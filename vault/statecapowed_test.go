@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -173,5 +174,28 @@ func TestStateTrimAtUnlockContentOnly(t *testing.T) {
 	d.m.stateTrimAtUnlock()
 	if len(d.m.st.SeenInner) < 50 || len(d.m.st.Responses) != 1 {
 		t.Fatalf("dropped with content under L: %d marks, %d answers", len(d.m.st.SeenInner), len(d.m.st.Responses))
+	}
+}
+
+// §7.5 (round 6, A4): a link's door measures before a final no: counts
+// since the last write that overstate content do not suspend a contact.
+func TestStateLinkDoorMeasuresFirst(t *testing.T) {
+	f := newR29Fx(t)
+	m := f.m(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := f.p(1)
+	p.Seen = []json.RawMessage{json.RawMessage(`{"seen":1}`), json.RawMessage(`{"seen":2}`)}
+	m.opt.StateLimit = m.acctUsed(AcctContent) + 64<<10
+	if m.acct.grown == nil {
+		m.acct.grown, m.acct.contactGrown = map[Account]int{}, map[string]int{}
+	}
+	m.acct.grown[AcctContent] += 1 << 30 // an estimate far past L
+	m.acct.grown[AcctLinks] += 1 << 30   // and past the link term
+	if !m.seenRoom(p) {
+		t.Fatal("refused on the estimate alone")
+	}
+	if m.acct.grown[AcctContent] >= 1<<30 {
+		t.Fatal("not measured before the answer")
 	}
 }

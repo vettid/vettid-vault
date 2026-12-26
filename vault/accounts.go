@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // The state's accounts (VAULT-MESSAGING §7.5, card GC #34225): every
@@ -794,15 +795,17 @@ func (m *Manager) seenRoom(p *Peer) bool {
 	}
 	m.releaseTermLinks(p)
 	moved := len(p.Seen[len(p.Seen)-1]) + 1
-	if m.take(AcctContent, p.ID, moved) {
-		return true
-	}
-	if p.LinkTerm+p.SeenTerm+1 <= maxTermLinks && m.take(AcctLinks, "", moved) {
-		p.SeenTerm++
-		m.dirty = true
-		return true
-	}
-	return false
+	return m.measuredYes(func() bool {
+		if m.take(AcctContent, p.ID, moved) {
+			return true
+		}
+		if p.LinkTerm+p.SeenTerm+1 <= maxTermLinks && m.take(AcctLinks, "", moved) {
+			p.SeenTerm++
+			m.dirty = true
+			return true
+		}
+		return false
+	})
 }
 
 // linkRoom is the door for identity links about to be followed (§7.5): a
@@ -825,15 +828,34 @@ func (m *Manager) linkRoom(p *Peer, links []*handshake.Rotation) bool {
 		moved += len(r.Marshal()) + 1
 		count++
 	}
-	if moved == 0 || m.take(AcctContent, p.ID, moved) {
+	if moved == 0 {
 		return true
 	}
-	if p.LinkTerm+p.SeenTerm+count <= maxTermLinks && m.take(AcctLinks, "", moved) {
-		p.LinkTerm += count
-		m.dirty = true
+	return m.measuredYes(func() bool {
+		if m.take(AcctContent, p.ID, moved) {
+			return true
+		}
+		if p.LinkTerm+p.SeenTerm+count <= maxTermLinks && m.take(AcctLinks, "", moved) {
+			p.LinkTerm += count
+			m.dirty = true
+			return true
+		}
+		return false
+	})
+}
+
+// measuredYes asks door; before a final no it measures the state as it
+// is now (the counts since the last write are estimates) and asks again:
+// a refusal that suspends a contact is never on the estimate alone (§7.5).
+func (m *Manager) measuredYes(door func() bool) bool {
+	if door() {
 		return true
 	}
-	return false
+	if pt, err := json.Marshal(m.st); err == nil {
+		m.measureState(pt)
+		suite.Wipe(pt) // the state's plaintext
+	}
+	return door()
 }
 
 // releaseTermLinks moves p's links held in the link term back to content

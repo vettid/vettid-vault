@@ -143,10 +143,7 @@ func TestStateSendAccountFull(t *testing.T) {
 	}
 	d.m.opt.StateMargin = 1
 	if d.m.sendTo(p, "data.revoked", []byte(`{"grant_id":"g2"}`), now) != "" || queued() != n+1 {
-		t.Fatal("a withdrawal past its account was stored")
-	}
-	if p.Owed&owedWithdraw == 0 {
-		t.Fatal("not owed")
+		t.Fatal("a withdrawal past its account was stored") // its record keeps the mark (the feature's)
 	}
 	func() {
 		defer d.m.admitted(p)()
@@ -158,14 +155,13 @@ func TestStateSendAccountFull(t *testing.T) {
 
 // The owed marks are stored with the peer and read back.
 func TestStateOwedStored(t *testing.T) {
-	p := &Peer{Owed: owedRekey | owedWithdraw, OwedAt: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
-		OwedWithdrawals: []OwedWithdrawal{{Type: "location.stopped", Body: json.RawMessage(`{"share_id":"s1"}`)}}}
+	p := &Peer{Owed: owedRekey | owedWithdraw, OwedAt: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var q Peer
-	if err := json.Unmarshal(raw, &q); err != nil || q.Owed != p.Owed || !q.OwedAt.Equal(p.OwedAt) || len(q.OwedWithdrawals) != 1 {
+	if err := json.Unmarshal(raw, &q); err != nil || q.Owed != p.Owed || !q.OwedAt.Equal(p.OwedAt) {
 		t.Fatalf("read back %+v from %s", q, raw)
 	}
 }

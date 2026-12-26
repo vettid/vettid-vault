@@ -36,3 +36,26 @@ func TestLateRevokeAfterReshare(t *testing.T) {
 		t.Fatalf("the new grant after the late revocation: %q %q", v, e)
 	}
 }
+
+// A revocation the queue did not take (no room) keeps its "not told" mark
+// on the grant, and is sent again once it can be (§7.5).
+func TestRevokeUntoldRetried(t *testing.T) {
+	a, _ := pair()
+	s := vault.NewSession(context.TODO(), a.h, vault.PeerInfo{}, t0, nil)
+	m, _ := a.it.Readable(s1, nil)
+	ids, err := a.f.IssueRuleGrants(s, "cB", "01JB2Z6V9K3M4N5P6Q7R8S9T09", []itemspec.Meta{m}, 0, itemspec.RateLimits{}, time.Time{})
+	if err != nil || len(ids) != 1 {
+		t.Fatal(err)
+	}
+	a.h.DownConns = map[string]bool{"cB": true}
+	ok(t, call(t, a, t0, "app", "grant.revoke", `{"grant_id":"`+ids[0]+`"}`))
+	if g := a.f.d.Given[ids[0]]; g == nil || !g.RevokeUntold {
+		t.Fatal("no mark on the grant")
+	}
+	a.h.Reset()
+	a.h.DownConns = nil
+	a.f.RetryWithdrawals(vault.NewSession(context.TODO(), a.h, vault.PeerInfo{}, t0, nil))
+	if len(a.h.SentOfType("data.revoked")) != 1 || a.f.d.Given[ids[0]].RevokeUntold {
+		t.Fatal("not sent again, or the mark stayed")
+	}
+}

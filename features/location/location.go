@@ -79,6 +79,10 @@ type data struct {
 	// Ended holds ended incoming share ids until their expiry, so a
 	// repeated location.shared does not revive them.
 	Ended map[string]time.Time `json:"ended"`
+	// StopUntold (§7.5): a share's location.stopped the queue did not take
+	// (the vault had no room), by share id, with its connection; sent
+	// again by RetryWithdrawals until it is.
+	StopUntold map[string]string `json:"stop_untold,omitempty"`
 	// Log is the member's own location log (§10.16), oldest first.
 	Log          []LogPoint `json:"log,omitempty"`
 	LogCompacted time.Time  `json:"log_compacted,omitempty"`
@@ -99,6 +103,9 @@ func (d *data) init() {
 	}
 	if d.RecvReq == nil {
 		d.RecvReq = map[string]time.Time{}
+	}
+	if d.StopUntold == nil {
+		d.StopUntold = map[string]string{}
 	}
 	if d.Ended == nil {
 		d.Ended = map[string]time.Time{}
@@ -309,7 +316,7 @@ func (f *Feature) start(s *vault.Session, body []byte) (json.RawMessage, error) 
 		Interval: int64(st.Interval / time.Second), History: st.History, Device: s.From().ID,
 		Started: ts(now), Expires: ts(now.Add(st.Duration))}
 	if old != nil {
-		_ = s.SendToConnection(old.Conn, "location.stopped", strictjson.NewBuilder().String("share_id", old.ID).Bytes())
+		f.sendStop(s, old.Conn, old.ID)
 		delete(f.d.Out, old.ID)
 		f.syncShare(s, old.ID, "ended")
 	}
@@ -410,10 +417,9 @@ func (f *Feature) stop(s *vault.Session, body []byte) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	stopped := strictjson.NewBuilder().String("share_id", id).Bytes()
 	if o := f.d.Out[id]; o != nil {
 		delete(f.d.Out, id)
-		_ = s.SendToConnection(o.Conn, "location.stopped", stopped)
+		f.sendStop(s, o.Conn, id)
 		f.syncShare(s, id, "ended")
 		s.Record(vault.Activity{Kind: "location.share.stopped", ConnectionID: o.Conn, Ref: id, Direction: "out", Audit: true})
 		return json.RawMessage(`{}`), nil
@@ -421,7 +427,7 @@ func (f *Feature) stop(s *vault.Session, body []byte) (json.RawMessage, error) {
 	if sh := f.d.In[id]; sh != nil {
 		delete(f.d.In, id)
 		f.d.Ended[id] = sh.Expires
-		_ = s.SendToConnection(sh.Conn, "location.stopped", stopped) // asks the sharer to stop
+		f.sendStop(s, sh.Conn, id) // asks the sharer to stop
 		f.syncShare(s, id, "ended")
 		s.Record(vault.Activity{Kind: "location.share.stopped", ConnectionID: sh.Conn, Ref: id, Direction: "in", Audit: true})
 		return json.RawMessage(`{}`), nil
@@ -717,4 +723,33 @@ func sortedKeys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// sendStop sends location.stopped for share id to conn; one the queue did
+// not take keeps its mark (§7.5).
+func (f *Feature) sendStop(s *vault.Session, conn, id string) {
+	if s.SendToConnection(conn, "location.stopped", strictjson.NewBuilder().String("share_id", id).Bytes()) != nil {
+		if f.d.StopUntold == nil {
+			f.d.StopUntold = map[string]string{}
+		}
+		f.d.StopUntold[id] = conn
+	}
+}
+
+// RetryWithdrawals implements vault.WithdrawRetrier (§7.5): each stop the
+// queue did not take is sent again; its mark goes once it is taken, or
+// the connection is gone.
+func (f *Feature) RetryWithdrawals(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for id, conn := range f.d.StopUntold {
+		if _, ok := s.Connection(conn); !ok {
+			delete(f.d.StopUntold, id)
+			continue
+		}
+		if s.SendToConnection(conn, "location.stopped", strictjson.NewBuilder().String("share_id", id).Bytes()) == nil {
+			delete(f.d.StopUntold, id)
+			s.StateChanged()
+		}
+	}
 }

@@ -2,8 +2,8 @@ package vault
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 	"sort"
 	"strconv"
 	"time"
@@ -155,13 +155,6 @@ func (m *Manager) oweWork(p *Peer, kind uint16, now time.Time) {
 	m.dirty = true
 }
 
-// OwedWithdrawal is a withdrawal owed to a contact: its type and body,
-// sent when there is room.
-type OwedWithdrawal struct {
-	Type string          `json:"type"`
-	Body json.RawMessage `json:"body"`
-}
-
 // mustStore are the messages that must not be lost: stored within C + M,
 // and past it owed (withdrawals) or, for a removal, stored always.
 var mustStore = map[string]bool{
@@ -254,14 +247,9 @@ func (m *Manager) serveKind(p *Peer, k uint16, now time.Time) {
 	case owedRefresh:
 		m.refreshFor(p, now)
 	case owedWithdraw:
-		ws := p.OwedWithdrawals
-		p.OwedWithdrawals = nil
-		for i, w := range ws {
-			if m.sendTo(p, w.Type, w.Body, now) == "" && p.Owed&owedWithdraw != 0 {
-				p.OwedWithdrawals = append(p.OwedWithdrawals, ws[i+1:]...)
-				return
-			}
-		}
+		// A deletion's notice, marked: sent by its delivery step
+		// (deliverOwed), never here.
+		p.Owed |= owedWithdraw
 	}
 }
 
@@ -273,22 +261,17 @@ func (m *Manager) deliverOwed(ctx context.Context) {
 	now := m.now()
 	sent := false
 	for _, p := range m.allPeers() {
-		for _, w := range p.OwedWithdrawals {
-			if m.sendWith(p, w.Type, w.Body, SendOptions{MemoryOnly: true}, now) != "" {
-				sent = true
-			}
+		if p.Owed&owedWithdraw == 0 || p.Kind != KindConnection {
+			continue
 		}
-		p.OwedWithdrawals, p.Owed = nil, p.Owed&^owedWithdraw
+		if m.sendWith(p, peerwire.TypeConnectionRemoved, peerwire.ConnectionRemovedBody(), SendOptions{MemoryOnly: true}, now) != "" {
+			sent = true
+		}
+		p.Owed &^= owedWithdraw
 	}
 	if sent {
 		m.drainOutbox(ctx)
 	}
-}
-
-// oweWithdrawal keeps a withdrawal to p that does not fit within C + M.
-func (m *Manager) oweWithdrawal(p *Peer, typ string, body json.RawMessage, now time.Time) {
-	p.OwedWithdrawals = append(p.OwedWithdrawals, OwedWithdrawal{Type: typ, Body: append(json.RawMessage(nil), body...)})
-	m.oweWork(p, owedWithdraw, now)
 }
 
 // tellRotation tells p of the vault's identity rotation (§3.4, S5, S8):
@@ -442,4 +425,22 @@ func (m *Manager) classify(p *Peer, typ string) msgClass {
 		return msgClass{acct: AcctWithdraw, peer: p.ID}
 	}
 	return msgClass{acct: AcctContent, peer: p.ID}
+}
+
+// WithdrawRetrier is implemented by features that keep a "not told" mark
+// on a record whose withdrawal the queue did not take (§7.5): a grant's
+// revocation, a share's stop. RetryWithdrawals sends them again and
+// clears each mark only once the queue took its notice.
+type WithdrawRetrier interface {
+	RetryWithdrawals(s *Session)
+}
+
+// retryWithdrawals asks each WithdrawRetrier to send what it owes. With
+// m.mu held, at housekeeping.
+func (m *Manager) retryWithdrawals(now time.Time) {
+	for _, f := range m.features {
+		if r, ok := f.(WithdrawRetrier); ok {
+			r.RetryWithdrawals(m.session(now))
+		}
+	}
 }

@@ -38,7 +38,7 @@ func TestStateDeletionNoticesOwed(t *testing.T) {
 	}
 	for _, p := range ps {
 		if !got[p.Relay.Mailbox] {
-			t.Fatalf("%s was not told of the deletion (%d of %d were; owed %d %v)", p.ID, told, len(ps), p.Owed, len(p.OwedWithdrawals))
+			t.Fatalf("%s was not told of the deletion (%d of %d were; owed %d)", p.ID, told, len(ps), p.Owed)
 		}
 	}
 }

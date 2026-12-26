@@ -184,7 +184,13 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 		case p.Kind == KindApp || p.Kind == KindDesktop:
 			// from memory, below
 		case cls.acct == AcctWithdraw:
-			m.oweWithdrawal(p, typ, body, now)
+			// §7.5: nothing is stored; the record that's there anyway (the
+			// grant, the share, the request) keeps its "not told" mark and
+			// its feature sends again (WithdrawRetrier). A deletion's notice
+			// marks its recipient (deliverOwed).
+			if m.st.Deleting != nil {
+				m.oweWork(p, owedWithdraw, now)
+			}
 			return ""
 		default:
 			m.audit(now, "state_send_refused", p.ID)
@@ -1220,7 +1226,8 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
 func (m *Manager) housekeeping(now time.Time) {
-	m.serveOwed(now) // §7.5: what is owed, while there is room
+	m.serveOwed(now)         // §7.5: what is owed, while there is room
+	m.retryWithdrawals(now) // §7.5: withdrawals whose record says "not told"
 	m.stateWarn(now) // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]

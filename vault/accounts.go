@@ -475,17 +475,24 @@ const (
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
 	stateFlatUpkeep  = 23 << 10         // 22,002 measured at the caps with its record, one identity link and one seen link (TestStateStandingFlat); the rest for its bookkeeping marks
+	// reserveMarks: the replay marks of the contact's answered hs.inits
+	// (16 days and 5 minutes each) beyond the two in the answers above: an
+	// epoch between vaults is rekeyed daily (PolicyVaultToVault), so 17 at
+	// most (TestStateMarkSize bounds a mark).
+	reserveMarkMax = 144
+	reserveMarks   = 17 * reserveMarkMax
 )
 
-// reserveFor is contact p's reservation: max(upkeep, flat) + max(open
-// answers, the answers it would be sent now).
+// reserveFor is contact p's reservation: max(upkeep, flat), its open
+// answers and their marks.
 //
 // The reservation is fixed (§7.5): one rotation the contact has not
 // followed, not as many as it has not, so that rotations in a row never
-// grow content past L; an answer past it waits, or takes the spare term.
-func (m *Manager) reserveFor(p *Peer, upkeep, answers int) int {
-	ans := reserveRekey + reserveReconnect + reservePerRot
-	return max(upkeep, stateFlatUpkeep) + max(answers, ans)
+// grow content past L; nor does it grow with the answers and marks
+// measured: what goes past it is content, at content's door (the quarter
+// and L), or waits, or takes the spare term.
+func (m *Manager) reserveFor(p *Peer, upkeep int) int {
+	return max(upkeep, stateFlatUpkeep) + reserveRekey + reserveReconnect + reservePerRot + reserveMarks
 }
 
 // reservedUnused is, summed over the contacts, what their reservations
@@ -497,7 +504,7 @@ func (m *Manager) reservedUnused() int {
 	n := 0
 	for id, p := range m.st.Connections {
 		r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]
-		n += m.reserveFor(p, r-a, a) - r
+		n += max(0, m.reserveFor(p, r-a)-r) // past it: measured as content
 	}
 	return n
 }
@@ -510,7 +517,7 @@ func (m *Manager) takeReserved(p *Peer, n int) bool {
 		return m.take(AcctContent, p.ID, n)
 	}
 	r, a := m.acct.measured.reserved[p.ID], m.acct.measured.answers[p.ID]
-	if r+m.acct.reservedGrown[p.ID]+n <= m.reserveFor(p, r-a, a) {
+	if r+m.acct.reservedGrown[p.ID]+n <= m.reserveFor(p, r-a) {
 		if m.acct.reservedGrown == nil {
 			m.acct.reservedGrown = map[string]int{}
 		}
@@ -729,7 +736,7 @@ func (m *Manager) auditRoom(e AuditEntry) {
 
 // contactReservation is what a new contact's reservation holds (§7.5): its
 // upkeep's flat amount and room for its open answers.
-const contactReservation = stateFlatUpkeep + reserveRekey + reserveReconnect + reservePerRot
+const contactReservation = stateFlatUpkeep + reserveRekey + reserveReconnect + reservePerRot + reserveMarks
 
 // roomForContact reports whether content, as counted, has room for one
 // more contact's reservation (§7.5): checked where a new connection is

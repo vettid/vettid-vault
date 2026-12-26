@@ -74,6 +74,26 @@ func checkEveryWrite(t *testing.T) {
 				t.Errorf("a write leaves %s at %d, past its bound %d", a, m.acctUsed(a), m.accountBound(a))
 			}
 		}
+		// Content within L, unused reservations counted; each contact
+		// within its quarter and its own reservation (taken without the
+		// quarter), so that no contact grows content without end.
+		if m.acctUsed(AcctContent) > m.accountBound(AcctContent) {
+			failed = true
+			var parts []string
+			for id, p := range m.st.Connections {
+				r, an := m.acct.measured.reserved[id], m.acct.measured.answers[id]
+				parts = append(parts, fmt.Sprintf("%s: reserved %d answers %d R %d", id, r, an, m.reserveFor(p, r-an)))
+			}
+			t.Errorf("a write leaves content at %d, past L %d (measured %d, unused %d, grown %d; %v; audits %v)", m.acctUsed(AcctContent), m.accountBound(AcctContent),
+				m.acct.measured.total[AcctContent], m.acct.unused, m.acct.grown[AcctContent], parts, auditEvents(m))
+		}
+		for id, p := range m.st.Connections {
+			r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]
+			if c, bound := m.acctContact(id), m.stateLimit()/4+m.reserveFor(p, r-a); c > bound {
+				failed = true
+				t.Errorf("a write leaves contact %s at %d, past its quarter and reservation %d", id, c, bound)
+			}
+		}
 	}
 	t.Cleanup(func() { testAfterMeasure = nil })
 }

@@ -77,7 +77,7 @@ type State struct {
 	SeenMsgIDs map[string]time.Time `json:"seen_msg_ids"` // relay msg_id dedupe (16 d)
 	// MsgIDPeer: the device or agent each of its relay msg_id marks came
 	// from (§7.5): counted in its part, removed with it.
-	MsgIDPeer map[string]string `json:"msg_id_peer,omitempty"`
+	MsgIDPeer map[string]string `json:"msg_id_peer"` // always present: its key's framing is fixed (§7.5)
 	// §7.5 (0.101.2): StorageWarned while the state is past 80% of its
 	// limit (the warning came); when the full notices last came, for the
 	// vault and for a connection.
@@ -99,7 +99,7 @@ type State struct {
 	SeenInner    map[string]time.Time     `json:"seen_inner"` // principal|inner id (16 d)
 	// SeenInit are the transcript hashes th1 of the reconnect hs.init the
 	// vault answered (§6.6 "Replay", 0.72.0), hex, kept 16 days + 5 minutes.
-	SeenInit  map[string]time.Time      `json:"seen_init,omitempty"`
+	SeenInit  map[string]time.Time      `json:"seen_init"` // always present: its key's framing is fixed (§7.5)
 	Responses map[string]CachedResponse `json:"responses"` // principal|inner id (24 h)
 	Outbox    []*OutboxEntry            `json:"outbox"`
 	Audit     []AuditEntry              `json:"audit"`

@@ -485,6 +485,7 @@ func (m *Manager) freeAnswer(p *Peer, id string, now time.Time) {
 		}
 	}
 	acct := aw.Acct
+	m.dropEvidenceMark(aw)
 	m.abandonAwaiting(id, now)
 	if acct == AcctEvidence || acct == AcctSpare {
 		m.acctGrow(acct, "", -n)
@@ -597,4 +598,23 @@ func markBytes(key string, e json.RawMessage) int { return len(key) + len(e) + 4
 func (m *Manager) markSize(acct Account, peer string, th1 [32]byte, now time.Time) int {
 	t, _ := json.Marshal(now)
 	return markBytes(markKey(acct, peer, th1), t)
+}
+
+// dropEvidenceMark removes the replay mark of an answer leaving the
+// evidence term (§7.5, an exception to §6.6 "Replay"): a replayed hs.init
+// then gets a new answer, which only the initiator's keys can finish (a
+// copy that does shows itself); an hs.fin to the dropped answer finds
+// nothing; a copy older than the mark's 16 days is refused by its time.
+// Only there: elsewhere a mark stays its full 16 days and 5 minutes.
+func (m *Manager) dropEvidenceMark(aw *AwaitingHS) {
+	if aw == nil || aw.Acct != AcctEvidence || len(aw.Th1) != 32 {
+		return
+	}
+	k := markKey(AcctEvidence, aw.PeerID, [32]byte(aw.Th1))
+	if t, ok := m.st.SeenInit[k]; ok {
+		b, _ := json.Marshal(t)
+		m.acctGrow(AcctEvidence, "", -markBytes(k, b))
+		delete(m.st.SeenInit, k)
+		m.dirty = true
+	}
 }

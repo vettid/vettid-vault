@@ -108,7 +108,9 @@ func TestStateGateBoundThroughDispatch(t *testing.T) {
 				d.m.st.Responses, d.m.st.KeepMarks = map[string]CachedResponse{}, nil
 				d.m.st.Held = map[string]*HeldRequest{}
 				d.m.rates, d.m.heldBack = map[string]*rateWindow{}, nil
-				now := d.m.now()
+				// A fixed nine-digit fraction: the encoded time trims trailing
+				// zeros, so the padding's size would follow the clock's resolution.
+				now := d.m.now().Truncate(time.Second).Add(-time.Second + 123456789)
 				if phase == 0 { // past the whole reserve, for everyone
 					d.m.opt.StateLimit = 1
 					for i := 0; i < 50000; i++ {

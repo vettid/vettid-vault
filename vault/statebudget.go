@@ -20,9 +20,10 @@ import (
 // marks, kept answers and record) at most a quarter of it. The 9 MiB
 // left below the object's limit hold what can pass it (StateHeadroom).
 const (
-	// StateLimit is the member's content limit, L (48 MiB: the owner's
-	// number to confirm).
-	StateLimit = 48 << 20
+	// StateLimit is the member's content limit, L (47 MiB proposed to the
+	// owner: 1 MiB below the earlier 48 holds the audit log's term and
+	// leaves room to spare in the object).
+	StateLimit = 47 << 20
 
 	stateWarnPercent = 80
 	// stateRearmPercent: a warning comes again only after the state has
@@ -517,7 +518,7 @@ const (
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {
-	return stateTerms() + stateUpkeepBand + stateMustMargin + stateFeedTerm + stateEvidenceTerm + stateSpareTerm
+	return stateTerms() + stateUpkeepBand + stateMustMargin + stateFeedTerm + stateEvidenceTerm + stateSpareTerm + stateAuditTerm
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the

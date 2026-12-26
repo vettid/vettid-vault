@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -665,7 +666,7 @@ func TestStateReserveHoldsBothAnswers(t *testing.T) {
 	if err := a.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctRequests, AcctFeed} {
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
 		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
 			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
 		}
@@ -752,7 +753,7 @@ func TestStateSpareReconnectAnswer(t *testing.T) {
 	if err := a.m.persist(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
-	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctRequests, AcctFeed} {
+	for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
 		if a.m.acctUsed(acct) > a.m.accountBound(acct) {
 			t.Fatalf("%s at %d, past its bound %d", acct, a.m.acctUsed(acct), a.m.accountBound(acct))
 		}
@@ -791,5 +792,40 @@ func TestStateDeviceRecord(t *testing.T) {
 	}
 	if len(d.m.st.Devices) == 0 {
 		t.Fatal("no device")
+	}
+}
+
+// The audit log's term (§7.5): bounded in bytes, its own oldest entries go
+// first, and own work's account being full takes nothing from it.
+func TestStateAuditTerm(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	d.m.opt.StateAudit = d.m.acctUsed(AcctAudit) + 4096
+	d.m.opt.StateBand = d.m.acctUsed(AcctOwn) // own work full
+	now := d.m.now()
+	for i := range 200 {
+		d.m.audit(now.Add(time.Duration(i)*time.Second), "test_event", fmt.Sprintf("peer%03d", i))
+		if d.m.acctUsed(AcctAudit) > d.m.accountBound(AcctAudit) {
+			t.Fatalf("entry %d: the log at %d, past its term %d", i, d.m.acctUsed(AcctAudit), d.m.accountBound(AcctAudit))
+		}
+	}
+	last := d.m.st.Audit[len(d.m.st.Audit)-1]
+	if last.PeerID != "peer199" {
+		t.Fatalf("the newest entry is %q, want peer199", last.PeerID)
+	}
+	if first := d.m.st.Audit[0]; first.PeerID == "peer000" {
+		t.Fatal("the oldest entry stayed past the term")
+	}
+	d.m.dirty = true
+	if err := d.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if d.m.acctUsed(AcctAudit) > d.m.accountBound(AcctAudit) {
+		t.Fatalf("measured, the log at %d, past its term %d", d.m.acctUsed(AcctAudit), d.m.accountBound(AcctAudit))
 	}
 }

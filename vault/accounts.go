@@ -48,7 +48,14 @@ const (
 	// bring together (content full, its tokens run out, a chain longer
 	// than reserved) is not stuck until the member frees up space.
 	AcctSpare Account = "spare"
+	// AcctAudit is the audit log's own term: what the member looks at after
+	// something went wrong, displaced by nothing else.
+	AcctAudit Account = "audit"
 )
+
+// stateAuditTerm bounds the audit log in bytes; its own oldest entries go
+// first (auditRoom).
+const stateAuditTerm = 256 << 10
 
 // stateDeviceRecord is a device's record at its largest with its token
 // records (its bookkeeping is set without a door): the copies' term holds
@@ -108,7 +115,7 @@ var fieldAccount = map[string]Account{
 	"app_document_told": AcctContent, "app_document_pending": AcctContent, "denied_subs": AcctContent,
 	"invites": AcctContent, "requests": AcctRequests, "deferred": AcctContent, "storage_warned": AcctOwn,
 	"storage_full_fed": AcctOwn, "storage_conv_fed": AcctOwn, "storage_conv_warned": AcctOwn,
-	"keep_marks": AcctOwn, "deposit_times": AcctOwn, "audit": AcctOwn, "settings": AcctContent,
+	"keep_marks": AcctOwn, "deposit_times": AcctOwn, "audit": AcctAudit, "settings": AcctContent,
 	"blocks": AcctContent, "access_requests": AcctContent, "held": AcctContent, "pair_code_issued": AcctOwn,
 	"pair_code_seen": AcctOwn, "pair_code_attempts": AcctOwn, "transfer": AcctContent, "deleting": AcctContent,
 	"sealed_release": AcctOwn, "release_move": AcctOwn, "announced_release": AcctOwn, "account": AcctContent,
@@ -322,6 +329,11 @@ func (m *Manager) accountBound(a Account) int {
 		return stateEvidenceTerm
 	case AcctSpare:
 		return stateSpareTerm
+	case AcctAudit:
+		if m.opt.StateAudit > 0 {
+			return m.opt.StateAudit
+		}
+		return stateAuditTerm
 	}
 	return 0
 }
@@ -651,16 +663,16 @@ func (m *Manager) dropEvidenceMark(aw *AwaitingHS) {
 	}
 }
 
-// auditRoom is the audit log's door (§7.5): the log is the vault's own,
-// at most AuditMax entries; when own work's account is full an entry takes
-// its room from the oldest ones, so that the log keeps its length.
+// auditRoom is the audit log's door (§7.5): its own term, bounded in
+// bytes (and at most AuditMax entries); a new entry takes its room from the
+// log's own oldest entries, never from anything else.
 func (m *Manager) auditRoom(e AuditEntry) {
 	if m.acct.measured == nil {
 		return
 	}
 	b, _ := json.Marshal(e)
 	n := len(b) + 1
-	if m.take(AcctOwn, "", n) {
+	if m.take(AcctAudit, "", n) {
 		return
 	}
 	freed := 0
@@ -670,5 +682,5 @@ func (m *Manager) auditRoom(e AuditEntry) {
 		m.st.Audit[0] = AuditEntry{}
 		m.st.Audit = m.st.Audit[1:]
 	}
-	m.acctGrow(AcctOwn, "", n-freed)
+	m.acctGrow(AcctAudit, "", n-freed)
 }

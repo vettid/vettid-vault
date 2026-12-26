@@ -112,7 +112,7 @@ func TestStateRekeyLinesBounded(t *testing.T) {
 		if err := m.persist(t.Context(), false); err != nil {
 			t.Fatal(err)
 		}
-		for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctRequests, AcctFeed} {
+		for _, acct := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctAudit, AcctRequests, AcctFeed} {
 			if m.acctUsed(acct) > m.accountBound(acct) {
 				t.Fatalf("%s at %d, past its bound %d", acct, m.acctUsed(acct), m.accountBound(acct))
 			}

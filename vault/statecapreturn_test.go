@@ -204,6 +204,11 @@ func TestStateStorageReturnLinksChecked(t *testing.T) {
 	if !q.storageReturnCandidate(p, []*handshake.Rotation{link}, rl.NewIK, f.clk) {
 		t.Fatal("a reconnect from the last refused link's key not answered")
 	}
+	p.State = PeerStale // only an active connection's pause ends this way
+	if q.storageReturnLinks(p, []*handshake.Rotation{link}, f.clk) {
+		t.Fatal("a stale connection's pause would end")
+	}
+	p.State = PeerActive
 	// Two refused links out of order.
 	fk.Refused = append([]RefusedLink{{OldIK: unrelated.OldIK, NewIK: unrelated.NewIK}}, fk.Refused...)
 	if q.storageReturnLinks(p, []*handshake.Rotation{link, unrelated}, f.clk) {

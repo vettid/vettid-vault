@@ -544,13 +544,17 @@ vaultctl manifest check -in pcr-manifest.json -channel prod
 The signer asks KMS for the key's public key (it must be
 `ECC_NIST_P256` / `SIGN_VERIFY` and pinned in the channel file), signs
 the digest (`MessageType DIGEST`, `ECDSA_SHA_256`), converts KMS's DER
-signature to r || s and verifies the result before writing it.
+signature to r || s in low s (s at most n/2; every signature `vaultctl
+manifest` writes is, imported ones too) and verifies the result before
+writing it.
 
 **Key B (offline token, only if A is lost or compromised).** The digest
 leaves the machine; the key never enters it:
 
 ```sh
-vaultctl manifest digest -in m.json          # prints digest_sha256 (hex)
+vaultctl manifest digest -in m.json | jq -er .digest_sha256 | xxd -r -p > digest.bin
+[ "$(wc -c < digest.bin)" -eq 32 ] || echo "STOP: digest.bin is not 32 bytes"
+xxd -p -c 32 digest.bin   # must be digest_sha256, here and on the offline machine
 # on the offline machine, sign the 32-byte digest with the token's P-256
 # key as a raw ECDSA signature (no further hashing), e.g. with PKCS #11:
 #   pkcs11-tool --sign --mechanism ECDSA --id <key B> -i digest.bin -o sig.bin
@@ -558,6 +562,32 @@ vaultctl manifest import-sig -in m.json -sig sig.bin -signer-pub keyB.pub -chann
 ```
 
 `-sig` takes r || s or DER, as binary, hex, base64 or PEM.
+
+**The release log envelope** (VAULT-RELEASES §7.1). A logged manifest is
+signed a second time, as a DSSE envelope of payload type
+`application/vnd.vettid.pcr-manifest+json`. That signature is over
+SHA-256(PAE(payload type, manifest bytes)), so neither signature can
+stand in for the other. It has its own commands, so `master` can be
+checked right before each signing:
+
+```sh
+# key A
+AWS_PROFILE=vault-prod-manifest-signer vaultctl manifest sign-envelope -in m.json \
+  -kms-key arn:aws:kms:us-east-1:<account>:key/<key A> -channel prod -out envelope.json
+# key B: another digest, signed on the offline machine as above, then imported
+vaultctl manifest digest -envelope -in m.json | jq -er .digest_sha256 | xxd -r -p > envdigest.bin
+[ "$(wc -c < envdigest.bin)" -eq 32 ] || echo "STOP: envdigest.bin is not 32 bytes"
+xxd -p -c 32 envdigest.bin   # must be digest_sha256, here and on the offline machine
+#   pkcs11-tool --sign --mechanism ECDSA --id <key B> -i envdigest.bin -o envsig.bin
+vaultctl manifest import-envelope-sig -in m.json -sig envsig.bin -signer-pub keyB.pub -channel prod -out envelope.json
+```
+
+The manifest must be canonical and at most 49,152 bytes. The envelope is
+verified before it is written, and an `-out` file that exists is refused:
+a second envelope signature for a serial is a monitor alarm once logged.
+The file appears under its name only complete and synced, readable by its
+owner alone. Its folder must allow hard links. A run that is killed can
+leave `.<out name>.tmp-<digits>` beside it: never use that file, delete it.
 
 **Test and development keys.** `-key FILE` signs with a PEM private key;
 it is for tests and local development, and the pinned-key check still

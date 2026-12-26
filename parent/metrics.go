@@ -24,6 +24,7 @@ const (
 	MetricRelayWaitMax   = "RelayStreamWaitMax"    // longest wait for a stream in this minute and the one before
 	MetricRelayErrors    = "RelayRequestErrors"    // relay requests without an answer since the last record
 	MetricRelayRefused   = "RelayGrowthRefused"    // requests that waited at a connection bound since the last record
+	MetricStateUnsaved   = "VaultStateUnsaved"     // alarm.state_unsaved reports (a vault's first refused state write since its last stored one) since the last record
 )
 
 var egressMetricClass = map[string]string{egressRelay: "Relay", egressKMS: "KMS", egressPush: "Push", egressOther: "Other"}
@@ -64,9 +65,10 @@ func (p *Parent) writeMetrics(ctx context.Context, last map[string]uint64) {
 		gauge(name, "Count", d)
 	}
 	p.mu.Lock()
-	s, vaults := p.sess, len(p.running)
+	s, vaults, unsaved := p.sess, len(p.running), p.stats.stateUnsaved
 	p.mu.Unlock()
 	gauge(MetricUnlockedVaults, "Count", uint64(vaults))
+	counter(MetricStateUnsaved, unsaved)
 	for _, cl := range egressClasses {
 		open, total := p.fwd.classStats(cl)
 		gauge(MetricEgressOpen+egressMetricClass[cl], "Count", uint64(open))

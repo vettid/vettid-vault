@@ -12,6 +12,7 @@ import (
 
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-relay/relayclient"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
 // R29RP_RELAYROT (#9441 plan item 10): the random pair with relay-key
@@ -429,6 +430,10 @@ func (w *rpWorld) rrDrop(mb string, x *rrMailbox, at time.Time) {
 			w.expired++
 			if m.note != "" {
 				w.ttlNote[m.note] = true
+				w.ttlAt[m.note] = append(w.ttlAt[m.note], rpDropped{mb: m.mb, id: m.m.MsgID, cause: "removed", at: w.f.clk})
+			}
+			if m.typ == peerwire.TypeRelayMailboxClosed {
+				w.tellDropped[x.side] = append(w.tellDropped[x.side], m.at)
 			}
 			d := fmt.Sprintf("%s %s from %d (deposited %s) dropped at T", m.m.MsgID, m.typ, m.from, m.at.Format("01-02 15:04"))
 			w.drops = append(w.drops, w.f.clk.Format("01-02 15:04 ")+d)

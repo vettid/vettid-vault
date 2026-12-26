@@ -940,3 +940,16 @@ func TestR29RedeliveredFinIsIgnored(t *testing.T) {
 		t.Fatal("the redelivered hs.fin changed R's epoch or suspended the peer")
 	}
 }
+
+// Card GC #34736: two connected members both replace their phone on the
+// same day (a transfer, a recovery, a transfer) after 14 days apart; each
+// side's carried tokens are revoked and the crossing reconnects are
+// abandoned, so both end stale for good (and a note sent in between is
+// lost, untold: card GC #33615). Rotation off; seed found by the 10,000
+// plain runs.
+func TestRPBothPhonesReplacedSameDay(t *testing.T) {
+	t.Skip("card GC #34736: the spec question comes first; this seed ends stale:0,1 today")
+	if v, _ := rpRun(t, 12665927945844835464, 40, false, false); v != "" {
+		t.Fatalf("verdict %q, want converged", v)
+	}
+}

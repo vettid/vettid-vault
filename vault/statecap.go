@@ -341,69 +341,76 @@ const MaxIssuedPerKind = 4
 // token is minted (a refresh is answered too_soon).
 var errIssuedFull = errors.New("vault: token records full")
 
-// issuedRoom reports whether a token of kind fits p's records (with acc,
-// minted in the same step and not yet recorded), making room if it can
-// (only a peer's own refresh is refused when it does not, mintStrict; the
-// vault's own handshakes and re-mints come through the relay the denials
-// go to, so their records are freed as the relay confirms):
-// the records that ended go first, then those denied once the relay has
-// confirmed the denial (none queued for their jti), oldest first; never
-// the newest, nor one not denied. With m.mu held.
+// issuedRoom makes room for a token of kind for p (with acc, minted in the
+// same step and not yet recorded), on every path (§7.5): at most
+// MaxIssuedPerKind live records a peer and kind. Records that ended, and
+// denied ones whose denial the relay has (none queued or owed), are
+// dropped; past the cap the oldest live one is denied, never one §6.3.1
+// protects (of an open handshake, of the newest handshake, the newest
+// re-mint). Only a peer's own refresh (mintStrict) is refused when nothing
+// can be denied. With m.mu held.
 func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.Time) bool {
-	n := 0
-	for _, t := range acc {
-		if t.PeerID == p.ID && t.Kind == kind {
-			n++
-		}
-	}
-	var mine []int
-	newest := -1
-	for i, t := range m.st.Issued {
-		if t.PeerID != p.ID || t.Kind != kind {
-			continue
-		}
-		mine = append(mine, i)
-		if newest < 0 || t.Exp.After(m.st.Issued[newest].Exp) {
-			newest = i
-		}
-	}
-	if n+len(mine) < MaxIssuedPerKind {
-		return true
-	}
 	pending := map[string]bool{}
 	for _, e := range m.st.Outbox {
 		if e != nil && !e.Done && e.Op == OpRevoke && e.Kind == "jti" {
 			pending[e.Value] = true
 		}
 	}
-	drop := map[int]bool{}
-	need := n + len(mine) - MaxIssuedPerKind + 1
-	for _, ended := range []bool{true, false} { // the ended first
-		for _, i := range mine {
-			if need == 0 {
-				break
-			}
-			t := m.st.Issued[i]
-			if drop[i] || i == newest {
-				continue
-			}
-			if ended && now.Before(t.Exp) || !ended && (!t.Denied || pending[t.JTI]) {
-				continue
-			}
-			drop[i], need = true, need-1
+	open := map[string]bool{}
+	for _, og := range m.st.Outgoing {
+		for _, t := range og.Issued {
+			open[t.JTI] = true
 		}
 	}
-	if need > 0 {
-		return false
+	for _, aw := range m.st.Awaiting {
+		for _, t := range aw.Issued {
+			open[t.JTI] = true
+		}
 	}
 	kept := m.st.Issued[:0]
-	for i, t := range m.st.Issued {
-		if !drop[i] {
+	for _, t := range m.st.Issued {
+		gone := t.PeerID == p.ID && t.Kind == kind &&
+			(!now.Before(t.Exp) && !t.RevokeOwed || t.Denied && !pending[t.JTI] && !t.RevokeOwed)
+		if !gone {
 			kept = append(kept, t)
 		}
 	}
-	m.st.Issued, m.dirty = kept, true
-	return true
+	if len(kept) != len(m.st.Issued) {
+		m.st.Issued, m.dirty = kept, true
+	}
+	live, newestHS, newestRemint := []int{}, -1, -1
+	for i, t := range m.st.Issued {
+		if t.PeerID != p.ID || t.Kind != kind || t.Denied {
+			continue
+		}
+		live = append(live, i)
+		if t.Handshake {
+			if newestHS < 0 || t.Exp.After(m.st.Issued[newestHS].Exp) {
+				newestHS = i
+			}
+		} else if newestRemint < 0 || t.Exp.After(m.st.Issued[newestRemint].Exp) {
+			newestRemint = i
+		}
+	}
+	n := len(live)
+	for _, t := range acc {
+		if t.PeerID == p.ID && t.Kind == kind {
+			n++
+		}
+	}
+	sort.Slice(live, func(a, b int) bool { return m.st.Issued[live[a]].Exp.Before(m.st.Issued[live[b]].Exp) })
+	for _, i := range live {
+		if n < MaxIssuedPerKind {
+			return true
+		}
+		t := m.st.Issued[i]
+		if i == newestHS || i == newestRemint || open[t.JTI] {
+			continue // §6.3.1 protects it
+		}
+		m.denyJTI(t.JTI, now)
+		n--
+	}
+	return n < MaxIssuedPerKind || !m.mintStrict
 }
 
 // withdrawTypes are the member's withdrawals and removals (M, §7.5).

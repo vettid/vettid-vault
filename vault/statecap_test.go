@@ -3,7 +3,6 @@ package vault
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -417,80 +416,6 @@ func TestStateQuietHalfBand(t *testing.T) {
 	}
 }
 
-// At most MaxIssuedPerKind records a peer and kind: the ended ones go
-// first, then those denied once the relay confirmed the denial; never the
-// newest, nor one not denied; with none to drop nothing is minted.
-func TestStateIssuedCap(t *testing.T) {
-	d, ps := capFix(t, 1, 1<<20)
-	d.m.mu.Lock()
-	defer d.m.mu.Unlock()
-	p, now := ps[0], d.m.now()
-	mine := func() []IssuedToken {
-		var out []IssuedToken
-		for _, x := range d.m.st.Issued {
-			if x.PeerID == p.ID && x.Kind == TokStanding {
-				out = append(out, x)
-			}
-		}
-		return out
-	}
-	d.m.st.Issued = nil
-	d.m.mintStrict = true // as a peer's own refresh
-	defer func() { d.m.mintStrict = false }()
-	mint := func(at time.Time) error {
-		_, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, at, nil)
-		d.m.st.Issued = append(d.m.st.Issued, issued...)
-		return err
-	}
-	for i := range MaxIssuedPerKind {
-		if err := mint(now.Add(time.Duration(i) * time.Minute)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := mint(now); !errors.Is(err, errIssuedFull) {
-		t.Fatalf("a fifth while all are open: %v", err)
-	}
-	// One denied, its denial still queued: not dropped.
-	d.m.st.Issued[0].Denied = true
-	d.m.queueRevoke("jti", d.m.st.Issued[0].JTI, now)
-	if err := mint(now); !errors.Is(err, errIssuedFull) {
-		t.Fatal("dropped one whose denial the relay has not confirmed")
-	}
-	// Confirmed (no longer queued): it goes, and the new one is kept.
-	denied := d.m.st.Issued[0].JTI
-	d.m.st.Outbox = nil
-	if err := mint(now); err != nil {
-		t.Fatal(err)
-	}
-	for _, x := range mine() {
-		if x.JTI == denied {
-			t.Fatal("the confirmed denial was not the one dropped")
-		}
-	}
-	// An ended one goes before a denied one, and the newest never.
-	rs := mine()
-	d.m.st.Issued = nil
-	for i, x := range rs {
-		x.Denied = i == 1
-		if i == 2 {
-			x.Exp = now.Add(-time.Hour)
-		}
-		d.m.st.Issued = append(d.m.st.Issued, x)
-	}
-	ended := rs[2].JTI
-	if err := mint(now); err != nil {
-		t.Fatal(err)
-	}
-	for _, x := range mine() {
-		if x.JTI == ended {
-			t.Fatal("the ended record was not dropped first")
-		}
-	}
-	if len(mine()) != MaxIssuedPerKind {
-		t.Fatalf("%d records", len(mine()))
-	}
-}
-
 // The write measures the standing upkeep (retired epochs, token records)
 // it counts as the flat amount instead.
 func TestStateResidueMeasured(t *testing.T) {
@@ -510,35 +435,82 @@ func TestStateResidueMeasured(t *testing.T) {
 	}
 }
 
-// The newest record is never dropped, even when it is the first one
-// eligible (denied, its denial confirmed).
-func TestStateIssuedCapKeepsNewest(t *testing.T) {
+// At most MaxIssuedPerKind live token records a peer and kind, on every
+// path: past it the oldest live one is denied (its record kept until the
+// relay has the denial), never the newest; a denied record goes once the
+// relay has it.
+func TestStateIssuedCap(t *testing.T) {
 	d, ps := capFix(t, 1, 1<<20)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	p, now := ps[0], d.m.now()
 	d.m.st.Issued = nil
-	for i := range MaxIssuedPerKind {
-		_, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, now, nil)
+	mint := func(i int) {
+		_, issued, err := d.m.mint(p, TokStanding, time.Duration(30+i)*24*time.Hour, nil, now, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		issued[0].Denied = true
-		issued[0].Exp = now.Add(time.Duration(30-i) * 24 * time.Hour) // the first one minted ends last: the newest
 		d.m.st.Issued = append(d.m.st.Issued, issued...)
 	}
-	newest := d.m.st.Issued[0].JTI
-	d.m.mintStrict = true
-	defer func() { d.m.mintStrict = false }()
-	_, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, now, nil)
+	for i := range MaxIssuedPerKind {
+		mint(i)
+	}
+	oldest := d.m.st.Issued[0].JTI
+	mint(MaxIssuedPerKind) // the fifth
+	live, deniedKept := 0, false
+	for _, x := range d.m.st.Issued {
+		if x.Denied {
+			deniedKept = deniedKept || x.JTI == oldest
+		} else {
+			live++
+		}
+	}
+	if live != MaxIssuedPerKind || !deniedKept {
+		t.Fatalf("%d live, the oldest denied and kept %v", live, deniedKept)
+	}
+	d.m.st.Outbox = nil // the relay has the denial
+	mint(MaxIssuedPerKind + 1)
+	for _, x := range d.m.st.Issued {
+		if x.JTI == oldest {
+			t.Fatal("a confirmed denial's record was kept")
+		}
+	}
+	for i := range 6 {
+		mint(MaxIssuedPerKind + 2 + i)
+		newest := d.m.st.Issued[len(d.m.st.Issued)-1]
+		for _, x := range d.m.st.Issued {
+			if x.Denied && x.Exp.After(newest.Exp) {
+				t.Fatal("the newest re-mint was denied")
+			}
+		}
+	}
+}
+
+// A denial the queue does not take marks its record, which is kept past
+// its prune age until the queue takes it (§7.5).
+func TestStateRevokeOwedKept(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	_, issued, err := d.m.mint(p, TokStanding, time.Hour, nil, now, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.m.st.Issued = append(d.m.st.Issued, issued...)
-	for _, x := range d.m.st.Issued {
-		if x.JTI == newest {
-			return
-		}
+	d.m.st.Issued = append(d.m.st.Issued[:0], issued...)
+	d.m.opt.StateBand = 1 // own work full: the revocation is not taken
+	d.m.acctGrow(AcctOwn, "", 10)
+	d.m.denyJTI(issued[0].JTI, now)
+	if !d.m.st.Issued[0].RevokeOwed {
+		t.Fatal("no owed mark")
 	}
-	t.Fatal("the newest record was dropped")
+	d.m.pruneIssued(now.Add(60 * 24 * time.Hour))
+	if len(d.m.st.Issued) != 1 {
+		t.Fatal("pruned before the relay has its denial")
+	}
+	d.m.opt.StateBand = 1 << 20
+	d.m.retryOwedRevokes(now)
+	if d.m.st.Issued[0].RevokeOwed {
+		t.Fatal("not taken once there was room")
+	}
 }

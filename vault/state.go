@@ -1017,6 +1017,9 @@ type IssuedToken struct {
 	// Prompt: re-minted at a reconnect's confirmation, the prompt to adopt
 	// (§6.3.1); the quota refresh spares the newest one too.
 	Prompt bool `json:"prompt,omitempty"`
+	// RevokeOwed (§7.5): denied, its revocation not yet taken by the queue
+	// (no room): sent again at housekeeping; the record is kept until it is.
+	RevokeOwed bool `json:"revoke_owed,omitempty"`
 }
 
 // Invite is an outstanding connection invitation or device pairing (§6.4,

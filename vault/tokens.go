@@ -487,19 +487,31 @@ func (m *Manager) subDenied(pk ed25519.PublicKey) bool {
 
 // denyJTI revokes one token (§7.4: invites and pairings).
 func (m *Manager) denyJTI(jti string, now time.Time) {
+	taken := m.queueRevoke("jti", jti, now)
 	for i := range m.st.Issued {
 		if m.st.Issued[i].JTI == jti {
 			m.st.Issued[i].Denied = true
+			m.st.Issued[i].RevokeOwed = !taken // §7.5: the record's mark counts until the queue takes it
 		}
 	}
-	m.queueRevoke("jti", jti, now)
+}
+
+// retryOwedRevokes queues again each revocation the queue did not take
+// (§7.5). With m.mu held, at housekeeping.
+func (m *Manager) retryOwedRevokes(now time.Time) {
+	for i := range m.st.Issued {
+		if t := &m.st.Issued[i]; t.RevokeOwed && m.queueRevoke("jti", t.JTI, now) {
+			t.RevokeOwed = false
+			m.dirty = true
+		}
+	}
 }
 
 // pruneIssued drops registry entries long past expiry.
 func (m *Manager) pruneIssued(now time.Time) {
 	kept := m.st.Issued[:0]
 	for _, t := range m.st.Issued {
-		if now.Sub(t.Exp) < 30*24*time.Hour {
+		if now.Sub(t.Exp) < 30*24*time.Hour || t.RevokeOwed { // §7.5: not before the relay has its denial
 			kept = append(kept, t)
 		}
 	}

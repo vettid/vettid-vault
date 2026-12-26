@@ -53,6 +53,7 @@ func TestStateRekeyLinesBounded(t *testing.T) {
 	var firstInit []byte
 	var firstJTI, firstTh1 string
 	for i := range 6 {
+		f.advance(time.Second) // each line's answer later than the last
 		f.rotate(0)
 		f.rekey(0)
 		if i == 0 {

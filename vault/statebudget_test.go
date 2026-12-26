@@ -283,7 +283,7 @@ func TestStateWarnEachTime(t *testing.T) {
 	}
 	now := d.m.now()
 	for i, used := range []int{100, 850, 900, 500, 810, 820} {
-		d.m.size = stateSize{used: used}
+		d.m.size, d.m.acct = stateSize{used: used}, acctState{} // content as set
 		d.m.stateWarn(now.Add(time.Duration(i) * time.Minute))
 	}
 	if n := count(); n != 2 {
@@ -637,7 +637,7 @@ func TestStateAnswerNotKeptWhenItDoesNotFit(t *testing.T) {
 		d.m.mu.Unlock()
 		t.Fatal(err)
 	}
-	d.m.opt.StateLimit = d.m.size.used + d.m.size.grown + stateMarkCost + d.m.stateInCost(probe) + 64
+	d.m.opt.StateLimit = d.m.stateUsed() + d.m.size.grown + stateMarkCost + d.m.stateInCost(probe) + 64
 	d.m.mu.Unlock()
 	_ = d.responses(t) // takes the first answer
 	d.m.mu.Lock()

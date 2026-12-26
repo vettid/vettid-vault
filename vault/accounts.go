@@ -50,6 +50,11 @@ const (
 	AcctSpare Account = "spare"
 )
 
+// stateDeviceRecord is a device's record at its largest with its token
+// records (its bookkeeping is set without a door): the copies' term holds
+// the member's devices' records as well as the copies to them.
+const stateDeviceRecord = 5 << 10
+
 // stateSpareTerm is the spare answer's bound: a reconnect answer with a
 // chain of 8 rotations.
 const stateSpareTerm = 64 << 10
@@ -92,24 +97,27 @@ func (a *accountsOf) sum() int {
 
 // fieldAccount places each top-level field of the state: a whole field in
 // one account (its peer, if any, is ""), or split entry by entry (split).
+// The vault's own bookkeeping (its keys, its identity chain, its marks and
+// counters, set without a door and never refused) is in own work's
+// account; content is what the member and the contacts put there.
 var fieldAccount = map[string]Account{
-	"v": AcctContent, "vault_id": AcctContent, "user_guid": AcctContent, "state_seq": AcctContent,
-	"messaging_release": AcctContent, "clean_end": AcctContent, "outbox_tried": AcctContent, "relay": AcctContent,
-	"ik_seed": AcctContent, "kem_seed": AcctContent, "retired_kems": AcctContent, "rotations": AcctContent,
-	"rotated_at": AcctContent, "wake_seed": AcctContent, "rotation_owed": AcctContent, "devices": AcctContent,
+	"v": AcctOwn, "vault_id": AcctOwn, "user_guid": AcctOwn, "state_seq": AcctOwn,
+	"messaging_release": AcctOwn, "clean_end": AcctOwn, "outbox_tried": AcctOwn, "relay": AcctOwn,
+	"ik_seed": AcctOwn, "kem_seed": AcctOwn, "retired_kems": AcctOwn, "rotations": AcctOwn,
+	"rotated_at": AcctOwn, "wake_seed": AcctOwn, "rotation_owed": AcctOwn, "devices": AcctCopies,
 	"app_document_told": AcctContent, "app_document_pending": AcctContent, "denied_subs": AcctContent,
-	"invites": AcctContent, "requests": AcctRequests, "deferred": AcctContent, "storage_warned": AcctContent,
-	"storage_full_fed": AcctContent, "storage_conv_fed": AcctContent, "storage_conv_warned": AcctContent,
-	"keep_marks": AcctContent, "deposit_times": AcctContent, "audit": AcctContent, "settings": AcctContent,
-	"blocks": AcctContent, "access_requests": AcctContent, "held": AcctContent, "pair_code_issued": AcctContent,
-	"pair_code_seen": AcctContent, "pair_code_attempts": AcctContent, "transfer": AcctContent, "deleting": AcctContent,
-	"sealed_release": AcctContent, "release_move": AcctContent, "announced_release": AcctContent, "account": AcctContent,
-	"name_request": AcctContent, "name_seq": AcctContent, "owner_check": AcctContent, "push": AcctContent,
-	"push_pending": AcctContent, "push_regs": AcctContent, "device_tokens_marked": AcctContent, "attach": AcctContent,
-	"recovery_attempts": AcctContent, "recovery_used": AcctContent, "recovered_generation": AcctContent,
-	"recovered_attempt": AcctContent, "recovery_counter_notice": AcctContent, "pending_unlink": AcctContent,
-	"held_key_rotation": AcctContent, "recovered_signer": AcctContent, "kept_signer": AcctContent,
-	"pending_succeed": AcctContent, "present_pending": AcctContent,
+	"invites": AcctContent, "requests": AcctRequests, "deferred": AcctContent, "storage_warned": AcctOwn,
+	"storage_full_fed": AcctOwn, "storage_conv_fed": AcctOwn, "storage_conv_warned": AcctOwn,
+	"keep_marks": AcctOwn, "deposit_times": AcctOwn, "audit": AcctOwn, "settings": AcctContent,
+	"blocks": AcctContent, "access_requests": AcctContent, "held": AcctContent, "pair_code_issued": AcctOwn,
+	"pair_code_seen": AcctOwn, "pair_code_attempts": AcctOwn, "transfer": AcctContent, "deleting": AcctContent,
+	"sealed_release": AcctOwn, "release_move": AcctOwn, "announced_release": AcctOwn, "account": AcctContent,
+	"name_request": AcctContent, "name_seq": AcctOwn, "owner_check": AcctOwn, "push": AcctOwn,
+	"push_pending": AcctOwn, "push_regs": AcctOwn, "device_tokens_marked": AcctOwn, "attach": AcctContent,
+	"recovery_attempts": AcctOwn, "recovery_used": AcctOwn, "recovered_generation": AcctOwn,
+	"recovered_attempt": AcctOwn, "recovery_counter_notice": AcctOwn, "pending_unlink": AcctOwn,
+	"held_key_rotation": AcctOwn, "recovered_signer": AcctOwn, "kept_signer": AcctOwn,
+	"pending_succeed": AcctOwn, "present_pending": AcctOwn,
 }
 
 // splitFields are split entry by entry (accountsSplit).
@@ -135,10 +143,17 @@ func (m *Manager) measureAccounts(pt []byte) (*accountsOf, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
+	for i, k := range keys {
 		v := top[k]
-		frame -= len(v)
+		// A field's key, its quotes and colon, and the comma before it go
+		// with the field: a field that appears is charged in full.
+		own := len(k) + 3
+		if i > 0 {
+			own++
+		}
+		frame -= len(v) + own
 		if splitFields[k] {
+			a.add(AcctContent, "", own)
 			if err := m.accountsSplit(a, k, v); err != nil {
 				return nil, fmt.Errorf("%s: %w", k, err)
 			}
@@ -148,7 +163,7 @@ func (m *Manager) measureAccounts(pt []byte) (*accountsOf, error) {
 		if !ok {
 			return nil, fmt.Errorf("vault: state field %q has no account", k)
 		}
-		a.add(acct, "", len(v))
+		a.add(acct, "", len(v)+own)
 	}
 	a.add(AcctContent, "", frame)
 	return a, nil
@@ -171,16 +186,21 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 		if err := json.Unmarshal(v, &mm); err != nil {
 			return err
 		}
+		first := true
 		for key, e := range mm {
 			acct, peer := m.entryAccount(field, key, e)
-			n := len(e)
-			if field == "seen_init" {
-				n = markBytes(key, e) // its key too: a mark is its answer's
+			n := len(e) + len(key) + 3 // its key, quotes and colon
+			if !first {
+				n++ // the comma before it
 			}
+			first = false
 			place(acct, peer, n)
 			r := reservedPart(field, acct, peer, e)
+			if r > 0 {
+				r += n - len(e) // its framing with it
+			}
 			if field == "seen_init" && acct == AcctContent && peer != "" {
-				r = n
+				r = n // a mark is its answer's
 			}
 			a.reserved[peer] += r
 			if field == "awaiting" || field == "outbox" || field == "seen_init" {
@@ -192,10 +212,17 @@ func (m *Manager) accountsSplit(a *accountsOf, field string, v json.RawMessage) 
 		if err := json.Unmarshal(v, &arr); err != nil {
 			return err
 		}
-		for _, e := range arr {
+		for i, e := range arr {
 			acct, peer := m.entryAccount(field, "", e)
-			place(acct, peer, len(e))
+			n := len(e)
+			if i > 0 {
+				n++ // the comma before it
+			}
+			place(acct, peer, n)
 			r := reservedPart(field, acct, peer, e)
+			if r > 0 {
+				r += n - len(e) // its framing with it
+			}
 			a.reserved[peer] += r
 			if field == "awaiting" || field == "outbox" {
 				a.answers[peer] += r
@@ -241,6 +268,9 @@ func (m *Manager) entryAccount(field, key string, e json.RawMessage) (Account, s
 		if _, ok := m.st.Connections[stamp.PeerID]; ok {
 			return AcctContent, stamp.PeerID
 		}
+		if _, ok := m.st.Devices[stamp.PeerID]; ok {
+			return AcctCopies, "" // a device's: with its record (stateDeviceRecord)
+		}
 		return AcctContent, ""
 	}
 	// An answered hs.init's mark is in its answer's account (markInit).
@@ -273,7 +303,7 @@ func (m *Manager) accountBound(a Account) int {
 		if m.opt.StateCopies > 0 {
 			return m.opt.StateCopies
 		}
-		return MaxCopyDevices * m.outboxCost(245760+64)
+		return MaxCopyDevices * (m.outboxCost(245760+64) + stateDeviceRecord)
 	case AcctRequests:
 		return MaxRequests * stateRequestCost
 	case AcctFeed:
@@ -373,16 +403,18 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		}
 		return 0
 	case "connections":
+		// The contact's record is its upkeep, all but what the contact
+		// supplies (its name and profile, content in its quarter): its
+		// bookkeeping (times, marks, the protocol's records) is set without
+		// a door, so its reservation holds it.
 		var rec struct {
-			Sessions struct {
-				Retired json.RawMessage `json:"retired"`
-			} `json:"sessions"`
-			Epochs json.RawMessage `json:"epochs"`
+			Name    json.RawMessage `json:"name"`
+			Profile json.RawMessage `json:"profile"`
 		}
 		if json.Unmarshal(e, &rec) != nil {
 			return 0
 		}
-		return len(rec.Sessions.Retired) + len(rec.Epochs)
+		return len(e) - len(rec.Name) - len(rec.Profile)
 	}
 	return 0
 }
@@ -396,7 +428,7 @@ const (
 	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
-	stateFlatUpkeep  = 14 << 10         // 13,193 measured at the caps (TestStateStandingFlat)
+	stateFlatUpkeep  = 17 << 10         // 16,278 measured at the caps with its record (TestStateStandingFlat)
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat) + max(open
@@ -617,4 +649,26 @@ func (m *Manager) dropEvidenceMark(aw *AwaitingHS) {
 		delete(m.st.SeenInit, k)
 		m.dirty = true
 	}
+}
+
+// auditRoom is the audit log's door (§7.5): the log is the vault's own,
+// at most AuditMax entries; when own work's account is full an entry takes
+// its room from the oldest ones, so that the log keeps its length.
+func (m *Manager) auditRoom(e AuditEntry) {
+	if m.acct.measured == nil {
+		return
+	}
+	b, _ := json.Marshal(e)
+	n := len(b) + 1
+	if m.take(AcctOwn, "", n) {
+		return
+	}
+	freed := 0
+	for freed < n && len(m.st.Audit) > 0 {
+		o, _ := json.Marshal(m.st.Audit[0])
+		freed += len(o) + 1
+		m.st.Audit[0] = AuditEntry{}
+		m.st.Audit = m.st.Audit[1:]
+	}
+	m.acctGrow(AcctOwn, "", n-freed)
 }

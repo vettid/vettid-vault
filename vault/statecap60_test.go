@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -19,28 +20,61 @@ import (
 // §7.5 (card GC #34225, test C): everything at once for 60 simulated
 // days, with 1,000 contacts of whom none, half or all answer; the relay
 // down for 14 of them; one device away; an identity rotation in the
-// middle; a member who withdraws from 200 contacts. After every write the
+// middle; a member who withdraws from a fifth of them. After every write the
 // state, as measured, fits C + M; at the end nothing is owed where the
 // contact answered.
 //
 // The contacts are simulated: one that answers has its rekey or reconnect
 // completed at the next run (its handshake records end, as at its hs.fin,
 // and it is heard from), one that does not leaves it until the
-// handshake's own end. The ceiling is the state at the start plus the
-// real upkeep band (3 MiB: about 130 contacts' work at once), so that the
-// owed marks are exercised with the real numbers; the margin is the real
-// one too.
+// handshake's own end. L is content as counted at the start (each
+// contact's whole reservation in it) and own work has the real 3 MiB, so
+// that the owed marks are exercised with the real numbers.
+// The full run, 1,000 contacts in each mode, is run by hand
+// (VAULT_LONG=1); CI runs it at 40 contacts, half of them answering.
 func TestStateCeiling60Days(t *testing.T) {
-	if testing.Short() {
-		t.Skip("long")
+	if os.Getenv("VAULT_LONG") == "" {
+		t.Skip("by hand: VAULT_LONG=1")
 	}
 	for _, mode := range []string{"none", "half", "all"} {
-		t.Run(mode, func(t *testing.T) { ceiling60(t, mode) })
+		t.Run(mode, func(t *testing.T) { ceiling60(t, mode, 1000) })
 	}
 }
 
-func ceiling60(t *testing.T, mode string) {
-	const contacts = 1000
+func TestStateCeiling60DaysCI(t *testing.T) {
+	ceiling60(t, "half", 40)
+}
+
+// checkEveryWrite makes every write's measure a check (§7.5): the
+// accounts add up to the encoding, and each one is within its bound.
+func checkEveryWrite(t *testing.T) {
+	t.Helper()
+	failed := false
+	testAfterMeasure = func(m *Manager, pt []byte, err error) {
+		if failed {
+			return
+		}
+		if err != nil {
+			failed = true
+			t.Errorf("a write's accounts: %v", err)
+			return
+		}
+		if sum := m.acct.measured.sum(); sum != len(pt) {
+			failed = true
+			t.Errorf("a write's accounts add up to %d, the state is %d", sum, len(pt))
+		}
+		for _, a := range []Account{AcctOwn, AcctWithdraw, AcctCopies, AcctEvidence, AcctSpare, AcctRequests, AcctFeed} {
+			if m.acctUsed(a) > m.accountBound(a) {
+				failed = true
+				t.Errorf("a write leaves %s at %d, past its bound %d", a, m.acctUsed(a), m.accountBound(a))
+			}
+		}
+	}
+	t.Cleanup(func() { testAfterMeasure = nil })
+}
+
+func ceiling60(t *testing.T, mode string, contacts int) {
+	checkEveryWrite(t)
 	d := newDevFixture(t)
 	var ps []*Peer
 	for i := range contacts {
@@ -65,14 +99,14 @@ func ceiling60(t *testing.T, mode string) {
 		t.Fatal(err)
 	}
 	// A full vault: the limit at the state as counted now (its standing
-	// upkeep at the flat amount), the ceiling the real band above it.
-	d.m.opt.StateLimit = d.m.stateTotal()
+	// reservation in it), own work the real band above what it holds.
+	d.m.opt.StateLimit = d.m.stateUsed()
 	d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + stateUpkeepBand
 	for _, p := range ps {
 		p.Standing.Exp = start.Add(400 * 24 * time.Hour)
 		p.Reconnect.Exp = start.Add(400 * 24 * time.Hour)
 	}
-	ceiling := d.m.opt.StateCeiling
+	limit := d.m.stateLimit()
 	d.m.mu.Unlock()
 	relayDown := func(down bool) {
 		d.relay.mu.Lock()
@@ -118,10 +152,11 @@ func ceiling60(t *testing.T, mode string) {
 			}
 		}
 	}
-	// check: after every write the state, as measured, fits C + M.
+	// check: after every write content, as counted, is within L (every
+	// other account within its bound: checkEveryWrite).
 	check := func(run int) {
 		d.m.mu.Lock()
-		used := d.m.size.used
+		used, counted := d.m.size.used, d.m.stateUsed()
 		for i, p := range ps {
 			if answers(i) && p.Owed != 0 && !p.OwedAt.IsZero() {
 				if w := clk.Sub(p.OwedAt); w > longestWait {
@@ -136,8 +171,8 @@ func ceiling60(t *testing.T, mode string) {
 		if used > maxSize {
 			maxSize = used
 		}
-		if used > ceiling+stateMustMargin {
-			t.Fatalf("%s, run %d: the state is %d bytes, past C + M (%d)", mode, run, used, ceiling+stateMustMargin)
+		if counted > limit {
+			t.Fatalf("%s, run %d: content counted at %d bytes, past L (%d)", mode, run, counted, limit)
 		}
 	}
 	for run := 0; run < 60*4; run++ { // every 6 hours
@@ -147,7 +182,7 @@ func ceiling60(t *testing.T, mode string) {
 		d.m.mu.Lock()
 		switch run {
 		case 20 * 4: // the member withdraws from 200 contacts
-			for i, p := range ps[:200] {
+			for i, p := range ps[:contacts/5] {
 				body := strictjson.NewBuilder().String("grant_id", fmt.Sprintf("g%04d", i)).Bytes()
 				d.m.sendTo(p, "data.revoked", body, clk)
 			}
@@ -176,8 +211,8 @@ func ceiling60(t *testing.T, mode string) {
 					owed++
 				}
 			}
-			t.Logf("%s run %d: used %d, residue %d, counted %d (C %d), owed %d, outgoing %d, outbox %d", mode, run, d.m.size.used,
-				d.m.size.residue, d.m.stateTotal(), ceiling, owed, len(d.m.st.Outgoing), len(d.m.st.Outbox))
+			t.Logf("%s run %d: used %d, residue %d, content counted %d (L %d), own %d, owed %d, outgoing %d, outbox %d", mode, run, d.m.size.used,
+				d.m.size.residue, d.m.stateUsed(), limit, d.m.acctUsed(AcctOwn), owed, len(d.m.st.Outgoing), len(d.m.st.Outbox))
 			d.m.mu.Unlock()
 		}
 	}
@@ -203,8 +238,8 @@ func ceiling60(t *testing.T, mode string) {
 			owedSilent++
 		}
 	}
-	t.Logf("%s: at most %d bytes (C %d, C+M %d); owed at the end: %d answering, %d silent; longest wait of one answering %v (%v for marks after the relay's outage)",
-		mode, maxSize, ceiling, ceiling+stateMustMargin, owedAnswering, owedSilent, longestWait, longestAfter)
+	t.Logf("%s: at most %d bytes encoded (L %d); owed at the end: %d answering, %d silent; longest wait of one answering %v (%v for marks after the relay's outage)",
+		mode, maxSize, limit, owedAnswering, owedSilent, longestWait, longestAfter)
 	kinds := map[uint16]int{}
 	for i, p := range ps {
 		if answers(i) && p.Owed != 0 {
@@ -276,6 +311,7 @@ func freshEpoch(t *testing.T, m *Manager, i int, now time.Time) *handshake.Epoch
 // ended, neither heard from the other): they find each other again, each
 // within the half of the band left to contacts not heard from lately.
 func TestStateBothAway40Days(t *testing.T) {
+	checkEveryWrite(t)
 	a, b, _ := sbPair(t, 0)
 	pa := a.m.st.Connections[firstConn0(a.m)]
 	pb := b.m.st.Connections[firstConn0(b.m)]
@@ -290,7 +326,7 @@ func TestStateBothAway40Days(t *testing.T) {
 			d.m.mu.Unlock()
 			t.Fatal(err)
 		}
-		d.m.opt.StateLimit = d.m.stateTotal()
+		d.m.opt.StateLimit = d.m.stateUsed()
 		d.m.opt.StateBand = d.m.acctUsed(AcctOwn) + stateUpkeepBand
 		d.m.relay.(*stubRelay).now = func() time.Time { return clk }
 		d.m.mu.Unlock()

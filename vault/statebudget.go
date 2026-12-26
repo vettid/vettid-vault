@@ -160,7 +160,13 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	m.acct = acctState{measured: acc}
 	m.acct.unused = m.reservedUnused() // §7.5: content counts each contact's whole reservation
+	if testAfterMeasure != nil {
+		testAfterMeasure(m, pt, err)
+	}
 }
+
+// testAfterMeasure, when set (tests only), sees every write's measure.
+var testAfterMeasure func(m *Manager, pt []byte, err error)
 
 // seenEntrySize bounds a dedupe mark's stored size: "key":"time", in a
 // map (a time is at most 37 bytes as JSON, RFC 3339 with nanoseconds).

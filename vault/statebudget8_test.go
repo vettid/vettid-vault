@@ -113,7 +113,7 @@ func TestStateDeviceRelayMarksOnEarlyReturns(t *testing.T) {
 // here (and the parent's test checks that the sum fits).
 func TestStateHeadroomTerms(t *testing.T) {
 	m := &Manager{}
-	want := stateAllReserve + stateAppReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom +
+	want := stateAllReserve + stateAppReserve + MaxCopyDevices*(m.outboxCost(245760+64)+stateDeviceRecord) + stateUnlockHeadroom +
 		MaxRequests*stateRequestCost + stateUpkeepBand + stateMustMargin + stateFeedTerm + stateEvidenceTerm + stateSpareTerm
 	if got := StateHeadroom(); got != want {
 		t.Fatalf("StateHeadroom %d, its terms %d", got, want)

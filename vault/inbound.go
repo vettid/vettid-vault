@@ -1856,6 +1856,7 @@ func (m *Manager) auditRef(now time.Time, event, peer, ref string) {
 // auditPeer is auditRef for a peer the caller says is a connection or not
 // (one not active yet is not in the connections).
 func (m *Manager) auditPeer(now time.Time, event, peer, ref string, conn bool) {
+	m.auditRoom(AuditEntry{At: now, Event: event, PeerID: peer, Ref: ref})
 	m.st.Audit = append(m.st.Audit, AuditEntry{At: now, Event: event, PeerID: peer, Ref: ref})
 	if k := auditKind(event); k != "" {
 		a := Activity{Kind: k, Audit: true, Ref: ref}

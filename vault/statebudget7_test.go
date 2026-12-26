@@ -352,7 +352,7 @@ func TestStateWarnLatchAfterReopen(t *testing.T) {
 	d.m.mu.Lock()
 	sinkOf(d)
 	d.m.opt.StateLimit = 1000
-	d.m.size = stateSize{used: 850}
+	d.m.size, d.m.acct = stateSize{used: 850}, acctState{} // content as set
 	d.m.stateWarn(d.m.now())
 	if !d.m.st.StorageWarned {
 		d.m.mu.Unlock()

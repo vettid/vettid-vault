@@ -368,18 +368,27 @@ func TestStateStandingFlat(t *testing.T) {
 	p := d.addSessionConn(t, 0)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
-	size := func() int {
+	upkeep := func() int {
 		d.m.exportLive()
 		raw, _ := json.Marshal(d.m.st)
-		return len(raw)
+		acc, err := d.m.measureAccounts(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return acc.reserved[p.ID] - acc.answers[p.ID]
 	}
-	base := size()
+	base := upkeep()
 	now := d.m.now()
+	// Its times set, as every contact's are once it has been heard from
+	// and owed something.
+	p.HeardAt, p.LastActiveAt, p.OwedAt, p.ConfirmAt = now.Add(time.Nanosecond), now.Add(time.Nanosecond), now.Add(time.Nanosecond), now.Add(time.Nanosecond)
+	p.Owed, p.Heard = owedReconnect|owedIdentity|owedRekey|owedTokens|owedRefresh|owedWithdraw, true
+	record := upkeep()
 	for i := 0; i < handshake.MaxRetired+1; i++ {
 		ep := freshEpoch(t, d.m, 0, now)
 		d.m.sessions[p.ID].Activate(ep, now)
 	}
-	epochs := size() - base
+	epochs := upkeep() - record
 	for _, kind := range []string{TokStanding, TokReconnect} {
 		for range MaxIssuedPerKind {
 			if _, issued, err := d.m.mint(p, kind, 30*24*time.Hour, nil, now, nil); err != nil {
@@ -389,16 +398,16 @@ func TestStateStandingFlat(t *testing.T) {
 			}
 		}
 	}
-	tokens := size() - base - epochs
+	tokens := upkeep() - record - epochs
 	for i := range maxEpochRecords {
 		id := make([]byte, 32)
 		id[0], id[1] = byte(i), 0xEE
 		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"})
 	}
 	d.m.slimEpochs(p)
-	flat := size() - base
-	t.Logf("a contact's standing upkeep at the caps: %d bytes (flat %d): %d of retired epochs, %d of token records, %d of epoch records",
-		flat, stateFlatUpkeep, epochs, tokens, flat-epochs-tokens)
+	flat := upkeep()
+	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d",
+		flat, stateFlatUpkeep, record, base, epochs, tokens, flat-record-epochs-tokens)
 	if flat > stateFlatUpkeep {
 		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateFlatUpkeep)
 	}
@@ -750,5 +759,37 @@ func TestStateSpareReconnectAnswer(t *testing.T) {
 	}
 	if a.m.stateUsed() > a.m.stateLimit() {
 		t.Fatalf("content as counted at %d, past L %d", a.m.stateUsed(), a.m.stateLimit())
+	}
+}
+
+// A device's record with its times set, and its token records at the
+// caps, fit stateDeviceRecord (§7.5).
+func TestStateDeviceRecord(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now().Add(time.Nanosecond)
+	for _, p := range d.m.st.Devices {
+		p.HeardAt, p.LastActiveAt, p.OwedAt, p.ConfirmAt, p.AccessRequestedAt = now, now, now, now, now
+		p.Owed, p.Heard = owedReconnect|owedRekey|owedTokens|owedRefresh, true
+		raw, _ := json.Marshal(p)
+		n := len(raw) + len(p.ID) + 4
+		for _, kind := range []string{TokStanding, TokReconnect} {
+			for range MaxIssuedPerKind {
+				if _, issued, err := d.m.mint(p, kind, 30*24*time.Hour, nil, now, nil); err == nil {
+					for _, it := range issued {
+						b, _ := json.Marshal(it)
+						n += len(b) + 1
+					}
+				}
+			}
+		}
+		t.Logf("a device's record with its token records at the caps: %d bytes (term per device %d)", n, stateDeviceRecord)
+		if n > stateDeviceRecord {
+			t.Fatalf("%d bytes, more than %d", n, stateDeviceRecord)
+		}
+	}
+	if len(d.m.st.Devices) == 0 {
+		t.Fatal("no device")
 	}
 }

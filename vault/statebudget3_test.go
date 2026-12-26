@@ -130,22 +130,22 @@ func TestStateWarnSteps(t *testing.T) {
 		return n
 	}
 	for i, used := range []int{800, 750, 800} {
-		d.m.size = stateSize{used: used}
+		d.m.size, d.m.acct = stateSize{used: used}, acctState{} // content as set
 		d.m.stateWarn(now.Add(time.Duration(i) * time.Minute))
 	}
 	if n := count("storage.warning"); n != 1 {
 		t.Fatalf("80, 75, 80: %d warnings, want 1", n)
 	}
 	for i, used := range []int{700, 800} { // exactly 70 % stays armed? below 70 re-arms only
-		d.m.size = stateSize{used: used}
+		d.m.size, d.m.acct = stateSize{used: used}, acctState{} // content as set
 		d.m.stateWarn(now.Add(time.Duration(10+i) * time.Minute))
 	}
 	if n := count("storage.warning"); n != 1 {
 		t.Fatalf("70, 80: %d warnings, want 1 (70 %% is not below it)", n)
 	}
-	d.m.size = stateSize{used: 690}
+	d.m.size, d.m.acct = stateSize{used: 690}, acctState{}
 	d.m.stateWarn(now.Add(20 * time.Minute))
-	d.m.size = stateSize{used: 810}
+	d.m.size, d.m.acct = stateSize{used: 810}, acctState{}
 	d.m.stateWarn(now.Add(21 * time.Minute))
 	if n := count("storage.warning"); n != 2 {
 		t.Fatalf("69, 81: %d warnings, want 2", n)

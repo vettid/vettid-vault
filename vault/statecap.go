@@ -61,7 +61,7 @@ const (
 // stateTerms are the fixed terms above the content limit.
 func stateTerms() int {
 	m := &Manager{}
-	return stateAllReserve + stateAppReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom +
+	return stateAllReserve + stateAppReserve + MaxCopyDevices*(m.outboxCost(245760+64)+stateDeviceRecord) + stateUnlockHeadroom +
 		MaxRequests*stateRequestCost
 }
 

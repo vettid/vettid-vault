@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
 // The state's accounts (VAULT-MESSAGING §7.5, card GC #34225): every
@@ -405,6 +407,62 @@ func (m *Manager) queueReserved(p *Peer, e *OutboxEntry, now time.Time) bool {
 		return false
 	}
 	m.stateCharge(n)
+	m.st.Outbox = append(m.st.Outbox, e)
+	m.markUnstored(e)
+	return true
+}
+
+// freeAnswer abandons contact p's answer id, its bytes given back to p's
+// reservation (§7.5).
+func (m *Manager) freeAnswer(p *Peer, id string, now time.Time) {
+	aw := m.st.Awaiting[id]
+	if aw == nil {
+		return
+	}
+	n := awaitingSize(aw)
+	for _, e := range m.st.Outbox {
+		if e.ID == aw.RespOutbox && !e.Done {
+			n += m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL))
+		}
+	}
+	m.abandonAwaiting(id, now)
+	if m.acct.reservedGrown == nil {
+		m.acct.reservedGrown = map[string]int{}
+	}
+	m.acct.reservedGrown[p.ID] -= n
+}
+
+// freeOldestReconnectAnswer abandons p's oldest reconnect answer to make
+// room for a newer one (§7.5), reporting whether there was one.
+func (m *Manager) freeOldestReconnectAnswer(p *Peer, now time.Time) bool {
+	oldest := ""
+	for _, id := range sortedKeys(m.st.Awaiting) {
+		aw := m.st.Awaiting[id]
+		if aw.New != nil || aw.PeerID != p.ID || aw.Purpose != handshake.PurposeReconnect {
+			continue
+		}
+		if o := m.st.Awaiting[oldest]; oldest == "" || aw.Created.Before(o.Created) {
+			oldest = id
+		}
+	}
+	if oldest == "" {
+		return false
+	}
+	m.note(now, "reconnect_answer_capped", p.ID)
+	m.freeAnswer(p, oldest, now)
+	return true
+}
+
+// enqueueTaken stores e, already taken by the door (its bytes charged).
+func (m *Manager) enqueueTaken(e *OutboxEntry, now time.Time) bool {
+	if m.relayBlocked(e.PeerID) {
+		return false
+	}
+	if e.ID == "" {
+		e.ID = m.newID(now)
+	}
+	e.Op, e.Created = OpDeposit, now
+	m.stateCharge(m.outboxCost(len(e.Payload)+len(e.Held)) + 6*(len(e.Token)+len(e.RelayURL)))
 	m.st.Outbox = append(m.st.Outbox, e)
 	m.markUnstored(e)
 	return true

@@ -415,10 +415,13 @@ func profileName(raw json.RawMessage) string {
 func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed25519.PublicKey, now time.Time) {
 	body := pi.Init()
 	rk8 := m.rk8Applies(p, body.RelayLinks)
-	// A suspended connection answers nothing (§3.4, §6.6); one suspended
-	// for storage only takes its return first (§7.5): the links it refused
-	// verify by their own signatures, whoever carries them again.
-	if p.suspended() && !m.storageResume(p, body.Rotations, nil, now) {
+	// A suspended connection answers nothing (§3.4, §6.6); one paused for
+	// storage only is answered when this hs.init brings back the links it
+	// refused, from the last one's new key (§7.5): it passes every check
+	// of an ordinary reconnect, and the pause ends only at its hs.fin, once
+	// sig_I proves that key (finishReconnect).
+	storageReturn := p.suspended() && m.storageReturnCandidate(p, body.Rotations, body.From.IK, now)
+	if p.suspended() && !storageReturn {
 		if rk8 {
 			// acceptFrom step 1 with §3.4.2 RK12: the relay links that pass
 			// rule C are kept as seen.
@@ -693,7 +696,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
 		OwnChain: m.ownChainNow(), RespOutbox: oe.ID, Reconnect: pend, Th1: th1[:],
 		NamedConfirmed: namedConf, InitTS: pi.Inner().TS,
-		Signer: append([]byte(nil), body.From.IK...), Acct: AcctContent, For: p.ID}
+		Signer: append([]byte(nil), body.From.IK...), Acct: AcctContent, For: p.ID, StorageReturn: storageReturn}
 	// §7.5: the contact's answer goes into its reservation (the door), as a
 	// whole, before anything of it is kept. With content full, the newest
 	// takes the place of the oldest answers (H5's 4 while there is room).
@@ -1407,6 +1410,12 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 		for _, t := range aw.Issued {
 			m.denyJTI(t.JTI, now)
 		}
+	}
+	// §7.5: a return from a storage pause, sig_I verified with the last
+	// refused link's new key: the links are stored and the pause ends, all
+	// or nothing; otherwise it stays as it was.
+	if p.suspended() && aw.StorageReturn && !pend.Fork && suite.EqualPublic(pend.IK, aw.Signer) {
+		m.storageResume(p, parseRotations(pend.Rotations), nil, now)
 	}
 	if p.suspended() {
 		fr.Epoch.Destroy()

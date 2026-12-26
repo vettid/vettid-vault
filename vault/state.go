@@ -1124,6 +1124,10 @@ type AwaitingHS struct {
 	// Reconnect is what an answered reconnect applies once hs.fin
 	// verified: nothing changes before sig_I (§6.6 "Replay", 0.72.0).
 	Reconnect *PendingReconnect `json:"reconnect,omitempty"`
+	// StorageReturn: a reconnect answered while the connection was paused
+	// for storage (§7.5), its hs.init bringing the refused links: at its
+	// hs.fin, once sig_I verified, it may end the pause (storageResume).
+	StorageReturn bool `json:"storage_return,omitempty"`
 	// Replaced marks a rekey answer open when a restore was accepted: it
 	// was made on an epoch of the line the restore replaced (§6.6).
 	Replaced bool `json:"replaced,omitempty"`

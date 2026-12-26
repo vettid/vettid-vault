@@ -485,23 +485,8 @@ const storageItems = "connection.suspended_storage connection.resumed_storage"
 // the try stored is undone and the suspension stays.
 func (m *Manager) storageResume(p *Peer, links []*handshake.Rotation, ep []byte, now time.Time) bool {
 	f := p.Fork
-	if p.Kind != KindConnection || f == nil || f.Reason != "storage" || p.Conflict != nil || p.RelayConflict != nil || len(f.Refused) == 0 {
+	if !m.storageReturnLinks(p, links, now) {
 		return false
-	}
-	for _, r := range links {
-		for _, rl := range f.Refused {
-			if bytes.Equal(r.OldIK, rl.OldIK) && !bytes.Equal(r.NewIK, rl.NewIK) {
-				m.suspendForkRef(p, "storage_return", now) // a second successor: evidence
-				return false
-			}
-		}
-	}
-	for _, rl := range f.Refused {
-		if !slices.ContainsFunc(links, func(r *handshake.Rotation) bool {
-			return bytes.Equal(r.OldIK, rl.OldIK) && bytes.Equal(r.NewIK, rl.NewIK)
-		}) {
-			return false // not the missing links
-		}
 	}
 	saved := struct {
 		ik, kem            []byte
@@ -540,4 +525,49 @@ func (m *Manager) storageResume(p *Peer, links []*handshake.Rotation, ep []byte,
 	m.record(Activity{Kind: "connection.resumed_storage", ConnectionID: p.ID, Ref: "storage", Audit: true, Feed: true,
 		Key: "storage", Replace: storageItems}, now)
 	return true
+}
+
+// storageReturnLinks reports whether links bring back the links a storage
+// pause refused (§7.5): p paused for storage only, active, with no
+// conflict; each refused link among links exactly and in order. Another
+// successor of a refused link's old ik is fork evidence: it suspends p on
+// evidence (which replaces the reason storage) and reports false.
+func (m *Manager) storageReturnLinks(p *Peer, links []*handshake.Rotation, now time.Time) bool {
+	f := p.Fork
+	if p.Kind != KindConnection || p.State != PeerActive || f == nil || f.Reason != "storage" || p.Conflict != nil ||
+		p.RelayConflict != nil || len(f.Refused) == 0 {
+		return false
+	}
+	for _, r := range links {
+		for _, rl := range f.Refused {
+			if bytes.Equal(r.OldIK, rl.OldIK) && !bytes.Equal(r.NewIK, rl.NewIK) {
+				m.suspendForkRef(p, "storage_return", now) // a second successor: evidence
+				return false
+			}
+		}
+	}
+	// In order: the refused links follow one another in links as they did
+	// when they were refused.
+	at := -1
+	for _, rl := range f.Refused {
+		i := slices.IndexFunc(links, func(r *handshake.Rotation) bool {
+			return bytes.Equal(r.OldIK, rl.OldIK) && bytes.Equal(r.NewIK, rl.NewIK)
+		})
+		if i < 0 || at >= 0 && i != at+1 {
+			return false // missing, or out of order
+		}
+		at = i
+	}
+	return true
+}
+
+// storageReturnCandidate: a reconnect hs.init from p, paused for storage,
+// that brings back the refused links and comes from the last one's new
+// key may be answered (§7.5); the pause ends only at its hs.fin.
+func (m *Manager) storageReturnCandidate(p *Peer, links []*handshake.Rotation, fromIK []byte, now time.Time) bool {
+	if !m.storageReturnLinks(p, links, now) {
+		return false
+	}
+	last := p.Fork.Refused[len(p.Fork.Refused)-1]
+	return !last.Seen && bytes.Equal(last.NewIK, fromIK)
 }

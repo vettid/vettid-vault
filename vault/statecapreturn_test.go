@@ -178,3 +178,66 @@ func TestStateStorageReturnAfterRestart(t *testing.T) {
 		t.Fatalf("not ended after the restart; audits %v", auditEvents(q))
 	}
 }
+
+// The return's links: each refused link exactly and in order, and for a
+// reconnect, from the last refused link's new key; otherwise nothing
+// changes (round 7, A5).
+func TestStateStorageReturnLinksChecked(t *testing.T) {
+	f := storageSuspended(t)
+	q := f.m(1)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := f.p(1)
+	fk := p.Fork
+	rl := fk.Refused[len(fk.Refused)-1]
+	link := &handshake.Rotation{OldIK: rl.OldIK, NewIK: rl.NewIK}
+	unrelated := &handshake.Rotation{OldIK: append([]byte{0x01}, rl.NewIK[1:]...), NewIK: append([]byte{0x02}, rl.NewIK[1:]...)}
+	if q.storageReturnLinks(p, []*handshake.Rotation{unrelated}, f.clk) {
+		t.Fatal("accepted without the refused link")
+	}
+	if !q.storageReturnLinks(p, []*handshake.Rotation{unrelated, link}, f.clk) {
+		t.Fatal("refused the refused link among others")
+	}
+	if q.storageReturnCandidate(p, []*handshake.Rotation{link}, unrelated.NewIK, f.clk) {
+		t.Fatal("a reconnect answered from another key than the last refused link's")
+	}
+	if !q.storageReturnCandidate(p, []*handshake.Rotation{link}, rl.NewIK, f.clk) {
+		t.Fatal("a reconnect from the last refused link's key not answered")
+	}
+	// Two refused links out of order.
+	fk.Refused = append([]RefusedLink{{OldIK: unrelated.OldIK, NewIK: unrelated.NewIK}}, fk.Refused...)
+	if q.storageReturnLinks(p, []*handshake.Rotation{link, unrelated}, f.clk) {
+		t.Fatal("accepted the refused links out of order")
+	}
+	if p.Fork != fk || fk.Reason != "storage" {
+		t.Fatal("a check changed the pause")
+	}
+}
+
+// Room short again between the reconnect's hs.init and its hs.fin: the
+// pause stays exactly as it was, nothing half-stored.
+func TestStateStorageReturnRoomGoneAtFin(t *testing.T) {
+	f := storageSuspended(t)
+	room(f)
+	f.rekey(0)
+	if f.deliver(0, 1, kHSInit) == 0 {
+		t.Fatal("setup: no hs.init")
+	}
+	if f.deliver(1, 0, kHSResp) == 0 {
+		t.Fatalf("setup: the return's hs.init was not answered; audits %v", auditEvents(f.m(1)))
+	}
+	q := f.m(1)
+	q.mu.Lock()
+	p := f.p(1)
+	chain, ik := len(p.Chain), append([]byte(nil), p.IK...)
+	q.dirty = true
+	_ = q.persist(context.Background(), false)
+	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1 // no room again
+	q.mu.Unlock()
+	f.deliver(0, 1, kHSFin)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if p.Fork == nil || p.Fork.Reason != "storage" || len(p.Chain) != chain || !bytes.Equal(p.IK, ik) {
+		t.Fatalf("not paused as before: fork %+v, chain %d->%d", p.Fork, chain, len(p.Chain))
+	}
+}

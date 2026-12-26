@@ -481,7 +481,7 @@ const (
 	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
-	stateFlatUpkeep  = 21 << 10         // 20,179 measured at the caps with its record, one identity link and one seen link (TestStateStandingFlat)
+	stateFlatUpkeep  = 23 << 10         // 22,002 measured at the caps with its record, one identity link and one seen link (TestStateStandingFlat); the rest for its bookkeeping marks
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat) + max(open

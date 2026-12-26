@@ -404,7 +404,7 @@ func TestStateStandingFlat(t *testing.T) {
 	for i := range maxEpochRecords {
 		id := make([]byte, 32)
 		id[0], id[1] = byte(i), 0xEE
-		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"})
+		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Signer: bytes.Repeat([]byte{9}, 32)})
 	}
 	d.m.slimEpochs(p)
 	beforeLink := upkeep()
@@ -727,8 +727,12 @@ func TestStateSpareReconnectAnswer(t *testing.T) {
 		for i := range maxEpochRecords {
 			id := make([]byte, 32)
 			id[0], id[1] = byte(i), 0xEE
-			pa.Epochs = append(pa.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"})
+			pa.Epochs = append(pa.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
+				Signer: bytes.Repeat([]byte{9}, 32)})
 		}
+		// Its newest identity link and seen link, as the flat amount holds.
+		pa.Chain = append(pa.Chain, a.m.st.Rotations[0])
+		pa.Seen = append(pa.Seen, a.m.st.Rotations[1])
 	}
 	a.m.dirty = true
 	_ = a.m.persist(context.Background(), false)
@@ -875,7 +879,7 @@ func TestStateEpochRecordsCapped(t *testing.T) {
 			continue // the connection's own current record
 		}
 		kept[e.ID[0]] = true
-		if e.ID[0] != 0 && (e.Signer != nil || e.DemotedMsg != "") { // a named one stays whole
+		if e.ID[0] != 0 && (e.Signer == nil || e.DemotedMsg != "") { // a named one stays whole; the signer always stays
 			t.Fatalf("a superseded record without keys is not slim: %+v", e)
 		}
 	}

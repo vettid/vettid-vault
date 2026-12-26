@@ -172,9 +172,9 @@ func (m *Manager) pruneEpochs(p *Peer, now time.Time) {
 const maxEpochRecords = 32
 
 // slimEpochs slims and caps p's epoch records (§7.5). A superseded record
-// whose keys are gone keeps its id, flags and position (the order between
-// two ids), not its signer nor the details of a destruction or demotion,
-// which only judge a message opened under it. Past maxEpochRecords the
+// whose keys are gone keeps its id, flags, signer and position (the order
+// between two ids), not the details of a destruction or demotion, which
+// only judge a message opened under it. Past maxEpochRecords the
 // oldest superseded one goes, never one still named: the current, the
 // confirmed, a pending or abandoned-but-accepted one, one an open
 // handshake names, the newest usable one.
@@ -214,7 +214,8 @@ func (m *Manager) slimEpochs(p *Peer) {
 			named[string(e.ID)] = true // its keys are held: it may judge a message under it, kept whole
 			continue
 		}
-		e.Signer, e.DestroyTS, e.DemotedMsg, e.DemotedAt = nil, time.Time{}, "", time.Time{}
+		// Its signer stays: a resolve classifies every record by it (§3.4.1).
+		e.DestroyTS, e.DemotedMsg, e.DemotedAt = time.Time{}, "", time.Time{}
 	}
 	if newestUsable >= 0 {
 		named[string(p.Epochs[newestUsable].ID)] = true

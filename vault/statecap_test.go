@@ -385,6 +385,13 @@ func TestStateStandingFlat(t *testing.T) {
 	// and owed something.
 	p.HeardAt, p.LastActiveAt, p.OwedAt, p.ConfirmAt = now.Add(time.Nanosecond), now.Add(time.Nanosecond), now.Add(time.Nanosecond), now.Add(time.Nanosecond)
 	p.Owed, p.Heard = owedReconnect|owedIdentity|owedRekey|owedTokens|owedRefresh|owedWithdraw, true
+	// A storage pause naming the most links it keeps (§7.5): kept in the
+	// record, so in the flat amount.
+	p.Fork = &ForkSuspension{At: now.Add(time.Nanosecond), Reason: "storage"}
+	for i := range maxRefusedLinks {
+		k := bytes.Repeat([]byte{byte(i + 1)}, 32)
+		p.Fork.Refused = append(p.Fork.Refused, RefusedLink{OldIK: k, NewIK: k, Seen: true})
+	}
 	record := upkeep()
 	for i := 0; i < handshake.MaxRetired+1; i++ {
 		ep := freshEpoch(t, d.m, 0, now)

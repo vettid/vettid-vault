@@ -158,7 +158,7 @@ func (m *Manager) oweWork(p *Peer, kind uint16, now time.Time) {
 // mustStore are the messages that must not be lost: stored within C + M,
 // and past it owed (withdrawals) or, for a removal, stored always.
 var mustStore = map[string]bool{
-	"data.revoked": true, "location.stopped": true, "connection.approved": true,
+	"data.revoked": true, "location.stopped": true,
 }
 
 // stateRoomFor decides where a message of typ to p goes (sendWith): ""
@@ -408,9 +408,12 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 	return n < MaxIssuedPerKind || !m.mintStrict
 }
 
-// withdrawTypes are the member's withdrawals and removals (M, §7.5).
+// withdrawTypes are the member's withdrawals and a deletion's removal
+// notices (M, §7.5). connection.approved is in the requests' term and a
+// removal's notice in the removed contact's reservation, each queued
+// there directly.
 var withdrawTypes = map[string]bool{
-	"data.revoked": true, "location.stopped": true, "connection.approved": true, "connection.removed": true,
+	"data.revoked": true, "location.stopped": true, "connection.removed": true,
 }
 
 // classify is a message's class at the door (§7.5): a device's copy in the

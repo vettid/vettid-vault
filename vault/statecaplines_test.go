@@ -77,6 +77,9 @@ func TestStateRekeyLinesBounded(t *testing.T) {
 		if other != min(i+1, maxOtherLineAnswer) {
 			t.Fatalf("line %d: %d answers on other lines, want %d; Q's audits %v", i, other, min(i+1, maxOtherLineAnswer), auditEvents(f.m(1)))
 		}
+		if dropped := slices.Contains(auditEvents(f.m(1)), "rekey_line_dropped"); dropped != (i >= maxOtherLineAnswer) {
+			t.Fatalf("line %d: a line pushed out by the cap audited %v", i, dropped)
+		}
 	}
 	if !bytes.Equal(f.cur(1), cur) {
 		t.Fatal("the lines moved Q's current epoch")

@@ -1083,6 +1083,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		sort.SliceStable(others, func(i, j int) bool { return m.st.Awaiting[others[i]].Created.Before(m.st.Awaiting[others[j]].Created) })
 		for len(others) >= maxOtherLineAnswer {
 			m.freeAnswer(p, others[0], now)
+			m.audit(now, "rekey_line_dropped", p.ID) // §7.5: the oldest other line, for the cap
 			others = others[1:]
 		}
 	}

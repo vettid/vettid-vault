@@ -73,15 +73,28 @@ func fillRequests(d *devFixture) {
 // record, no answer awaiting (the member told), no approval (round 6, A3).
 func TestStateRequestsFullRefused(t *testing.T) {
 	t.Run("accept", func(t *testing.T) {
-		a, b := newVaultPair(t)
-		_, link := a.linkFor(t, time.Hour)
-		fillRequests(b)
-		r, _ := b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
-		if r.Status == envelope.StatusOK {
-			t.Fatalf("accepted with the requests' term full: %s", r.Body)
+		// From no room to room for the record but not its hs.init: a
+		// refused request keeps nothing.
+		refused, accepted := 0, 0
+		for leave := 0; leave <= 160<<10 && accepted == 0; leave += 2048 {
+			a, b := newVaultPair(t)
+			_, link := a.linkFor(t, time.Hour)
+			fillRequests(b)
+			b.m.mu.Lock()
+			b.m.acct.grown[AcctRequests] -= leave
+			b.m.mu.Unlock()
+			r, _ := b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+			if r.Status == envelope.StatusOK {
+				accepted++
+				continue
+			}
+			refused++
+			if len(b.m.st.Outgoing) != 0 {
+				t.Fatalf("%d bytes left: an outgoing record kept without its hs.init", leave)
+			}
 		}
-		if len(b.m.st.Outgoing) != 0 {
-			t.Fatalf("an outgoing record kept without its hs.init: %d", len(b.m.st.Outgoing))
+		if refused == 0 || accepted == 0 {
+			t.Fatalf("refused %d, accepted %d: the room never crossed the request's size", refused, accepted)
 		}
 	})
 	t.Run("first contact", func(t *testing.T) {

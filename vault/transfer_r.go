@@ -234,7 +234,9 @@ func (m *Manager) sendPendingUnlink(now time.Time) {
 	}
 	e := &OutboxEntry{Op: OpDeposit, RelayURL: pu.RelayURL, Mailbox: pu.Mailbox, Token: pu.Token, Payload: payload,
 		BestEffort: true, Unlink: pu.TransferID, Acct: AcctContent}
-	m.queueDeposit(e, now)
+	if !m.queueDeposit(e, now) {
+		return // §7.5: no room now: tried again at the next call (Queued stays empty)
+	}
 	pu.Queued = e.ID
 }
 

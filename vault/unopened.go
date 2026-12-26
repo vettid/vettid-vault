@@ -257,8 +257,10 @@ func (m *Manager) queueUnopened(p *Peer, now time.Time) bool {
 		return false // a demoted epoch: a notice is never held to be sealed again
 	}
 	ep := kr.Current().ID()
-	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, InnerID: in.ID,
-		Type: unopenedType, Unopened: &UnopenedNotice{Mailbox: mb, IDs: ids, Epoch: slices.Clone(ep[:])}, Acct: AcctContent, For: p.ID}, now)
+	if !m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: raw, InnerID: in.ID,
+		Type: unopenedType, Unopened: &UnopenedNotice{Mailbox: mb, IDs: ids, Epoch: slices.Clone(ep[:])}, Acct: AcctContent, For: p.ID}, now) {
+		return false // §7.5: no room: still owed, tried again
+	}
 	u.Owed = rest
 	for _, o := range ids {
 		u.Told = append(u.Told, UnopenedID{Mailbox: o.Mailbox, MsgID: o.MsgID, At: now.UTC()})
@@ -715,7 +717,10 @@ func (m *Manager) reserveResend(p *Peer, k *KeptEntry, d KeptDeposit, now time.T
 		e.Payload = raw
 	}
 	e.Acct, e.For = AcctContent, p.ID // a resend is content (§7.5)
-	m.queueDeposit(e, now)
+	if !m.queueDeposit(e, now) {
+		m.unopenedEnded(p, k, "resend_not_taken", now) // §7.5: no room: ended and told, never lost without a word
+		return
+	}
 	m.auditRef(now, "unopened_resend", p.ID, k.InnerID)
 }
 

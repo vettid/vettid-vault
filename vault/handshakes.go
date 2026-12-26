@@ -344,7 +344,19 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 	m.st.Awaiting[id] = &AwaitingHS{ID: id, PeerID: p.ID, New: p, Purpose: body.Purpose, Created: now, Resp: rs, Issued: issued,
 		InviteID: inv.ID, Remote: inv.Remote, IntroBy: inv.IntroBy, Expires: exp, Direct: direct, OwnChain: m.ownChainNow()}
 	m.awaiting[id] = resp
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: body.Token, Payload: env, Acct: AcctRequests}, now)
+	if !m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: body.Token, Payload: env, Acct: AcctRequests}, now) {
+		// §7.5: no room for the answer in the requests' term: the answer
+		// goes, its tokens are denied, and the member is told, as for a
+		// first contact refused for room.
+		delete(m.st.Awaiting, id)
+		delete(m.awaiting, id)
+		rs.Wipe()
+		resp.Abort()
+		m.denyPeerTokens(p, now)
+		m.audit(now, "connection_refused_storage", "")
+		m.record(Activity{Kind: "storage.connection_refused", Ref: "vault", Feed: true}, now)
+		return
+	}
 	if inv.Transfer {
 		m.transferStarted(inv.ID, id, exp, now)
 		// Release R: the new phone's secret, in memory only until the
@@ -1852,7 +1864,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	m.forgetOutgoing(id)
 	delete(m.outgoing, id)
 	if og.New != nil {
-		m.outgoingEstablished(og, res, now)
+		m.outgoingEstablished(og, res, ogAcct, ogFor, ogCost, now)
 		return ackAfterFlush
 	}
 	p := m.peer(og.PeerID)
@@ -2551,7 +2563,13 @@ func (m *Manager) acceptInvite(ctx context.Context, link, introBy string, now ti
 	og.Expires = now.Add(OutgoingRequestTTL)
 	oe := &OutboxEntry{Op: OpDeposit, RelayURL: b.Vault.Relay.URL, Mailbox: b.Vault.Relay.Mailbox,
 		Token: b.Token, Payload: ini.Envelope(), Acct: AcctRequests}
-	m.queueDeposit(oe, now)
+	if !m.queueDeposit(oe, now) {
+		// §7.5: no room for the request in the requests' term: nothing of
+		// it is kept.
+		m.dropOutgoing(og.ID)
+		m.denyPeerTokens(p, now)
+		return nil, LimitError("storage", m.stateLimit())
+	}
 	og.InitOutbox = oe.ID // so a request abandoned before the deposit sends nothing (restoreLive)
 	return og, nil
 }
@@ -2650,7 +2668,9 @@ func (m *Manager) enrollApp(ctx context.Context, app *EnrollApp, now time.Time) 
 	if err != nil {
 		return err
 	}
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env, Acct: AcctContent}, now)
+	if !m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env, Acct: AcctContent}, now) {
+		return LimitError("storage", m.stateLimit())
+	}
 	return nil
 }
 

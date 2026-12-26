@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -68,6 +69,9 @@ type Made struct {
 	State    string            `json:"state"`
 	Exp      time.Time         `json:"exp"`
 	ClosedAt time.Time         `json:"closed_at,omitempty"`
+	// ClosedUntold (§7.5): the parties whose intro.closed the queue did
+	// not take; sent again at housekeeping (RetryWithdrawals).
+	ClosedUntold []string `json:"closed_untold,omitempty"`
 }
 
 // Received is an introduction offered to this vault.
@@ -377,7 +381,7 @@ func (f *Feature) closeMade(s *vault.Session, m *Made, skip string) {
 	}
 	for _, p := range []string{m.A, m.C} {
 		if p != skip {
-			_ = s.SendToConnection(p, "intro.closed", idBody(m.ID))
+			m.tellClosed(s, p)
 		}
 	}
 	m.State, m.ClosedAt = StateClosed, s.Now().UTC()
@@ -410,7 +414,7 @@ func (f *Feature) expire(s *vault.Session) {
 		m := f.d.Made[id]
 		switch {
 		case m.State == StateClosed || m.State == StateLinked:
-			if now.Sub(m.ClosedAt) > Retention {
+			if now.Sub(m.ClosedAt) > Retention && len(m.ClosedUntold) == 0 { // §7.5: not before each party is told
 				delete(f.d.Made, id)
 			}
 		case !now.Before(m.Exp):
@@ -517,7 +521,12 @@ func (f *Feature) create(s *vault.Session, body []byte) (json.RawMessage, error)
 		return nil, errConn
 	}
 	if s.SendToConnection(m.C, "intro.offer", offC) != nil {
-		_ = s.SendToConnection(m.A, "intro.closed", idBody(m.ID))
+		m.tellClosed(s, m.A)
+		if len(m.ClosedUntold) > 0 {
+			// Kept, closed, so that A's offer is closed once there is room.
+			m.State, m.ClosedAt = StateClosed, now
+			f.d.Made[m.ID] = m
+		}
 		return nil, errConn
 	}
 	f.d.Made[m.ID] = m
@@ -855,3 +864,41 @@ func (f *Feature) ReceivedList() []Received {
 	}
 	return out
 }
+
+// tellClosed sends intro.closed to party p; one the queue does not take is
+// owed (ClosedUntold), sent again at housekeeping (§7.5: never dropped for
+// room).
+func (m *Made) tellClosed(s *vault.Session, p string) {
+	if s.SendToConnection(p, "intro.closed", idBody(m.ID)) == nil {
+		return
+	}
+	if _, ok := s.Connection(p); ok && !slices.Contains(m.ClosedUntold, p) {
+		m.ClosedUntold = append(m.ClosedUntold, p)
+	}
+}
+
+// RetryWithdrawals implements vault.WithdrawRetrier (§7.5): each owed
+// intro.closed is sent again; its mark goes once the queue took it, or the
+// party is gone.
+func (f *Feature) RetryWithdrawals(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, id := range sortedKeys(f.d.Made) {
+		m := f.d.Made[id]
+		if len(m.ClosedUntold) == 0 {
+			continue
+		}
+		kept := m.ClosedUntold[:0]
+		for _, p := range m.ClosedUntold {
+			if _, ok := s.Connection(p); ok && s.SendToConnection(p, "intro.closed", idBody(m.ID)) != nil {
+				kept = append(kept, p)
+			}
+		}
+		if len(kept) != len(m.ClosedUntold) {
+			s.StateChanged()
+		}
+		m.ClosedUntold = kept
+	}
+}
+
+var _ vault.WithdrawRetrier = (*Feature)(nil)

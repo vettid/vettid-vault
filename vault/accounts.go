@@ -123,7 +123,7 @@ var fieldAccount = map[string]Account{
 	"messaging_release": AcctOwn, "clean_end": AcctOwn, "outbox_tried": AcctOwn, "relay": AcctOwn,
 	"ik_seed": AcctOwn, "kem_seed": AcctOwn, "retired_kems": AcctOwn, "rotations": AcctOwn,
 	"rotated_at": AcctOwn, "wake_seed": AcctOwn, "rotation_owed": AcctOwn, "devices": AcctCopies,
-	"app_document_told": AcctContent, "app_document_pending": AcctContent, "denied_subs": AcctContent,
+	"app_document_told": AcctContent, "app_document_pending": AcctContent, "denied_subs": AcctContent, "owed_subs": AcctContent,
 	"invites": AcctContent, "requests": AcctRequests, "deferred": AcctContent, "storage_warned": AcctOwn,
 	"storage_full_fed": AcctOwn, "storage_conv_fed": AcctOwn, "storage_conv_warned": AcctOwn,
 	"keep_marks": AcctOwn, "deposit_times": AcctOwn, "audit": AcctAudit, "settings": AcctContent,

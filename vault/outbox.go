@@ -32,7 +32,18 @@ func (m *Manager) queueDeposit(e *OutboxEntry, now time.Time) bool {
 	return m.queue(e)
 }
 
-func (m *Manager) queueRevoke(kind, value string, now time.Time) bool {
+// queueRevoke queues a relay revocation. One the queue does not take is
+// owed (§7.5): marked on its token's record (a sub: in OwedSubs) and
+// queued again at housekeeping until it is (retryOwedRevokes), so a
+// revocation is never dropped for room and its caller needs no answer.
+func (m *Manager) queueRevoke(kind, value string, now time.Time) {
+	if !m.tryRevoke(kind, value, now) {
+		m.owedRevoke(kind, value, now)
+	}
+}
+
+// tryRevoke queues a relay revocation if the queue takes it.
+func (m *Manager) tryRevoke(kind, value string, now time.Time) bool {
 	return m.queue(&OutboxEntry{ID: m.newID(now), Op: OpRevoke, Kind: kind, Value: value, Created: now, Acct: AcctOwn})
 }
 
@@ -121,7 +132,9 @@ func (m *Manager) sealAndQueueWake(p *Peer, in *envelope.Inner, wake string) str
 	}
 	raw, err := m.sealFor(p, kr.Current(), in)
 	if errors.Is(err, errDemoted) {
-		m.holdDemoted(p, in, wake) // §3.4.1: held until a new epoch is established
+		if !m.holdDemoted(p, in, wake) { // §3.4.1: held until a new epoch is established
+			return "" // §7.5: not held (no room, or not to be held)
+		}
 		return in.ID
 	}
 	if err != nil {

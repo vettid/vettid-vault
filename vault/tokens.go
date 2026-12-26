@@ -487,12 +487,34 @@ func (m *Manager) subDenied(pk ed25519.PublicKey) bool {
 
 // denyJTI revokes one token (§7.4: invites and pairings).
 func (m *Manager) denyJTI(jti string, now time.Time) {
-	taken := m.queueRevoke("jti", jti, now)
 	for i := range m.st.Issued {
 		if m.st.Issued[i].JTI == jti {
 			m.st.Issued[i].Denied = true
-			m.st.Issued[i].RevokeOwed = !taken // §7.5: the record's mark counts until the queue takes it
 		}
+	}
+	m.queueRevoke("jti", jti, now)
+}
+
+// owedRevoke marks a revocation the queue did not take as owed (§7.5): on
+// each record of its token (one with none, an open token's, gets a
+// record of its own, kept until it is taken), or a sub in OwedSubs.
+func (m *Manager) owedRevoke(kind, value string, now time.Time) {
+	m.dirty = true
+	if kind == "sub" {
+		if !slices.Contains(m.st.OwedSubs, value) {
+			m.st.OwedSubs = append(m.st.OwedSubs, value)
+		}
+		return
+	}
+	found := false
+	for i := range m.st.Issued {
+		if m.st.Issued[i].JTI == value {
+			m.st.Issued[i].Denied, m.st.Issued[i].RevokeOwed, found = true, true, true
+		}
+	}
+	if !found {
+		m.st.Issued = append(m.st.Issued, IssuedToken{Acct: AcctOwn, JTI: value, Kind: TokOpen, Sub: "*", Exp: now.UTC(),
+			Denied: true, RevokeOwed: true})
 	}
 }
 
@@ -500,11 +522,20 @@ func (m *Manager) denyJTI(jti string, now time.Time) {
 // (§7.5). With m.mu held, at housekeeping.
 func (m *Manager) retryOwedRevokes(now time.Time) {
 	for i := range m.st.Issued {
-		if t := &m.st.Issued[i]; t.RevokeOwed && m.queueRevoke("jti", t.JTI, now) {
+		if t := &m.st.Issued[i]; t.RevokeOwed && m.tryRevoke("jti", t.JTI, now) {
 			t.RevokeOwed = false
 			m.dirty = true
 		}
 	}
+	kept := m.st.OwedSubs[:0]
+	for _, sub := range m.st.OwedSubs {
+		if !m.tryRevoke("sub", sub, now) {
+			kept = append(kept, sub)
+		} else {
+			m.dirty = true
+		}
+	}
+	m.st.OwedSubs = kept
 }
 
 // pruneIssued drops registry entries long past expiry.

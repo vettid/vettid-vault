@@ -60,11 +60,14 @@ type State struct {
 	AppDocumentPending bool             `json:"app_document_pending,omitempty"`
 	Connections        map[string]*Peer `json:"connections"`
 
-	Issued     []IssuedToken          `json:"issued"`
-	DeniedSubs []string               `json:"denied_subs,omitempty"` // relay keys we revoked (§7.4); refused for re-pairing (§6.7)
-	Invites    map[string]*Invite     `json:"invites"`
-	Awaiting   map[string]*AwaitingHS `json:"awaiting"` // our hs.resp sent, awaiting hs.fin
-	Outgoing   map[string]*OutgoingHS `json:"outgoing"` // our hs.init sent, awaiting hs.resp
+	Issued     []IssuedToken `json:"issued"`
+	DeniedSubs []string      `json:"denied_subs,omitempty"` // relay keys we revoked (§7.4); refused for re-pairing (§6.7)
+	// OwedSubs: of DeniedSubs, those whose revocation the queue did not
+	// take yet (§7.5), queued again at housekeeping.
+	OwedSubs []string               `json:"owed_subs,omitempty"`
+	Invites  map[string]*Invite     `json:"invites"`
+	Awaiting map[string]*AwaitingHS `json:"awaiting"` // our hs.resp sent, awaiting hs.fin
+	Outgoing map[string]*OutgoingHS `json:"outgoing"` // our hs.init sent, awaiting hs.resp
 	// Requests are connection requests, pairings and transfers whose
 	// handshake is complete and which await approval (§6.4, §6.7,
 	// 0.10.3), by pending_id (incoming) or connection_id (outgoing).

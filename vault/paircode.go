@@ -197,7 +197,11 @@ func (m *Manager) queueDeleteInviteClaim(inv *Invite, now time.Time) {
 		// its deletion is retried until then (0.94.1).
 		e.Op, e.NotAfter = OpDeletePairCode, inv.Exp.Add(time.Minute) // a minute past the claim's end at the relay
 	}
-	m.queue(e)
+	if !m.queue(e) {
+		// §7.5: no room: the claim ends at the relay with its own TTL
+		// (the bundle's token is denied already); audited.
+		m.audit(now, "claim_delete_not_taken", "")
+	}
 }
 
 // noteSeenSalts records the checked list's nonces and drops those older
@@ -384,8 +388,10 @@ func (m *Manager) recordCodeInvite(id, role, by, jti, claimID string, exp time.T
 // mailbox whose key put it, retried until a minute past the claim's end at
 // the relay.
 func (m *Manager) queueDeleteCodeClaim(claimID string, exp, now time.Time) {
-	m.queue(&OutboxEntry{ID: m.newID(now), Op: OpDeletePairCode, Value: claimID, Created: now, NotAfter: exp.Add(time.Minute),
-		ByMailbox: m.issuingMailbox()})
+	if !m.queue(&OutboxEntry{ID: m.newID(now), Op: OpDeletePairCode, Value: claimID, Created: now, NotAfter: exp.Add(time.Minute),
+		ByMailbox: m.issuingMailbox()}) {
+		m.audit(now, "claim_delete_not_taken", "") // §7.5: it ends at the relay within the pairing's 10 minutes
+	}
 }
 
 // denyUnusedToken denylists the open token of a code pairing that was not

@@ -60,15 +60,17 @@ func (m *Manager) holdCallMsg(p *Peer, in *envelope.Inner, call string, offer bo
 	if m.callMsgs == nil {
 		m.callMsgs = map[string]*callMsg{}
 	}
+	if !m.queueCallMarker(p, &c, wake, now) {
+		return false // §7.5: no room for its marker: not held
+	}
 	m.callMsgs[c.ID] = &callMsg{call: call, peer: p.ID, offer: offer, inner: &c}
-	m.queueCallMarker(p, &c, wake, now)
 	return true
 }
 
 // queueCallMarker queues the stored marker of a held call message: no
 // payload, only its place in the mailbox's order.
-func (m *Manager) queueCallMarker(p *Peer, in *envelope.Inner, wake string, now time.Time) {
-	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Wake: wake,
+func (m *Manager) queueCallMarker(p *Peer, in *envelope.Inner, wake string, now time.Time) bool {
+	return m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Wake: wake,
 		InnerID: in.ID, Type: in.Type, CallHeld: true, Acct: AcctCopies}, now)
 }
 
@@ -189,8 +191,8 @@ func (m *Manager) rearmCallAnswer(p *Peer, id string, now time.Time) bool {
 		m.dropCallMsg(id)
 		return false
 	}
-	if !m.callMarkerPending(id) {
-		m.queueCallMarker(p, cm.inner, "", now)
+	if !m.callMarkerPending(id) && !m.queueCallMarker(p, cm.inner, "", now) {
+		return false // §7.5: no room for a new marker: answered as without the call
 	}
 	return true
 }

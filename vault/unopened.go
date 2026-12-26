@@ -660,7 +660,7 @@ func (m *Manager) unopenedEnded(p *Peer, e *KeptEntry, reason string, now time.T
 		tell.unoTold = e.InnerID // set once the notice goes
 	}
 	if !e.Deleted && m.outcomeEndTell(oe, false, tell) {
-		return // 0.101.3 §8.3: case 10, decided in one place
+		return // 0.101.4 §8.3: case 10, decided in one place
 	}
 	if !quiet {
 		e.UnoTold = true

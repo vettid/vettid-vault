@@ -859,7 +859,7 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	if !quiet {
 		tell = m.tellFor(e, typ, kind, ref)
 	}
-	// 0.101.3 §8.3 "Each message's outcome": a text message's outcome and
+	// 0.101.4 §8.3 "Each message's outcome": a text message's outcome and
 	// notice are decided in one place (outcomeSettle); an ended connection
 	// stores only an untried one's not_delivered.
 	if m.outcomeEndTell(e, reason == "undelivered_removed", tell) || quiet {
@@ -888,7 +888,7 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 	}
 	m.auditRef(now, "unconfirmed_late", e.PeerID, e.InnerID)
 	if m.outcomeUnconfirmed(e, typ, now) {
-		return // 0.101.3 §8.3: a text message's outcome and notice, in one place
+		return // 0.101.4 §8.3: a text message's outcome and notice, in one place
 	}
 	m.notice(e, typ, NoticeUnconfirmed, e.InnerID, now)
 }

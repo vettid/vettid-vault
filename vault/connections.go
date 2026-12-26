@@ -272,7 +272,7 @@ func (m *Manager) removeConnection(p *Peer, dir string, now time.Time) {
 	sent := m.removePeer(p, notice, now)
 	m.removingOwn = false
 	if dir == "out" && !NoticeOwnRemoval {
-		// 0.101.3 §8.3: an end noted before, still waiting for the settle,
+		// 0.101.4 §8.3: an end noted before, still waiting for the settle,
 		// is not told after the member's own removal either.
 		for i := range m.outcomeEnds {
 			if m.outcomeEnds[i].peer == p.ID {

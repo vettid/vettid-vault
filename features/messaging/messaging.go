@@ -48,7 +48,7 @@ type Message struct {
 	// Refused is an incoming attachment refused on arrival, which has no
 	// index entry: its device view, failed with its reason.
 	Refused *RefusedAtt `json:"refused,omitempty"`
-	// Tried is a sent text message's fact (0.101.3 §8.3 "Each message's
+	// Tried is a sent text message's fact (0.101.4 §8.3 "Each message's
 	// outcome"): a copy of it may have reached the relay. Set once, never
 	// cleared.
 	Tried bool `json:"tried,omitempty"`
@@ -85,11 +85,11 @@ func (m *Message) hiddenFromAgents() bool { return m.hasAttachment() && m.Text =
 type Feature struct {
 	mu    sync.Mutex
 	convs map[string][]*Message // connection id -> messages, in arrival order
-	// confirmed is each connection's confirmed_through (0.101.3 §8.3).
+	// confirmed is each connection's confirmed_through (0.101.4 §8.3).
 	confirmed map[string]time.Time
 	// told is when each connection's computed case last made a feed item.
 	told map[string]time.Time
-	// upgrade: loaded from a state before 0.101.3; each connection's
+	// upgrade: loaded from a state before 0.101.4; each connection's
 	// confirmed_through starts at the first time the feature is used.
 	// Stored until then, so that a write before it does not lose it.
 	upgrade bool
@@ -107,7 +107,7 @@ func New() *Feature {
 	return &Feature{convs: map[string][]*Message{}, confirmed: map[string]time.Time{}, told: map[string]time.Time{}}
 }
 
-// stored is the feature's part from 0.101.3; before it, the part was the
+// stored is the feature's part from 0.101.4; before it, the part was the
 // conversations alone.
 type stored struct {
 	V         int                   `json:"v"`
@@ -216,7 +216,7 @@ func (f *Feature) Load(data json.RawMessage) error {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	// A state from before 0.101.3: the fact is set on every outgoing
+	// A state from before 0.101.4: the fact is set on every outgoing
 	// message without a receipt, and confirmed_through starts now, so that
 	// older messages make no feed item.
 	for _, ms := range c {
@@ -313,7 +313,7 @@ func (f *Feature) msgJSON(s *vault.Session, conn string, m *Message) []byte {
 }
 
 // msgView renders a message.new body; att, if set, is its attachment's
-// device view (§10.5.1); outcome, if set, is its outcome (0.101.3).
+// device view (§10.5.1); outcome, if set, is its outcome (0.101.4).
 func msgView(conn string, m *Message, att []byte, outcome string) []byte {
 	b := strictjson.NewBuilder().String("connection_id", conn).String("message_id", m.ID).String("direction", m.Dir).
 		String("text", m.Text).String("sent_at", envelope.FormatTS(m.SentAt)).Bool("delivered", m.Delivered).
@@ -376,7 +376,7 @@ func attView(s *vault.Session, m *Message, v viewer, thumb []byte) []byte {
 }
 
 // render is a message for v: an agent gets the caption alone (§10.5.1),
-// and no outcome (0.101.3).
+// and no outcome (0.101.4).
 func (f *Feature) render(s *vault.Session, conn string, m *Message, v viewer, thumb []byte) []byte {
 	out := ""
 	if v != viewAgent {

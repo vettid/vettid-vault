@@ -12,7 +12,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
-// VAULT-MESSAGING 0.101.3 §8.3 "Each message's outcome" (card GC #33615):
+// VAULT-MESSAGING 0.101.4 §8.3 "Each message's outcome" (card GC #33615):
 // the messaging side.
 
 var t0 = time.Date(2027, 1, 4, 12, 0, 0, 0, time.UTC)
@@ -267,7 +267,7 @@ func itoa3(i int) string {
 	return string([]byte{byte('0' + i/100%10), byte('0' + i/10%10), byte('0' + i%10)}) + string(rune('a'+i/1000))
 }
 
-// A state from before 0.101.3: the fact is set on every outgoing message
+// A state from before 0.101.4: the fact is set on every outgoing message
 // without a receipt; confirmed_through starts at the first use, so older
 // messages make no feed item; the next save is in the new form and reads
 // back the same.
@@ -322,7 +322,7 @@ func TestOutcomeNotForAgentsNorPhotos(t *testing.T) {
 }
 
 // The upgrade's start survives a write before the first use: loaded from
-// a state before 0.101.3, saved, loaded again, then used: older messages
+// a state before 0.101.4, saved, loaded again, then used: older messages
 // still make no feed item.
 func TestOutcomeUpgradeSurvivesEarlyWrite(t *testing.T) {
 	f, h := outFixture(t)

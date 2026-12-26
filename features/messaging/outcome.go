@@ -7,13 +7,13 @@ import (
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
-// Each message's outcome (VAULT-MESSAGING 0.101.3 §8.3, card GC #33615):
+// Each message's outcome (VAULT-MESSAGING 0.101.4 §8.3, card GC #33615):
 // the messaging side of vault.MessageOutcomes.
 
 var _ vault.MessageOutcomes = (*Feature)(nil)
 
 // upgraded starts each connection's confirmed_through at the first use
-// after a load of a state from before 0.101.3. With f.mu held.
+// after a load of a state from before 0.101.4. With f.mu held.
 func (f *Feature) upgraded(s *vault.Session) {
 	if !f.upgrade || s == nil {
 		return

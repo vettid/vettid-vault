@@ -10,7 +10,7 @@ import (
 	"github.com/vettid/vettid-vault/vault"
 )
 
-// VAULT-MESSAGING 0.101.3 §8.3 "Each message's outcome", under two real
+// VAULT-MESSAGING 0.101.4 §8.3 "Each message's outcome", under two real
 // vaults with the real messaging feature (card GC #33615).
 
 const day = 24 * time.Hour

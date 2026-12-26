@@ -7,7 +7,7 @@ import (
 	"github.com/vettid/vettid-relay/relayauth"
 )
 
-// Each message's outcome (VAULT-MESSAGING 0.101.3 §8.3, card GC #33615).
+// Each message's outcome (VAULT-MESSAGING 0.101.4 §8.3, card GC #33615).
 // The messaging feature keeps, for each text message the member sent, one
 // fact ("a copy may have reached the relay", set once, never cleared) and
 // a stored outcome, final until a receipt; "not confirmed" without one is

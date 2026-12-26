@@ -662,7 +662,7 @@ func (m *Manager) keepUnconfirmed(p *Peer, e *KeptEntry, now time.Time) {
 		tell = m.tellFor(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID)
 	}
 	if !e.Deleted && m.outcomeEndTell(oe, false, tell) {
-		return // 0.101.3: RK14's end without a telling, decided in one place
+		return // 0.101.4: RK14's end without a telling, decided in one place
 	}
 	if tell != nil {
 		m.notice(&OutboxEntry{PeerID: p.ID, Type: e.Type}, e.Type, NoticeUnconfirmed, e.InnerID, now)

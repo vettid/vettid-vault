@@ -15,7 +15,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
-// VAULT-MESSAGING 0.101.3 §8.3 "Each message's outcome" (card GC #33615):
+// VAULT-MESSAGING 0.101.4 §8.3 "Each message's outcome" (card GC #33615):
 // what the vault core tells the feature that keeps the messages. The
 // messaging side is tested in features/messaging.
 

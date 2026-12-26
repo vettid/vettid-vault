@@ -506,7 +506,7 @@ func (m *Manager) cutoffTold(p *Peer, ref, typ string, deleted bool, now time.Ti
 }
 
 // cutoffToldMsg is cutoffTold for message msgID; quiet: told already (a
-// late deposit's). (0.101.3 §8.3) A text message's outcome and notice are
+// late deposit's). (0.101.4 §8.3) A text message's outcome and notice are
 // decided in one place (outcomeSettle).
 func (m *Manager) cutoffToldMsg(p *Peer, ref, typ, msgID string, deleted, quiet bool, now time.Time) {
 	m.auditRef(now, "undelivered_cutoff", p.ID, ref)

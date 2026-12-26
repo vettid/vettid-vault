@@ -174,7 +174,7 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	}
 	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref, Key: a.Key}
 	if a.Count > 1 {
-		it.Count = a.Count // (0.101.3) one activity for several messages
+		it.Count = a.Count // (0.101.4) one activity for several messages
 	}
 	f.add(s, it)
 	if key != "" {

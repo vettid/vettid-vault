@@ -8,7 +8,7 @@ import (
 	"github.com/vettid/vettid-vault/vault"
 )
 
-// (0.101.3) One activity can stand for several messages: a new batched
+// (0.101.4) One activity can stand for several messages: a new batched
 // item takes its count, and a later one in the batch adds its own.
 func TestBatchedCount(t *testing.T) {
 	f := New()

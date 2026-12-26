@@ -944,7 +944,7 @@ type Activity struct {
 	// member (§10.4.1, 0.23.0): asks of one connection within 10 minutes
 	// of the first form one batch, one feed item with `count`.
 	AskBatch bool
-	// Count (0.101.3), if more than 1, is how many messages this one
+	// Count (0.101.4), if more than 1, is how many messages this one
 	// activity stands for in a batched feed item.
 	Count int
 	// Batch, if set, batches feed items of this kind for one connection

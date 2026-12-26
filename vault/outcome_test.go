@@ -695,19 +695,25 @@ func TestOutcomeProcessedKeptCopyEndsTheWait(t *testing.T) {
 // long past their deadline, but what is owed is asked of the collect's
 // real start: a message owed from before it holds the judgment back.
 func TestOutcomeShortCollectOwedAtItsStart(t *testing.T) {
-	f, o := outFx(t)
-	f.do(0, func(m *Manager, p *Peer) {
-		m.openedAt = f.clk // as at an unlock
-		if m.s9Owed == nil {
-			m.s9Owed = map[string]time.Time{}
-		}
-		m.s9Owed["owed-1"] = f.clk.Add(-2 * time.Hour) // after end - 17 days, before the collect
-	})
-	f.advance(time.Minute)
-	o.confirms = nil
-	f.tick(0)
-	if len(o.confirms) != 0 {
-		t.Fatalf("judged through %v with a message owed from before the collect", o.confirms)
+	for _, owed := range []bool{false, true} {
+		t.Run(fmt.Sprint(owed), func(t *testing.T) {
+			f, o := outFx(t)
+			f.do(0, func(m *Manager, p *Peer) {
+				m.openedAt = f.clk // as at an unlock
+				if owed {
+					if m.s9Owed == nil {
+						m.s9Owed = map[string]time.Time{}
+					}
+					m.s9Owed["owed-1"] = f.clk.Add(-2 * time.Hour) // after end - 17 days, before the collect
+				}
+			})
+			f.advance(time.Minute)
+			o.confirms = nil
+			f.tick(0)
+			if judged := len(o.confirms) > 0; judged == owed {
+				t.Fatalf("owed %v: judged through %v", owed, o.confirms)
+			}
+		})
 	}
 }
 

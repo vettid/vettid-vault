@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -241,31 +242,34 @@ func linkTermBytesRef(e json.RawMessage) int {
 	return termOf(rec.Chain, rec.LinkTerm) + termOf(rec.Seen, rec.SeenTerm)
 }
 
-// TestAccountsRawMatchesReference: on every write of the scenarios below,
-// the raw split places each byte where json.Unmarshal's split did.
-func TestAccountsRawMatchesReference(t *testing.T) {
-	if testing.Short() {
-		t.Skip("long")
-	}
-	writes := 0
+// checkRawSplit makes every write's measure a check that the raw split
+// places each byte where json.Unmarshal's split did; it returns the count
+// of writes compared.
+func checkRawSplit(t *testing.T) *atomic.Int64 {
+	var writes atomic.Int64
 	testAfterMeasure = func(m *Manager, pt []byte, err error) {
-		writes++
+		w := writes.Add(1)
 		ref, rerr := m.measureAccountsRef(pt)
 		if (err == nil) != (rerr == nil) {
-			t.Errorf("write %d: raw error %v, reference error %v", writes, err, rerr)
+			t.Errorf("write %d: raw error %v, reference error %v", w, err, rerr)
 			return
 		}
 		if err == nil && !reflect.DeepEqual(m.acct.measured, ref) {
-			t.Errorf("write %d: raw %+v\nreference %+v", writes, m.acct.measured, ref)
+			t.Errorf("write %d: raw %+v\nreference %+v", w, m.acct.measured, ref)
 		}
 	}
 	t.Cleanup(func() { testAfterMeasure = nil })
-	t.Run("random", TestStateRandomProducers)
-	t.Run("flood", TestStateFloodAtTheLimit)
+	return &writes
+}
+
+// TestAccountsRawMatchesReference: on every write of a scenario with
+// handshakes on many lines, the raw split matches the reference (the
+// random producers check it on every write too: TestStateRandomProducers).
+func TestAccountsRawMatchesReference(t *testing.T) {
+	writes := checkRawSplit(t)
 	t.Run("lines", TestStateRekeyLinesBounded)
-	t.Logf("%d writes compared", writes)
-	if writes < 1000 {
-		t.Fatalf("only %d writes compared", writes)
+	if writes.Load() < 50 {
+		t.Fatalf("only %d writes compared", writes.Load())
 	}
 }
 

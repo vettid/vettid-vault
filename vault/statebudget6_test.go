@@ -64,6 +64,9 @@ var gateBoundSkip = map[string]bool{
 //   - reserve: none past the whole reserve (the app: within its own), at
 //     most the sender's reserve past its quarter;
 //   - keep: at most its bounded marks.
+// gateBoundFiller lengthens a padding key.
+var gateBoundFiller = strings.Repeat("f", 200)
+
 func TestStateGateBoundThroughDispatch(t *testing.T) {
 	if testing.Short() {
 		t.Skip("long")
@@ -112,15 +115,16 @@ func TestStateGateBoundThroughDispatch(t *testing.T) {
 				// carries the zone and trims trailing zeros, so the padding's
 				// size would follow the machine's zone and clock.
 				now := d.m.now().UTC().Truncate(time.Second).Add(-time.Second + 123456789)
+				// Long keys, so few entries: each write sorts the map.
 				if phase == 0 { // past the whole reserve, for everyone
 					d.m.opt.StateLimit = 1
-					for i := 0; i < 60000; i++ {
-						d.m.st.SeenInner[fmt.Sprintf("pad|%06d", i)] = now
+					for i := 0; i < 12000; i++ {
+						d.m.st.SeenInner[fmt.Sprintf("pad|%06d|%s", i, gateBoundFiller)] = now
 					}
 				} else { // past the sender's quarter, the whole limit with room
 					d.m.opt.StateLimit = 4 << 20
-					for i := 0; i < 22000; i++ {
-						d.m.st.SeenInner[fmt.Sprintf("%s|pad%06d", sd.peer.ID, i)] = now
+					for i := 0; i < 4600; i++ {
+						d.m.st.SeenInner[fmt.Sprintf("%s|pad%06d%s", sd.peer.ID, i, gateBoundFiller)] = now
 					}
 				}
 				d.m.dirty = true

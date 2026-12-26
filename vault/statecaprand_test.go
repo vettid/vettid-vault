@@ -23,6 +23,12 @@ func TestStateRandomProducers(t *testing.T) {
 	if testing.Short() {
 		seeds = seeds[:2]
 	}
+	writes := checkRawSplit(t) // the accounts' raw split, on every write
+	defer func() {
+		if !t.Failed() && writes.Load() < 300 {
+			t.Errorf("only %d writes compared", writes.Load())
+		}
+	}()
 	for _, seed := range seeds {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) { randomProducers(t, seed) })
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/vettid/vettid-vault/vms/handshake"
 	"sort"
 	"strings"
 	"time"
@@ -21,7 +20,9 @@ import (
 // marks, kept answers and record) at most a quarter of it. The 9 MiB
 // left below the object's limit hold what can pass it (StateHeadroom).
 const (
-	StateLimit = 55 << 20
+	// StateLimit is the member's content limit, L (48 MiB: the owner's
+	// number to confirm).
+	StateLimit = 48 << 20
 
 	stateWarnPercent = 80
 	// stateRearmPercent: a warning comes again only after the state has
@@ -44,9 +45,12 @@ type ConnSizer interface {
 // stateSize is the state's measure: exact at the last write's encoding,
 // plus an upper bound of what was taken in since.
 type stateSize struct {
-	used      int            // the whole state, as last encoded
-	conn      map[string]int // a connection's part of them, as last encoded
-	grown     int            // taken in since, at most
+	used  int            // the whole state, as last encoded
+	conn  map[string]int // a connection's part of them, as last encoded
+	grown int            // taken in since, at most
+	// residue: the retired epochs and token records as last encoded (§7.5),
+	// counted as the flat stateStandingCost a peer instead (stateUsed).
+	residue   int
 	connGrown map[string]int
 	estimated int // every estimate taken, summed across measures (tests)
 	selfMark  int // the current message's own msg_id mark, in grown
@@ -120,6 +124,17 @@ func (m *Manager) measureState(pt []byte) {
 			suite.Wipe(b) // a record holds its epochs' keys
 		}
 	}
+	// §7.5: the standing upkeep as encoded, counted as a flat amount a peer.
+	residue := 0
+	for _, p := range m.allPeers() {
+		if b, err := json.Marshal(p.Sessions.Retired); err == nil {
+			residue += len(b)
+			suite.Wipe(b)
+		}
+	}
+	if b, err := json.Marshal(m.st.Issued); err == nil {
+		residue += len(b)
+	}
 	for id, p := range m.st.Devices {
 		if p.Kind != KindAgent {
 			continue
@@ -129,7 +144,8 @@ func (m *Manager) measureState(pt []byte) {
 			suite.Wipe(b)
 		}
 	}
-	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark}
+	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark,
+		residue: residue}
 }
 
 // seenEntrySize bounds a dedupe mark's stored size: "key":"time", in a
@@ -157,13 +173,18 @@ func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 func (m *Manager) stateRoomLater(peer string, n int) (ok, convFull, later bool) {
 	lim := m.stateLimit()
 	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark (§7.5: never held back by itself)
-	if over := m.size.used + n - lim; over > 0 {
+	if over := m.stateUsed() + n - lim; over > 0 {
 		m.stateEvictAnswers(over, "") // §7.5: kept answers go before anything is refused, on the measured size
 	}
 	m.stateEvictOwn(peer, n, lim/4, lim)
-	measured := m.size.used+n <= lim
-	if m.size.used+grown+n > lim {
+	measured := m.stateUsed()+n <= lim
+	if m.stateUsed()+grown+n > lim {
 		return false, false, measured && (peer == "" || m.size.conn[peer]+n <= lim/4)
+	}
+	if m.stateTotal()+n > m.stateCeiling() {
+		// §7.5: content needs the whole state within C too; refused below
+		// the limit while the vault's own work holds the room.
+		return false, false, false
 	}
 	if peer != "" && m.size.conn[peer]+m.size.connGrown[peer]+n > lim/4 {
 		return false, true, m.size.conn[peer]+n <= lim/4
@@ -235,128 +256,6 @@ func (m *Manager) stateEvictAnswers(need int, peer string) {
 	}
 }
 
-// stateOutsideArm sets this write's budget for what is stored outside a
-// member's own step (§7.5), once per write: after each write that succeeds
-// the next use sets it afresh, whatever path writes (a batch, the unlock,
-// a run between batches).
-func (m *Manager) stateOutsideArm() {
-	if m.outsideArmed {
-		return
-	}
-	m.outsideArmed, m.upkeepDone = true, nil
-	m.outsideLeft, m.upkeepLeft = stateOutsideBudget, stateUpkeepPerRun
-}
-
-// stateOutsidePast reports, at each use, whether the state is past its
-// limit now (§7.5): below it nothing is bounded here.
-func (m *Manager) stateOutsidePast() bool {
-	if m.stateFits(0) {
-		return false
-	}
-	m.stateOutsideArm()
-	return true
-}
-
-// stateOutsideTake takes n bytes of this write's budget (§7.5): true
-// below the limit, or when they fit.
-func (m *Manager) stateOutsideTake(n int) bool {
-	if !m.stateOutsidePast() {
-		return true
-	}
-	if n > m.outsideLeft {
-		return false
-	}
-	m.outsideLeft -= n
-	return true
-}
-
-// stateUpkeepTake takes one contact's upkeep from this run (§7.5): at most
-// stateUpkeepPerRun past the limit, each within the write's budget.
-func (m *Manager) stateUpkeepTake() bool {
-	if !m.stateOutsidePast() {
-		return true
-	}
-	if m.upkeepLeft == 0 || !m.stateOutsideTake(stateUpkeepCost) {
-		return false
-	}
-	m.upkeepLeft--
-	return true
-}
-
-// upkeepFor reports whether p's upkeep may be started in this run (§7.5):
-// a contact counts once a run, whatever its upkeep (rekey, tokens).
-func (m *Manager) upkeepFor(p *Peer) bool {
-	if p.Kind != KindConnection {
-		return true // the member's own devices and agents: never held back here
-	}
-	if !m.stateOutsidePast() || m.upkeepDone[p.ID] {
-		return true
-	}
-	if !m.stateUpkeepTake() {
-		return false
-	}
-	if m.upkeepDone == nil {
-		m.upkeepDone = map[string]bool{}
-	}
-	m.upkeepDone[p.ID] = true
-	return true
-}
-
-// upkeepOutstanding counts the rekeys and reconnects of existing
-// connections started and not yet answered (each holds its record until
-// the contact answers, up to HandshakeTTL): past the limit, housekeeping
-// starts one only while fewer than stateUpkeepPerRun are outstanding in
-// all (§7.5); those a member's own step starts count, but do not wait.
-func (m *Manager) upkeepOutstanding() int {
-	n := 0
-	for _, og := range m.st.Outgoing {
-		if og.New == nil && (og.Purpose == handshake.PurposeRekey || og.Purpose == handshake.PurposeReconnect) {
-			if p := m.st.Connections[og.PeerID]; p != nil {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-// upkeepRoom reports whether housekeeping may start a contact's rekey or
-// reconnect now (§7.5): below the limit always; past it, while fewer than
-// stateUpkeepPerRun are outstanding.
-func (m *Manager) upkeepRoom() bool {
-	return m.stateFits(0) || m.upkeepOutstanding() < stateUpkeepPerRun
-}
-
-// upkeepDo runs one upkeep step for p within this run's places (§7.5): it
-// takes p's place, and gives it back if the step stored nothing (it
-// waited, or something else holds it), so that it does not starve the
-// others. It reports whether it ran.
-func (m *Manager) upkeepDo(p *Peer, step func()) bool {
-	had := m.upkeepDone[p.ID]
-	if !m.upkeepFor(p) {
-		return false
-	}
-	if had && p.Kind == KindConnection && !m.stateOutsideTake(stateUpkeepCost) {
-		return false // a further step in this run pays its own share
-	}
-	before := len(m.st.Outgoing) + len(m.st.Outbox) + len(m.st.Issued)
-	step()
-	if !had && len(m.st.Outgoing)+len(m.st.Outbox)+len(m.st.Issued) == before {
-		m.upkeepGiveBack(p)
-	}
-	return true
-}
-
-// upkeepGiveBack returns p's slot of this run when its upkeep stored
-// nothing (a rekey that waits), so that it does not starve the others.
-func (m *Manager) upkeepGiveBack(p *Peer) {
-	if !m.upkeepDone[p.ID] {
-		return
-	}
-	delete(m.upkeepDone, p.ID)
-	m.upkeepLeft++
-	m.outsideLeft += stateUpkeepCost
-}
-
 // stateEvictOwn: before a sender is refused at its quarter q (raised by
 // its reserve, for stateRoomReservePeek), its own kept answers go,
 // oldest first (§7.5: a device's large reads would fill its part).
@@ -366,7 +265,7 @@ func (m *Manager) stateEvictOwn(peer string, n, q, wholeLim int) {
 	}
 	// Only when the quarter, on the measured size, is what refuses: not on
 	// the estimate, not when the whole limit refuses anyway.
-	if over := m.size.conn[peer] + n - q; over > 0 && m.size.used+n <= wholeLim {
+	if over := m.size.conn[peer] + n - q; over > 0 && m.stateUsed()+n <= wholeLim {
 		m.stateEvictAnswers(over, peer)
 	}
 }
@@ -480,7 +379,7 @@ func (m *Manager) stateFull(p *Peer, innerID string, dropped time.Time, convFull
 // stateWarn tells the member each time the state passes 80% of the limit
 // (housekeeping): again once it has fallen below and risen past it.
 func (m *Manager) stateWarn(now time.Time) {
-	pct := (m.size.used + m.size.grown) * 100 / max(m.stateLimit(), 1)
+	pct := (m.stateUsed() + m.size.grown) * 100 / max(m.stateLimit(), 1)
 	switch {
 	case pct >= stateWarnPercent && !m.st.StorageWarned:
 		m.st.StorageWarned = true
@@ -583,43 +482,26 @@ const (
 	// a request; of which MaxRequests come in by themselves, at any fill
 	// (TestStateRequestCost).
 	stateRequestCost = 8704
-	// stateUpkeepPerRun: past the limit, housekeeping starts a contact's
-	// upkeep (its rekey, its re-minted tokens) for at most this many
-	// contacts a run, the longest overdue first; the rest in later runs.
-	stateUpkeepPerRun = 8
-	// stateUpkeepCost bounds one contact's upkeep as stored: a rekey (its
-	// queued hs.init and pending epoch) and the re-minted tokens (their
-	// records and relay.token.issued), 20,993 bytes measured
-	// (TestStateUpkeepCost), or a reconnect, 22,866 (TestStateReconnectCost).
-	stateUpkeepCost = 24 << 10
-	// stateOutsideBudget: past the limit, what one write may store outside
-	// a member's own step (stateOutsideTake): upkeep for stateUpkeepPerRun
-	// contacts, and answers, notices, feed items and what keep requests
-	// send. What does not fit goes from memory, or waits for the next run.
-	stateOutsideBudget = stateUpkeepPerRun*stateUpkeepCost + 32<<10
 	// stateFeedItemCost bounds a feed item as stored.
 	stateFeedItemCost = 1 << 10
 )
 
-// StateHeadroom is what can pass StateLimit at once, at most (§7.5), the
-// sum in one place:
+// StateHeadroom is what the state may hold above StateLimit, the sum in
+// one place (§7.5):
 //   - the shared reserve (2 MiB) and the member's app's own (256 KiB);
 //   - one admitted message's copies to every app and desktop (a padded
 //     inner of 245,760 bytes, sealed, in base64, and its entry's fields:
 //     16 × 328,536 bytes);
 //   - the room the unlock's own write needs (256 KiB);
 //   - strangers' pending connection requests (128 × 8.5 KiB);
-//   - what one write may store outside a member's own step past the
-//     limit (stateOutsideBudget: 8 contacts' upkeep, 24 KiB each, and
-//     32 KiB of answers, notices and feed items).
+//   - the upkeep band U (3 MiB), which with the above makes the ceiling C;
+//   - the margin M (3 MiB) above C for what must not be lost.
 //
-// The parent's object holds StateLimit and this, with about 215 KB to
+// The parent's object holds StateLimit and this, with 1,493,294 bytes to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {
-	m := &Manager{}
-	return stateAllReserve + stateAppReserve + MaxCopyDevices*m.outboxCost(245760+64) + stateUnlockHeadroom +
-		MaxRequests*stateRequestCost + stateOutsideBudget
+	return stateTerms() + stateUpkeepBand + stateMustMargin
 }
 
 // stateRoomReserve is stateRoomLater with the reserve: the limit and the
@@ -647,8 +529,8 @@ func (m *Manager) stateRoomReservePeek(peer string, n int) (ok, convFull, later 
 	q := m.stateLimit()/4 + stateConnReserve
 	m.stateEvictOwn(peer, n, q, lim)
 	grown := max(m.size.grown-m.size.selfMark, 0) // not the message's own mark
-	measured := m.size.used+n <= lim && m.size.conn[peer]+n <= q
-	if m.size.used+grown+n > lim {
+	measured := m.stateUsed()+n <= lim && m.size.conn[peer]+n <= q
+	if m.stateUsed()+grown+n > lim {
 		return false, false, measured
 	}
 	if m.size.conn[peer]+m.size.connGrown[peer]+n > q {

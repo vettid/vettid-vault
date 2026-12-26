@@ -1330,6 +1330,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 	}
 	m.s1Heard(p, now) // §3.4.2 RK13: past dedupe and the ts window, under an epoch
+	m.heard(p, now)   // §7.5: anything of theirs that opened
 	// rkey is the key the answers below are cached under: none for a
 	// volatile request, errors included (§8.2), so that no answer to its id
 	// is ever resent from a cache.
@@ -1686,8 +1687,8 @@ func (m *Manager) sendResponseCached(p *Peer, req *envelope.Inner, key string, o
 	// past the limit to a request on the list of what still goes through,
 	// is neither kept nor stored in the outbox: it is sent once from memory.
 	fromMemory := m.stateNoCache
-	if !fromMemory && !m.stateOutsideTake(m.outboxCost(len(out.Body)+768)) {
-		fromMemory = true // §7.5: past the limit, beyond this write's budget
+	if !fromMemory && m.stateRoomFor(p, out.Type, m.outboxCost(len(out.Body)+768), true) == "memory" {
+		fromMemory = true // §7.5: above the ceiling an answer goes once from memory
 	}
 	if !fromMemory {
 		if j, err := keep.Marshal(envelope.ModeSealed); err == nil { // cached without seq

@@ -306,9 +306,8 @@ func (m *Manager) record(a Activity, now time.Time) {
 		return
 	}
 	m.countHeld(a)
-	if a.Feed && a.Priority != "high" && a.Priority != "urgent" && !m.stateOutsideTake(stateFeedItemCost) {
-		a.Feed = false // §7.5: past the limit, beyond this write's budget: audited, not kept in the feed
-	}
+	// §7.5: a feed item must not be lost: it is always stored (the feed's
+	// own cap, 1,000 items, bounds it within the margin above the ceiling).
 	var s *Session
 	for _, f := range m.features {
 		if sink, ok := f.(ActivitySink); ok {

@@ -243,6 +243,27 @@ type Keyring struct {
 	current *Epoch
 	pending *Epoch
 	retired []retiredEpoch
+	// capped counts the retired epochs dropped before their time because
+	// more than MaxRetired were kept (TakeCapped).
+	capped int
+}
+
+// MaxRetired is the most retired epochs a keyring keeps (VAULT-MESSAGING
+// §7.5): past it the oldest goes before its ReceiveKeyRetention ends, and
+// a message under it is then refused as after its end. Two vaults' daily
+// rekeys, crossing ones, a reconnect, a relay move and an identity
+// rotation stay well within it; it bounds what a peer that rekeys as
+// often as it likes can make the vault keep.
+const MaxRetired = 24
+
+// TakeCapped reports how many retired epochs were dropped at MaxRetired
+// since the last call, and resets the count.
+func (k *Keyring) TakeCapped() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	n := k.capped
+	k.capped = 0
+	return n
 }
 
 type retiredEpoch struct {
@@ -336,6 +357,7 @@ func (k *Keyring) abandonPendingLocked(now time.Time) {
 	k.pending.retireSend()
 	k.retired = append(k.retired, retiredEpoch{e: k.pending, until: now.Add(ReceiveKeyRetention)})
 	k.pending = nil
+	k.pruneLocked(now) // MaxRetired holds here too
 }
 
 // Release ends what the superseded epoch id kept beyond its receive key:
@@ -423,6 +445,12 @@ func (k *Keyring) pruneLocked(now time.Time) {
 			continue
 		}
 		kept = append(kept, r)
+	}
+	for over := len(kept) - MaxRetired; over > 0; over-- {
+		kept[0].e.Destroy() // the oldest first
+		copy(kept, kept[1:])
+		kept = kept[:len(kept)-1]
+		k.capped++
 	}
 	for i := len(kept); i < len(k.retired); i++ {
 		k.retired[i] = retiredEpoch{}

@@ -639,6 +639,9 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 		m.dirty = true
 	}
 	tok, issued, err := m.mintStanding(s.peer, s.now, nil)
+	if errors.Is(err, errIssuedFull) {
+		return nil, tooSoon(s.now.Add(RenewEvery)) // §7.5: every record still needed (the relay not reached)
+	}
 	if err != nil {
 		return nil, NewError("relay_error", "")
 	}
@@ -883,29 +886,8 @@ func (m *Manager) rotateKeys(now time.Time, byCredential bool) error {
 			// pending epoch with p are abandoned; its answers awaiting
 			// hs.fin are dropped.
 			reconnect := m.s5(p, now)
-			// S8 (0.86.0): `rotations` carries the whole chain since the
-			// signer of the epoch it travels in, `rotation` the newest link.
-			body := m.identityRotateBody(p)
-			if body == nil {
-				body = strictjson.NewBuilder().Raw("rotation", rot.Marshal()).Bytes()
-			}
-			m.sendTo(p, "identity.rotate", body, now)
-			if reconnect {
-				m.startReconnect(p, now) // again, under the new ik, after identity.rotate
-			}
-			// Every session rekeys under the new keys (§3.4): a rekey
-			// started under the old ones (each unlock starts the devices')
-			// is replaced, after identity.rotate. It is dropped even when
-			// startRekey cannot start one now (no current epoch, no standing
-			// token, a suspended peer): one under the old keys could not
-			// finish anyway (RestoreInitiator refuses it after a lock), and
-			// the next unlock or NeedsRekey starts one under the new keys.
-			// This is what keeps a rekey from signing with the old ik
-			// after the rotation. A reconnect or connection handshake
-			// begun before it still signs its hs.fin with the old ik its
-			// hs.init named, which the responder verifies; that is fine.
 			m.dropRekey(p.ID)
-			m.startRekey(p, now)
+			m.tellRotation(p, reconnect, now)
 		}
 	}
 	m.rotateWakeKey(now)

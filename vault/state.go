@@ -588,6 +588,17 @@ type Peer struct {
 	// (§6.6): it sends nothing and accepts nothing until a new invitation
 	// replaces it.
 	Fork *ForkSuspension `json:"fork_suspension,omitempty"`
+	// Owed is the work owed to this peer for want of room (§7.5): a
+	// reconnect, a rekey, tokens, a refresh, an identity rotation's
+	// telling, withdrawals (OwedWithdrawals); OwedAt is the oldest mark's
+	// time. Served by housekeeping while there is room.
+	// HeardAt is when anything of this peer's last opened (§7.5): a
+	// message under an epoch, an hs.init, hs.resp or hs.fin; to the
+	// minute.
+	HeardAt         time.Time        `json:"heard_at,omitzero"`
+	Owed            uint16           `json:"owed,omitempty"`
+	OwedAt          time.Time        `json:"owed_at,omitzero"`
+	OwedWithdrawals []OwedWithdrawal `json:"owed_withdrawals,omitempty"`
 
 	// Heard: a device or agent has sent the vault a message (R29-D4 judges
 	// only such a device); UpdateNoticed: device.update_needed was shown

@@ -120,11 +120,20 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
 	}
-	if m.hkFromMemory && (p.Kind == KindApp || p.Kind == KindDesktop) && hkNotice[typ] {
-		o.MemoryOnly = true // §7.5: a housekeeping notice past the limit (not its token upkeep)
-	}
-	if !o.MemoryOnly && o.Call == "" && !outsideDurable[typ] && !m.stateOutsideTake(m.outboxCost(len(body)+768)) {
-		o.MemoryOnly = true // §7.5: past the limit, beyond this write's budget: from memory
+	if !o.MemoryOnly && o.Call == "" {
+		// §7.5: above the ceiling C, a device's copy goes from memory, what
+		// must not be lost is stored within the margin and then owed, and
+		// anything else is refused (a feature's fan-out keeps it pending).
+		switch m.stateRoomFor(p, typ, m.outboxCost(len(body)+768), false) {
+		case "memory":
+			o.MemoryOnly = true
+		case "owe":
+			m.oweWithdrawal(p, typ, body, now)
+			return ""
+		case "refuse":
+			m.audit(now, "state_send_refused", p.ID)
+			return ""
+		}
 	}
 	if !m.holdDelivers(p, typ, body) {
 		return "" // the owner check's hold (§3.6.3): no fan-out
@@ -1169,20 +1178,8 @@ func (m *Manager) flushIfDirty(ctx context.Context) error {
 
 // housekeeping runs before each batch: expire invites, pairings and
 // handshakes, rekey due sessions, refresh tokens.
-// outsideDurable: upkeep that must stay queued past the limit; it is
-// gated where it is made (stateUpkeepTake), not dropped to memory.
-var outsideDurable = map[string]bool{tokenIssuedType: true, tokenRefreshType: true, "relay.address.update": true, "identity.rotate": true}
-
-// hkNotice: what housekeeping tells the devices about (§7.5): these go
-// from memory past the limit; its token upkeep and answers do not.
-var hkNotice = map[string]bool{"sync.event": true, "connection.event": true}
-
 func (m *Manager) housekeeping(now time.Time) {
-	// §7.5: past the limit, housekeeping's notices to devices go from
-	// memory, never queued (a device reads its lists again at its next
-	// opening); below it nothing changes.
-	m.hkFromMemory = !m.stateFits(0)
-	defer func() { m.hkFromMemory = false }()
+	m.serveOwed(now) // §7.5: what is owed, while there is room
 	m.stateWarn(now) // §7.5: each time the state passes 80% of its limit
 	for _, id := range sortedKeys(m.st.Invites) {
 		inv, sortedOK := m.st.Invites[id]
@@ -1256,12 +1253,11 @@ func (m *Manager) housekeeping(now time.Time) {
 			rekeys = append(rekeys, p)
 		}
 	}
-	// §7.5: past the limit, at most stateUpkeepPerRun rekeys outstanding in
-	// all (not per run), the contacts heard from most recently first (they
-	// answer and free their place soonest), among equals the longest
-	// overdue; the rest keep their current key and wait for a place.
-	// Reconnects first (a contact whose token ended cannot be reached; one
-	// waiting for a rekey still can), then the rekeys.
+	// §7.5: each is admitted within the ceiling or owed: the contacts heard
+	// from most recently first (they answer and free the room soonest),
+	// among equals the longest overdue. Reconnects first (a contact whose
+	// token ended cannot be reached; one waiting for a rekey still can),
+	// then the rekeys.
 	m.refreshHeld(now)
 	sort.SliceStable(rekeys, func(i, j int) bool {
 		a, b := rekeys[i], rekeys[j]
@@ -1271,10 +1267,10 @@ func (m *Manager) housekeeping(now time.Time) {
 		return m.sessions[a.ID].Current().Created().Before(m.sessions[b.ID].Current().Created())
 	})
 	for _, p := range rekeys {
-		if p.Kind == KindConnection && (!m.upkeepRoom() || p.Standing.Token == "" || !now.Before(p.Standing.Exp)) {
-			continue // past the limit, no place now; or its reconnect makes the new epoch
+		if p.Kind == KindConnection && (p.Standing.Token == "" || !now.Before(p.Standing.Exp)) {
+			continue // its reconnect makes the new epoch
 		}
-		m.upkeepDo(p, func() { m.startRekey(p, now) }) // devices are never held back here
+		m.startRekey(p, now) // §7.5: admitted there, or owed
 	}
 	if !m.holdAnswers {
 		m.sendHeldAnswers(now) // §10.4.1: the neutral answers that are due

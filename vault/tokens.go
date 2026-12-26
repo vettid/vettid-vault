@@ -61,6 +61,9 @@ func (m *Manager) mintReconnect(p *Peer, now time.Time, acc []IssuedToken) (stri
 }
 
 func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth.Quota, now time.Time, acc []IssuedToken) (string, []IssuedToken, error) {
+	if !m.issuedRoom(p, kind, acc, now) {
+		return "", acc, errIssuedFull // §7.5: at most MaxIssuedPerKind records a peer and kind
+	}
 	jti := m.newID(now)
 	// §7.1 (0.32.0, release A): the standing tokens of the vault's own
 	// app carry owner_device; no other token does (not a request,
@@ -165,27 +168,38 @@ func (m *Manager) latestIssued(peer, kind string) *IssuedToken {
 // (§7.2 "On unlock" steps 1-2; also run periodically).
 func (m *Manager) remintIssued(now time.Time) {
 	for _, p := range m.allPeers() {
-		if p.State != PeerActive {
-			continue
-		}
-		standing := func() bool {
-			t := m.latestIssued(p.ID, TokStanding)
-			return t == nil || t.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow
-		}()
-		reconnect := p.Kind == KindConnection && func() bool {
-			t := m.latestIssued(p.ID, TokReconnect)
-			return t == nil || handshake.ReconnectRemintDue(t.Exp, now)
-		}()
-		if standing || reconnect {
-			m.upkeepDo(p, func() { // §7.5: past the limit, 8 a run
-				if standing {
-					m.issueTo(p, TokStanding, now)
-				}
-				if reconnect {
-					m.issueTo(p, TokReconnect, now)
-				}
-			})
-		}
+		m.remintFor(p, now)
+	}
+}
+
+// remintFor re-mints p's tokens that are due (remintIssued), admitted
+// within the ceiling or owed (§7.5). None for a contact whose token from
+// it has ended: it cannot be reached until its reconnect, which mints
+// them anew.
+func (m *Manager) remintFor(p *Peer, now time.Time) {
+	if p.State != PeerActive {
+		return
+	}
+	if p.Kind == KindConnection && (p.Standing.Token == "" || !now.Before(p.Standing.Exp)) {
+		return
+	}
+	standing := func() bool {
+		t := m.latestIssued(p.ID, TokStanding)
+		return t == nil || t.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow
+	}()
+	reconnect := p.Kind == KindConnection && func() bool {
+		t := m.latestIssued(p.ID, TokReconnect)
+		return t == nil || handshake.ReconnectRemintDue(t.Exp, now)
+	}()
+	if !standing && !reconnect || !m.admit(p, owedTokens, costTokens, now) {
+		return
+	}
+	defer m.admitted(p)()
+	if standing {
+		m.issueTo(p, TokStanding, now)
+	}
+	if reconnect {
+		m.issueTo(p, TokReconnect, now)
 	}
 }
 
@@ -227,25 +241,39 @@ func (m *Manager) refreshHeld(now time.Time) {
 		}
 		if p.Standing.Token == "" || !now.Before(p.Standing.Exp) {
 			// Expired, or (0.88.2 §8.6) none held after a token_revoked;
-			// not while carried tokens wait (0.88.2 §6.3.1).
-			if p.Kind == KindConnection && m.upkeepRoom() { // §7.5: past the limit, 8 outstanding
-				m.upkeepDo(p, func() { m.noStandingReconnect(p, now) })
+			// not while carried tokens wait (0.88.2 §6.3.1). §7.5: its
+			// reconnect is admitted, or owed.
+			if p.Kind == KindConnection {
+				m.noStandingReconnect(p, now)
 			}
 			continue
 		}
 		if p.Standing.Exp.Sub(now) >= HolderRefreshBelow {
 			continue
 		}
-		m.upkeepDo(p, func() { // §7.5: past the limit, 8 a run
-			if m.quotaWaits(p.ID) {
-				m.askQuotaRefresh(p, now) // the refresh that passes the quota wait (§8.6)
-			} else if !m.requestPending(p.ID, tokenRefreshType) {
-				if id := m.sendTo(p, tokenRefreshType, peerwire.TokenRefreshBody(), now); id != "" {
-					m.requests[id] = p.ID
-					m.requestTypes[id] = tokenRefreshType
-				}
-			}
-		})
+		m.refreshFor(p, now)
+	}
+}
+
+// refreshFor asks p for a fresh standing token (refreshHeld), admitted
+// within the ceiling or owed (§7.5).
+func (m *Manager) refreshFor(p *Peer, now time.Time) {
+	if p.State != PeerActive || p.Standing.Token == "" || !now.Before(p.Standing.Exp) {
+		return
+	}
+	waits := m.quotaWaits(p.ID)
+	if !waits && m.requestPending(p.ID, tokenRefreshType) {
+		return
+	}
+	if !m.admit(p, owedRefresh, costRefresh, now) {
+		return
+	}
+	defer m.admitted(p)()
+	if waits {
+		m.askQuotaRefresh(p, now) // the refresh that passes the quota wait (§8.6)
+	} else if id := m.sendTo(p, tokenRefreshType, peerwire.TokenRefreshBody(), now); id != "" {
+		m.requests[id] = p.ID
+		m.requestTypes[id] = tokenRefreshType
 	}
 }
 

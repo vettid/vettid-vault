@@ -614,6 +614,14 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// §3.4.2 RK8: deposited with an earlier key of the vault's (the carried
 	// token's sub), the answer announces the current key with the links.
 	cfg.Relay, cfg.RelayLinks = m.rk8Announce(m.depositSub(st.Token))
+	if !m.admit(p, owedReconnect, costPeerHS, now) {
+		// §7.5: no room for the contact's reconnect: nothing is stored; our
+		// own reconnect is owed, and the contact's next try comes too.
+		m.audit(now, "reconnect_owed", p.ID)
+		pi.Discard()
+		return
+	}
+	defer m.admitted(p)()
 	var issued []IssuedToken
 	var err error
 	if cfg.Token, issued, err = m.mintStanding(p, now, issued); err != nil {
@@ -639,6 +647,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		deny()
 		return
 	}
+	m.heard(p, now) // §7.5: a reconnect of theirs opened
 	rs, err := resp.Export()
 	if err != nil {
 		resp.Abort()
@@ -982,6 +991,14 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		pi.Discard()
 		return ackAfterFlush
 	}
+	if !m.admit(p, owedRekey, costPeerHS, now) {
+		// §7.5: no room for the peer's rekey: nothing is stored; the
+		// current epoch goes on, and our own rekey is owed.
+		m.audit(now, "rekey_owed", p.ID)
+		pi.Discard()
+		return ackAfterFlush
+	}
+	defer m.admitted(p)()
 	cfg := handshake.ResponderConfig{
 		Identity: m.keys.ik, Policy: policyFor(p.Kind), PinnedSuite: p.Suite,
 		CollectSender: sender, RecordRelayKey: m.recordRelayKey(p, sender), KnownInitiatorIK: p.IK,
@@ -999,6 +1016,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		m.audit(now, "rekey_refused", p.ID)
 		return ackAfterFlush
 	}
+	m.heard(p, now)           // §7.5: a rekey of theirs opened
 	m.markInit(pi.Th1(), now) // answered once (the final review's F2)
 	rs, err := resp.Export()
 	if err != nil {
@@ -1132,6 +1150,7 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		fr.Epoch.Destroy()
 		return ackAfterFlush
 	}
+	m.heard(p, now) // §7.5: an hs.fin of theirs opened
 	finRefused := oldOrRejected(p, aw.Resp.VerifyIK)
 	finLinks := parseRotations(aw.Links)
 	if aw.Reconnect != nil {
@@ -1703,6 +1722,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 			testRespResultHook(res)
 		}
 		m.s1Heard(m.peer(og.PeerID), now) // §3.4.2 RK13: sig_R verified
+		m.heard(m.peer(og.PeerID), now)   // §7.5: an hs.resp of theirs opened
 	}
 	if err != nil {
 		if ini.Done() { // Export would marshal the hs.init again
@@ -2087,6 +2107,10 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 		// never rekeyed: Q reconnects (restartAfterDemotion).
 		return
 	}
+	if !m.admit(p, owedRekey, costRekey, now) {
+		return // §7.5: owed, served when there is room
+	}
+	defer m.admitted(p)()
 	cfg := handshake.InitiatorConfig{
 		Purpose: handshake.PurposeRekey, Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.rekeyAddr(p),
 		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderRelayKey: p.Relay.PK, Current: kr.Current(),
@@ -2162,6 +2186,10 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 	if err != nil {
 		return nil
 	}
+	if !m.admit(p, owedReconnect, costReconnect, now) {
+		return nil // §7.5: owed, served when there is room (reconnects first)
+	}
+	defer m.admitted(p)()
 	// §3.4.2 RK8: deposited with an earlier key of the vault's (the
 	// reconnect token's sub), the hs.init carries the links to the current
 	// key it announces. Without links that chain, it would announce the
@@ -2224,10 +2252,8 @@ func (m *Manager) reconnectExpired(now time.Time) {
 		}
 		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) {
 			// 0.88.2: not while carried tokens wait (§6.3.1), nor during
-			// §3.4.2 RK11; §7.5: 8 a run past the limit.
-			if m.upkeepRoom() {
-				m.upkeepDo(p, func() { m.noStandingReconnect(p, now) })
-			}
+			// §3.4.2 RK11; §7.5: admitted, or owed.
+			m.noStandingReconnect(p, now)
 		}
 	}
 }

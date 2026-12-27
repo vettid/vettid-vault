@@ -20,8 +20,8 @@ import (
 // marks, kept answers and record) at most a quarter of it. The 9 MiB
 // left below the object's limit hold what can pass it (StateHeadroom).
 const (
-	// StateLimit is the member's content limit, L (47 MiB proposed to the
-	// owner: 1 MiB below the earlier 48 holds the audit log's term and
+	// StateLimit is the member's content limit, L (47 MiB, the owner's, 2026-12-27:
+	// 1 MiB below the earlier 48 holds the audit log's term and
 	// leaves room to spare in the object).
 	StateLimit = 47 << 20
 

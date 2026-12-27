@@ -415,6 +415,7 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 		kr.Destroy()
 	}
 	delete(m.sessions, p.ID)
+	delete(m.buckets, p.ID) // §7.3: its buckets go with it
 	for _, id := range sortedKeys(m.st.Outgoing) {
 		og, sortedOK := m.st.Outgoing[id]
 		if !sortedOK {

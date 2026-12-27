@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 
@@ -98,7 +99,7 @@ func sameLink(k, c *Rotation) bool {
 	}
 	if k.Compact() {
 		d := c.Digest()
-		return d != nil && bytes.Equal(k.digest, d)
+		return d != nil && subtle.ConstantTimeCompare(k.digest, d) == 1
 	}
 	return c.NewKEM != nil && k.NewKEM.Equal(c.NewKEM)
 }

@@ -206,9 +206,8 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 		// a door, so its reservation holds it.
 		// A service's epoch history is content in its quarter too, at
 		// its own door (historyRoom).
-		// So are its identity links but the newest (one always fits in
-		// the flat amount) and the links it was seen with (their doors:
-		// followLinksF1, rotationConflictRec).
+		// So are its identity links but the newest and the compact ones
+		// before it in its reservation, and its seen links but the newest.
 		var rec struct {
 			Name    json.RawMessage   `json:"name"`
 			Profile json.RawMessage   `json:"profile"`
@@ -220,9 +219,13 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 			return 0
 		}
 		links := 0
-		for _, ls := range [][]json.RawMessage{rec.Chain, rec.Seen} {
-			if n := len(ls); n > 1 {
-				for _, l := range ls[:n-1] {
+		for i, ls := range [][]json.RawMessage{rec.Chain, rec.Seen} {
+			keep := 1 // the newest; of the chain, the compact ones before it too
+			if i == 0 {
+				keep += reserveCompactLinks
+			}
+			if n := len(ls); n > keep {
+				for _, l := range ls[:n-keep] {
 					links += len(l) + 1
 				}
 			}

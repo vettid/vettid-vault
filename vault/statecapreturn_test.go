@@ -185,12 +185,13 @@ func TestStateStorageEvidence(t *testing.T) {
 }
 
 // Rule C runs on the links a paused contact's messages carry, after the
-// sender checks and before the drop: through dispatch (identity.rotate)
-// and a reconnect's hs.init. A copy's successor kept as seen (here planted,
+// sender checks and before the drop: through dispatch (identity.rotate,
+// a rekey's hs.init) and a reconnect's hs.init. A copy's successor kept
+// as seen (here planted,
 // unsigned, for the contact's genuine link) makes the genuine link the
 // other successor.
 func TestStateStorageEvidenceCarried(t *testing.T) {
-	for _, via := range []string{"identity.rotate", "reconnect"} {
+	for _, via := range []string{"identity.rotate", "reconnect", "rekey"} {
 		for _, planted := range []bool{false, true} {
 			f, _ := storageSuspended(t)
 			// The next link side 0 sends: its old key is side 0's current one.
@@ -209,6 +210,12 @@ func TestStateStorageEvidenceCarried(t *testing.T) {
 				f.rotate(0)
 				f.lose(0, 1, kAny) // its identity.rotate lost: the reconnect carries the link
 				f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+			case "rekey":
+				f.rotate(0) // the rotation starts a rekey: its hs.init carries the link
+				f.lose(0, 1, kRotate)
+				if b, _ := f.peekKind(0, 1, kHSInit); b == nil {
+					t.Fatal("setup: no rekey hs.init")
+				}
 			}
 			f.settle()
 			q := f.m(1)

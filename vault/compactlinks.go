@@ -22,8 +22,9 @@ func compactChain(p *Peer) {
 	}
 }
 
-// keptLinks is every link kept for p, followed (compact or full) and seen,
-// and those its pending answers hold.
+// keptLinks is every link kept for p, followed (compact or full) and seen.
+// A paused contact has no pending answer: the pause abandoned them, their
+// links kept as seen.
 func (m *Manager) keptLinks(p *Peer) []*handshake.Rotation {
-	return append(append(parseRotations(p.Chain), parseRotations(p.Seen)...), parseRotations(m.answerLinks(p))...)
+	return append(parseRotations(p.Chain), parseRotations(p.Seen)...)
 }

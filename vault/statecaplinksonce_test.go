@@ -448,6 +448,36 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 			t.Fatalf("fork %+v, seen %d: links followed since need no place", p.Fork, len(p.Seen))
 		}
 	})
+	t.Run("an answer's links are kept for rule C", func(t *testing.T) {
+		// Side 0's key that side 1 holds, kept before side 0 rotates on.
+		f := newR29Fx(t)
+		f.longTokens()
+		f.rotate(0)
+		f.settle()
+		held := append(ed25519.PrivateKey(nil), f.d[0].m.keys.ik...)
+		for range 2 {
+			f.rotate(0)
+			f.lose(0, 1, kAny)
+		}
+		f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+		f.deliver(0, 1, kHSInit)
+		f.lose(1, 0, kHSResp)
+		q, p, unlock := q1(f)
+		defer unlock()
+		if len(p.Seen) != 0 || len(q.answerLinks(p)) == 0 {
+			t.Fatalf("setup: seen %d, answer links %d", len(p.Seen), len(q.answerLinks(p)))
+		}
+		// Another successor of the key held, while only the answer holds
+		// its link: a second successor.
+		_, other, _ := ed25519.GenerateKey(rand.Reader)
+		c, err := handshake.NewRotation(held, other, f.d[0].m.keys.kem.Public())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !q.rotationConflict(p, c, f.clk) || p.Conflict == nil {
+			t.Fatalf("a second successor of an answer's link is no conflict; audits %v", auditEvents(q))
+		}
+	})
 	t.Run("rule C again at the hs.fin", func(t *testing.T) {
 		f := reconnectLinks(t, 2, false)
 		f.deliver(0, 1, kHSInit)

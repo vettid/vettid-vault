@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -789,5 +790,110 @@ func TestOutcomeBytesCountedAtAdmission(t *testing.T) {
 	send, other := cost("message.send"), cost("message.list")
 	if send-other != OutcomeMessageBytes {
 		t.Fatalf("message.send charged %d, another request %d: want %d more", send, other, OutcomeMessageBytes)
+	}
+}
+
+// A message the gate holds back to come again is never answered refused:
+// none that is stored in the end was refused before (Fable's run).
+func TestRefusedNeverForAHeldBackMessage(t *testing.T) {
+	a, b, ss := sbPair(t, 0)
+	sink := &msgSink{}
+	b.m.mu.Lock()
+	b.m.addFeature(sink)
+	b.m.addFeature(outOnly{newOutFake()})
+	conn := b.m.size.conn[firstConn0(b.m)]
+	b.m.opt.StateLimit = 4 * (conn + 48<<10)
+	if used := b.m.size.used; b.m.opt.StateLimit < used+256<<10 {
+		b.m.opt.StateLimit = used + 256<<10
+	}
+	b.m.mu.Unlock()
+	ss.max = ss.last() + b.m.opt.StateLimit
+	hist := map[string][]string{}
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	n, heldBack := 0, 0
+	var sent []string
+	for round := range 12 {
+		sbMinute(b, round)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			for range 10 {
+				n++
+				id := "01JB2Z6V9K3M4N5P6Q7R" + strings.Repeat("0", 6-len(strconv.Itoa(n))) + strconv.Itoa(n)
+				sent = append(sent, id)
+				body := strictjson.NewBuilder().String("message_id", id).String("text", strings.Repeat("a", 2000)).String("sent_at", envelope.FormatTS(a.m.now())).Bytes()
+				a.m.sendTo(p, "message.deliver", body, a.m.now())
+			}
+		}
+		a.m.mu.Unlock()
+		pending := srTake(t, a, b)
+		for try := 0; len(pending) > 0; try++ {
+			if try > 50 {
+				t.Fatalf("%d messages never acked", len(pending))
+			}
+			var msgs []Message
+			for i, d := range pending {
+				msgs = append(msgs, Message{MsgID: "h" + strconv.Itoa(round) + "-" + strconv.Itoa(try) + "-" + strconv.Itoa(i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+			}
+			c := &fakeCollector{}
+			if err := b.m.ProcessBatch(context.Background(), c, msgs); err != nil {
+				t.Fatal(err)
+			}
+			acked := map[string]bool{}
+			for _, id := range c.acked {
+				acked[id] = true
+			}
+			var left []srDep
+			for i, d := range pending {
+				if !acked[msgs[i].MsgID] {
+					left = append(left, d)
+				}
+			}
+			heldBack += len(left)
+			pending = left
+			for _, in := range openAt(t, a, srTake(t, b, a)) {
+				if in.Type == "message.receipt" {
+					id, kind := receiptIDKind(in.Body)
+					hist[id] = append(hist[id], kind)
+				}
+			}
+		}
+	}
+	if heldBack == 0 {
+		t.Skip("setup: nothing was held back")
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	both := 0
+	for _, id := range sent {
+		h := strings.Join(hist[id], ",")
+		if sink.ids[id] && strings.Contains(h, "refused") {
+			both++
+		}
+	}
+	if both > 0 {
+		t.Fatalf("%d messages were answered refused and then stored", both)
+	}
+}
+
+// A photo takes refused only within RefusedLate of its deadline (its
+// sent_at plus ConfirmWindow) when no copy of it is open.
+func TestRefusedPhotoWindow(t *testing.T) {
+	f, _ := outFx(t)
+	q := f.m(0)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := q.st.Connections[f.id[0]]
+	old := f.clk.Add(-ConfirmWindow - RefusedLate - time.Hour)
+	late := &AttEntry{ID: "att-late", Conn: p.ID, Msg: "01JB2Z6V9K3M4N5P6Q7R8SPH07", Dir: DirOut, State: AttSending, SentAt: old}
+	recent := &AttEntry{ID: "att-recent", Conn: p.ID, Msg: "01JB2Z6V9K3M4N5P6Q7R8SPH08", Dir: DirOut, State: AttSending, SentAt: old.Add(2 * time.Hour)}
+	q.st.attach().Entries[late.ID], q.st.attach().Entries[recent.ID] = late, recent
+	for _, e := range []*AttEntry{late, recent} {
+		q.outcomeReceipt(p, "message.receipt", strictjson.NewBuilder().String("message_id", e.Msg).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes(), f.clk)
+	}
+	if late.State != AttSending {
+		t.Fatal("a photo past its window took refused")
+	}
+	if recent.State != AttFailed || recent.Reason != ReasonUndelivered {
+		t.Fatalf("a photo within its window: %s/%s", recent.State, recent.Reason)
 	}
 }

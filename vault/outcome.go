@@ -582,3 +582,17 @@ func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
 	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(now)).Bytes()
 	m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true}, now)
 }
+
+// batchOutcomes is a batch end's outcome steps (0.101.4 §8.3). The seen
+// door (§7.5) is asked first, as at the write: a pause it makes ends its
+// contact's waiting messages, whose definite outcome then comes before
+// the computed case tells anything, so that the feed and the chat say the
+// same. Then the batch's definite ends, so the computed case skips what
+// they decide; the end without a complete collect, after the batch's
+// receipts; and a complete collect moving confirmed_through.
+func (m *Manager) batchOutcomes(c Collector, end time.Time) {
+	m.settleSeen(m.now())
+	m.outcomeSettle(m.now())
+	m.outcomeTick(end)
+	m.outcomeCollected(c, end)
+}

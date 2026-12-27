@@ -3,14 +3,17 @@ package vault
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
@@ -261,5 +264,53 @@ func TestDeliveredReceiptPastTheQuarter(t *testing.T) {
 	}
 	if !kinds["delivered"] || kinds["read"] {
 		t.Fatalf("receipts deposited: %v; want delivered only", kinds)
+	}
+}
+
+// Codex-Test's order case (0.101.4 §8.3): at a batch's end the seen door
+// is asked before the computed case, so that a pause it makes ends its
+// contact's waiting message (not_delivered) before anything is told
+// not_confirmed: the feed and the chat say the same.
+func TestBatchOutcomesAfterTheSeenDoor(t *testing.T) {
+	f, o := outFx(t)
+	f.rotate(1)
+	f.settle()
+	e, _ := textMsg(f, o, false)
+	q := f.m(0)
+	pk := f.d[1].m.keys.ik
+	_, np, _ := ed25519.GenerateKey(rand.Reader)
+	r, err := handshake.NewRotation(pk, np, f.d[1].m.keys.kem.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := q.st.Connections[f.id[0]]
+	p.Seen = []json.RawMessage{p.Chain[len(p.Chain)-1]}
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1
+	q.rotationConflict(p, r, f.clk) // its seen door pauses the contact at the next settle
+	q.openedAt = f.clk.Add(-time.Hour)
+	const mb = "outcome-order-mailbox"
+	mc := &multiCollector{parts: []*collectPart{{mailbox: mb, main: true, short: true}}, from: map[string]*collectPart{},
+		now: func() time.Time { return f.clk }, stopped: func(string) bool { return false }, given: func(string, []string) {}}
+	old := q.collector
+	q.collector = mc
+	defer func() { q.collector = old }()
+	if q.shortAt == nil {
+		q.shortAt = map[string]time.Time{}
+	}
+	q.shortAt[mb] = f.clk.Add(-10 * time.Second)
+	o.calls = nil
+	q.batchOutcomes(mc, f.clk)
+	if p.Fork == nil || !e.Done {
+		t.Fatalf("setup: paused %v, message ended %v", p.Fork != nil, e.Done)
+	}
+	ended, confirm := slices.Index(o.calls, "ended"), slices.Index(o.calls, "confirm")
+	if ended < 0 || confirm >= 0 && confirm < ended {
+		t.Fatalf("calls %v: the pause's end did not come before the computed case", o.calls)
 	}
 }

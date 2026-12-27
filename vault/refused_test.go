@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -528,5 +529,103 @@ func TestRefusedPhotoRedepositNotSentAgain(t *testing.T) {
 		if !o.Done && o.PeerID == p.ID {
 			t.Fatalf("a copy was queued after refused: %s", o.Type)
 		}
+	}
+}
+
+// While the state's writes fail (a refused write's backoff), a message
+// taken in that brings its connection to its quarter gets no delivered
+// receipt before a write stored it; after one does, it gets it.
+func TestDeliveredFromMemoryWaitsForTheWrite(t *testing.T) {
+	a, b, ss := sbPair(t, 0)
+	sink := &msgSink{}
+	b.m.mu.Lock()
+	b.m.addFeature(sink)
+	id := firstConn0(b.m)
+	b.m.mu.Unlock()
+	send := func(n int) (string, []srDep) {
+		mid := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7X%06d", n)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			a.m.sendTo(p, "message.deliver", strictjson.NewBuilder().String("message_id", mid).String("text", strings.Repeat("a", 2000)).String("sent_at", envelope.FormatTS(a.m.now())).Bytes(), a.m.now())
+		}
+		a.m.mu.Unlock()
+		return mid, srTake(t, a, b)
+	}
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	run := func(tag string, ds []srDep) (int, error) {
+		var msgs []Message
+		for i, d := range ds {
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("%s-%d", tag, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+		}
+		c := &fakeCollector{}
+		err := b.m.ProcessBatch(context.Background(), c, msgs)
+		return len(c.acked), err
+	}
+	// The store refuses every write from here on.
+	ss.mu.Lock()
+	ss.max = 1
+	ss.mu.Unlock()
+	b.m.mu.Lock()
+	b.m.dirty = true // any other change of the member's
+	b.m.mu.Unlock()
+	if _, err := run("one", nil); err == nil {
+		t.Fatal("setup: the write went")
+	}
+	stored := ss.last()
+	// The next message is admitted within the quarter; with it the
+	// connection is at its quarter.
+	mid, d2 := send(2)
+	b.m.mu.Lock()
+	b.m.nextWriteTry = b.m.now().Add(time.Hour)
+	cost := b.m.stateInCost(d2[0].payload)
+	b.m.opt.StateLimit = 4 * (b.m.size.conn[id] + b.m.size.connGrown[id] + cost)
+	b.relay.mu.Lock()
+	b.relay.deposits = nil
+	b.relay.mu.Unlock()
+	b.m.mu.Unlock()
+	acked, err := run("two", d2)
+	if !errors.Is(err, errUnsavedWait) {
+		t.Fatalf("setup: %v", err)
+	}
+	b.m.mu.Lock()
+	b.m.mu.Unlock()
+	b.relay.mu.Lock()
+	deps := append([]stubDeposit(nil), b.relay.deposits...)
+	b.relay.mu.Unlock()
+	var ds []srDep
+	for _, d := range deps {
+		ds = append(ds, srDep{payload: d.payload})
+	}
+	for _, in := range openAt(t, a, ds) {
+		if in.Type == "message.receipt" {
+			i, k := receiptIDKind(in.Body)
+			if i == mid && k == "delivered" {
+				t.Fatal("delivered went out before any write stored the message")
+			}
+		}
+	}
+	// Once a write stores the message, its delivered receipt goes.
+	ss.mu.Lock()
+	ss.max = 0
+	ss.mu.Unlock()
+	b.m.mu.Lock()
+	b.m.nextWriteTry = time.Time{}
+	b.m.dirty = true
+	b.m.mu.Unlock()
+	if _, err := run("three", nil); err != nil {
+		t.Fatalf("a write after the backoff: %v", err)
+	}
+	var after []srDep
+	for _, d := range srTake(t, b, a) {
+		after = append(after, d)
+	}
+	got := false
+	for _, in := range openAt(t, a, after) {
+		if i, k := receiptIDKind(in.Body); in.Type == "message.receipt" && i == mid && k == "delivered" {
+			got = true
+		}
+	}
+	if !got {
+		t.Fatalf("the delivered receipt did not go after the write (acked %d, stored %d)", acked, stored)
 	}
 }

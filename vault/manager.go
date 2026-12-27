@@ -396,6 +396,9 @@ type Manager struct {
 	// refusedSent counts the refused receipts sent to each connection in
 	// this batch (0.101.4 §8.3, at most RefusedPerBatch).
 	refusedSent map[string]int
+	// writtenSeq is the state seq the last successful write stored: an
+	// AfterWrite volatile entry waits for it (0.101.4 §8.3).
+	writtenSeq uint64
 	// seenPrunes counts the full prunes of seen links (pruneSeen), for
 	// the tests that check a message's links cost one, not one each.
 	seenPrunes int
@@ -1387,6 +1390,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
 	}
 	if m.stateWritten {
+		m.writtenSeq = m.st.StateSeq
 		m.stateBehind = false
 		m.unsavedFails = 0
 		m.wipeOldIdentity()
@@ -1439,10 +1443,15 @@ func (m *Manager) signsWith(ik ed25519.PrivateKey) bool {
 // failed they would tell what was not stored: the outbox's entries wait
 // for the next write that stores them (queue), these are never written.
 func (m *Manager) dropVolatile() {
+	var kept []*OutboxEntry
 	for _, e := range m.volatile {
+		if e.afterSeq > 0 {
+			kept = append(kept, e) // (0.101.4 §8.3) it waits for the write that stores its message
+			continue
+		}
 		suite.Wipe(e.Payload)
 	}
-	m.volatile = nil
+	m.volatile = kept
 }
 
 func (m *Manager) persistState(ctx context.Context, create bool) error {

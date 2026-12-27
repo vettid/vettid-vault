@@ -34,6 +34,7 @@ type outFake struct {
 	refused  []string          // conn/id:copyOpen, each refused receipt asked
 	refuse   bool              // what OutcomeRefused answers
 	hasIn    map[string]bool   // conn/id the member has
+	stored   map[string]bool   // conn/id with a stored outcome (OutcomeRefused, OutcomeEnded)
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -64,7 +65,8 @@ func (o *outFake) OutcomeTried(_ *Session, conn, id string, accepted bool) bool 
 }
 func (o *outFake) OutcomeFact(conn, id string) (bool, bool, bool) {
 	t, ok := o.facts[conn+"/"+id]
-	return t, o.told[conn+"/"+id], ok
+	// As the feature: a stored outcome counts as told.
+	return t, o.told[conn+"/"+id] || o.stored[conn+"/"+id], ok
 }
 func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	o.ended = append(o.ended, conn+"/"+id+":"+out)
@@ -73,6 +75,12 @@ func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 }
 func (o *outFake) OutcomeRefused(_ *Session, conn, id string, copyOpen bool) bool {
 	o.refused = append(o.refused, fmt.Sprintf("%s/%s:%v", conn, id, copyOpen))
+	if o.refuse {
+		if o.stored == nil {
+			o.stored = map[string]bool{}
+		}
+		o.stored[conn+"/"+id] = true
+	}
 	return o.refuse
 }
 func (o *outFake) OutcomeHasIn(conn, id string) bool { return o.hasIn[conn+"/"+id] }

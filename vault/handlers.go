@@ -546,6 +546,11 @@ type SendOptions struct {
 	// behind queued deposits to the same mailbox, once and best effort: it
 	// never reaches vault state (ephemeral types such as call.ice, §8.5).
 	MemoryOnly bool
+	// AfterWrite (with MemoryOnly, 0.101.4 §8.3): it goes only after a
+	// state write has stored what the vault holds now (a receipt for a
+	// message just taken in), never during a refused write's backoff; a
+	// failed write keeps it for the next one, a lock or crash loses it.
+	AfterWrite bool
 	// Call (0.97.0 §10.10) holds a V→D call.offer carrying a TURN
 	// credential in memory for that call_id, never in the stored outbox:
 	// deposited after the batch's flush in the mailbox's order, again with

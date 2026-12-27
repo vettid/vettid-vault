@@ -179,7 +179,7 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 		if !memRcpt {
 			return ""
 		}
-		o.MemoryOnly = true
+		o.MemoryOnly, o.AfterWrite = true, true
 	}
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
@@ -212,7 +212,9 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 			// from memory, below
 		case memRcpt:
 			// (0.101.4 §8.3) a delivered receipt the door does not take
-			// goes from memory, below, instead of not at all
+			// goes from memory, below, instead of not at all, after the
+			// write that stores its message
+			o.AfterWrite = true
 		case cls.acct == AcctWithdraw:
 			// §7.5: nothing is stored; the record that's there anyway (the
 			// grant, the share, the request) keeps its "not told" mark and
@@ -235,8 +237,12 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if err != nil {
 		return ""
 	}
-	m.volatile = append(m.volatile, &OutboxEntry{ID: in.ID, Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL,
-		Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: now, SealedUnder: curID(kr)})
+	ve := &OutboxEntry{ID: in.ID, Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL,
+		Mailbox: p.Relay.Mailbox, Payload: raw, BestEffort: true, Created: now, SealedUnder: curID(kr)}
+	if o.AfterWrite && m.st != nil {
+		ve.afterSeq = m.st.StateSeq + 1 // the next write stores what is held now
+	}
+	m.volatile = append(m.volatile, ve)
 	return in.ID
 }
 
@@ -959,7 +965,7 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			suite.Wipe(e.Payload) // sealed under an epoch now held: never sent
 			continue
 		}
-		if callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) {
+		if e.afterSeq > m.writtenSeq || callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) {
 			// Behind a held call message: kept within the bounds, else lost;
 			// never deposited ahead of it, whatever holds the marker (a
 			// marker waiting for a fresh token does not block the mailbox).

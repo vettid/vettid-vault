@@ -529,6 +529,10 @@ func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
 	}
 	open := m.copyOpen(p.ID, msg)
 	o := m.outcomes()
+	told := false
+	if o != nil {
+		_, told, _ = o.OutcomeFact(p.ID, msg) // before refused is stored, which counts as told
+	}
 	text := o != nil && o.OutcomeRefused(m.session(now), p.ID, msg, open)
 	e := m.attByMsg(p.ID, msg, DirOut)
 	photo := e != nil && !e.Erasing && (e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) &&
@@ -554,11 +558,10 @@ func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
 			m.attSet(e, AttFailed, ReasonUndelivered, now) // told already, as unconfirmed: not again
 		}
 	}
-	if text {
-		if _, told, _ := o.OutcomeFact(p.ID, msg); !told {
-			m.record(Activity{Kind: NoticeNotDelivered, ConnectionID: p.ID, Name: noticeName(p), Ref: msg, Feed: true, Batch: NoticeWindow}, now)
-			o.OutcomeMarkTold(p.ID, msg)
-		}
+	if text && !told {
+		// Told once, in the write that stores refused.
+		m.record(Activity{Kind: NoticeNotDelivered, ConnectionID: p.ID, Name: noticeName(p), Ref: msg, Feed: true, Batch: NoticeWindow}, now)
+		o.OutcomeMarkTold(p.ID, msg)
 	}
 }
 
@@ -623,7 +626,7 @@ func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
 		return
 	}
 	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(now)).Bytes()
-	if m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true}, now) == "" {
+	if m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true, AfterWrite: true}, now) == "" {
 		return
 	}
 	if m.refusedSent == nil {

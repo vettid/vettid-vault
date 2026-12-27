@@ -1274,6 +1274,9 @@ type DepositTimes struct {
 // at deposit time from the peer's record unless Token is set (open and
 // reconnect tokens, best-effort notices to removed peers).
 type OutboxEntry struct {
+	// afterSeq (memory only, AfterWrite): the state seq a write must have
+	// stored before this volatile entry goes; 0 for none.
+	afterSeq uint64
 	// Acct and For are the account this record is in and the contact it is
 	// for (§7.5), stamped when it is made and never changed.
 	Acct     Account `json:"acct,omitempty"`

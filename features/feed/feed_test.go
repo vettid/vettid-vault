@@ -3,6 +3,7 @@ package feed
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -498,9 +499,9 @@ func TestFeedBatchesGoWithTheirItems(t *testing.T) {
 	}
 }
 
-// A feed loaded over its term (a state from before the bound) is brought
-// within it at the next item, also in a feature that had measured a small
-// feed before.
+// A feed loaded over its term (a state from before the bound) is saved
+// within it, and brought within it at the next item, also in a feature
+// that had measured a small feed before.
 func TestFeedLoadedOverItsTerm(t *testing.T) {
 	big, h := New(), featuretest.NewHost()
 	for round := range 40 {
@@ -516,7 +517,7 @@ func TestFeedLoadedOverItsTerm(t *testing.T) {
 		items[i] = &c
 	}
 	big.st.Items = items
-	raw, err := big.Save()
+	raw, err := json.Marshal(big.st) // as a state from before the bound was stored
 	if err != nil || len(raw) <= vault.FeedTerm {
 		t.Fatalf("setup: %d bytes, %v", len(raw), err)
 	}
@@ -525,9 +526,131 @@ func TestFeedLoadedOverItsTerm(t *testing.T) {
 	if err := f.Load(raw); err != nil {
 		t.Fatal(err)
 	}
-	rec(f, h, t0.Add(time.Minute), vault.Activity{Kind: "connection.added", ConnectionID: "c2", Feed: true})
 	if out, _ := f.Save(); len(out) > vault.FeedTerm {
-		t.Fatalf("still %d bytes after the next item", len(out))
+		t.Fatalf("saved at %d bytes after the load", len(out))
+	}
+	if err := f.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec(f, h, t0.Add(time.Minute), vault.Activity{Kind: "connection.added", ConnectionID: "c2", Feed: true})
+	if n := len(mustJSON(t, f.st)); n > vault.FeedTerm {
+		t.Fatalf("still %d bytes after the next item", n)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// padded is an item of about 100 KB as stored (its match key), of the
+// given kind, status and priority, at minute i.
+func padded(i int, kind, status, prio string) *Item {
+	return &Item{ID: ulidFor(i), Seq: uint64(i + 1), Kind: kind, At: t0.Add(time.Duration(i) * time.Minute), Status: status,
+		Priority: prio, ConnectionID: "c", Ref: "r" + itoa(i), Key: strings.Repeat("K", 100000)}
+}
+
+// keptIdx is the minutes of the items left.
+func keptIdx(f *Feature) []int {
+	var out []int
+	for _, it := range f.st.Items {
+		out = append(out, int(it.At.Sub(t0)/time.Minute))
+	}
+	return out
+}
+
+// §7.5's order of dropping for size, at Save: deleted, then read or
+// archived, then guides, then other active items, high or urgent active
+// items last; the oldest first within each; never the newest. Each item is
+// about 100 KB, so 8 fit below the low-water mark and 9 do not.
+func TestFeedDropOrder(t *testing.T) {
+	t.Run("deleted, read, archived, then the oldest guides", func(t *testing.T) {
+		f := New()
+		kinds := []struct{ kind, status, prio string }{
+			{"x", StatusActive, "urgent"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "urgent"}, {"x", StatusRead, "normal"},
+			{"x", StatusDeleted, "normal"}, {"x", StatusActive, "high"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "low"},
+			{"x", StatusRead, "urgent"}, {"x", StatusDeleted, "urgent"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "normal"},
+			{"x", StatusArchived, "high"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "low"},
+		}
+		for i, k := range kinds {
+			f.st.Items = append(f.st.Items, padded(i, k.kind, k.status, k.prio))
+		}
+		out, err := f.Save()
+		if err != nil || len(out) > vault.FeedTerm-feedSlack-feedLowWater {
+			t.Fatalf("saved %d bytes (%v), past the low-water mark", len(out), err)
+		}
+		// Dropped: deleted 4 and 9; read 3 and 8, archived 12; then the
+		// oldest guides 2 and 7. Guide 11 stays, and so does the newest
+		// (14, a guide too).
+		if got, want := fmt.Sprint(keptIdx(f)), fmt.Sprint([]int{0, 1, 5, 6, 10, 11, 13, 14}); got != want {
+			t.Fatalf("kept %s, want %s", got, want)
+		}
+	})
+	t.Run("ordinary before high or urgent", func(t *testing.T) {
+		f := New()
+		for i := range 12 {
+			prio := "normal"
+			if i%2 == 1 {
+				prio = []string{"high", "urgent"}[i%4/2]
+			}
+			f.st.Items = append(f.st.Items, padded(i, "x", StatusActive, prio))
+		}
+		if _, err := f.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fmt.Sprint(keptIdx(f)), fmt.Sprint([]int{1, 3, 5, 7, 8, 9, 10, 11}); got != want {
+			t.Fatalf("kept %s, want %s", got, want)
+		}
+	})
+}
+
+// A change that adds no item (archiving every item) is caught at Save:
+// the part stays within its term.
+func TestFeedFitsAfterUpdates(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for i := 0; len(mustJSON(t, f.st)) < vault.FeedTerm-feedSlack-200; i++ {
+		f.st.Items = append(f.st.Items, &Item{ID: ulidFor(i), Seq: uint64(i + 1), Kind: "x", At: t0, Status: StatusActive, Priority: "low",
+			Ref: "r", Key: strings.Repeat("K", 900)})
+	}
+	f.st.Seq = uint64(len(f.st.Items))
+	for _, it := range f.st.Items {
+		r := featuretest.Call(f, h, t0, "app", "feed.update", `{"item_id":"`+it.ID+`","status":"archived","priority":"urgent"}`)
+		if !r.OK() {
+			t.Fatalf("feed.update: %q", r.Code)
+		}
+	}
+	if n := len(mustJSON(t, f.st)); n <= vault.FeedTerm {
+		t.Fatalf("setup: the updates left the feed at %d bytes, within its term", n)
+	}
+	if out, _ := f.Save(); len(out) > vault.FeedTerm {
+		t.Fatalf("saved %d bytes after the updates", len(out))
+	}
+}
+
+// Past MaxGuideIDs, the guide versions of guides no longer in the feed go
+// first, in id order; those still shown are kept.
+func TestFeedGuideVersionsKept(t *testing.T) {
+	f := New()
+	for i := range MaxGuideIDs + 44 {
+		f.st.Guides["g"+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)] = 1
+	}
+	for i := MaxGuideIDs; i < MaxGuideIDs+44; i++ { // the 44 newest ids are shown
+		f.st.Items = append(f.st.Items, &Item{ID: ulidFor(i), Kind: "guide", Status: StatusActive, Ref: "g" + itoa(i)})
+	}
+	f.pruneGuides()
+	if len(f.st.Guides) != MaxGuideIDs {
+		t.Fatalf("%d guide versions kept", len(f.st.Guides))
+	}
+	for i := range MaxGuideIDs + 44 {
+		id := "g" + strings.Repeat("0", 3-len(itoa(i))) + itoa(i)
+		_, kept := f.st.Guides[id]
+		if want := i >= 44; kept != want {
+			t.Fatalf("guide %s kept %v, want %v", id, kept, want)
+		}
 	}
 }
 

@@ -94,6 +94,15 @@ func TestStateCappedPartsAtTheirCaps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: save: %v", name, err)
 		}
+		if name == "feed" {
+			// §7.5 (0.101.3): the feed keeps its whole part within its
+			// term, dropping items past it at Save: its size at its caps
+			// is the term.
+			if len(out) > vault.FeedTerm {
+				t.Fatalf("feed: saved %d bytes, past its term %d", len(out), vault.FeedTerm)
+			}
+			return len(out) + len(name) + 4
+		}
 		if len(out)*100 < len(raw)*95 {
 			t.Fatalf("%s: saved %d bytes of the %d loaded: the builder's shape is wrong or Load pruned it", name, len(out), len(raw))
 		}

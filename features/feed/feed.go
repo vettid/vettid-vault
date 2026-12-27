@@ -158,10 +158,21 @@ func (f *Feature) Load(data json.RawMessage) error {
 	return nil
 }
 
-// Save implements vault.Feature.
+// Save implements vault.Feature. What it returns is what the vault
+// measures against the feed's term (§7.5), so it is measured exactly here,
+// whatever changed it (an update, a batch, a load): past the term, items
+// are dropped first (fit).
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	b, err := json.Marshal(f.st)
+	if err != nil || len(b) <= vault.FeedTerm-feedSlack {
+		if err == nil {
+			f.measured, f.grown = len(b), 0
+		}
+		return b, err
+	}
+	f.fit(len(b))
 	return json.Marshal(f.st)
 }
 
@@ -203,6 +214,7 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 			w = a.Batch
 		}
 		f.st.Batches[key] = &Batch{ItemID: it.ID, Start: it.At, Window: w, WhileActive: a.BatchWhileActive}
+		f.grown += len(key) + 256 // stored after add's measure
 	}
 }
 
@@ -271,6 +283,7 @@ func (f *Feature) replaced(s *vault.Session, a vault.Activity, priority string) 
 	f.st.Seq++
 	f.grown += changeMargin
 	it.Kind, it.Priority, it.Ref = a.Kind, priority, a.Ref
+	f.grown += len(a.Kind) + len(priority) + len(a.Ref) + 64 // its fields as replaced, whatever their length
 	it.Seq, it.At, it.Status = f.st.Seq, s.Now().UTC().Truncate(time.Millisecond), StatusActive
 	s.NotifyAllDevices("feed.event", ItemJSON(it))
 	return true
@@ -319,10 +332,17 @@ func (f *Feature) prune(now time.Time, keep time.Duration) {
 	if f.measured >= 0 && f.measured+f.grown <= vault.FeedTerm-feedSlack {
 		return // cannot have reached the term since the last measure
 	}
-	if f.size() > vault.FeedTerm-feedSlack {
-		for f.size() > vault.FeedTerm-feedSlack-feedLowWater && len(f.st.Items) > 1 {
-			f.dropForSize()
-		}
+	f.fit(f.size())
+}
+
+// fit drops items, when the part measured n bytes as stored and that is
+// past the term, until it is feedLowWater below the term (§7.5).
+func (f *Feature) fit(n int) {
+	if n <= vault.FeedTerm-feedSlack {
+		return
+	}
+	for f.size() > vault.FeedTerm-feedSlack-feedLowWater && len(f.st.Items) > 1 {
+		f.dropForSize()
 	}
 }
 

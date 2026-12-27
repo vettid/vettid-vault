@@ -242,7 +242,7 @@ func (i *Initiator) Export() (InitiatorState, error) {
 	}
 	var known []json.RawMessage
 	for _, r := range i.cfg.KnownResponderChain {
-		known = append(known, r.Marshal())
+		known = append(known, r.MarshalKnown()) // a compact known link in its own form
 	}
 	return InitiatorState{
 		Purpose: i.cfg.Purpose, Suites: append([]int(nil), i.cfg.Suites...), PinnedSuite: i.cfg.PinnedSuite,
@@ -295,7 +295,7 @@ func restoreInitiator(s InitiatorState, identity ed25519.PrivateKey) (*Initiator
 	}
 	var known []*Rotation
 	for _, raw := range s.KnownResponderChain {
-		r, err := ParseRotation(raw)
+		r, err := ParseKnown(raw)
 		if err != nil {
 			eph.Destroy()
 			dropInit(nil, body)

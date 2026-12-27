@@ -1,7 +1,10 @@
 package handshake
 
 import (
+	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 
 	"github.com/vettid/vettid-vault/vms/strictjson"
@@ -23,6 +26,81 @@ type Rotation struct {
 	NewKEM *suite.PublicKey
 	SigOld []byte
 	SigNew []byte
+	// digest is set only for a compact known link (ParseKnown): a link the
+	// receiver verified and followed earlier, kept as its old_ik, new_ik and
+	// the SHA-256 of m. It has no new_kem and no signatures, never
+	// verifies, and serves only to recognise the same link again
+	// (KnownPrefix).
+	digest []byte
+}
+
+// knownLinkSize is a compact known link: old_ik, new_ik, SHA-256(m).
+const knownLinkSize = 2*ed25519.PublicKeySize + sha256.Size
+
+// Digest is the SHA-256 of the statement's m (old_ik || new_ik || new_kem).
+func (r *Rotation) Digest() []byte {
+	if r.digest != nil {
+		return r.digest
+	}
+	if r.NewKEM == nil {
+		return nil
+	}
+	d := sha256.Sum256(rotationMessage(r.OldIK, r.NewIK, r.NewKEM))
+	return d[:]
+}
+
+// Compact reports whether r is a compact known link (no new_kem).
+func (r *Rotation) Compact() bool { return r.digest != nil }
+
+// CompactKnown is r as a compact known link, encoded: a JSON string of
+// base64(old_ik || new_ik || SHA-256(m)). For a link already followed and
+// no longer the newest (the receiver's own record; never sent).
+func (r *Rotation) CompactKnown() []byte {
+	b := make([]byte, 0, knownLinkSize)
+	b = append(append(append(b, r.OldIK...), r.NewIK...), r.Digest()...)
+	out, _ := json.Marshal(base64.StdEncoding.EncodeToString(b))
+	return out
+}
+
+// MarshalKnown encodes a known link in its own form: a full statement as
+// Marshal, a compact one as CompactKnown.
+func (r *Rotation) MarshalKnown() []byte {
+	if r.Compact() {
+		return r.CompactKnown()
+	}
+	return r.Marshal()
+}
+
+// ParseKnown parses a link the receiver keeps: a full statement
+// (ParseRotation) or a compact known link (CompactKnown). It does not
+// verify it; a compact one cannot be verified.
+func ParseKnown(raw json.RawMessage) (*Rotation, error) {
+	if len(raw) == 0 || raw[0] != '"' {
+		return ParseRotation(raw)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, ErrRotation
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(s)
+	if err != nil || len(b) != knownLinkSize {
+		return nil, ErrRotation
+	}
+	k := ed25519.PublicKeySize
+	return &Rotation{OldIK: bytes.Clone(b[:k]), NewIK: bytes.Clone(b[k : 2*k]), digest: bytes.Clone(b[2*k:])}, nil
+}
+
+// sameLink reports whether known link k is statement c: the same old_ik,
+// new_ik and new_kem (for a compact k, the same SHA-256 of m).
+func sameLink(k, c *Rotation) bool {
+	if !suite.EqualPublic(k.OldIK, c.OldIK) || !suite.EqualPublic(k.NewIK, c.NewIK) {
+		return false
+	}
+	if k.Compact() {
+		d := c.Digest()
+		return d != nil && bytes.Equal(k.digest, d)
+	}
+	return c.NewKEM != nil && k.NewKEM.Equal(c.NewKEM)
 }
 
 func rotationMessage(oldIK, newIK ed25519.PublicKey, newKEM *suite.PublicKey) []byte {
@@ -145,13 +223,14 @@ func ResolveChain(start ed25519.PublicKey, chain []*Rotation) (ed25519.PublicKey
 }
 
 // KnownPrefix returns how many leading links of chain the receiver already
-// followed: the same old_ik, new_ik and new_kem as a link in known.
+// followed: the same old_ik, new_ik and new_kem as a link in known (for a
+// compact known link, the same SHA-256 of m).
 func KnownPrefix(known, chain []*Rotation) int {
 	n := 0
 	for _, c := range chain {
 		found := false
 		for _, k := range known {
-			if suite.EqualPublic(k.OldIK, c.OldIK) && suite.EqualPublic(k.NewIK, c.NewIK) && k.NewKEM.Equal(c.NewKEM) {
+			if sameLink(k, c) {
 				found = true
 				break
 			}

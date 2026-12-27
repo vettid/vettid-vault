@@ -10,6 +10,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // storageSuspended pauses side 0 on side 1 for storage: with side 1's
@@ -246,5 +247,53 @@ func TestStateStoragePausedRotateDropped(t *testing.T) {
 	}
 	if !auditedIn(q, "fork_suspended_drop") {
 		t.Fatal("not dropped")
+	}
+}
+
+// §7.5 with rule C: a paused contact's identity.rotate is judged for
+// evidence under whatever epoch the record holds, the current one or an
+// earlier one (a copy may send under an epoch it kept); a second successor
+// replaces the pause, and without one the pause stays.
+func TestStateStorageEvidenceEarlierEpoch(t *testing.T) {
+	for _, earlier := range []bool{false, true} {
+		for _, planted := range []bool{false, true} {
+			f, _ := storageSuspended(t)
+			oldIK := f.d[0].m.keys.ik.Public().(ed25519.PublicKey)
+			f.rotate(0)
+			f.lose(0, 1, kAny) // its identity.rotate is handed in below
+			q := f.m(1)
+			q.mu.Lock()
+			p := f.p(1)
+			if planted {
+				_, other, _ := ed25519.GenerateKey(rand.Reader)
+				p.Seen = append(p.Seen, (&handshake.Rotation{OldIK: oldIK, NewIK: other.Public().(ed25519.PublicKey),
+					NewKEM: f.d[0].m.keys.kem.Public(), SigOld: make([]byte, 64), SigNew: make([]byte, 64)}).Marshal())
+			}
+			kr := q.sessions[p.ID]
+			ep := kr.Current()
+			if earlier {
+				ep = nil
+				for i := range p.Epochs {
+					var id [suite.EpochIDSize]byte
+					copy(id[:], p.Epochs[i].ID)
+					if e := kr.Find(id); e != nil && e != kr.Current() {
+						ep = e
+						break
+					}
+				}
+				if ep == nil {
+					q.mu.Unlock()
+					t.Fatal("setup: no earlier epoch kept")
+				}
+			}
+			rots := f.d[0].m.st.Rotations
+			in := &envelope.Inner{ID: "01JAAAAAAAAAAAAAAAAAAAAAAA", Type: "identity.rotate", TS: f.clk, Body: []byte(`{"rotation":` + string(rots[len(rots)-1]) + `}`)}
+			q.dispatch(context.Background(), p, in, ep, nil, nil, f.clk)
+			reason := p.Fork.Reason
+			q.mu.Unlock()
+			if want := map[bool]string{false: "storage", true: ""}[planted]; reason != want {
+				t.Fatalf("earlier epoch %v, planted %v: reason %q, want %q", earlier, planted, reason, want)
+			}
+		}
 	}
 }

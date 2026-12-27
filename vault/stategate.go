@@ -174,6 +174,9 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}
 	n := m.stateInCost(raw)
+	if in.Type == "message.send" {
+		n += OutcomeMessageBytes // (0.101.4 §8.3) what its outcome adds later is counted now
+	}
 	switch class {
 	case gateRead:
 		m.stateCharge(n)

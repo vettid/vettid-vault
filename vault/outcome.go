@@ -499,6 +499,17 @@ func (m *Manager) outcomeUncertain() {
 	}
 }
 
+// OutcomeMessageBytes bounds what a sent text message gains after it was
+// admitted (0.101.4 §8.3 "Byte cost"): its fact, a stored deadline, the
+// told mark and an outcome. It is counted when the message is admitted
+// (§7.5), so that the limit holds however many messages gain it later.
+const OutcomeMessageBytes = 112
+
+// OutcomeConnectionBytes bounds a connection's confirmed_through and told
+// time as stored (to the millisecond): bounded by the connections, inside
+// the room the object keeps to spare.
+const OutcomeConnectionBytes = 112
+
 // RefusedLate is how long past its deadline a message still takes a
 // contact's refused receipt when no copy of it is open (0.101.4 §8.3).
 const RefusedLate = 14 * 24 * time.Hour

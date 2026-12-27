@@ -599,3 +599,38 @@ func TestOutcomeToldSaved(t *testing.T) {
 		t.Fatalf("after a reload: told %v, confirmed %v", g.told["c1"], g.confirmed["c1"])
 	}
 }
+
+// What a sent text message gains after its admission stays within
+// vault.OutcomeMessageBytes, which the gate counts at admission; a
+// connection's confirmed_through and told time, stored to the millisecond,
+// within vault.OutcomeConnectionBytes (§7.5, 0.101.4 §8.3).
+func TestOutcomeBytesBound(t *testing.T) {
+	at := time.Date(2026, 12, 27, 10, 11, 12, 123456789, time.UTC)
+	sent := at.Truncate(time.Millisecond)
+	m := &Message{ID: "01JB2Z6V9K3M4N5P6Q7R8S0D01", Dir: DirOut, Text: "x", SentAt: sent}
+	before, _ := json.Marshal(m)
+	m.Tried = true
+	m.Deadline = sent.Add(3 * time.Hour).Add(vault.ConfirmWindow)
+	m.Told = m.Deadline
+	m.Outcome = vault.OutcomeNotConfirmed // the longest outcome
+	after, _ := json.Marshal(m)
+	if grow := len(after) - len(before); grow > vault.OutcomeMessageBytes {
+		t.Fatalf("a sent text gains %d bytes, past OutcomeMessageBytes %d", grow, vault.OutcomeMessageBytes)
+	}
+	f, h := New(), &keptHost{}
+	conn := "01JB2Z6V9K3M4N5P6Q7R8SCCC1"
+	f.convs[conn] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0D02", Dir: DirOut, Text: "x", SentAt: sent}}
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	base := f.ConnSizes()[conn]
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil)
+	f.confirmed[conn] = s.Now().UTC().Truncate(time.Millisecond)
+	f.told[conn] = s.Now().UTC().Truncate(time.Millisecond)
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if grow := f.ConnSizes()[conn] - base; grow > vault.OutcomeConnectionBytes {
+		t.Fatalf("a connection's outcome times take %d bytes, past OutcomeConnectionBytes %d", grow, vault.OutcomeConnectionBytes)
+	}
+}

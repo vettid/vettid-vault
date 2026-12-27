@@ -768,3 +768,26 @@ func TestMemoryReceiptCheckedAtDeposit(t *testing.T) {
 		t.Fatalf("%d deposits to a suspended contact", n)
 	}
 }
+
+// The gate counts a sent message's later outcome bytes at its admission
+// (0.101.4 §8.3, §7.5): a message.send costs OutcomeMessageBytes more than
+// another request of the same size.
+func TestOutcomeBytesCountedAtAdmission(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	dev := b.devPeer
+	body := []byte(`{"connection_id":"c","text":"x"}`)
+	cost := func(typ string) int {
+		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7V000201", Type: typ, TS: b.m.now(), Body: body}
+		b.m.gateCharge = 0
+		if v, _, _ := b.m.stateGate(dev, in, body, true, false); v != gateAdmit {
+			t.Fatalf("%s not admitted", typ)
+		}
+		return b.m.gateCharge
+	}
+	send, other := cost("message.send"), cost("message.list")
+	if send-other != OutcomeMessageBytes {
+		t.Fatalf("message.send charged %d, another request %d: want %d more", send, other, OutcomeMessageBytes)
+	}
+}

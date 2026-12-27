@@ -19,7 +19,7 @@ func (f *Feature) upgraded(s *vault.Session) {
 		return
 	}
 	f.upgrade = false
-	now := s.Now().UTC()
+	now := s.Now().UTC().Truncate(time.Millisecond) // stored to the millisecond (§7.5's bound)
 	for conn := range f.convs {
 		if _, ok := f.confirmed[conn]; !ok {
 			f.confirmed[conn] = now
@@ -286,11 +286,11 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time, skip map[s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.upgraded(s)
-	now := s.Now().UTC()
+	now := s.Now().UTC().Truncate(time.Millisecond) // stored to the millisecond (§7.5's bound)
 	if through.After(now) {
 		through = now
 	}
-	through = through.UTC()
+	through = through.UTC().Truncate(time.Millisecond)
 	any := false
 	for conn, ms := range f.convs {
 		if _, ok := s.Connection(conn); !ok || skip[conn] {

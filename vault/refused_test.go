@@ -749,3 +749,22 @@ func TestRefusedHandlersChecks(t *testing.T) {
 		}
 	})
 }
+
+// A receipt from memory is checked again at the deposit: none goes to a
+// suspended contact; one waits while a reconnect is pending.
+func TestMemoryReceiptCheckedAtDeposit(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	p, now := b.m.peer(id), b.m.now()
+	body := strictjson.NewBuilder().String("message_id", "01JB2Z6V9K3M4N5P6Q7T000011").String("receipt", "delivered").String("at", envelope.FormatTS(now)).Bytes()
+	if b.m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true}, now) == "" {
+		b.m.mu.Unlock()
+		t.Fatal("setup: not sent")
+	}
+	p.Fork = &ForkSuspension{Reason: "storage", At: now} // suspended before the drain
+	b.m.mu.Unlock()
+	if n := len(openAt(t, a, srTake(t, b, a))); n != 0 {
+		t.Fatalf("%d deposits to a suspended contact", n)
+	}
+}

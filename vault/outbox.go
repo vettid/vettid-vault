@@ -965,8 +965,13 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			suite.Wipe(e.Payload) // sealed under an epoch now held: never sent
 			continue
 		}
-		if e.afterSeq > m.writtenSeq || callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) {
-			// Behind a held call message: kept within the bounds, else lost;
+		if p := m.peer(e.PeerID); p != nil && p.suspended() {
+			suite.Wipe(e.Payload) // §3.4: nothing is sent to a suspended contact, from memory either
+			continue
+		}
+		if e.afterSeq > m.writtenSeq || callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) || m.pendingReconnectHold(e.PeerID) {
+			// Behind a held call message, the write that stores its message
+			// or a pending reconnect (§6.3.1): kept within the bounds, else lost;
 			// never deposited ahead of it, whatever holds the marker (a
 			// marker waiting for a fresh token does not block the mailbox).
 			// So too while S1 holds the recipient's deposits (§3.4.1: they

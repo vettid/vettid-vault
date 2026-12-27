@@ -34,8 +34,8 @@ func relayMovedFx(t *testing.T, held, rk9 bool) (*rotFx, string) {
 		})
 	}
 	fx.do(func(m *Manager) {
-		if m.holdsRK14(c) != held {
-			t.Fatalf("setup: holds RK14 deposits %v, want %v", m.holdsRK14(c), held)
+		if m.holdsRK14(m.peer(c)) != held {
+			t.Fatalf("setup: holds RK14 deposits %v, want %v", m.holdsRK14(m.peer(c)), held)
 		}
 		m.unlockDrain = true
 		m.s1Tick(m.st.Relay.Recipients[c].S1Since.Add(S1Cap))
@@ -82,6 +82,9 @@ func staleEventReason(t *testing.T, fx *rotFx, c string) (reason string, ok bool
 			ok = true
 			if strings.Contains(string(in.Body), `"reason"`) {
 				reason = bodyStr(t, in, "reason")
+				if reason == "" {
+					t.Fatal("connection.event{stale} has an empty reason key")
+				}
 			}
 		}
 	})
@@ -128,27 +131,25 @@ func TestS1EndRelayMovedS9First(t *testing.T) {
 	}
 }
 
-// Only an entry to this peer that is still held counts: a done one does
-// not, nor one held to another peer.
+// Only an entry to this peer's current mailbox that is still held counts:
+// a done one does not, nor one held to another peer.
 func TestHoldsRK14OnlyThisPeerUndone(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
 	id := fx.queueTo(c, &OutboxEntry{ID: "rk14-done", Type: "message"})
 	fx.do(func(m *Manager) {
+		p := m.peer(c)
 		for _, e := range m.st.Outbox {
 			if e.ID == id {
 				e.RelayHeld, e.Done = true, true
 			}
 		}
-		if m.holdsRK14(c) {
+		if m.holdsRK14(p) {
 			t.Fatal("a done entry counts as held")
 		}
-		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "rk14-other", Op: OpDeposit, PeerID: "another-peer", RelayHeld: true})
-		if m.holdsRK14(c) {
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "rk14-other", Op: OpDeposit, PeerID: "another-peer", Mailbox: p.Relay.Mailbox, RelayHeld: true})
+		if m.holdsRK14(p) {
 			t.Fatal("another peer's held entry counts for this one")
-		}
-		if !m.holdsRK14("another-peer") {
-			t.Fatal("the other peer's held entry does not count for it")
 		}
 	})
 }
@@ -191,4 +192,103 @@ func TestS1EndAlreadyStaleNothingMore(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A deposit refused at a mailbox the peer has already left waits only for
+// the drain to move it (RelayHeld until then): the peer moved, not both,
+// so S1's end in between is the plain stale.
+func TestS1EndRefusedAtALeftMailboxIsPlain(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	id := fx.queueTo(c, &OutboxEntry{ID: "left-mailbox", Type: "message"})
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		for _, e := range m.st.Outbox {
+			if e.ID == id {
+				e.Mailbox = "a-mailbox-it-left"
+				if !m.muRefused(p, e, "", m.now()) || !e.RelayHeld || e.Done {
+					t.Fatal("setup: not held for the drain")
+				}
+			}
+		}
+		if m.holdsRK14(p) {
+			t.Fatal("a deposit refused at a left mailbox counts as RK14's")
+		}
+		m.unlockDrain = true
+		m.s1Tick(m.st.Relay.Recipients[c].S1Since.Add(S1Cap))
+	})
+	if r, fed := staleReasons(fx); len(r) != 1 || r[0] != "" || !fed[0] {
+		t.Fatalf("connection.stale reasons %q fed %v; want one, plain", r, fed)
+	}
+	if r, ok := staleEventReason(t, fx, c); !ok || r != "" {
+		t.Fatalf("connection.event{stale}: sent %v, reason %q; want plain", ok, r)
+	}
+}
+
+// S1's end with an open hold episode but nothing held (a refused rekey
+// can start one) is the plain stale.
+func TestS1EndEpisodeAloneIsPlain(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	fx.do(func(m *Manager) {
+		m.peer(c).RelayHold = &RelayHold{Since: m.now()}
+		m.unlockDrain = true
+		m.s1Tick(m.st.Relay.Recipients[c].S1Since.Add(S1Cap))
+	})
+	if r, _ := staleReasons(fx); len(r) != 1 || r[0] != "" {
+		t.Fatalf("connection.stale reasons %q; want one, plain", r)
+	}
+}
+
+// Any other end is the plain stale, also with RK14 deposits held: the
+// hold's limit, and a stale outside the vault's own S1.
+func TestOtherStaleEndsArePlain(t *testing.T) {
+	t.Run("the hold's limit", func(t *testing.T) {
+		fx, c, _ := heldFx(t)
+		send(t, fx, c, "test.note")
+		fx.drain()
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			m.rk14Ticks(p.RelayHold.Since.Add(HoldLimit))
+			if p.State != PeerStale {
+				t.Fatal("setup: not stale at the hold's limit")
+			}
+		})
+		if r, _ := staleReasons(fx); len(r) != 1 || r[0] != "" {
+			t.Fatalf("connection.stale reasons %q; want one, plain", r)
+		}
+	})
+	t.Run("outside S1, deposits held", func(t *testing.T) {
+		fx, c, _ := heldFx(t)
+		send(t, fx, c, "test.note")
+		fx.drain()
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			if m.inS1(c) || !m.holdsRK14(p) {
+				t.Fatalf("setup: in S1 %v, held %v", m.inS1(c), m.holdsRK14(p))
+			}
+			m.markStale(p, m.now()) // the reconnect bound, say
+		})
+		if r, _ := staleReasons(fx); len(r) != 1 || r[0] != "" {
+			t.Fatalf("connection.stale reasons %q; want one, plain", r)
+		}
+	})
+}
+
+// The card's "done when": in the two-vault random pair with relay-key
+// rotation, a run in which both sides' old mailboxes end before either
+// reached the other ends both sides stale with relay_moved.
+func TestRelayMovedRandomPair(t *testing.T) {
+	w := rpRunWorld(t, 10258760517264743450, 40, true, rpModes{relayrot: true})
+	for s := range 2 {
+		found := false
+		for _, a := range w.f.sink[s].got {
+			if a.Kind == "connection.stale" && a.Reason == "relay_moved" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("side %d: no connection.stale with relay_moved", s)
+		}
+	}
 }

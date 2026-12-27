@@ -22,19 +22,20 @@ import (
 // outFake records what the core tells a MessageOutcomes feature. facts
 // holds the messages it keeps (conn/id), with their fact.
 type outFake struct {
-	facts    map[string]bool
-	told     map[string]bool
-	tried    []string // conn/id:accepted
-	ended    []string // conn/id:outcome
-	waiting  []string
-	receipts int
-	calls    []string // receipt and confirm, in order
-	confirms []time.Time
-	skips    []map[string]bool // each confirm's
-	refused  []string          // conn/id:copyOpen, each refused receipt asked
-	refuse   bool              // what OutcomeRefused answers
-	hasIn    map[string]bool   // conn/id the member has
-	stored   map[string]bool   // conn/id with a stored outcome (OutcomeRefused, OutcomeEnded)
+	facts     map[string]bool
+	told      map[string]bool
+	tried     []string // conn/id:accepted
+	ended     []string // conn/id:outcome
+	waiting   []string
+	receipts  int
+	calls     []string // receipt and confirm, in order
+	confirms  []time.Time
+	skips     []map[string]bool // each confirm's
+	refused   []string          // conn/id:copyOpen, each refused receipt asked
+	refuse    bool              // what OutcomeRefused answers
+	hasIn     map[string]bool   // conn/id the member has
+	stored    map[string]bool   // conn/id with a stored outcome (OutcomeRefused, OutcomeEnded)
+	receipted map[string]bool   // conn/id with a delivered or read receipt
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -83,7 +84,8 @@ func (o *outFake) OutcomeRefused(_ *Session, conn, id string, copyOpen bool) boo
 	}
 	return o.refuse
 }
-func (o *outFake) OutcomeHasIn(conn, id string) bool { return o.hasIn[conn+"/"+id] }
+func (o *outFake) OutcomeHasIn(conn, id string) bool      { return o.hasIn[conn+"/"+id] }
+func (o *outFake) OutcomeHasReceipt(conn, id string) bool { return o.receipted[conn+"/"+id] }
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
 	o.receipts++
 	o.calls = append(o.calls, "receipt")

@@ -903,8 +903,8 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 				made = false
 			}
 		}
-		if e.Erasing || !(e.State == AttSending || attSoftFailed(e)) {
-			reoffered() // ended meanwhile: spent
+		if e.Erasing || !(e.State == AttSending || attSoftFailed(e)) || e.State == AttFailed && e.Reason == ReasonUndelivered {
+			reoffered() // ended meanwhile (refused for room, 0.101.4: not sent after all): spent
 			return
 		}
 		p := m.attPeerReady(e.Conn)

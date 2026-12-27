@@ -74,6 +74,9 @@ type MessageOutcomes interface {
 	// deadline is not more than RefusedLate past, stores refused. It
 	// reports whether it stored it (a repeat stores nothing).
 	OutcomeRefused(s *Session, conn, messageID string, copyOpen bool) bool
+	// OutcomeHasReceipt reports whether the member's own message messageID
+	// to conn, text or photo, has a delivered or read receipt.
+	OutcomeHasReceipt(conn, messageID string) bool
 	// OutcomeHasIn reports whether the member already has messageID from
 	// conn: a refused receipt is not sent for a repeat (0.101.4 §8.3).
 	OutcomeHasIn(conn, messageID string) bool
@@ -535,8 +538,11 @@ func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
 	}
 	text := o != nil && o.OutcomeRefused(m.session(now), p.ID, msg, open)
 	e := m.attByMsg(p.ID, msg, DirOut)
+	if e != nil && !e.RefusedAt.IsZero() {
+		return // a repeat of a photo's refusal: nothing, also after a missing made it sending again
+	}
 	photo := e != nil && !e.Erasing && (e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) &&
-		(open || now.Sub(attDeadline(e)) <= RefusedLate)
+		(open || now.Sub(attDeadline(e)) <= RefusedLate) && (o == nil || !o.OutcomeHasReceipt(p.ID, msg))
 	if !text && !photo && !m.anyCopy(p, msg) {
 		return
 	}
@@ -552,6 +558,7 @@ func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
 	}
 	m.endKeptCopies(p, msg, "refused_ended", now)
 	if photo {
+		e.RefusedAt = now
 		if e.State == AttSending {
 			m.attFail(e, ReasonUndelivered, now)
 		} else {

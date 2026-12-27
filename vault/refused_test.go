@@ -255,6 +255,11 @@ func TestDeliveredReceiptPastTheQuarter(t *testing.T) {
 		b.m.mu.Unlock()
 		t.Fatal("a receipt was queued to a connection past its quarter")
 	}
+	b.m.dirty = true // the batch's write that stores the message comes first
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
 	b.m.mu.Unlock()
 	kinds := map[string]bool{}
 	for _, in := range openAt(t, a, srTake(t, b, a)) {
@@ -627,5 +632,81 @@ func TestDeliveredFromMemoryWaitsForTheWrite(t *testing.T) {
 	}
 	if !got {
 		t.Fatalf("the delivered receipt did not go after the write (acked %d, stored %d)", acked, stored)
+	}
+}
+
+// A photo whose message has a delivered or read receipt does not take
+// refused; a repeat of a photo's refusal, after a missing made it sending
+// again, changes nothing: the new upload goes on, and the member is not
+// told twice.
+func TestRefusedPhotoReceiptAndRepeat(t *testing.T) {
+	f, o := outFx(t)
+	q := f.m(0)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := q.st.Connections[f.id[0]]
+	refused := func(msg string) {
+		q.outcomeReceipt(p, "message.receipt", strictjson.NewBuilder().String("message_id", msg).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes(), f.clk)
+	}
+	got := "01JB2Z6V9K3M4N5P6Q7R8SPH05"
+	e := &AttEntry{ID: "att-got", Conn: p.ID, Msg: got, Dir: DirOut, State: AttSending, SentAt: f.clk}
+	q.st.attach().Entries[e.ID] = e
+	o.receipted = map[string]bool{p.ID + "/" + got: true}
+	refused(got)
+	if e.State != AttSending {
+		t.Fatalf("a photo with a delivered receipt took refused: %s/%s", e.State, e.Reason)
+	}
+	msg := "01JB2Z6V9K3M4N5P6Q7R8SPH06"
+	r := &AttEntry{ID: "att-again", Conn: p.ID, Msg: msg, Dir: DirOut, State: AttSending, SentAt: f.clk}
+	q.st.attach().Entries[r.ID] = r
+	refused(msg)
+	if r.State != AttFailed || r.RefusedAt.IsZero() {
+		t.Fatalf("setup: %s, refused at %v", r.State, r.RefusedAt)
+	}
+	r.State, r.Reason, r.Owed = AttSending, "", true // a missing made it sending again, its upload owed
+	n := len(f.sink[0].got)
+	refused(msg)
+	if r.State != AttSending || !r.Owed {
+		t.Fatalf("a repeat of the refusal ended the new upload: %s owed %v", r.State, r.Owed)
+	}
+	for _, a := range f.sink[0].got[n:] {
+		if a.Feed {
+			t.Fatalf("a repeat told the member again: %s", a.Kind)
+		}
+	}
+}
+
+// The whole limit full, the connection far below its quarter: a delivered
+// receipt the door does not take goes from memory after the write, once;
+// a read does not.
+func TestDeliveredWhenTheVaultIsFull(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	b.m.opt.StateLimit = b.m.stateUsed()
+	p, now := b.m.peer(id), b.m.now()
+	if b.m.connPastQuarter(id) {
+		b.m.mu.Unlock()
+		t.Skip("setup: past the quarter too")
+	}
+	rc := func(k string) []byte {
+		return strictjson.NewBuilder().String("message_id", "01JB2Z6V9K3M4N5P6Q7T000009").String("receipt", k).String("at", envelope.FormatTS(now)).Bytes()
+	}
+	n := len(b.m.st.Outbox)
+	d, r := b.m.sendTo(p, "message.receipt", rc("delivered"), now), b.m.sendTo(p, "message.receipt", rc("read"), now)
+	queued := len(b.m.st.Outbox) - n
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	b.m.mu.Unlock()
+	kinds := map[string]int{}
+	for _, in := range openAt(t, a, srTake(t, b, a)) {
+		_, k := receiptIDKind(in.Body)
+		kinds[k]++
+	}
+	if d == "" || r != "" || queued != 0 || kinds["delivered"] != 1 || kinds["read"] != 0 {
+		t.Fatalf("delivered %q read %q queued %d kinds %v", d, r, queued, kinds)
 	}
 }

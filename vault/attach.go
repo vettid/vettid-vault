@@ -151,8 +151,12 @@ type AttEntry struct {
 	Name     string `json:"name,omitempty"`
 	HasName  bool   `json:"has_name,omitempty"`
 	Key      []byte `json:"k"`
-	State    string `json:"state"`
-	Reason   string `json:"reason,omitempty"`
+	// RefusedAt (0.101.4 §8.3) is when the contact refused the photo for
+	// room: a repeat of that refusal changes nothing, also after a missing
+	// made it sending again.
+	RefusedAt time.Time `json:"refused_at,omitzero"`
+	State     string    `json:"state"`
+	Reason    string    `json:"reason,omitempty"`
 
 	// The objects: written flags and their store versions.
 	CW   bool          `json:"cw,omitempty"`

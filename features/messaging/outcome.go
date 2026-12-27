@@ -194,6 +194,16 @@ func (f *Feature) OutcomeRefused(s *vault.Session, conn, messageID string, copyO
 	return true
 }
 
+// OutcomeHasReceipt implements vault.MessageOutcomes: whether the
+// member's own message messageID to conn, text or photo, has a delivered or
+// read receipt.
+func (f *Feature) OutcomeHasReceipt(conn, messageID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.find(conn, messageID)
+	return m != nil && m.Dir == DirOut && (m.Delivered || m.Read)
+}
+
 // OutcomeHasIn implements vault.MessageOutcomes: whether messageID from
 // conn is stored already.
 func (f *Feature) OutcomeHasIn(conn, messageID string) bool {

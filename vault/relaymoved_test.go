@@ -25,7 +25,10 @@ func relayMovedFx(t *testing.T, held, rk9 bool) (*rotFx, string) {
 		fx.do(func(m *Manager) {
 			for _, e := range m.st.Outbox {
 				if e.ID == id {
-					e.RelayHeld = true // its mailbox ended: RK14 keeps it
+					// The relay answers mailbox_unknown: RK14 holds it.
+					if !m.muRefused(m.peer(c), e, "", m.now()) || !e.RelayHeld || e.Done {
+						t.Fatal("setup: the deposit is not held by RK14")
+					}
 				}
 			}
 		})
@@ -125,8 +128,9 @@ func TestS1EndRelayMovedS9First(t *testing.T) {
 	}
 }
 
-// A done entry is no longer held: it gives no reason.
-func TestHoldsRK14IgnoresDone(t *testing.T) {
+// Only an entry to this peer that is still held counts: a done one does
+// not, nor one held to another peer.
+func TestHoldsRK14OnlyThisPeerUndone(t *testing.T) {
 	fx := inS1Fx(t)
 	c := fx.connID()
 	id := fx.queueTo(c, &OutboxEntry{ID: "rk14-done", Type: "message"})
@@ -139,8 +143,52 @@ func TestHoldsRK14IgnoresDone(t *testing.T) {
 		if m.holdsRK14(c) {
 			t.Fatal("a done entry counts as held")
 		}
-		if m.holdsRK14("another-peer") {
-			t.Fatal("another peer's entry counts")
+		m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "rk14-other", Op: OpDeposit, PeerID: "another-peer", RelayHeld: true})
+		if m.holdsRK14(c) {
+			t.Fatal("another peer's held entry counts for this one")
+		}
+		if !m.holdsRK14("another-peer") {
+			t.Fatal("the other peer's held entry does not count for it")
+		}
+	})
+}
+
+// S9's 24-hour item given in the same batch (no S9 cause at S1's end):
+// the stale is audited without its item, with relay_moved, and the event
+// carries it.
+func TestS1EndRelayMovedS9FedThisBatch(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	id := fx.queueTo(c, &OutboxEntry{ID: "rk14-held", Type: "message"})
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.ID == id {
+				m.muRefused(m.peer(c), e, "", m.now())
+			}
+		}
+		p, rec := m.peer(c), m.st.Relay.Recipients[c]
+		rec.Stale = true
+		m.s1EndStale(p, rec, true, m.now())
+	})
+	if r, fed := staleReasons(fx); len(r) != 1 || r[0] != "relay_moved" || fed[0] {
+		t.Fatalf("connection.stale reasons %q fed %v; want one, relay_moved, not fed", r, fed)
+	}
+	if r, ok := staleEventReason(t, fx, c); !ok || r != "relay_moved" {
+		t.Fatalf("connection.event{stale}: sent %v, reason %q; want relay_moved", ok, r)
+	}
+}
+
+// A connection already stale gets nothing more at S1's end: no event, no
+// item, whatever is held.
+func TestS1EndAlreadyStaleNothingMore(t *testing.T) {
+	fx, c := relayMovedFx(t, true, false)
+	fx.do(func(m *Manager) {
+		n := len(fx.sink.got)
+		m.s1EndStale(m.peer(c), m.st.Relay.Recipients[c], false, m.now())
+		for _, a := range fx.sink.got[n:] {
+			if a.Kind == "connection.stale" {
+				t.Fatal("a second connection.stale")
+			}
 		}
 	})
 }

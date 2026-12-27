@@ -680,3 +680,33 @@ func TestOnlyDecidedResultsOwed(t *testing.T) {
 		t.Fatal("taken past the cap of pending and owed")
 	}
 }
+
+// Owed results count among the connection's critical requests, not in the
+// ask checks shared with other features (§10.4.1), which count only the
+// requests held for the member.
+func TestOwedResultsNotInAskChecks(t *testing.T) {
+	a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
+	conn := ""
+	for c := range a.h.Conns {
+		conn = c
+	}
+	a.h.DownConns[conn] = true
+	for i := range 3 {
+		id := a.ask(sid, []byte{byte(i)})
+		if r := a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`); !r.OK() {
+			t.Fatalf("deny %d: %s", i, r.Code)
+		}
+	}
+	if len(a.f.d.Untold) != 3 {
+		t.Fatalf("setup: %d owed", len(a.f.d.Untold))
+	}
+	a.h.AsksOn = true
+	if a.h.OtherPending == nil {
+		a.h.OtherPending = map[string]int{}
+	}
+	a.h.OtherPending[conn] = vault.AskMaxPending - 3
+	a.ask(sid, []byte("next"))
+	if len(a.f.Pending()) != 1 {
+		t.Fatal("owed results were counted in the shared ask checks")
+	}
+}

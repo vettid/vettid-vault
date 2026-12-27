@@ -594,3 +594,36 @@ func TestStateRekeyFinRuleCAgain(t *testing.T) {
 		t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))
 	}
 }
+
+// §7.5: a pause the seen door makes at the write abandons the contact's
+// answers, whose links are then kept as seen too: the same write settles
+// them, so it stores none that skipped the door.
+func TestStateSettleAfterPauseSettlesAgain(t *testing.T) {
+	f := reconnectLinks(t, 2, false)
+	f.deliver(0, 1, kHSInit)
+	f.lose(1, 0, kHSResp)
+	q, p, unlock := q1(f)
+	defer unlock()
+	if len(q.answerLinks(p)) == 0 {
+		t.Fatal("setup: the answer holds no link")
+	}
+	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent)-4096, 1
+	// Two links beyond the answer's chain, kept as seen: the second finds
+	// no room at the write.
+	l1, k1 := newLink(t, f, f.d[0].m.keys.ik)
+	l2, _ := newLink(t, f, k1)
+	for _, l := range []json.RawMessage{l1, l2} {
+		r, _ := handshake.ParseRotation(l)
+		q.rotationConflict(p, r, f.clk)
+	}
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if p.Fork == nil || p.Fork.Reason != "storage" {
+		t.Fatalf("not paused: %+v", p.Fork)
+	}
+	if len(q.answerLinks(p)) != 0 || len(p.seenHeld) != 0 {
+		t.Fatalf("answer links %d, held after the write %d", len(q.answerLinks(p)), len(p.seenHeld))
+	}
+}

@@ -29,6 +29,7 @@ var droppedSends = map[string]string{
 	"./access.go hSessionApprove device.session.granted":         "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
 	"./access.go hSessionDeny device.session.ended":              "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
 	"./access.go holdAs approval.waiting":                        "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
+	"./outcome.go sendRefused message.receipt":                   "a refused receipt (0.101.4 §8.3), from memory, past the cap of 32 a batch or lost: the sender's message shows its computed outcome by §8.3's rule",
 	"./attach.go attSendStatus TypeAttStatus":                    "a photo's status to its sender: without it the sender's photo shows its own outcome by §10.5.1's rule",
 	"./delete.go beginDelete TypeConnectionRemoved":              "a withdrawal during a deletion: not taken, its recipient is marked owed (deliverOwed)",
 	"./delete.go beginDelete device.unlinked":                    "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",

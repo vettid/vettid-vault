@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
@@ -83,5 +84,24 @@ func TestCompactPriorConflictResolves(t *testing.T) {
 	}
 	if p.Conflict != nil || len(p.Chain) != chain || !p.rejected(copyPriv.Public().(ed25519.PublicKey)) {
 		t.Fatalf("not resolved to the followed link: conflict %v, chain %d", p.Conflict != nil, len(p.Chain))
+	}
+}
+
+// A message sealed and queued directly, with no class from its caller (a
+// re-deposit, an answer), takes its own class at the door (§7.5): a
+// contact's content, a device's copies; none is queued unclassed.
+func TestDirectSealTakesItsClass(t *testing.T) {
+	d, ps := capFix(t, 1, 0)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	p := ps[0]
+	before := len(d.m.st.Outbox)
+	if id := d.m.sealAndQueue(p, &envelope.Inner{ID: d.m.newID(now), Type: "message.receipt", TS: now, Body: []byte(`{}`)}); id == "" {
+		t.Fatal("not queued")
+	}
+	e := d.m.st.Outbox[before]
+	if d.m.unclassed != 0 || e.Acct != AcctContent || e.For != p.ID {
+		t.Fatalf("unclassed %d (%v), class %s/%s", d.m.unclassed, d.m.unclassedTypes, e.Acct, e.For)
 	}
 }

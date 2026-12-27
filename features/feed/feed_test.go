@@ -479,6 +479,9 @@ func TestFeedBatchesGoWithTheirItems(t *testing.T) {
 	for i := range 20 {
 		rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c" + itoa(i), Ref: "m", Feed: true, Batch: time.Hour})
 	}
+	for _, it := range f.st.Items {
+		it.Status = StatusRead // read: dropped for size before the guides
+	}
 	for round := range 40 {
 		// One guide a call, so that a size prune is the call's last step.
 		for g := range MaxGuides {
@@ -527,3 +530,25 @@ func TestFeedLoadedOverItsTerm(t *testing.T) {
 		t.Fatalf("still %d bytes after the next item", len(out))
 	}
 }
+
+// The newest item is never dropped for size, even when it is the least
+// needed: a guide added to a feed of urgent items stays, older urgent
+// items go instead.
+func TestFeedNewestStaysForSize(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	name := strings.Repeat("<", 128)
+	for i := 0; f.size() < vault.FeedTerm-feedSlack-2048; i++ {
+		rec(f, h, t0.Add(time.Duration(i)*time.Millisecond), vault.Activity{Kind: "connection.fork_suspected", ConnectionID: ulidFor(i), Name: name,
+			Ref: strings.Repeat("R", 64), Key: strings.Repeat("K", 400), Feed: true, Priority: "urgent"})
+	}
+	featuretest.Call(f, h, t0.Add(time.Hour), "app", "guide.sync", bigGuides("new", 1, "low"))
+	its := f.Items()
+	if last := its[len(its)-1]; last.Kind != "guide" {
+		t.Fatalf("the newest item, a guide, was dropped for size (last is %s)", last.Kind)
+	}
+	if n := f.size(); n > vault.FeedTerm {
+		t.Fatalf("the feed is %d bytes", n)
+	}
+}
+
+func ulidFor(i int) string { return "01J" + strings.Repeat("0", 23-len(itoa(i))) + itoa(i) }

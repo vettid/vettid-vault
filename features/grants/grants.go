@@ -1597,6 +1597,15 @@ func (f *Feature) dataFetch(s *vault.Session, body []byte) {
 		refuse(ErrUnavailable)
 		return
 	}
+	// The use is counted only once the queue took the value (§7.5): the
+	// counts are made, the value sent with what is left, and the grants
+	// put back as they were if it was not taken.
+	saved := make([]Grant, len(group))
+	for i, x := range group {
+		saved[i] = *x
+		saved[i].Fetched = append([]string(nil), x.Fetched...)
+	}
+	var touched []*Grant
 	if !repeat {
 		now := s.Now().UTC()
 		g.Fetched = append(g.Fetched, fe.FetchID)
@@ -1608,7 +1617,7 @@ func (f *Feature) dataFetch(s *vault.Session, body []byte) {
 			if g.Uses > 0 && g.Used >= g.Uses {
 				g.end(StateUsed, now)
 			}
-			syncChanged(s, g)
+			touched = append(touched, g)
 		} else {
 			// One use on each rule grant of the item that has uses (a
 			// grant without counts its fetches); when one is spent all
@@ -1625,18 +1634,30 @@ func (f *Feature) dataFetch(s *vault.Session, body []byte) {
 					x.end(StateUsed, now)
 				}
 				if last || x == g || x.Uses > 0 {
-					syncChanged(s, x)
+					touched = append(touched, x)
 				}
 			}
-			f.items.RuleFetched(conn, g.Ref, s.Now())
 		}
-		s.Record(vault.Activity{Kind: "grant.fetched", ConnectionID: conn, Ref: g.ID, Direction: "out", Audit: true})
 	}
 	b := base().Base64("value_sealed", sealed)
 	if left, counted := usesLeft(group); counted {
 		b.Uint("uses_left", left)
 	}
-	_ = s.SendToConnection(conn, "data.value", b.Bytes())
+	if s.SendToConnection(conn, "data.value", b.Bytes()) != nil {
+		for i, x := range group {
+			*x = saved[i] // not taken: no use counted, as if it never came
+		}
+		return
+	}
+	if !repeat {
+		for _, x := range touched {
+			syncChanged(s, x)
+		}
+		if g.RuleID != "" {
+			f.items.RuleFetched(conn, g.Ref, s.Now())
+		}
+		s.Record(vault.Activity{Kind: "grant.fetched", ConnectionID: conn, Ref: g.ID, Direction: "out", Audit: true})
+	}
 }
 
 // ruleGrantsOf returns the rule grants of an item to conn (0.23.0,

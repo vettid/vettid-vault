@@ -124,8 +124,16 @@ func (m *Manager) sealAndQueue(p *Peer, in *envelope.Inner) string {
 	return m.sealAndQueueWake(p, in, "")
 }
 
-// sealAndQueueWake is sealAndQueue with a push wake class (§14.2).
+// sealAndQueueWake is sealAndQueue with a push wake class (§14.2). With
+// no class set by its caller, the message takes its own (§7.5, classify),
+// as sendTo gives it.
 func (m *Manager) sealAndQueueWake(p *Peer, in *envelope.Inner, wake string) string {
+	if m.class.acct == "" {
+		cls := m.classify(p, in.Type)
+		var id string
+		m.withClass(cls.acct, cls.peer, func() { id = m.sealAndQueueWake(p, in, wake) })
+		return id
+	}
 	kr := m.sessions[p.ID]
 	if kr == nil || kr.Current() == nil || p.Fork != nil {
 		return "" // nothing is sent to a connection suspended on fork evidence (§6.6)

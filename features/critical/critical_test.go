@@ -2,6 +2,7 @@ package critical
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -576,4 +577,58 @@ func FuzzParseResult(f *testing.F) {
 func FuzzRequestID(f *testing.F) {
 	f.Add([]byte(`{"request_id":"01JB2Z6V9K3M4N5P6Q7R8S9T0V","credential":"x"}`))
 	f.Fuzz(func(t *testing.T, b []byte) { _, _ = RequestID(b) })
+}
+
+// §7.5: a final result the queue does not take is owed and sent again at
+// housekeeping until it is (a denial, and an approval whose secret was
+// used); the request ends at once all the same, so it is never used twice.
+func TestResultOwedWhenNotTaken(t *testing.T) {
+	for _, how := range []string{"deny", "approve"} {
+		t.Run(how, func(t *testing.T) {
+			a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
+			payload := []byte("p")
+			id := a.ask(sid, payload)
+			conn := ""
+			for c := range a.h.Conns {
+				conn = c
+			}
+			a.h.DownConns[conn] = true // the queue refuses
+			var r featuretest.Result
+			if how == "deny" {
+				r = a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`)
+			} else {
+				r = a.approve(id, payload, "app")
+			}
+			if !r.OK() {
+				t.Fatalf("%s: %s", how, r.Code)
+			}
+			if len(a.h.SentOfType("critical-secret.result")) != 0 || len(a.f.Pending()) != 0 {
+				t.Fatal("sent, or the request kept")
+			}
+			if _, owed := a.f.d.Untold[id]; !owed {
+				t.Fatal("not owed")
+			}
+			if r := a.approve(id, payload, "app"); r.Code != "not_found" {
+				t.Fatalf("the request could be used again: %q", r.Code)
+			}
+			s := vault.NewSession(context.Background(), a.h, vault.PeerInfo{}, a.clk.T, nil)
+			a.f.RetryWithdrawals(s) // still refused: still owed
+			if _, owed := a.f.d.Untold[id]; !owed {
+				t.Fatal("forgotten while still refused")
+			}
+			delete(a.h.DownConns, conn)
+			a.f.RetryWithdrawals(s)
+			res := a.h.SentOfType("critical-secret.result")
+			if len(res) != 1 || res[0].To != conn || field(t, res[0].Body, "request_id") != id || a.f.d.Untold != nil {
+				t.Fatalf("not sent once there is room: %d sent, owed %v", len(res), a.f.d.Untold)
+			}
+			want := StatusDenied
+			if how == "approve" {
+				want = StatusOK
+			}
+			if field(t, res[0].Body, "status") != want {
+				t.Fatalf("status %q", field(t, res[0].Body, "status"))
+			}
+		})
+	}
 }

@@ -92,6 +92,16 @@ type data struct {
 	// Done remembers answered incoming request ids for a while, so that a
 	// repeated request_id is ignored.
 	Done map[string]time.Time `json:"done,omitempty"`
+	// Untold (§7.5): request_id → a final result the queue did not take,
+	// sent again at housekeeping (RetryWithdrawals) until it is: the
+	// member decided, and the connection is told, never left waiting.
+	Untold map[string]UntoldResult `json:"untold,omitempty"`
+}
+
+// UntoldResult is a critical-secret.result owed to connection Conn.
+type UntoldResult struct {
+	Conn string          `json:"conn"`
+	Body json.RawMessage `json:"body"`
 }
 
 // Credential performs each use as a credential operation (§3.5.3).
@@ -389,9 +399,40 @@ func (f *Feature) answer(s *vault.Session, r *Incoming, status string, extra fun
 	if extra != nil {
 		extra(b)
 	}
-	_ = s.SendToConnection(r.Conn, "critical-secret.result", b.Bytes())
+	body := b.Bytes()
+	if s.SendToConnection(r.Conn, "critical-secret.result", body) != nil {
+		// Not taken (§7.5): owed, and sent again at housekeeping. The
+		// request ends now all the same, so it is never used twice.
+		if f.d.Untold == nil {
+			f.d.Untold = map[string]UntoldResult{}
+		}
+		f.d.Untold[r.ID] = UntoldResult{Conn: r.Conn, Body: body}
+	}
 	delete(f.d.In, r.ID)
 	f.d.Done[r.ID] = s.Now().Add(OutgoingTTL)
+}
+
+// RetryWithdrawals implements vault.WithdrawRetrier (§7.5): each final
+// result the queue did not take is sent again; it goes once the queue took
+// it, or the connection is gone.
+func (f *Feature) RetryWithdrawals(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ids := make([]string, 0, len(f.d.Untold))
+	for id := range f.d.Untold {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		u := f.d.Untold[id]
+		if _, ok := s.Connection(u.Conn); !ok || s.SendToConnection(u.Conn, "critical-secret.result", u.Body) == nil {
+			delete(f.d.Untold, id) // told, or no one left to tell
+			s.StateChanged()
+		}
+	}
+	if len(f.d.Untold) == 0 {
+		f.d.Untold = nil
+	}
 }
 
 // request: an owner device asks a connection's member to use a secret.

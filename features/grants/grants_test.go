@@ -752,3 +752,41 @@ func TestShareOwedWhenNotTaken(t *testing.T) {
 		t.Fatal("still owed")
 	}
 }
+
+// §7.5: a data.value the queue does not take counts no use: the asking
+// vault's next fetch (its retry) still finds every use there.
+func TestFetchNotTakenCountsNoUse(t *testing.T) {
+	a, b := pair()
+	share(t, a, b, `{"request_id":"RID","approve":true}`)
+	relay(t, a, b, t0, "data.decided")
+	sid := received(t, b, s1)
+	k, err := suite.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer k.Destroy()
+	ok(t, call(t, b, t0, "app", "grant.fetch", `{"grant_id":"`+sid+`","reply_key":"`+base64.StdEncoding.EncodeToString(k.Public().Bytes())+`"}`))
+	before := a.f.Given()
+	a.h.DownConns["cB"] = true // the queue refuses
+	relay(t, b, a, t0, "data.fetch")
+	after := a.f.Given()
+	for i := range before {
+		if after[i].Used != before[i].Used || len(after[i].Fetched) != len(before[i].Fetched) || after[i].State != before[i].State {
+			t.Fatalf("a value not taken counted a use: %+v -> %+v", before[i], after[i])
+		}
+	}
+	if a.h.HasActivity("grant.fetched") {
+		t.Fatal("recorded as fetched")
+	}
+	delete(a.h.DownConns, "cB")
+	if v, e := fetch(t, a, b, t0, sid); e != "" || !strings.Contains(v, "hunter22") {
+		t.Fatalf("the next fetch: %q %q", v, e)
+	}
+	used := uint64(0)
+	for _, g := range a.f.Given() {
+		used += g.Used
+	}
+	if used != 1 {
+		t.Fatalf("%d uses counted, want the one taken", used)
+	}
+}

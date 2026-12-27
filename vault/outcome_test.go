@@ -31,6 +31,8 @@ type outFake struct {
 	calls    []string // receipt and confirm, in order
 	confirms []time.Time
 	skips    []map[string]bool // each confirm's
+	refused  []string          // conn/id:copyOpen, each refused receipt asked
+	refuse   bool              // what OutcomeRefused answers
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -67,6 +69,10 @@ func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	o.ended = append(o.ended, conn+"/"+id+":"+out)
 	o.calls = append(o.calls, "ended")
 	return true
+}
+func (o *outFake) OutcomeRefused(_ *Session, conn, id string, copyOpen bool) bool {
+	o.refused = append(o.refused, fmt.Sprintf("%s/%s:%v", conn, id, copyOpen))
+	return o.refuse
 }
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
 	o.receipts++
@@ -749,4 +755,32 @@ func TestOutcomeShortCollectHeldAtItsStart(t *testing.T) {
 			t.Fatalf("judged through %v without holding back the contact (skip %v)", o.confirms[i], o.skips[i])
 		}
 	}
+}
+
+// A contact's refused receipt (0.101.4 §8.3 "A message refused for room")
+// takes its early path: the feature is asked with whether a copy is open,
+// and once it stores refused, the queued copy does not go. A repeat the
+// feature does not take changes nothing.
+func TestRefusedReceiptEndsTheCopies(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, false)
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(0, func(m *Manager, p *Peer) {
+		if e.Done {
+			t.Fatal("setup: the copy is not waiting")
+		}
+		o.refuse = false
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		if e.Done || len(o.refused) != 1 || o.refused[0] != p.ID+"/"+id+":true" {
+			t.Fatalf("a refusal not taken ended the copy (%v), or asked %v", e.Done, o.refused)
+		}
+		o.refuse = true
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		if !e.Done || !auditedIn(m, "message_refused_for_room") {
+			t.Fatal("the refused message's queued copy still goes")
+		}
+		if o.receipts != 0 {
+			t.Fatal("a refused receipt went the delivered/read path too")
+		}
+	})
 }

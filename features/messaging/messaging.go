@@ -740,7 +740,7 @@ func receiptJSON(id, kind string, at time.Time) []byte {
 // Receipt is a parsed message.receipt body.
 type Receipt struct {
 	MessageID string
-	Kind      string // "delivered" or "read"
+	Kind      string // "delivered", "read" or (0.101.4) "refused"
 	At        time.Time
 }
 
@@ -754,7 +754,7 @@ func ParseReceipt(body []byte) (*Receipt, error) {
 	if r.MessageID, err = o.String("message_id"); err != nil || !envelope.ValidULID(r.MessageID) {
 		return nil, errBad
 	}
-	if r.Kind, err = o.String("receipt"); err != nil || (r.Kind != "delivered" && r.Kind != "read") {
+	if r.Kind, err = o.String("receipt"); err != nil || (r.Kind != "delivered" && r.Kind != "read" && r.Kind != "refused") {
 		return nil, errBad
 	}
 	at, err := o.String("at")

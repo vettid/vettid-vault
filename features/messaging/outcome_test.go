@@ -497,3 +497,47 @@ func TestOutcomeToldTimeBroughtBack(t *testing.T) {
 		t.Fatal("a message covered after the clock came back was not told")
 	}
 }
+
+// §8.3 "A message refused for room": the sender stores refused for its own
+// text message without a receipt, while a copy is open or within
+// vault.RefusedLate of its deadline; a repeat stores nothing; a later
+// delivered receipt wins; a photo and a received message are left alone.
+func TestOutcomeRefused(t *testing.T) {
+	now := time.Now().UTC()
+	f, h := New(), &keptHost{}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, now, nil)
+	old := now.Add(-vault.ConfirmWindow - vault.RefusedLate - time.Hour)
+	f.convs["c1"] = []*Message{
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R01", Dir: DirOut, SentAt: now},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R02", Dir: DirOut, SentAt: now, Delivered: true},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R03", Dir: DirOut, SentAt: old},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R04", Dir: DirOut, SentAt: now, AttID: "a1"},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R05", Dir: DirIn, SentAt: now},
+	}
+	ms := f.convs["c1"]
+	if !f.OutcomeRefused(s, "c1", ms[0].ID, false) || ms[0].Outcome != vault.OutcomeRefused {
+		t.Fatal("an open text message did not store refused")
+	}
+	if f.OutcomeRefused(s, "c1", ms[0].ID, true) {
+		t.Fatal("a repeat stored again")
+	}
+	if f.OutcomeRefused(s, "c1", ms[1].ID, true) || ms[1].Outcome != "" {
+		t.Fatal("a delivered message took refused")
+	}
+	if f.OutcomeRefused(s, "c1", ms[2].ID, false) {
+		t.Fatal("a message long past its deadline, with no copy open, took refused")
+	}
+	if !f.OutcomeRefused(s, "c1", ms[2].ID, true) {
+		t.Fatal("a late message with a copy still open did not take refused")
+	}
+	if f.OutcomeRefused(s, "c1", ms[3].ID, true) || f.OutcomeRefused(s, "c1", ms[4].ID, true) {
+		t.Fatal("a photo or a received message took refused")
+	}
+	f.applyReceipt(s, "c1", &Receipt{MessageID: ms[0].ID, Kind: "delivered", At: now})
+	if !ms[0].Delivered || ms[0].Outcome != "" {
+		t.Fatal("a later delivered receipt does not win over refused")
+	}
+	if r, err := ParseReceipt(receiptJSON(ms[0].ID, "refused", now)); err != nil || r.Kind != "refused" {
+		t.Fatal("a refused receipt does not parse")
+	}
+}

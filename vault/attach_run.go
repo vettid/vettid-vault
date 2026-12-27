@@ -903,7 +903,7 @@ func (m *Manager) deliver(ctx context.Context, r *attRunner, id string, content 
 				made = false
 			}
 		}
-		if e.Erasing || !(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) {
+		if e.Erasing || !(e.State == AttSending || attSoftFailed(e)) {
 			reoffered() // ended meanwhile: spent
 			return
 		}

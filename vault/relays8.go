@@ -403,6 +403,14 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	if err1 != nil || err2 != nil || id == "" || kind != "delivered" && kind != "read" {
 		return
 	}
+	m.endKeptCopies(p, id, "redeposit_receipt_ended", m.now())
+}
+
+// endKeptCopies ends p's kept copies of the message message_id, a
+// re-deposit or resend of it still waiting and an upload owed for such a
+// re-deposit, silently (audited as audit): the contact has the message
+// (a delivered or read receipt), or refused it for room (0.101.4).
+func (m *Manager) endKeptCopies(p *Peer, id, audit string, now time.Time) {
 	if p.Keep != nil {
 		m.keepRemove(p, func(e *KeptEntry) bool {
 			if keptDeliver(e.Type) && e.MessageID == id {
@@ -416,10 +424,9 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	// kept for p any longer (the keep empties at housekeeping once a
 	// notice took its last entry: the resend waits on). (GC #21857 item 1) P has the message: a re-deposit of it still
 	// waiting ends too, silently (audited), never told at its cutoff.
-	now := m.now()
 	for _, o := range m.st.Outbox {
 		if !o.Done && o.PeerID == p.ID && redepositEntry(o) && o.MessageID == id {
-			m.endRedepositAs(p, o.InnerID, "redeposit_receipt_ended", now)
+			m.endRedepositAs(p, o.InnerID, audit, now)
 			m.resentSettled(p, o.InnerID) // delivered or read: no copy tells it (§8.3)
 		}
 	}
@@ -427,7 +434,7 @@ func (m *Manager) keepReceipt(p *Peer, body []byte) {
 	if m.st.Attach != nil {
 		for _, a := range m.st.Attach.Entries {
 			if a.Conn == p.ID && a.Msg == id && a.Redeposit != "" {
-				m.auditRef(now, "redeposit_receipt_ended", p.ID, a.Redeposit)
+				m.auditRef(now, audit, p.ID, a.Redeposit)
 				a.Redeposit, a.RedepositCutoff, a.Owed = "", time.Time{}, a.OwedMissing
 				m.dirty = true
 			}

@@ -170,6 +170,30 @@ func (f *Feature) OutcomeEnded(s *vault.Session, conn, messageID, outcome string
 	return true
 }
 
+// OutcomeRefused implements vault.MessageOutcomes: a contact's refused
+// receipt (§8.3 "A message refused for room") stores refused for the
+// member's own text message without a receipt, while a copy of it is
+// open or its deadline is not more than vault.RefusedLate past. A repeat
+// changes nothing; a later delivered or read receipt still wins.
+func (f *Feature) OutcomeRefused(s *vault.Session, conn, messageID string, copyOpen bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upgraded(s)
+	m := f.find(conn, messageID)
+	if !textOut(m) || m.Delivered || m.Read || m.Outcome == vault.OutcomeRefused {
+		return false
+	}
+	if !copyOpen && s.Now().Sub(deadline(m)) > vault.RefusedLate {
+		return false
+	}
+	before := f.outcomeOf(s, conn, m)
+	m.Outcome = vault.OutcomeRefused
+	if before != vault.OutcomeRefused {
+		changed(s, conn)
+	}
+	return true
+}
+
 // OutcomeReceipt implements vault.MessageOutcomes: a receipt's early path.
 func (f *Feature) OutcomeReceipt(s *vault.Session, conn string, body []byte) bool {
 	r, err := ParseReceipt(body)

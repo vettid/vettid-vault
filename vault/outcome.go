@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
 // Each message's outcome (VAULT-MESSAGING 0.101.4 §8.3, card GC #33615).
@@ -65,6 +67,12 @@ type MessageOutcomes interface {
 	// OutcomeEnded stores outcome for messageID, unless it has a receipt
 	// or a stored outcome.
 	OutcomeEnded(s *Session, conn, messageID, outcome string) bool
+	// OutcomeRefused takes a contact's refused receipt for messageID
+	// (0.101.4 §8.3 "A message refused for room"): the member's own text
+	// message without a receipt, while a copy is open (copyOpen) or its
+	// deadline is not more than RefusedLate past, stores refused. It
+	// reports whether it stored it (a repeat stores nothing).
+	OutcomeRefused(s *Session, conn, messageID string, copyOpen bool) bool
 	// OutcomeReceipt is a message.receipt's early path: it takes effect
 	// only when it changes something.
 	OutcomeReceipt(s *Session, conn string, body []byte) bool
@@ -346,6 +354,10 @@ func (m *Manager) outcomeReceipt(p *Peer, typ string, body []byte, now time.Time
 	}
 	switch typ {
 	case "message.receipt":
+		if id, kind := receiptIDKind(body); kind == "refused" {
+			m.refusedReceipt(p, id, now)
+			return
+		}
 		if o := m.outcomes(); o != nil && o.OutcomeReceipt(m.session(now), p.ID, body) {
 			m.dirty = true
 		}
@@ -475,4 +487,58 @@ func (m *Manager) outcomeUncertain() {
 			m.dirty = true
 		}
 	}
+}
+
+// RefusedLate is how long past its deadline a message still takes a
+// contact's refused receipt when no copy of it is open (0.101.4 §8.3).
+const RefusedLate = 14 * 24 * time.Hour
+
+// receiptIDKind reads a message.receipt body's message_id and receipt
+// ("" for anything that does not read).
+func receiptIDKind(body []byte) (id, kind string) {
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return "", ""
+	}
+	id, err1 := o.String("message_id")
+	kind, err2 := o.String("receipt")
+	if err1 != nil || err2 != nil || !envelope.ValidULID(id) {
+		return "", ""
+	}
+	return id, kind
+}
+
+// refusedReceipt is a contact's refused receipt for the member's own
+// message msg (0.101.4 §8.3 "A message refused for room"): the contact's
+// vault dropped it for room. Only while the message is still open (a copy
+// waits or is kept, or its deadline is not more than RefusedLate past)
+// and without a receipt: a text message stores refused, a photo becomes
+// failed(undelivered); then every queued, kept and resend copy and an
+// owed upload of it end, so that a resend does not reach the contact
+// twice. A repeat changes nothing. With m.mu held.
+func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
+	if msg == "" {
+		return
+	}
+	open := m.copyOpen(p.ID, msg)
+	took := false
+	if o := m.outcomes(); o != nil {
+		took = o.OutcomeRefused(m.session(now), p.ID, msg, open)
+	}
+	if e := m.attByMsg(p.ID, msg, DirOut); e != nil && !e.Erasing && (e.State == AttSending || attSoftFailed(e) && e.Reason != ReasonUndelivered) &&
+		(open || now.Sub(e.DeliverAt) <= RefusedLate) {
+		m.attFail(e, ReasonUndelivered, now)
+		took = true
+	}
+	if !took {
+		return
+	}
+	m.dirty = true
+	m.auditRef(now, "message_refused_for_room", p.ID, msg)
+	for _, o := range m.st.Outbox {
+		if !o.Done && o.PeerID == p.ID && o.MessageID == msg && keptDeliver(o.Type) && !redepositEntry(o) {
+			o.Done = true // queued, not yet at the relay: it does not go
+		}
+	}
+	m.endKeptCopies(p, msg, "refused_ended", now)
 }

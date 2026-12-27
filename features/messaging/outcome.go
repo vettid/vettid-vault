@@ -180,8 +180,8 @@ func (f *Feature) OutcomeRefused(s *vault.Session, conn, messageID string, copyO
 	defer f.mu.Unlock()
 	f.upgraded(s)
 	m := f.find(conn, messageID)
-	if !textOut(m) || m.Delivered || m.Read || m.Outcome == vault.OutcomeRefused {
-		return false
+	if !textOut(m) || m.Delivered || m.Read || m.Outcome != "" && m.Outcome != vault.OutcomeNotConfirmed {
+		return false // refused replaces only a stored not_confirmed
 	}
 	if !copyOpen && s.Now().Sub(deadline(m)) > vault.RefusedLate {
 		return false

@@ -761,8 +761,8 @@ func TestOutcomeShortCollectHeldAtItsStart(t *testing.T) {
 
 // A contact's refused receipt (0.101.4 §8.3 "A message refused for room")
 // takes its early path: the feature is asked with whether a copy is open,
-// and once it stores refused, the queued copy does not go. A repeat the
-// feature does not take changes nothing.
+// and the queued copy does not go. A repeat ends nothing more and is not
+// audited again.
 func TestRefusedReceiptEndsTheCopies(t *testing.T) {
 	f, o := outFx(t)
 	e, id := textMsg(f, o, false)
@@ -771,18 +771,24 @@ func TestRefusedReceiptEndsTheCopies(t *testing.T) {
 		if e.Done {
 			t.Fatal("setup: the copy is not waiting")
 		}
-		o.refuse = false
-		m.outcomeReceipt(p, "message.receipt", body, f.clk)
-		if e.Done || len(o.refused) != 1 || o.refused[0] != p.ID+"/"+id+":true" {
-			t.Fatalf("a refusal not taken ended the copy (%v), or asked %v", e.Done, o.refused)
-		}
 		o.refuse = true
 		m.outcomeReceipt(p, "message.receipt", body, f.clk)
-		if !e.Done || !auditedIn(m, "message_refused_for_room") {
-			t.Fatal("the refused message's queued copy still goes")
+		if len(o.refused) != 1 || o.refused[0] != p.ID+"/"+id+":true" {
+			t.Fatalf("asked %v, want once with a copy open", o.refused)
+		}
+		if !e.Done || e.Payload != nil || !auditedIn(m, "message_refused_for_room") {
+			t.Fatal("the refused message's queued copy still goes, or keeps its payload")
 		}
 		if o.receipts != 0 {
 			t.Fatal("a refused receipt went the delivered/read path too")
+		}
+		n := len(m.st.Audit)
+		o.refuse = false
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		for _, a := range m.st.Audit[n:] {
+			if a.Event == "message_refused_for_room" {
+				t.Fatal("a repeat was audited again")
+			}
 		}
 	})
 }

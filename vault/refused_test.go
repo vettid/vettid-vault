@@ -190,7 +190,7 @@ func TestRefusedBounds(t *testing.T) {
 	deliver := func() *envelope.Inner {
 		n++
 		id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7S%06d", n)
-		return &envelope.Inner{ID: id, Type: "message.deliver", TS: now, Body: strictjson.NewBuilder().String("message_id", id).String("text", "x").Bytes()}
+		return &envelope.Inner{ID: id, Type: "message.deliver", TS: now, Body: strictjson.NewBuilder().String("message_id", id).String("text", "x").String("sent_at", envelope.FormatTS(now)).Bytes()}
 	}
 	for range RefusedPerBatch + 5 {
 		b.m.sendRefused(p, deliver(), now)
@@ -378,5 +378,145 @@ func TestRefusedPhoto(t *testing.T) {
 	q.outcomeReceipt(p, "message.receipt", body("refused"), f.clk)
 	if e.State != AttDelivered {
 		t.Fatal("a refused receipt changed a delivered photo")
+	}
+}
+
+// A message that does not read as one the messaging feature would take
+// is never answered refused: no sent_at, no text, a text past 16 KiB, a
+// type the vault does not take.
+func TestRefusedNotForMalformed(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	o := newOutFake()
+	b.m.addFeature(o)
+	p := b.m.peer(firstConn0(b.m))
+	now := b.m.now()
+	at := envelope.FormatTS(now)
+	for i, c := range []struct{ typ, body string }{
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000001","text":"x"}`},
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000002","text":"","sent_at":"` + at + `"}`},
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000003","text":"` + strings.Repeat("a", maxDeliverText+1) + `","sent_at":"` + at + `"}`},
+		{"message.deliver", `{"message_id":"not-an-id","text":"x","sent_at":"` + at + `"}`},
+		{"message.attachment.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000005","sent_at":"` + at + `"}`},
+	} {
+		b.m.sendRefused(p, &envelope.Inner{ID: fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7V%06d", i), Type: c.typ, TS: now, Body: []byte(c.body)}, now)
+		if b.m.refusedSent[p.ID] != 0 {
+			t.Fatalf("case %d (%s): a malformed message was refused", i, c.typ)
+		}
+	}
+}
+
+// A refused text message is told once, as message.not_delivered, unless
+// it was told already; an end of it noted for the settle goes.
+func TestRefusedToldOnce(t *testing.T) {
+	f, o := outFx(t)
+	_, id := textMsg(f, o, false)
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(0, func(m *Manager, p *Peer) {
+		m.outcomeEnds = append(m.outcomeEnds, outcomeEnding{peer: p.ID, msg: id})
+		o.refuse = true
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		for _, x := range m.outcomeEnds {
+			if x.peer == p.ID && x.msg == id {
+				t.Fatal("an end noted for the settle stays after refused")
+			}
+		}
+		if !o.told[p.ID+"/"+id] {
+			t.Fatal("the refused message is not marked told")
+		}
+	})
+	n := 0
+	for _, a := range f.sink[0].got {
+		if a.Kind == NoticeNotDelivered && a.Ref == id && a.Feed {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d message.not_delivered items for the refused message, want 1", n)
+	}
+	_, id2 := textMsg(f, o, false)
+	body2 := strictjson.NewBuilder().String("message_id", id2).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(0, func(m *Manager, p *Peer) {
+		o.told[p.ID+"/"+id2] = true // told already (not confirmed)
+		m.outcomeReceipt(p, "message.receipt", body2, f.clk)
+	})
+	for _, a := range f.sink[0].got {
+		if a.Kind == NoticeNotDelivered && a.Ref == id2 {
+			t.Fatal("a message told already was told again")
+		}
+	}
+}
+
+// A message the member deleted since still has its kept copies ended by a
+// refused receipt, quietly: nothing of it reaches the contact again.
+func TestRefusedEndsADeletedMessagesCopies(t *testing.T) {
+	f, o := outFx(t)
+	_, id := textMsg(f, o, false)
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(0, func(m *Manager, p *Peer) {
+		if p.Keep == nil {
+			p.Keep = &RelayKeep{}
+		}
+		p.Keep.Entries = append(p.Keep.Entries, KeptEntry{InnerID: "kept-deleted", MessageID: id, Type: "message.deliver", Deleted: true, Mailbox: "old"})
+		o.refuse = false // the member deleted it: the feature has none
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		for _, k := range p.Keep.Entries {
+			if k.MessageID == id {
+				t.Fatal("a deleted message's kept copy stays after refused")
+			}
+		}
+	})
+	for _, a := range f.sink[0].got {
+		if a.Kind == NoticeNotDelivered && a.Ref == id {
+			t.Fatal("a deleted message was told")
+		}
+	}
+}
+
+// A photo already told failed(unconfirmed) becomes failed(undelivered)
+// without a second feed item.
+func TestRefusedUnconfirmedPhotoNotToldAgain(t *testing.T) {
+	f, _ := outFx(t)
+	q := f.m(0)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := q.st.Connections[f.id[0]]
+	msg := "01JB2Z6V9K3M4N5P6Q7R8SPH02"
+	e := &AttEntry{ID: "att-unconfirmed", Conn: p.ID, Msg: msg, Dir: DirOut, State: AttFailed, Reason: ReasonUnconfirmed, SentAt: f.clk}
+	q.st.attach().Entries[e.ID] = e
+	n := len(f.sink[0].got)
+	q.outcomeReceipt(p, "message.receipt", strictjson.NewBuilder().String("message_id", msg).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes(), f.clk)
+	if e.Reason != ReasonUndelivered {
+		t.Fatalf("reason %s, want undelivered", e.Reason)
+	}
+	for _, a := range f.sink[0].got[n:] {
+		if a.Kind == "message.attachment_failed" && a.Feed {
+			t.Fatal("a second feed item for a photo told already")
+		}
+	}
+}
+
+// A photo whose re-deposit waits for an upload: refused ends the wait
+// before the photo fails, so no copy of it is sealed again without its
+// blob.
+func TestRefusedPhotoRedepositNotSentAgain(t *testing.T) {
+	f, _ := outFx(t)
+	q := f.m(0)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := q.st.Connections[f.id[0]]
+	msg := "01JB2Z6V9K3M4N5P6Q7R8SPH03"
+	e := &AttEntry{ID: "att-redeposit", Conn: p.ID, Msg: msg, Dir: DirOut, State: AttSending, SentAt: f.clk, Redeposit: "kept-inner", Owed: true}
+	q.st.attach().Entries[e.ID] = e
+	n := len(q.st.Outbox)
+	q.outcomeReceipt(p, "message.receipt", strictjson.NewBuilder().String("message_id", msg).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes(), f.clk)
+	if e.State != AttFailed || e.Reason != ReasonUndelivered || e.Redeposit != "" {
+		t.Fatalf("photo %s/%s, redeposit %q", e.State, e.Reason, e.Redeposit)
+	}
+	for _, o := range q.st.Outbox[n:] {
+		if !o.Done && o.PeerID == p.ID {
+			t.Fatalf("a copy was queued after refused: %s", o.Type)
+		}
 	}
 }

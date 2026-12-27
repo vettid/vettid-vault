@@ -7,6 +7,7 @@ import (
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/strictjson"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // Each message's outcome (VAULT-MESSAGING 0.101.4 §8.3, card GC #33615).
@@ -515,35 +516,78 @@ func receiptIDKind(body []byte) (id, kind string) {
 // message msg (0.101.4 §8.3 "A message refused for room"): the contact's
 // vault dropped it for room. Only while the message is still open (a copy
 // waits or is kept, or its deadline is not more than RefusedLate past)
-// and without a receipt: a text message stores refused, a photo becomes
-// failed(undelivered); then every queued, kept and resend copy and an
-// owed upload of it end, so that a resend does not reach the contact
-// twice. A repeat changes nothing. With m.mu held.
+// and without a receipt: a text message stores refused, told once as
+// message.not_delivered; a photo becomes failed(undelivered). Its copies
+// end first (queued, kept, resend, an owed upload), also when the member
+// has deleted the message since, so that nothing of it reaches the
+// contact again and no re-deposit waits for an upload; an end of it noted
+// for the settle goes too, refused being its outcome. A repeat changes
+// nothing. With m.mu held.
 func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
 	if msg == "" {
 		return
 	}
 	open := m.copyOpen(p.ID, msg)
-	took := false
-	if o := m.outcomes(); o != nil {
-		took = o.OutcomeRefused(m.session(now), p.ID, msg, open)
-	}
-	if e := m.attByMsg(p.ID, msg, DirOut); e != nil && !e.Erasing && (e.State == AttSending || attSoftFailed(e) && e.Reason != ReasonUndelivered) &&
-		(open || now.Sub(e.DeliverAt) <= RefusedLate) {
-		m.attFail(e, ReasonUndelivered, now)
-		took = true
-	}
-	if !took {
+	o := m.outcomes()
+	text := o != nil && o.OutcomeRefused(m.session(now), p.ID, msg, open)
+	e := m.attByMsg(p.ID, msg, DirOut)
+	photo := e != nil && !e.Erasing && (e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) &&
+		(open || now.Sub(attDeadline(e)) <= RefusedLate)
+	if !text && !photo && !m.anyCopy(p, msg) {
 		return
 	}
 	m.dirty = true
 	m.auditRef(now, "message_refused_for_room", p.ID, msg)
-	for _, o := range m.st.Outbox {
-		if !o.Done && o.PeerID == p.ID && o.MessageID == msg && keptDeliver(o.Type) && !redepositEntry(o) {
-			o.Done = true // queued, not yet at the relay: it does not go
+	m.outcomeProcessed(p.ID, msg)
+	for _, q := range m.st.Outbox {
+		if !q.Done && q.PeerID == p.ID && q.MessageID == msg && keptDeliver(q.Type) && !redepositEntry(q) {
+			wipeBytes(q.Payload)
+			suite.Wipe(q.Held)
+			q.Done, q.Payload, q.Held = true, nil, nil // queued, not yet at the relay: it does not go
 		}
 	}
 	m.endKeptCopies(p, msg, "refused_ended", now)
+	if photo {
+		if e.State == AttSending {
+			m.attFail(e, ReasonUndelivered, now)
+		} else {
+			m.attSet(e, AttFailed, ReasonUndelivered, now) // told already, as unconfirmed: not again
+		}
+	}
+	if text {
+		if _, told, _ := o.OutcomeFact(p.ID, msg); !told {
+			m.record(Activity{Kind: NoticeNotDelivered, ConnectionID: p.ID, Name: noticeName(p), Ref: msg, Feed: true, Batch: NoticeWindow}, now)
+			o.OutcomeMarkTold(p.ID, msg)
+		}
+	}
+}
+
+// anyCopy reports whether the vault still holds a copy of its message msg
+// to p: queued, or kept, also one the member has deleted since. With
+// m.mu held.
+func (m *Manager) anyCopy(p *Peer, msg string) bool {
+	for _, q := range m.st.Outbox {
+		if !q.Done && q.PeerID == p.ID && q.MessageID == msg && keptDeliver(q.Type) {
+			return true
+		}
+	}
+	if p.Keep != nil {
+		for _, k := range p.Keep.Entries {
+			if keptDeliver(k.Type) && k.MessageID == msg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// attDeadline is a photo's deadline, as a text message's: its sent_at plus
+// ConfirmWindow.
+func attDeadline(e *AttEntry) time.Time {
+	if e.SentAt.IsZero() {
+		return e.DeliverAt.Add(ConfirmWindow)
+	}
+	return e.SentAt.Add(ConfirmWindow)
 }
 
 // RefusedPerBatch bounds the refused receipts sent to one connection in a
@@ -561,12 +605,15 @@ func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
 	if p.Kind != KindConnection || p.isService() || in.Type != "message.deliver" && in.Type != TypeAttDeliver {
 		return
 	}
+	if m.registry[in.Type] == nil {
+		return // not a type the vault takes: unsupported_type, not refused
+	}
 	o, err := strictjson.ParseObject(in.Body)
 	if err != nil {
 		return
 	}
 	id, err := o.String("message_id")
-	if err != nil || !envelope.ValidULID(id) {
+	if err != nil || !envelope.ValidULID(id) || !deliverReads(in.Type, o) {
 		return
 	}
 	if out := m.outcomes(); out != nil && out.OutcomeHasIn(p.ID, id) {
@@ -575,12 +622,37 @@ func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
 	if m.refusedSent[p.ID] >= RefusedPerBatch {
 		return
 	}
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(now)).Bytes()
+	if m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true}, now) == "" {
+		return
+	}
 	if m.refusedSent == nil {
 		m.refusedSent = map[string]int{}
 	}
 	m.refusedSent[p.ID]++
-	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(now)).Bytes()
-	m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true}, now)
+}
+
+// maxDeliverText is a text message's longest text (the messaging
+// feature's MaxText): a longer one is malformed.
+const maxDeliverText = 16 * 1024
+
+// deliverReads reports whether a connection's message.deliver or
+// message.attachment.deliver reads as one the messaging feature would
+// take: a malformed one is never answered refused.
+func deliverReads(typ string, o strictjson.Object) bool {
+	at, err := o.String("sent_at")
+	if err != nil {
+		return false
+	}
+	if _, err := envelope.ParseTS(at); err != nil {
+		return false
+	}
+	if typ == TypeAttDeliver {
+		_, err := o.Object("attachment")
+		return err == nil
+	}
+	text, err := o.String("text")
+	return err == nil && text != "" && len(text) <= maxDeliverText
 }
 
 // batchOutcomes is a batch end's outcome steps (0.101.4 §8.3). The seen

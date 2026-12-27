@@ -533,6 +533,14 @@ func TestOutcomeRefused(t *testing.T) {
 	if f.OutcomeRefused(s, "c1", ms[3].ID, true) || f.OutcomeRefused(s, "c1", ms[4].ID, true) {
 		t.Fatal("a photo or a received message took refused")
 	}
+	ms[1].Delivered, ms[1].Outcome = false, vault.OutcomeNotDelivered
+	if f.OutcomeRefused(s, "c1", ms[1].ID, true) || ms[1].Outcome != vault.OutcomeNotDelivered {
+		t.Fatal("refused replaced a stored not_delivered")
+	}
+	ms[1].Outcome = vault.OutcomeNotConfirmed
+	if !f.OutcomeRefused(s, "c1", ms[1].ID, true) || ms[1].Outcome != vault.OutcomeRefused {
+		t.Fatal("refused did not replace a stored not_confirmed")
+	}
 	f.applyReceipt(s, "c1", &Receipt{MessageID: ms[0].ID, Kind: "delivered", At: now})
 	if !ms[0].Delivered || ms[0].Outcome != "" {
 		t.Fatal("a later delivered receipt does not win over refused")

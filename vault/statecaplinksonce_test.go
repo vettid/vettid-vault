@@ -485,7 +485,7 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 	t.Run("rule C again at the hs.fin", func(t *testing.T) {
 		f := reconnectLinks(t, 2, false)
 		f.deliver(0, 1, kHSInit)
-		q, p, unlock := q1(f)
+		_, p, unlock := q1(f)
 		n := len(p.Chain)
 		// A second successor of the answer's first fresh link arrives
 		// before its hs.fin: kept as seen (planted).
@@ -495,7 +495,7 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 			NewKEM: f.d[0].m.keys.kem.Public(), SigOld: make([]byte, 64), SigNew: make([]byte, 64)}).Marshal())
 		unlock()
 		f.settle()
-		q, p, unlock = q1(f)
+		q, p, unlock := q1(f)
 		defer unlock()
 		if p.Conflict == nil || len(p.Chain) != n {
 			t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))

@@ -469,7 +469,7 @@ func (m *Manager) s9Tick(p *Peer, rec *RelayRecipient, now time.Time) (fed bool)
 // connection.event always, on its feed item where that item is shown.
 func (m *Manager) s1EndStale(p *Peer, rec *RelayRecipient, fedNow bool, now time.Time) {
 	reason := ""
-	if m.holdsRK14(p.ID) {
+	if m.holdsRK14(p) {
 		reason = "relay_moved"
 	}
 	causes := 0
@@ -494,11 +494,14 @@ func (m *Manager) s1EndStale(p *Peer, rec *RelayRecipient, fedNow bool, now time
 	rec.S9Done, m.dirty = true, true
 }
 
-// holdsRK14 reports whether the vault holds a deposit to peer id that
-// §3.4.2 RK14 keeps (a mailbox the relay has ended, waiting to be moved).
-func (m *Manager) holdsRK14(id string) bool {
+// holdsRK14 reports whether the vault holds a deposit to p that §3.4.2
+// RK14 keeps: refused mailbox_unknown at p's current mailbox, which the
+// relay has ended, so it waits to be moved. One refused at a mailbox p has
+// already left is only waiting for the drain to re-address it: p moved,
+// not both.
+func (m *Manager) holdsRK14(p *Peer) bool {
 	for _, e := range m.st.Outbox {
-		if e.Op == OpDeposit && e.RelayHeld && !e.Done && e.PeerID == id {
+		if e.Op == OpDeposit && e.RelayHeld && !e.Done && e.PeerID == p.ID && e.Mailbox == p.Relay.Mailbox {
 			return true
 		}
 	}

@@ -693,3 +693,20 @@ func TestItemReason(t *testing.T) {
 		t.Fatalf("a plain stale's wire form has a reason: %s", w)
 	}
 }
+
+// A stale item's reason survives Save and Load.
+func TestItemReasonSaved(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	rec(f, h, t0, vault.Activity{Kind: "connection.stale", ConnectionID: "c1", Ref: "c1", Reason: "relay_moved", Feed: true})
+	raw, err := f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New()
+	if err := g.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	if its := g.Items(); len(its) != 1 || its[0].Reason != "relay_moved" {
+		t.Fatalf("%+v", its)
+	}
+}

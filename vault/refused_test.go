@@ -314,3 +314,40 @@ func TestBatchOutcomesAfterTheSeenDoor(t *testing.T) {
 		t.Fatalf("calls %v: the pause's end did not come before the computed case", o.calls)
 	}
 }
+
+// noteRetiredCapped: the retired epochs a keyring dropped at its cap are
+// counted at the write in one audit row that names no contact (§7.5).
+func TestRetiredCappedNoted(t *testing.T) {
+	f := newR29Fx(t)
+	q := f.m(0)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	base := q.sessions[f.id[0]].Current().Export()
+	kr := &handshake.Keyring{}
+	for i := range handshake.MaxRetired + 3 {
+		st := base
+		st.ID = append([]byte(nil), base.ID...)
+		st.ID[0] ^= byte(i + 1)
+		e, err := handshake.ImportEpoch(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kr.Activate(e, f.clk)
+	}
+	q.sessions["capped-test"] = kr
+	defer delete(q.sessions, "capped-test")
+	n := len(q.st.Audit)
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	var rows []AuditEntry
+	for _, a := range q.st.Audit[n:] {
+		if a.Event == "retired_epoch_capped" {
+			rows = append(rows, a)
+		}
+	}
+	if len(rows) != 1 || rows[0].Ref != "2" || rows[0].PeerID != "" {
+		t.Fatalf("retired_epoch_capped rows %+v, want one with ref 2 and no contact", rows)
+	}
+}

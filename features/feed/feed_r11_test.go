@@ -198,3 +198,24 @@ func TestFeedSaveBoundsGuideVersions(t *testing.T) {
 		})
 	}
 }
+
+// Save bounds the open batches as it bounds the guide versions: one whose
+// item was deleted is not saved.
+func TestFeedSaveDropsDeadBatches(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c1", Ref: "m", Feed: true, Batch: time.Hour})
+	if len(f.st.Batches) != 1 {
+		t.Fatal("setup: no batch")
+	}
+	f.st.Items[0].Status = StatusDeleted
+	raw, err := f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		Batches map[string]json.RawMessage `json:"batches"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil || len(st.Batches) != 0 {
+		t.Fatalf("saved batches %d (%v): a batch of a deleted item was saved", len(st.Batches), err)
+	}
+}

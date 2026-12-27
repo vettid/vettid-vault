@@ -573,3 +573,21 @@ func TestOutcomeBytesInTheConnectionsPart(t *testing.T) {
 		t.Fatal("removal deleted the conversation")
 	}
 }
+
+// The told time is stored: it survives Save and Load (0.101.4 §8.3).
+func TestOutcomeToldSaved(t *testing.T) {
+	f := New()
+	at := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+	f.told["c1"], f.confirmed["c1"] = at, at
+	raw, err := f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New()
+	if err := g.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	if !g.told["c1"].Equal(at) || !g.confirmed["c1"].Equal(at) {
+		t.Fatalf("after a reload: told %v, confirmed %v", g.told["c1"], g.confirmed["c1"])
+	}
+}

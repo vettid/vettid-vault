@@ -165,6 +165,11 @@ func (f *Feature) Load(data json.RawMessage) error {
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// What is kept besides the items is bounded first (an older part may
+	// hold more guide versions than kept), whatever the size: it never
+	// costs an item.
+	f.pruneBatches(time.Time{})
+	f.pruneGuides()
 	b, err := json.Marshal(f.st)
 	if err != nil || len(b) <= vault.FeedTerm-feedSlack {
 		if err == nil {

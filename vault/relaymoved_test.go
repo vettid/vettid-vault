@@ -1,0 +1,146 @@
+package vault
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
+)
+
+// relayMovedFx is a connection in the vault's own S1 toward it, with an
+// RK14-held deposit to it when held, ended stale at S1's end; with rk9,
+// after an RK9 revocation (S9 at S1's end).
+func relayMovedFx(t *testing.T, held, rk9 bool) (*rotFx, string) {
+	t.Helper()
+	fx := inS1Fx(t)
+	c := fx.connID()
+	if rk9 {
+		e := rcInit(t, fx, c, oldKey0)
+		fx.do(func(m *Manager) { m.rotationRefused(e, relayErr(403, CodeTokenRevoked), m.now()) })
+	}
+	if held {
+		id := fx.queueTo(c, &OutboxEntry{ID: "rk14-held", Type: "message"})
+		fx.do(func(m *Manager) {
+			for _, e := range m.st.Outbox {
+				if e.ID == id {
+					e.RelayHeld = true // its mailbox ended: RK14 keeps it
+				}
+			}
+		})
+	}
+	fx.do(func(m *Manager) {
+		if m.holdsRK14(c) != held {
+			t.Fatalf("setup: holds RK14 deposits %v, want %v", m.holdsRK14(c), held)
+		}
+		m.unlockDrain = true
+		m.s1Tick(m.st.Relay.Recipients[c].S1Since.Add(S1Cap))
+		if m.peer(c).State != PeerStale {
+			t.Fatal("setup: S1's end did not make it stale")
+		}
+	})
+	return fx, c
+}
+
+// staleReasons is the reason of each connection.stale activity and
+// whether it was fed.
+func staleReasons(fx *rotFx) (reasons []string, fed []bool) {
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			if a.Kind == "connection.stale" {
+				reasons, fed = append(reasons, a.Reason), append(fed, a.Feed)
+			}
+		}
+	})
+	return reasons, fed
+}
+
+// staleEventReason is the reason the connection.event{stale} for c queued
+// to the member's app carries ("" for none), and whether one was queued.
+// It is read from the app's outbox entry, opened with the app's epoch.
+func staleEventReason(t *testing.T, fx *rotFx, c string) (reason string, ok bool) {
+	t.Helper()
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.Done || e.PeerID != fx.devPeer.ID || e.Type != "connection.event" {
+				continue
+			}
+			env, err := envelope.Parse(e.Payload)
+			if err != nil {
+				continue
+			}
+			var kr handshake.Keyring
+			kr.Activate(fx.ep, time.Now())
+			in, _, err := kr.Open(env, time.Now())
+			if err != nil || bodyStr(t, in, "event") != "stale" || bodyStr(t, in, "connection_id") != c {
+				continue
+			}
+			ok = true
+			if strings.Contains(string(in.Body), `"reason"`) {
+				reason = bodyStr(t, in, "reason")
+			}
+		}
+	})
+	return reason, ok
+}
+
+// §3.4.2 RK14 "When both sides' old mailboxes end": S1's end makes the
+// connection stale while the vault still holds RK14 deposits to it, so
+// its connection.stale item and connection.event carry relay_moved.
+func TestS1EndRelayMoved(t *testing.T) {
+	fx, c := relayMovedFx(t, true, false)
+	if r, fed := staleReasons(fx); len(r) != 1 || r[0] != "relay_moved" || !fed[0] {
+		t.Fatalf("connection.stale reasons %q fed %v; want one, relay_moved, fed", r, fed)
+	}
+	if r, ok := staleEventReason(t, fx, c); !ok || r != "relay_moved" {
+		t.Fatalf("connection.event{stale}: sent %v, reason %q; want relay_moved", ok, r)
+	}
+}
+
+// Without an RK14-held deposit, S1's end is the plain stale: no reason.
+func TestS1EndNoHeldNoRelayMoved(t *testing.T) {
+	fx, c := relayMovedFx(t, false, false)
+	if r, fed := staleReasons(fx); len(r) != 1 || r[0] != "" || !fed[0] {
+		t.Fatalf("connection.stale reasons %q fed %v; want one, plain, fed", r, fed)
+	}
+	if r, ok := staleEventReason(t, fx, c); !ok || r != "" {
+		t.Fatalf("connection.event{stale}: sent %v, reason %q; want plain", ok, r)
+	}
+}
+
+// When S9 at S1's end also applies (RK9), S9's item is shown instead of
+// the stale's: connection.stale is audited with relay_moved and no item,
+// and its connection.event still carries the reason.
+func TestS1EndRelayMovedS9First(t *testing.T) {
+	fx, c := relayMovedFx(t, true, true)
+	if r, fed := staleReasons(fx); len(r) != 1 || r[0] != "relay_moved" || fed[0] {
+		t.Fatalf("connection.stale reasons %q fed %v; want one, relay_moved, not fed", r, fed)
+	}
+	if n, f := fedKind(fx, "connection.fork_suspected", "relay_revoked"); n != 1 || f != 1 {
+		t.Fatalf("S9's item: %d, %d fed; want one", n, f)
+	}
+	if r, ok := staleEventReason(t, fx, c); !ok || r != "relay_moved" {
+		t.Fatalf("connection.event{stale}: sent %v, reason %q; want relay_moved", ok, r)
+	}
+}
+
+// A done entry is no longer held: it gives no reason.
+func TestHoldsRK14IgnoresDone(t *testing.T) {
+	fx := inS1Fx(t)
+	c := fx.connID()
+	id := fx.queueTo(c, &OutboxEntry{ID: "rk14-done", Type: "message"})
+	fx.do(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.ID == id {
+				e.RelayHeld, e.Done = true, true
+			}
+		}
+		if m.holdsRK14(c) {
+			t.Fatal("a done entry counts as held")
+		}
+		if m.holdsRK14("another-peer") {
+			t.Fatal("another peer's entry counts")
+		}
+	})
+}

@@ -675,3 +675,21 @@ func TestFeedNewestStaysForSize(t *testing.T) {
 }
 
 func ulidFor(i int) string { return "01J" + strings.Repeat("0", 23-len(itoa(i))) + itoa(i) }
+
+// A connection.stale item carries its reason (§3.4.2 RK14 relay_moved) in
+// the item and its wire form; a plain one has none on the wire.
+func TestItemReason(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	rec(f, h, t0, vault.Activity{Kind: "connection.stale", ConnectionID: "c1", Ref: "c1", Reason: "relay_moved", Feed: true})
+	rec(f, h, t0.Add(time.Minute), vault.Activity{Kind: "connection.stale", ConnectionID: "c2", Ref: "c2", Feed: true})
+	its := f.Items()
+	if len(its) != 2 || its[0].Reason != "relay_moved" || its[1].Reason != "" {
+		t.Fatalf("%+v", its)
+	}
+	if w := string(ItemJSON(&its[0])); !strings.Contains(w, `"reason":"relay_moved"`) {
+		t.Fatalf("wire form: %s", w)
+	}
+	if w := string(ItemJSON(&its[1])); strings.Contains(w, `"reason"`) {
+		t.Fatalf("a plain stale's wire form has a reason: %s", w)
+	}
+}

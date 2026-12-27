@@ -74,8 +74,11 @@ type Item struct {
 	Name     string `json:"name,omitempty"`
 	DeviceID string `json:"device_id,omitempty"`
 	Ref      string `json:"ref,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Body     string `json:"body,omitempty"`
+	// Reason is a connection.stale item's reason (relay_moved, §3.4.2
+	// RK14), else empty.
+	Reason string `json:"reason,omitempty"`
+	Title  string `json:"title,omitempty"`
+	Body   string `json:"body,omitempty"`
 	// Count is the number of asks a batch's item stands for (§10.4.1,
 	// 0.23.0); 0 or 1 is not sent.
 	Count int `json:"count,omitempty"`
@@ -208,7 +211,7 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	if a.Replace != "" && a.Key != "" && a.ConnectionID != "" && f.replaced(s, a, p) {
 		return
 	}
-	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref, Key: a.Key}
+	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref, Reason: a.Reason, Key: a.Key}
 	if a.Count > 1 {
 		it.Count = a.Count // (0.101.4) one activity for several messages
 	}
@@ -475,6 +478,9 @@ func ItemJSON(it *Item) []byte {
 	}
 	if it.Count >= 2 {
 		b.Uint("count", uint64(it.Count))
+	}
+	if it.Reason != "" {
+		b.String("reason", it.Reason)
 	}
 	if it.Status != StatusDeleted {
 		if it.Title != "" {

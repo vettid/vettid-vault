@@ -73,6 +73,9 @@ type MessageOutcomes interface {
 	// deadline is not more than RefusedLate past, stores refused. It
 	// reports whether it stored it (a repeat stores nothing).
 	OutcomeRefused(s *Session, conn, messageID string, copyOpen bool) bool
+	// OutcomeHasIn reports whether the member already has messageID from
+	// conn: a refused receipt is not sent for a repeat (0.101.4 §8.3).
+	OutcomeHasIn(conn, messageID string) bool
 	// OutcomeReceipt is a message.receipt's early path: it takes effect
 	// only when it changes something.
 	OutcomeReceipt(s *Session, conn string, body []byte) bool
@@ -541,4 +544,41 @@ func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
 		}
 	}
 	m.endKeptCopies(p, msg, "refused_ended", now)
+}
+
+// RefusedPerBatch bounds the refused receipts sent to one connection in a
+// batch (0.101.4 §8.3): a batch holds at most MaxBatch messages.
+const RefusedPerBatch = 32
+
+// sendRefused answers a connection's message.deliver or
+// message.attachment.deliver that the state's gate drops for good, for
+// room (0.101.4 §8.3 "A message refused for room"), with a refused
+// receipt from memory: not for a service connection, a message without a
+// message_id that reads, or one the member already has, and at most
+// RefusedPerBatch a batch and connection. A receipt is never answered, so
+// two full vaults do not keep each other busy. With m.mu held.
+func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
+	if p.Kind != KindConnection || p.isService() || in.Type != "message.deliver" && in.Type != TypeAttDeliver {
+		return
+	}
+	o, err := strictjson.ParseObject(in.Body)
+	if err != nil {
+		return
+	}
+	id, err := o.String("message_id")
+	if err != nil || !envelope.ValidULID(id) {
+		return
+	}
+	if out := m.outcomes(); out != nil && out.OutcomeHasIn(p.ID, id) {
+		return // a copy of one the member has: nothing was refused
+	}
+	if m.refusedSent[p.ID] >= RefusedPerBatch {
+		return
+	}
+	if m.refusedSent == nil {
+		m.refusedSent = map[string]int{}
+	}
+	m.refusedSent[p.ID]++
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(now)).Bytes()
+	m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true}, now)
 }

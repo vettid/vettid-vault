@@ -194,6 +194,15 @@ func (f *Feature) OutcomeRefused(s *vault.Session, conn, messageID string, copyO
 	return true
 }
 
+// OutcomeHasIn implements vault.MessageOutcomes: whether messageID from
+// conn is stored already.
+func (f *Feature) OutcomeHasIn(conn, messageID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.find(conn, messageID)
+	return m != nil && m.Dir == DirIn
+}
+
 // OutcomeReceipt implements vault.MessageOutcomes: a receipt's early path.
 func (f *Feature) OutcomeReceipt(s *vault.Session, conn string, body []byte) bool {
 	r, err := ParseReceipt(body)

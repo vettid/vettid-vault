@@ -393,6 +393,9 @@ type Manager struct {
 	// noLinkRestart: followLinks runs inside handleResp, whose own
 	// handshake is about to make the new epoch: it restarts nothing.
 	noLinkRestart bool
+	// refusedSent counts the refused receipts sent to each connection in
+	// this batch (0.101.4 §8.3, at most RefusedPerBatch).
+	refusedSent map[string]int
 	// seenPrunes counts the full prunes of seen links (pruneSeen), for
 	// the tests that check a message's links cost one, not one each.
 	seenPrunes int

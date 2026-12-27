@@ -33,6 +33,7 @@ type outFake struct {
 	skips    []map[string]bool // each confirm's
 	refused  []string          // conn/id:copyOpen, each refused receipt asked
 	refuse   bool              // what OutcomeRefused answers
+	hasIn    map[string]bool   // conn/id the member has
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -74,6 +75,7 @@ func (o *outFake) OutcomeRefused(_ *Session, conn, id string, copyOpen bool) boo
 	o.refused = append(o.refused, fmt.Sprintf("%s/%s:%v", conn, id, copyOpen))
 	return o.refuse
 }
+func (o *outFake) OutcomeHasIn(conn, id string) bool { return o.hasIn[conn+"/"+id] }
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
 	o.receipts++
 	o.calls = append(o.calls, "receipt")

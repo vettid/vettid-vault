@@ -1,0 +1,220 @@
+package vault
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
+)
+
+// msgSink stores a connection's message.deliver as the messaging feature
+// does, in that connection's part (ConnSizes), and answers it with a
+// delivered receipt.
+type msgSink struct {
+	sizes map[string]int
+	ids   map[string]bool
+}
+
+func (f *msgSink) Name() string { return "msgsink" }
+func (f *msgSink) Types() []TypeSpec {
+	return []TypeSpec{{Type: "message.deliver", From: []string{KindConnection}}}
+}
+func (f *msgSink) Load(json.RawMessage) error     { return nil }
+func (f *msgSink) Save() (json.RawMessage, error) { return json.Marshal(f.ids) }
+func (f *msgSink) ConnSizes() map[string]int      { return f.sizes }
+func (f *msgSink) Handle(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
+	o, err := strictjson.ParseObject(in.Body)
+	if err != nil {
+		return nil, err
+	}
+	id, _ := o.String("message_id")
+	text, _ := o.String("text")
+	if f.sizes == nil {
+		f.sizes, f.ids = map[string]int{}, map[string]bool{}
+	}
+	one, _ := json.Marshal(text)
+	f.sizes[s.From().ID] += len(one) + len(id) + 8
+	f.ids[id] = true
+	return nil, s.SendToConnection(s.From().ID, "message.receipt",
+		strictjson.NewBuilder().String("message_id", id).String("receipt", "delivered").String("at", envelope.FormatTS(s.Now())).Bytes())
+}
+
+// openAt opens each deposit for to with to's sessions: the inners it can
+// read.
+func openAt(t *testing.T, to *devFixture, deps []srDep) []*envelope.Inner {
+	t.Helper()
+	to.m.mu.Lock()
+	defer to.m.mu.Unlock()
+	var out []*envelope.Inner
+	for _, d := range deps {
+		env, err := envelope.Parse(d.payload)
+		if err != nil {
+			continue
+		}
+		for _, kr := range to.m.sessions {
+			if in, _, err := kr.Open(env, to.m.now()); err == nil {
+				out = append(out, in)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// refusedPair sends n rounds of 10 message.deliver of size text from a to
+// b, b's connection's quarter 48 KiB past what it holds, and returns, per
+// round, the receipts b sent back, by message_id and kind, and the ids b
+// stored.
+func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string, stored map[string]bool, b *devFixture) {
+	t.Helper()
+	a, b, ss := sbPair(t, 0)
+	sink := &msgSink{}
+	b.m.mu.Lock()
+	b.m.addFeature(sink)
+	conn := b.m.size.conn[firstConn0(b.m)]
+	b.m.opt.StateLimit = 4 * (conn + 48<<10)
+	if used := b.m.size.used; b.m.opt.StateLimit < used+256<<10 {
+		b.m.opt.StateLimit = used + 256<<10
+	}
+	b.m.mu.Unlock()
+	ss.max = ss.last() + b.m.opt.StateLimit
+	got = map[string]string{}
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+	n := 0
+	for round := range rounds {
+		sbMinute(b, round)
+		a.m.mu.Lock()
+		for _, p := range a.m.st.Connections {
+			for range 10 {
+				n++
+				id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R%06d", n)
+				sent = append(sent, id)
+				body := strictjson.NewBuilder().String("message_id", id).String("text", strings.Repeat("a", 2000)).String("sent_at", envelope.FormatTS(a.m.now())).Bytes()
+				a.m.sendTo(p, "message.deliver", body, a.m.now())
+			}
+		}
+		a.m.mu.Unlock()
+		pending := srTake(t, a, b)
+		for try := 0; len(pending) > 0; try++ {
+			if try > 50 {
+				t.Fatalf("%d messages never acked", len(pending))
+			}
+			var msgs []Message
+			for i, d := range pending {
+				msgs = append(msgs, Message{MsgID: fmt.Sprintf("r%d-%d-%d", round, try, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+			}
+			c := &fakeCollector{}
+			if err := b.m.ProcessBatch(context.Background(), c, msgs); err != nil {
+				t.Fatal(err)
+			}
+			acked := map[string]bool{}
+			for _, id := range c.acked {
+				acked[id] = true
+			}
+			var left []srDep
+			for i, d := range pending {
+				if !acked[msgs[i].MsgID] {
+					left = append(left, d)
+				}
+			}
+			pending = left
+			for _, in := range openAt(t, a, srTake(t, b, a)) {
+				if in.Type != "message.receipt" {
+					continue
+				}
+				id, kind := receiptIDKind(in.Body)
+				got[id] = kind
+			}
+		}
+	}
+	b.m.mu.Lock()
+	stored = map[string]bool{}
+	for id := range sink.ids {
+		stored[id] = true
+	}
+	b.m.mu.Unlock()
+	return sent, got, stored, b
+}
+
+// 0.101.4 §8.3 "A message refused for room": each message.deliver the
+// gate drops for room past the connection's quarter is answered with a
+// refused receipt; each one stored gets its delivered receipt, also once
+// the connection is past its quarter (from memory, not queued).
+func TestRefusedAndDeliveredPastTheQuarter(t *testing.T) {
+	sent, got, stored, b := refusedPair(t, 12)
+	dropped := 0
+	for _, id := range sent {
+		switch {
+		case stored[id]:
+			if got[id] != "delivered" {
+				t.Errorf("stored %s got %q, want delivered", id, got[id])
+			}
+		default:
+			dropped++
+			if got[id] != "refused" {
+				t.Errorf("dropped %s got %q, want refused", id, got[id])
+			}
+		}
+	}
+	if dropped == 0 || dropped == len(sent) || sbAudits(b, "full") != dropped {
+		t.Fatalf("%d of %d dropped (%d audited full): the quarter was not reached, or nothing got in", dropped, len(sent), sbAudits(b, "full"))
+	}
+	if !b.hasActivity("storage.conversation_full") {
+		t.Fatal("setup: the drops were not for the connection's quarter")
+	}
+}
+
+// At most RefusedPerBatch refused receipts go to a connection in a batch;
+// a message the member already has is not refused; and none goes to a
+// service connection.
+func TestRefusedBounds(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	o := newOutFake()
+	o.hasIn = map[string]bool{}
+	b.m.addFeature(o)
+	p := b.m.peer(firstConn0(b.m))
+	now := b.m.now()
+	n := 0
+	deliver := func() *envelope.Inner {
+		n++
+		id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7S%06d", n)
+		return &envelope.Inner{ID: id, Type: "message.deliver", TS: now, Body: strictjson.NewBuilder().String("message_id", id).String("text", "x").Bytes()}
+	}
+	for range RefusedPerBatch + 5 {
+		b.m.sendRefused(p, deliver(), now)
+	}
+	if b.m.refusedSent[p.ID] != RefusedPerBatch {
+		t.Fatalf("%d refused receipts in one batch, want %d", b.m.refusedSent[p.ID], RefusedPerBatch)
+	}
+	b.m.refusedSent = nil
+	in := deliver()
+	o.hasIn[p.ID+"/"+in.ID] = true
+	b.m.sendRefused(p, in, now)
+	if b.m.refusedSent[p.ID] != 0 {
+		t.Fatal("a message the member has was refused")
+	}
+	in.Type = "message.read"
+	o.hasIn = map[string]bool{}
+	b.m.sendRefused(p, in, now)
+	if b.m.refusedSent[p.ID] != 0 {
+		t.Fatal("a type other than a delivery was refused")
+	}
+	kind := p.PeerKind
+	p.PeerKind = "service"
+	b.m.sendRefused(p, deliver(), now)
+	p.PeerKind = kind
+	if b.m.refusedSent[p.ID] != 0 {
+		t.Fatal("a service connection was sent a refused receipt")
+	}
+}
+
+var _ = time.Second

@@ -412,6 +412,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	}
 	switch {
 	case p.Kind == KindConnection:
+		if !eph {
+			m.sendRefused(p, in, now) // 0.101.4 §8.3: the sender's vault is told
+		}
 		if m.stateFull(p, in.ID, in.TS, conv, now) {
 			return ackAfterFlush, true // a new notice: acked after the write that holds it
 		}

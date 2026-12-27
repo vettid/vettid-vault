@@ -722,6 +722,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		return ctx.Err() // a round whose wait ended meanwhile (Run's end): nothing of it is owed
 	}
 	m.batchedAt = time.Now() // a batch or a housekeeping round (waitWithHousekeeping)
+	m.refusedSent = nil      // 0.101.4 §8.3: at most RefusedPerBatch a batch and connection
 	now := m.now()
 	m.refreshOwnerCred()
 	// Held neutral answers due while the vault was locked, or since the

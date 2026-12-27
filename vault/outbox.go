@@ -172,8 +172,14 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 	if p.RelayConflict != nil {
 		return "" // §3.4.1 rule C: a device with two relay successors is sent nothing more
 	}
-	if typ == "message.receipt" && p.Kind == KindConnection && m.connPastQuarter(p.ID) {
-		return "" // §7.5: past its quarter, no receipts are queued to a connection
+	// §7.5: past its quarter, no receipts are queued to a connection;
+	// (0.101.4 §8.3) a delivered receipt goes from memory instead.
+	memRcpt := typ == "message.receipt" && p.Kind == KindConnection && receiptKindOf(body) == "delivered"
+	if typ == "message.receipt" && p.Kind == KindConnection && !o.MemoryOnly && m.connPastQuarter(p.ID) {
+		if !memRcpt {
+			return ""
+		}
+		o.MemoryOnly = true
 	}
 	if !serviceMayReceive(p, typ) {
 		return "" // §6.4: a service connection is sent upkeep, the profile, authentication answers and votes only
@@ -204,6 +210,9 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 		switch {
 		case p.Kind == KindApp || p.Kind == KindDesktop:
 			// from memory, below
+		case memRcpt:
+			// (0.101.4 §8.3) a delivered receipt the door does not take
+			// goes from memory, below, instead of not at all
 		case cls.acct == AcctWithdraw:
 			// §7.5: nothing is stored; the record that's there anyway (the
 			// grant, the share, the request) keeps its "not told" mark and
@@ -1694,4 +1703,10 @@ func (m *Manager) dropRemovalNotices(p *Peer, now time.Time) {
 			m.dirty = true
 		}
 	}
+}
+
+// receiptKindOf reads a message.receipt body's receipt ("" if none).
+func receiptKindOf(body []byte) string {
+	_, kind := receiptIDKind(body)
+	return kind
 }

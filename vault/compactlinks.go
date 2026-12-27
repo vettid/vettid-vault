@@ -22,7 +22,8 @@ func compactChain(p *Peer) {
 	}
 }
 
-// keptLinks is every link kept for p, followed (compact or full) and seen.
+// keptLinks is every link kept for p, followed (compact or full) and seen,
+// and those its pending answers hold.
 func (m *Manager) keptLinks(p *Peer) []*handshake.Rotation {
-	return append(parseRotations(p.Chain), parseRotations(p.Seen)...)
+	return append(append(parseRotations(p.Chain), parseRotations(p.Seen)...), parseRotations(m.answerLinks(p))...)
 }

@@ -280,3 +280,191 @@ func TestStateLinksAtOnceOneWrite(t *testing.T) {
 		t.Fatalf("stored: chain %d, fork %+v, seen %d", len(sp.Chain), sp.Fork, len(sp.Seen))
 	}
 }
+
+// reconnectLinks: side 0 rotates k times after a first link side 1
+// followed, side 1 missing all of it; side 1's content is full, and its
+// link term too with termFull; then side 0 reconnects, the hs.init
+// carrying the whole chain.
+func reconnectLinks(t *testing.T, k int, termFull bool) *r29Fx {
+	t.Helper()
+	f := newR29Fx(t)
+	f.longTokens()
+	f.rotate(0)
+	f.settle()
+	for range k {
+		f.rotate(0)
+		f.lose(0, 1, kAny)
+	}
+	q := f.m(1)
+	q.mu.Lock()
+	q.opt.StateLimit = q.acctUsed(AcctContent)
+	if termFull {
+		q.opt.StateLinks = 1
+	}
+	q.mu.Unlock()
+	f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+	return f
+}
+
+// §7.5 for a reconnect: its links wait in the answer, with no place as
+// seen, and are followed one at a time at its hs.fin. As for an
+// identity.rotate, the first that finds no room is kept as seen and the
+// contact paused, and then the reconnect establishes nothing: no epoch,
+// its tokens denied.
+func TestStateLinksAtOnceByReconnect(t *testing.T) {
+	for _, termFull := range []bool{false, true} {
+		for k := 2; k <= 11; k++ {
+			t.Run(fmt.Sprintf("term full %v, %d links", termFull, k), func(t *testing.T) {
+				f := reconnectLinks(t, k, termFull)
+				q := f.m(1)
+				before := map[string]bool{}
+				q.mu.Lock()
+				for _, it := range q.st.Issued {
+					before[it.JTI] = true
+				}
+				q.mu.Unlock()
+				f.deliver(0, 1, kHSInit)
+				q.mu.Lock()
+				p := f.p(1)
+				if p.Fork != nil || len(p.Seen) != 0 || len(q.answerLinks(p)) == 0 {
+					q.mu.Unlock()
+					t.Fatalf("at the hs.init: fork %+v, seen %d, answer links %d; audits %v", p.Fork, len(p.Seen), len(q.answerLinks(p)), auditEvents(q))
+				}
+				epochs := len(p.Epochs)
+				q.mu.Unlock()
+				f.settle()
+				q.mu.Lock()
+				defer q.mu.Unlock()
+				followed := k
+				if termFull {
+					followed = min(k, reserveCompactLinks)
+				}
+				if len(p.Chain) != 1+followed {
+					t.Fatalf("chain %d, want %d; audits %v", len(p.Chain), 1+followed, auditEvents(q))
+				}
+				if followed == k {
+					if p.Fork != nil || len(p.Seen) != 0 || !bytes.Equal(p.IK, f.d[0].m.keys.ik.Public().(ed25519.PublicKey)) {
+						t.Fatalf("fork %+v, seen %d: all %d should be followed", p.Fork, len(p.Seen), k)
+					}
+					return
+				}
+				if p.Fork == nil || p.Fork.Reason != "storage" || len(p.Seen) != 1 || len(p.seenHeld) != 0 {
+					t.Fatalf("fork %+v, seen %d (held %d): want paused, the refused link kept", p.Fork, len(p.Seen), len(p.seenHeld))
+				}
+				if !bytes.Equal(p.Seen[0], f.d[0].m.st.Rotations[1+followed]) {
+					t.Fatal("the link kept as seen is not the first refused")
+				}
+				if len(p.Epochs) != epochs {
+					t.Fatalf("an epoch was recorded: %d → %d", epochs, len(p.Epochs))
+				}
+				for _, it := range q.st.Issued {
+					if it.PeerID == p.ID && !it.Denied && !before[it.JTI] {
+						t.Fatalf("a token of the reconnect is not denied: %+v", it.JTI)
+					}
+				}
+			})
+		}
+	}
+}
+
+// q1 locks side 1 and gives its peer record of side 0.
+func q1(f *r29Fx) (*Manager, *Peer, func()) {
+	q := f.m(1)
+	q.mu.Lock()
+	return q, f.p(1), q.mu.Unlock
+}
+
+// §7.5: an answer's links are kept as seen when the answer ends without
+// its hs.fin, however it ends: the handshake TTL, at a tick or across a
+// lock. In a full vault two links then pause the contact (the one case
+// left). A retried reconnect's answer takes the links over (no nearer a
+// pause with each try); links followed by then need no place; and rule C
+// runs again at the hs.fin.
+func TestStateAnswerLinksLapse(t *testing.T) {
+	lapsed := func(t *testing.T, f *r29Fx) {
+		q, p, unlock := q1(f)
+		defer unlock()
+		if p.Fork == nil || p.Fork.Reason != "storage" || len(p.Seen) != 1 {
+			t.Fatalf("fork %+v, seen %d: the lapsed answer's links should be kept, the second pausing; audits %v", p.Fork, len(p.Seen), auditEvents(q))
+		}
+	}
+	answered := func(t *testing.T) *r29Fx {
+		f := reconnectLinks(t, 2, true)
+		f.deliver(0, 1, kHSInit)
+		if f.lose(1, 0, kHSResp) != 1 {
+			t.Fatal("setup: no hs.resp")
+		}
+		q, p, unlock := q1(f)
+		defer unlock()
+		if p.Fork != nil || len(p.Seen) != 0 || len(q.answerLinks(p)) == 0 {
+			t.Fatalf("setup: fork %+v, seen %d", p.Fork, len(p.Seen))
+		}
+		return f
+	}
+	t.Run("the TTL", func(t *testing.T) {
+		f := answered(t)
+		f.advance(HandshakeTTL + time.Minute)
+		f.tick(1)
+		lapsed(t, f)
+	})
+	t.Run("across a lock", func(t *testing.T) {
+		f := answered(t)
+		f.advance(HandshakeTTL + time.Minute)
+		f.restart(1)
+		q, _, unlock := q1(f)
+		q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1
+		unlock()
+		f.tick(1)
+		lapsed(t, f)
+	})
+	t.Run("retried", func(t *testing.T) {
+		f := answered(t)
+		for range 3 {
+			f.advance(time.Hour)
+			f.do(0, func(m *Manager, p *Peer) {
+				m.abandonPending(p, "test", false, f.clk)
+				m.startReconnect(p, f.clk)
+			})
+			f.deliver(0, 1, kHSInit)
+			f.lose(1, 0, kHSResp)
+			f.tick(1)
+			q, p, unlock := q1(f)
+			if p.Fork != nil || len(p.Seen) != 0 {
+				unlock()
+				t.Fatalf("after a retry: fork %+v, seen %d; audits %v", p.Fork, len(p.Seen), auditEvents(q))
+			}
+			unlock()
+		}
+	})
+	t.Run("followed by then", func(t *testing.T) {
+		f := answered(t)
+		f.rotate(0) // its identity.rotate carries the chain: followed
+		f.settle()
+		f.advance(HandshakeTTL + time.Minute)
+		f.tick(1)
+		_, p, unlock := q1(f)
+		defer unlock()
+		if p.Fork != nil || len(p.Seen) != 0 {
+			t.Fatalf("fork %+v, seen %d: links followed since need no place", p.Fork, len(p.Seen))
+		}
+	})
+	t.Run("rule C again at the hs.fin", func(t *testing.T) {
+		f := reconnectLinks(t, 2, false)
+		f.deliver(0, 1, kHSInit)
+		q, p, unlock := q1(f)
+		n := len(p.Chain)
+		// A second successor of the answer's first fresh link arrives
+		// before its hs.fin: kept as seen (planted).
+		fresh, _ := handshake.ParseRotation(f.d[0].m.st.Rotations[1])
+		_, other, _ := ed25519.GenerateKey(rand.Reader)
+		p.Seen = append(p.Seen, (&handshake.Rotation{OldIK: fresh.OldIK, NewIK: other.Public().(ed25519.PublicKey),
+			NewKEM: f.d[0].m.keys.kem.Public(), SigOld: make([]byte, 64), SigNew: make([]byte, 64)}).Marshal())
+		unlock()
+		f.settle()
+		q, p, unlock = q1(f)
+		defer unlock()
+		if p.Conflict == nil || len(p.Chain) != n {
+			t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))
+		}
+	})
+}

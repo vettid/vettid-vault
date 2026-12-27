@@ -66,6 +66,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 	followed := false
 	prior := append([]json.RawMessage(nil), p.Chain...)
 	prior = append(prior, p.Seen...) // 0ee0078 rotateconflict.go:32: followed links only
+	prior = append(prior, m.answerLinks(p)...)
 	for _, raw := range prior {
 		prev, err := handshake.ParseKnown(raw)
 		if err != nil || !suite.EqualPublic(prev.OldIK, r.OldIK) || rejectedLink(p, prev) {
@@ -145,6 +146,64 @@ func heldSeen(p *Peer, raw json.RawMessage) bool {
 	return false
 }
 
+// answerLinks is the identity links p's pending answers hold, followed at
+// their hs.fin: a rekey's (Links) and a reconnect's (Reconnect.Rotations).
+// Rule C counts them as kept (§7.5): a link an answer holds needs no
+// place as seen until the answer ends without its hs.fin.
+func (m *Manager) answerLinks(p *Peer) []json.RawMessage {
+	var out []json.RawMessage
+	for _, id := range sortedKeys(m.st.Awaiting) { // the same order every run
+		if aw := m.st.Awaiting[id]; aw == nil || aw.PeerID != p.ID {
+			continue
+		}
+		aw := m.st.Awaiting[id]
+		out = append(out, aw.Links...)
+		if aw.Reconnect != nil {
+			out = append(out, aw.Reconnect.Rotations...)
+		}
+	}
+	return out
+}
+
+// keepAnswerLinks keeps as seen the links of an answer that ends (§7.5),
+// as rule C keeps a link not followed: not those followed by then, nor
+// those already seen, rejected or not relevant (seenRelevant). The seen
+// door is asked at the write (settleSeen), where a link another pending
+// answer still holds needs none.
+func (m *Manager) keepAnswerLinks(aw *AwaitingHS) {
+	p := m.peer(aw.PeerID)
+	if p == nil || p.Kind != KindConnection {
+		return
+	}
+	links := aw.Links
+	if aw.Reconnect != nil {
+		links = append(append([]json.RawMessage(nil), links...), aw.Reconnect.Rotations...)
+	}
+	known := parseRotations(p.Chain)
+	for _, raw := range links {
+		r, err := handshake.ParseRotation(raw)
+		if err != nil || r.Verify() != nil || handshake.KnownPrefix(known, []*handshake.Rotation{r}) == 1 ||
+			rejectedLink(p, r) || p.rejected(r.OldIK) || !seenRelevant(p, r.OldIK) || len(p.Seen) >= MaxSeen {
+			continue
+		}
+		dup := false
+		for _, s := range p.Seen {
+			if prev, err := handshake.ParseRotation(s); err == nil && bytes.Equal(prev.OldIK, r.OldIK) {
+				dup = true // one per old key (a different one was a conflict)
+			}
+		}
+		if dup {
+			continue
+		}
+		raw = r.Marshal()
+		p.Seen = append(p.Seen, raw)
+		if m.acct.measured != nil {
+			p.seenHeld = append(p.seenHeld, raw)
+		}
+		m.dirty = true
+	}
+}
+
 // chargedSeen is p's seen links that have been through the seen door: the
 // ones the accounts hold (§7.5).
 func chargedSeen(p *Peer) []json.RawMessage {
@@ -175,11 +234,17 @@ func (m *Manager) settleSeen(now time.Time) {
 				continue
 			}
 			var held, rest []json.RawMessage
+			inAnswer := m.answerLinks(p)
 			for _, raw := range p.Seen {
-				if heldSeen(p, raw) {
-					held = append(held, raw)
-				} else {
+				switch {
+				case !heldSeen(p, raw):
 					rest = append(rest, raw)
+				case slices.ContainsFunc(inAnswer, func(x json.RawMessage) bool { return bytes.Equal(x, raw) }):
+					// Held by a pending answer, followed at its hs.fin:
+					// kept there, and as seen only if it lapses
+					// (forgetAwaiting).
+				default:
+					held = append(held, raw)
 				}
 			}
 			p.Seen, p.seenHeld = rest, nil

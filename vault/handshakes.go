@@ -1350,6 +1350,23 @@ func (m *Manager) responderEstablish(p *Peer, aw *AwaitingHS, fr *handshake.FinR
 			m.audit(now, "hs_fin_dropped", p.ID)
 			return
 		}
+		for _, r := range all[n:] {
+			// §7.5: rule C again before the first is followed: a second
+			// successor may have arrived since the hs.init.
+			if rejectedLink(p, r) || p.rejected(r.OldIK) {
+				continue // refused below by Table B (rejected_ik)
+			}
+			if m.rotationConflictRec(p, r, false, now) {
+				fr.Epoch.Destroy()
+				for _, t := range aw.Issued {
+					m.revokeIssued(t, p.ID, now)
+				}
+				if p.Conflict == nil {
+					m.audit(now, "hs_fin_dropped", p.ID)
+				}
+				return
+			}
+		}
 		// Nothing is restarted beside the epoch this hs.fin establishes
 		// (the vault's own open handshakes are abandoned below). Strict F1
 		// runs with E the epoch the hs.init traveled under (§3.4.1
@@ -1455,6 +1472,22 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 			return
 		}
 		fresh, kem = all[n:], k
+		for _, r := range fresh {
+			// §7.5: rule C again before the first is followed: a second
+			// successor may have arrived since the hs.init (one the member
+			// dropped is refused).
+			if rejectedLink(p, r) || p.rejected(r.OldIK) {
+				continue // refused below by Table B (rejected_ik)
+			}
+			if m.rotationConflictRec(p, r, false, now) {
+				fr.Epoch.Destroy()
+				denyIssued()
+				if p.Conflict == nil {
+					m.audit(now, "reconnect_refused", p.ID)
+				}
+				return
+			}
+		}
 	}
 	// §3.4.2 RK8: rule U's checks that do not depend on the ik, rule T on
 	// the hs.init's token for the announced key's mailbox, and RK5's ik
@@ -2184,6 +2217,7 @@ func (m *Manager) forgetOutgoing(id string) {
 // snapshot wiped first.
 func (m *Manager) forgetAwaiting(id string) {
 	if aw := m.st.Awaiting[id]; aw != nil {
+		m.keepAnswerLinks(aw) // §7.5: its links are kept as seen when it ends without its hs.fin
 		aw.Resp.Wipe()
 		m.dropTermMark(aw) // §7.5: a mark in the evidence or spare term goes with its answer, however it ends
 	}

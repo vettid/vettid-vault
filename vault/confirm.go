@@ -491,7 +491,7 @@ func (m *Manager) queueConfirm(p *Peer, now time.Time) {
 		e.Token, e.CarriedTok = c.Standing.Token, true
 	}
 	if !m.queueReserved(p, e, now) {
-		m.audit(now, "confirm_not_taken", p.ID) // tried again at the next batch (reconfirm)
+		m.audit(now, "confirm_not_taken", p.ID) // tried again at its next message under the epoch before, or at 12 days (tickConfirm)
 		return
 	}
 	p.ConfirmAt = now

@@ -176,7 +176,7 @@ func (h managerHost) PriorIdentity(id string, ik []byte) bool {
 		return false
 	}
 	for _, raw := range p.Chain {
-		if r, err := handshake.ParseRotation(raw); err == nil && suite.EqualPublic(r.OldIK, ik) {
+		if r, err := handshake.ParseKnown(raw); err == nil && suite.EqualPublic(r.OldIK, ik) {
 			return true
 		}
 	}

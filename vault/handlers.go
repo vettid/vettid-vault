@@ -944,6 +944,9 @@ type Activity struct {
 	// member (§10.4.1, 0.23.0): asks of one connection within 10 minutes
 	// of the first form one batch, one feed item with `count`.
 	AskBatch bool
+	// Count (0.101.4), if more than 1, is how many messages this one
+	// activity stands for in a batched feed item.
+	Count int
 	// Batch, if set, batches feed items of this kind for one connection
 	// within Batch of the first into one item with `count` (card GC #6875:
 	// the "not delivered" notice, an hour).
@@ -981,6 +984,42 @@ type ActivitySink interface {
 // matches no request (§8.1).
 type ResponseObserver interface {
 	Response(s *Session, in *envelope.Inner) bool
+}
+
+// ReferralReturner is a policy feature that counts an agent's referrals:
+// ReferralNotHeld gives one back when the vault did not hold the request
+// it referred (§7.5: no room).
+type ReferralReturner interface {
+	ReferralNotHeld(s *Session)
+}
+
+// WithdrawMatcher is a feature that takes a contact's withdrawals (a grant
+// revoked, a share stopped, a challenge withdrawn, an introduction closed):
+// Withdraws reports whether typ is one of them and, if so, whether its body
+// names something the feature still holds for the sender. VAULT-MESSAGING
+// §7.5: a withdrawal that matches always passes the state's limit; one
+// that does not is dropped and leaves nothing. Called with no lock of the
+// feature's held.
+type WithdrawMatcher interface {
+	Withdraws(s *Session, typ string, body []byte) (is, matches bool)
+}
+
+// HeldAnswerFor reports whether the connection conn has a held answer of
+// type typ for ref (§10.4.1).
+func (s *Session) HeldAnswerFor(conn, typ, ref string) bool {
+	if s == nil || s.m == nil {
+		return false
+	}
+	p := s.m.st.Connections[conn]
+	if p == nil || p.Asks == nil {
+		return false
+	}
+	for _, h := range p.Asks.Held {
+		if h.Type == typ && h.Ref == ref {
+			return true
+		}
+	}
+	return false
 }
 
 // TickObserver is implemented by features with work that is due by the

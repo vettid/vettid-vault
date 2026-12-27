@@ -271,6 +271,15 @@ func (m *Manager) removeConnection(p *Peer, dir string, now time.Time) {
 	m.removingOwn = dir == "out"      // #6875: the member's own removal (NoticeOwnRemoval)
 	sent := m.removePeer(p, notice, now)
 	m.removingOwn = false
+	if dir == "out" && !NoticeOwnRemoval {
+		// 0.101.4 §8.3: an end noted before, still waiting for the settle,
+		// is not told after the member's own removal either.
+		for i := range m.outcomeEnds {
+			if m.outcomeEnds[i].peer == p.ID {
+				m.outcomeEnds[i].tell = nil
+			}
+		}
+	}
 	ref := ""
 	if notice != "" && !sent {
 		// The notice could not go (the current epoch demoted, the vault's

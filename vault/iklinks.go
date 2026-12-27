@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -387,12 +388,28 @@ func (m *Manager) followLinksF1(p *Peer, app []*handshake.Rotation, msgEpoch, f1
 	if len(app) == 0 {
 		return
 	}
-	for _, r := range app {
+	// §7.5: each link that verifies is followed in turn while there is
+	// room for it. The first that finds none is the refused link: kept as
+	// seen (the seen door, at the write), those after it not kept, and the
+	// connection is paused on the last key followed. All in this write.
+	n := 0
+	for ; n < len(app); n++ {
+		if !m.linkRoom(p, app[n:n+1]) {
+			break
+		}
+		r := app[n]
 		p.IK, p.KEM = append([]byte(nil), r.NewIK...), r.NewKEM.Bytes()
 		p.Chain = append(p.Chain, r.Marshal())
+		compactChain(p)    // the one before it is kept compact (§7.5)
+		dropSeenLink(p, r) // a followed link is no longer only seen, before the next door measures
 	}
-	pruneSeen(p) // a followed link is no longer only seen; irrelevant ones go
+	m.pruneSeen(p) // irrelevant ones go, once for the message
 	m.dirty = true
+	if n < len(app) {
+		m.keepRefusedLink(p, app[n:])
+		m.suspendStorage(p, now)
+		return
+	}
 	// Following a link abandons the pending epoch whose sig_R the link's
 	// old_ik made (the peer dropped that answer at its rotation, S5),
 	// unless the message traveled under it (it has just confirmed it).
@@ -538,26 +555,26 @@ func (m *Manager) f1Demote(p *Peer, app []*handshake.Rotation, msgEpoch []byte, 
 // is sealed to it when queued and never held unsealed (VAULT-MESSAGING §10.10, 0.90.15: the answer to call.start
 // and the call.offer to a device carry a TURN credential). Links demote connection epochs only, so a device's
 // current epoch is never demoted; should one be, its message is not sent rather than kept in the clear.
-func (m *Manager) holdDemoted(p *Peer, in *envelope.Inner, wake string) {
+func (m *Manager) holdDemoted(p *Peer, in *envelope.Inner, wake string) bool {
 	if te := m.registry[in.Type]; te != nil && te.spec.Ephemeral {
-		return // ephemeral: not sent
+		return false // ephemeral: not sent
 	}
 	if p.Kind != KindConnection {
 		m.note(m.now(), "device_message_not_held", p.ID)
-		return
+		return false
 	}
-	m.holdInner(p, in, wake)
+	return m.holdInner(p, in, wake)
 }
 
 // holdInner queues in, unsealed, as a held entry for p.
-func (m *Manager) holdInner(p *Peer, in *envelope.Inner, wake string) {
+func (m *Manager) holdInner(p *Peer, in *envelope.Inner, wake string) bool {
 	c := *in
 	c.Seq, c.Features = 0, nil
 	j, err := c.Marshal(envelope.ModeSealed)
 	if err != nil {
-		return
+		return false
 	}
-	m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Held: j, HeldExp: in.Exp, Wake: wake, InnerID: in.ID,
+	return m.queueDeposit(&OutboxEntry{PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Held: j, HeldExp: in.Exp, Wake: wake, InnerID: in.ID,
 		MessageID: deliverMessageID(in),
 		Type:      in.Type}, m.now())
 }
@@ -844,20 +861,26 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	m.quotaRefreshEnded(e)                 // a quota refresh's (#216): no answer can come
 	m.auditRef(now, reason, e.PeerID, ref) // ref: the message's inner id
 	m.dirty = true
-	if reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval {
-		return // the member's own removal: audited, not told (#7806)
-	}
-	if e.Unconfirmed {
-		// Told at its late deposit that it may not have been delivered: any
-		// end since is audited, not told again; "couldn't be delivered"
-		// would overstate it, as it may have arrived (lead, #7906).
-		return
-	}
+	// The member's own removal is audited, not told (#7806). One told at
+	// its late deposit that it may not have been delivered: any end since
+	// is audited, not told again; "couldn't be delivered" would overstate
+	// it, as it may have arrived (lead, #7906).
+	quiet := reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval || e.Unconfirmed
 	kind := NoticeNotDelivered
 	if reason == "undelivered_window" || e.Resend {
 		// (0.100.4 §8.3) An entry sent back by the peer's notice is told
 		// only that it may not have been delivered, whatever ends it.
 		kind = NoticeUnconfirmed
+	}
+	var tell *outcomeNotice
+	if !quiet {
+		tell = m.tellFor(e, typ, kind, ref)
+	}
+	// 0.101.4 §8.3 "Each message's outcome": a text message's outcome and
+	// notice are decided in one place (outcomeSettle); an ended connection
+	// stores only an untried one's not_delivered.
+	if m.outcomeEndTell(e, reason == "undelivered_removed", tell) || quiet {
+		return
 	}
 	m.notice(e, typ, kind, ref, now)
 }
@@ -881,6 +904,9 @@ func (m *Manager) unconfirmedLate(e *OutboxEntry, now time.Time) {
 		return
 	}
 	m.auditRef(now, "unconfirmed_late", e.PeerID, e.InnerID)
+	if m.outcomeUnconfirmed(e, typ, now) {
+		return // 0.101.4 §8.3: a text message's outcome and notice, in one place
+	}
 	m.notice(e, typ, NoticeUnconfirmed, e.InnerID, now)
 }
 
@@ -894,6 +920,12 @@ func (m *Manager) notice(e *OutboxEntry, typ, kind, ref string, now time.Time) {
 // inner id applied to once (none when once is empty). A drop record's ref
 // names its batch (its first dropped message), not each message in it.
 func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time.Time) {
+	m.noticeAsNamed(e, typ, kind, ref, once, noticeName(m.peer(e.PeerID)), now)
+}
+
+// noticeAsNamed is noticeAs with the connection's name as noted earlier
+// (its record may be gone by now: a removal).
+func (m *Manager) noticeAsNamed(e *OutboxEntry, typ, kind, ref, once, name string, now time.Time) {
 	p := m.peer(e.PeerID)
 	if (p != nil && p.Kind != KindConnection) || !memberMessage(e, typ) {
 		return
@@ -910,10 +942,9 @@ func (m *Manager) noticeAs(e *OutboxEntry, typ, kind, ref, once string, now time
 			return // (0.100.4 §8.3) told already, by another copy of the same inner id
 		}
 	}
-	// The connection's name as the vault has it now (its display name, else
-	// its first and last name: noticeName), so that the app can name a
-	// connection that is gone (vault-local: the feed only).
-	name := noticeName(p)
+	// The connection's name as noted (its display name, else its first and
+	// last name: noticeName), so that the app can name a connection that is
+	// gone (vault-local: the feed only).
 	m.record(Activity{Kind: kind, ConnectionID: e.PeerID, Name: name, Ref: ref, Feed: true, Batch: NoticeWindow}, now)
 }
 
@@ -1327,4 +1358,30 @@ func noticeName(p *Peer) string {
 	}
 	// Trimmed again after the cut, which may end on a space.
 	return strings.TrimSpace(truncateUTF8(strings.Join(parts, " "), 128))
+}
+
+// keepRefusedLink keeps refused[0], the first link no room was found to
+// follow (§7.5), as seen, as rule C keeps a link not followed; the seen
+// door is asked at the write (settleSeen). The links after it are not
+// kept: those kept since the last write go.
+func (m *Manager) keepRefusedLink(p *Peer, refused []*handshake.Rotation) {
+	first := refused[0].Marshal()
+	have := false
+	for _, raw := range p.Seen {
+		have = have || bytes.Equal(raw, first)
+	}
+	if !have && seenRelevant(p, refused[0].OldIK, m.answerLinks(p)...) && len(p.Seen) < MaxSeen {
+		p.Seen = append(p.Seen, first)
+		if m.acct.measured != nil {
+			p.seenHeld = append(p.seenHeld, first)
+		}
+	}
+	for _, r := range refused[1:] {
+		raw := r.Marshal()
+		if !heldSeen(p, raw) {
+			continue // through the door in an earlier write: it stays
+		}
+		p.Seen = slices.DeleteFunc(p.Seen, func(x json.RawMessage) bool { return bytes.Equal(x, raw) })
+		p.seenHeld = slices.DeleteFunc(p.seenHeld, func(x json.RawMessage) bool { return bytes.Equal(x, raw) })
+	}
 }

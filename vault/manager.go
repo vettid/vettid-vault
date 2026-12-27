@@ -58,6 +58,22 @@ var (
 type Options struct {
 	Store  store.Store
 	Sealer Sealer
+	// StateLimit replaces StateLimit (§7.5) when above 0 (tests).
+	StateLimit int
+	// StateCeiling replaces the ceiling C (§7.5) when above 0 (tests).
+	StateCeiling int
+	// StateMargin replaces the margin M (§7.5) when above 0 (tests).
+	StateMargin int
+	// StateBand replaces the own work's bound U (§7.5) when above 0 (tests).
+	StateBand int
+	// StateCopies replaces the copies' term (§7.5) when above 0 (tests).
+	StateCopies int
+	// StateEvidence replaces the evidence term (§7.5) when above 0 (tests).
+	StateEvidence int
+	// StateAudit replaces the audit log's term (§7.5) when above 0 (tests).
+	StateAudit int
+	// StateLinks replaces the link term (§7.5) when above 0 (tests).
+	StateLinks int
 	// Relay, if nil, is a ClientRelay built from the state's relay URL and
 	// key with HTTP as transport.
 	Relay func(baseURL string, key ed25519.PrivateKey) Relay
@@ -377,6 +393,9 @@ type Manager struct {
 	// noLinkRestart: followLinks runs inside handleResp, whose own
 	// handshake is about to make the new epoch: it restarts nothing.
 	noLinkRestart bool
+	// seenPrunes counts the full prunes of seen links (pruneSeen), for
+	// the tests that check a message's links cost one, not one each.
+	seenPrunes int
 	// reconfirm are the peers a batch held a message from under their
 	// confirmed epoch while it is not current: each gets hs.confirm again
 	// after the batch unless one is still in the outbox (§6.3.1).
@@ -447,10 +466,10 @@ type Manager struct {
 	featureNames map[string]bool
 
 	ephemeralSeen map[string]time.Time
-	rates         map[string]*rateWindow
-	requests      map[string]string    // our outstanding request inner id -> peer id
-	requestTypes  map[string]string    // ... -> type
-	quotaAsk      map[string]*quotaAsk // peer id -> its quota refreshes (memory: a restart asks again)
+	buckets       map[string]*peerBucket // §7.3 (0.101.2): in memory, full at each start
+	requests      map[string]string      // our outstanding request inner id -> peer id
+	requestTypes  map[string]string      // ... -> type
+	quotaAsk      map[string]*quotaAsk   // peer id -> its quota refreshes (memory: a restart asks again)
 	// volatile holds deposits that must never reach vault state (responses
 	// carrying secret values, TypeSpec.Volatile); drained after the
 	// durable outbox, dropped on failure or lock.
@@ -459,6 +478,9 @@ type Manager struct {
 	// memory only by inner id (0.97.0 §10.10, callheld.go); wiped at lock.
 	callMsgs map[string]*callMsg
 	dirty    bool
+	// outcomeEnds: real ends of a message's copies since the last write,
+	// stored by outcomeSettle (0.101.4 §8.3).
+	outcomeEnds []outcomeEnding
 
 	// transferAfter is the transfer request the current handler approved:
 	// the transfer completes after the handler returns (§6.7.1), outside
@@ -693,6 +715,44 @@ type Manager struct {
 	// only, a phone move's step 2). beginReplace refuses until a write
 	// catches up, since its header names the devices in memory.
 	stateBehind bool
+	// unsavedFails counts the writes refused in a row (§7.5: the wait
+	// grows with it); size is the state's measure.
+	unsavedFails int
+	nextWriteTry time.Time // §7.5: a batch's write is not tried before
+	size         stateSize
+	stateNoCache bool // §7.5: this request's answer is not kept for copies
+	gateCharge   int  // §7.5: what the gate took for this message
+	// gateChargeGrownOnly: the gate took it in the whole estimate only,
+	// not in the sender's part (a read, a keep past its quarter).
+	gateChargeGrownOnly bool
+	// admitting: the peer whose work admit has taken already (an
+	// identity's telling: its reconnect and rekey come with it).
+	admitting string
+	// acct: the state's accounts, measured at each write, and what the door
+	// took since (§7.5).
+	acct acctState
+	// class: the account of what the current code queues (withClass);
+	// unclassed counts entries queued with none (tests fail on it).
+	class          msgClass
+	unclassed      int
+	unclassedTypes []string // what had no class (tests)
+	notTaken       bool     // the door's last answer was "not taken"
+	// mintStrict: a peer's own token refresh is minting (§7.5: refused
+	// when its records are all still needed).
+	mintStrict bool
+	// innerMarkKept: the message being handled, from a device or an agent,
+	// left an inner mark (§7.5: its relay mark stays only then).
+	innerMarkKept bool
+	gateKeepPast  bool // §7.5: a keep request admitted past its sender's reserve
+	// heldBack: the senders a message of which was held back (§7.5), in
+	// memory: their later ones wait behind it, across batches, until it
+	// gets in or its lease and a margin have passed.
+	heldBack map[string]heldBackEntry
+	// stateTryWrite: the batch ran a request on the list of what still
+	// goes through that changes the state (a delete): its write is tried
+	// at once, backoff or not (§7.5).
+	stateTryWrite bool
+	lastOtherTry  time.Time // §7.5: the last write tried at once for a sender not the member's
 }
 
 // unlocked counts the managers in this process that hold a DEK.
@@ -985,7 +1045,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		opt:      o, now: o.Now, st: st, hdr: hdr, dek: dek,
 		sessions: map[string]*handshake.Keyring{}, reqEpochs: map[string]*handshake.Epoch{},
 		awaiting: map[string]*handshake.Responder{}, outgoing: map[string]*handshake.Initiator{},
-		ephemeralSeen: map[string]time.Time{}, rates: map[string]*rateWindow{}, requests: map[string]string{}, requestTypes: map[string]string{},
+		ephemeralSeen: map[string]time.Time{}, requests: map[string]string{}, requestTypes: map[string]string{},
 		unlockID: newUnlockID(),
 		runWake:  make(chan struct{}),
 	}
@@ -1028,6 +1088,7 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		}
 		m.addFeature(f)
 	}
+	m.outcomeOpened() // 0.101.4 §8.3: the fact on every waiting text message after an unclean load
 	// Audited once per opening of the state (an unlock, a recovery open),
 	// by the features that record activity. The audit log is Required:
 	// when it does not read, nothing is opened and nothing recorded.
@@ -1046,6 +1107,13 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 
 func (st *State) init() {
 	st.Relay.seqs()
+	// §7.5: a state from before compact followed links keeps every one but
+	// the newest compact from its first load.
+	for _, p := range st.Connections {
+		if p != nil {
+			compactChain(p)
+		}
+	}
 	// Any waiting session-mode deposit may have reached the relay:
 	//   - card GC #6875: not a clean end (a crash after a deposit the relay
 	//     accepted, before the write that stored its Tried);
@@ -1298,14 +1366,26 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		}
 		return ErrLocked
 	}
+	m.noteRetiredCapped(m.now()) // §7.5: counted without the contact
+	m.settleSeen(m.now())        // §7.5: the seen door, for the links kept since the last write
+	// 0.101.4 §8.3: outcomes once no copy of the message is open; last, so
+	// that a message the seen door's pause ended has its outcome in this write.
+	m.outcomeSettle(m.now())
 	m.stateWritten = false
 	err := m.persistState(ctx, create)
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {
 		m.dropVolatile()
 		m.stateBehind = true
+		if m.unsavedFails == 0 && m.st != nil {
+			// §7.5: the host hears of a refused write at once.
+			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
+		}
+		m.unsavedFails++
+		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
 	}
 	if m.stateWritten {
 		m.stateBehind = false
+		m.unsavedFails = 0
 		m.wipeOldIdentity()
 	}
 	return err
@@ -1376,6 +1456,7 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 		m.st.StateSeq--
 		return err
 	}
+	m.measureState(pt) // §7.5: the state's measure, exact at each write
 	// Step 2 of a DEK replacement (§11.14.2): the state under DEK_1.
 	dek, ver := m.dek, m.hdr.DEKVersion
 	if r := m.repl; r != nil {

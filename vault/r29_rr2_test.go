@@ -142,9 +142,9 @@ func TestR29RR2HandleRespConflictReturnLeaksTokens(t *testing.T) {
 	f.startCopy(1, snap)
 	f.rotate(2) // the copy: ik0 -> ik1'
 	f.lose(2, 0, kRotate)
-	f.deliver(2, 0, kHSInit) // Seen: ik0 -> ik1'
-	if len(f.p(0).Seen) == 0 {
-		t.Fatal("setup: no seen link")
+	f.deliver(2, 0, kHSInit) // kept: ik0 -> ik1', held by the rekey's answer
+	if q := f.m(0); len(f.p(0).Seen) == 0 && len(q.answerLinks(f.p(0))) == 0 {
+		t.Fatal("setup: no kept link")
 	}
 	f.rotate(1) // the original: ik0 -> ik1
 	f.lose(1, 0, kAny)

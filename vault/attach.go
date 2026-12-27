@@ -790,18 +790,8 @@ func (h managerHost) AttachStatus(s *Session, body []byte) error {
 	m := h.m
 	now := m.attNow()
 	conn := s.from.ID
-	o, err := strictjson.ParseObject(body)
-	if err != nil {
-		return m.attMalformed(conn, now)
-	}
-	msgID, err1 := o.String("message_id")
-	st, err2 := o.String("status")
-	at, err3 := o.String("at")
-	reason, hasReason, err4 := o.OptString("reason")
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || !envelope.ValidULID(msgID) || hasReason && (reason == "" || len(reason) > 32) {
-		return m.attMalformed(conn, now)
-	}
-	if _, err := envelope.ParseTS(at); err != nil {
+	msgID, st, reason, ok := parseAttStatus(body)
+	if !ok {
 		return m.attMalformed(conn, now)
 	}
 	switch st {
@@ -815,7 +805,7 @@ func (h managerHost) AttachStatus(s *Session, body []byte) error {
 			return nil
 		}
 		if st == StatusStored {
-			if e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed {
+			if attStoredApplies(e) {
 				e.LatePending = false
 				m.attSet(e, AttDelivered, "", now)
 			}
@@ -843,6 +833,32 @@ func (h managerHost) AttachStatus(s *Session, body []byte) error {
 		return m.attMalformed(conn, now)
 	}
 	return nil
+}
+
+// parseAttStatus parses a message.attachment.status body strictly: its
+// message_id, status and reason ("" when absent).
+func parseAttStatus(body []byte) (msgID, st, reason string, ok bool) {
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return "", "", "", false
+	}
+	msgID, err1 := o.String("message_id")
+	st, err2 := o.String("status")
+	at, err3 := o.String("at")
+	reason, hasReason, err4 := o.OptString("reason")
+	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || !envelope.ValidULID(msgID) || hasReason && (reason == "" || len(reason) > 32) {
+		return "", "", "", false
+	}
+	if _, err := envelope.ParseTS(at); err != nil {
+		return "", "", "", false
+	}
+	return msgID, st, reason, true
+}
+
+// attStoredApplies reports whether a stored status makes e delivered:
+// one still sending, or failed(unconfirmed) (§10.5.1).
+func attStoredApplies(e *AttEntry) bool {
+	return e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed
 }
 
 func (m *Manager) attMalformed(conn string, _ time.Time) error {

@@ -252,10 +252,18 @@ func (f *Feature) historyDelete(s *vault.Session, body []byte) (json.RawMessage,
 	if err != nil {
 		return nil, err
 	}
+	// through: the newest sample's time as the vault listed it to the
+	// member (VAULT-MESSAGING §7.5): a copy run again later deletes nothing
+	// recorded after it (one that arrived late with an older time can go).
+	o, _ := strictjson.ParseObject(body)
+	upto, has, err := optTS(o, "through")
+	if err != nil || !has {
+		return nil, errBad
+	}
 	kept := f.d.Log[:0]
 	deleted := 0
 	for _, p := range f.d.Log {
-		if r.in(p.At) {
+		if r.in(p.At) && !p.At.After(upto) {
 			deleted++
 			continue
 		}

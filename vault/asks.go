@@ -586,7 +586,12 @@ func (m *Manager) sendHeldAnswers(now time.Time) {
 			continue
 		}
 		for _, h := range due {
-			m.sendTo(p, h.Type, h.Body, now)
+			if m.sendTo(p, h.Type, h.Body, now) == "" && m.notTaken {
+				// §7.5: no room now: kept, sent again at the next
+				// housekeeping (until its exp).
+				p.Asks.Held = append(p.Asks.Held, h)
+				m.dirty = true
+			}
 		}
 	}
 }

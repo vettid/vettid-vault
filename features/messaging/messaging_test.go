@@ -134,7 +134,7 @@ func TestListPagesByBytes(t *testing.T) {
 			t.Fatalf("next_before %s, oldest %s", *p.NextBefore, ps[0])
 		}
 		// The next message would not have fitted.
-		if n+len(msgJSON("c1", f.convs["c1"][0]))+1 <= PageBytes {
+		if n+len(f.msgJSON(nil, "c1", f.convs["c1"][0]))+1 <= PageBytes {
 			t.Fatalf("page of %d bytes stopped early", n)
 		}
 		body = `{"connection_id":"c1","limit":500,"before":"` + *p.NextBefore + `"}`
@@ -184,7 +184,7 @@ func TestListAtLeastOne(t *testing.T) {
 	// The largest possible message (every character escaped) fits the
 	// real budget with room to spare.
 	m := &Message{ID: ids[0], Dir: DirOut, Text: strings.Repeat("\x01", MaxText), SentAt: time.Now(), Delivered: true, Read: true}
-	if n := len(msgJSON("c1", m)) + len(`{"messages":[]}`) + nextBeforeLen(ids[0]); n > PageBytes {
+	if n := len(msgView("c1", m, nil, "")) + len(`{"messages":[]}`) + nextBeforeLen(ids[0]); n > PageBytes {
 		t.Fatalf("largest message: %d bytes", n)
 	}
 }
@@ -326,5 +326,143 @@ func TestDeleteTellsTheKeepOutgoingOnly(t *testing.T) {
 	}
 	if len(h.deleted) != 1 || h.deleted[0] != "c1/out-1" {
 		t.Fatalf("KeptDeleted calls: %v", h.deleted)
+	}
+}
+
+// §7.5: Save encodes the conversations exactly as json.Marshal does, and
+// each conversation's size is what it adds to that encoding.
+func TestSaveSizesMatchTheEncoder(t *testing.T) {
+	f := New()
+	f.convs["c2"] = []*Message{{ID: "m1", Dir: DirIn, Text: "<&> " + strings.Repeat("x", 300)}}
+	f.convs["c1"] = []*Message{{ID: "m2", Dir: DirOut, Text: "hi"}, {ID: "m3", Dir: DirIn, Text: "\x01"}}
+	f.convs["c3"] = nil
+	got, err := f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.Marshal(stored{V: storedV, Convs: f.convs, Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
+	if string(got) != string(want) {
+		t.Fatalf("Save %s\nwant %s", got, want)
+	}
+	convs, _ := json.Marshal(f.convs) // the conversations, within the stored form
+	sum := 2 + len(f.convs) - 1       // braces and commas
+	for c, n := range f.ConnSizes() {
+		one, _ := json.Marshal(map[string][]*Message{c: f.convs[c]})
+		if n != len(one)-2 {
+			t.Fatalf("%s: size %d, encoded %d", c, n, len(one)-2)
+		}
+		sum += n
+	}
+	if sum != len(convs) {
+		t.Fatalf("sizes sum to %d, the conversations' encoding is %d", sum, len(convs))
+	}
+}
+
+// §7.5 "Deleting": message.delete without a message_id deletes the whole
+// conversation, also one with a connection already removed, telling the
+// vault of each sent message's delete; not for an agent; an unknown one is
+// not_found.
+func TestDeleteWholeConversation(t *testing.T) {
+	f := New()
+	f.convs["gone"] = []*Message{{ID: "out-1", Dir: DirOut}, {ID: "in-1", Dir: DirIn}, {ID: "out-2", Dir: DirOut}}
+	f.convs["kept"] = []*Message{{ID: "k", Dir: DirIn}}
+	h := &keptHost{}
+	del := func(conn, kind string) error {
+		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"` + conn + `","through":"out-2"}`)}
+		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: kind}, time.Now(), in)
+		_, err := f.Handle(context.Background(), s, in)
+		return err
+	}
+	if err := del("gone", vault.KindAgent); err == nil || f.convs["gone"] == nil {
+		t.Fatal("an agent deleted a whole conversation")
+	}
+	if err := del("gone", vault.KindApp); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.convs["gone"]; ok || len(f.convs["kept"]) != 1 {
+		t.Fatal("the conversation not deleted, or another one touched")
+	}
+	if strings.Join(h.deleted, ",") != "gone/out-1,gone/out-2" {
+		t.Fatalf("KeptDeleted calls: %v", h.deleted)
+	}
+	if err := del("gone", vault.KindApp); err == nil {
+		t.Fatal("a conversation that is not there deleted")
+	}
+}
+
+// attHost records the vault's AttachErase calls (the rest of the
+// attachment host is not used here).
+type attHost struct {
+	keptHost
+	vault.AttachmentHost
+	erased []string
+}
+
+func (h *attHost) AttachErase(_ *vault.Session, attID string) { h.erased = append(h.erased, attID) }
+
+// §7.5: deleting a whole conversation erases its stored attachments.
+func TestDeleteWholeConversationErasesAttachments(t *testing.T) {
+	f := New()
+	f.convs["c1"] = []*Message{{ID: "m1", Dir: DirIn, AttID: "a1"}, {ID: "m2", Dir: DirOut}, {ID: "m3", Dir: DirOut, AttID: "a3"}}
+	h := &attHost{}
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: "message.delete", TS: time.Now(), Body: []byte(`{"connection_id":"c1","through":"m3"}`)}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, time.Now(), in)
+	if _, err := f.Handle(context.Background(), s, in); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(h.erased, ",") != "a1,a3" {
+		t.Fatalf("erased %v", h.erased)
+	}
+}
+
+// A deleted message is gone at once for message.get and message.read,
+// whatever deleted it: the whole conversation, part of it (through), or
+// the one message. The index by message id is built before the delete.
+func TestDeletedGoneFromTheIndex(t *testing.T) {
+	ids := []string{"01JB2Z6V9K3M4N5P6Q7R8S0A01", "01JB2Z6V9K3M4N5P6Q7R8S0A02", "01JB2Z6V9K3M4N5P6Q7R8S0A03"}
+	call := func(f *Feature, h *keptHost, typ, body string) error {
+		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: typ, TS: time.Now(), Body: []byte(body)}
+		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, time.Now(), in)
+		_, err := f.Handle(context.Background(), s, in)
+		return err
+	}
+	cases := []struct {
+		name string
+		body string
+		gone []string
+	}{
+		{"the whole conversation", `{"connection_id":"c1","through":"` + ids[2] + `"}`, ids},
+		{"part of it", `{"connection_id":"c1","through":"` + ids[1] + `"}`, ids[:2]},
+		{"one message", `{"connection_id":"c1","message_id":"` + ids[1] + `"}`, ids[1:2]},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, h := New(), &keptHost{}
+			f.convs["c1"] = []*Message{{ID: ids[0], Dir: DirIn}, {ID: ids[1], Dir: DirIn}, {ID: ids[2], Dir: DirIn}}
+			for _, id := range ids {
+				if f.find("c1", id) == nil {
+					t.Fatal("setup: not indexed")
+				}
+			}
+			if err := call(f, h, "message.delete", c.body); err != nil {
+				t.Fatal(err)
+			}
+			gone := map[string]bool{}
+			for _, id := range c.gone {
+				gone[id] = true
+			}
+			for _, id := range ids {
+				body := `{"connection_id":"c1","message_id":"` + id + `"}`
+				for _, typ := range []string{"message.get", "message.read"} {
+					err := call(f, h, typ, body)
+					if gone[id] && err == nil {
+						t.Fatalf("%s found the deleted %s", typ, id)
+					}
+					if !gone[id] && err != nil {
+						t.Fatalf("%s lost the kept %s: %v", typ, id, err)
+					}
+				}
+			}
+		})
 	}
 }

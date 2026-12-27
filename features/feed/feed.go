@@ -33,6 +33,20 @@ const (
 	MaxGuideTitle   = 256
 	MaxGuideMessage = 4096
 	MaxGuideVersion = 1 << 31
+	// MaxGuideIDs bounds the guide versions kept (state.Guides): past it,
+	// those of guides no longer in the feed go first.
+	MaxGuideIDs = 256
+	// feedSlack is kept free below vault.FeedTerm for the part's key and
+	// the state's own fields.
+	feedSlack = 1 << 10
+	// feedLowWater: a size prune drops this much below the term, so that
+	// the adds after it are not each measured again.
+	feedLowWater = 128 << 10
+	// addMargin bounds what an added item adds besides itself (its comma,
+	// a guide version, a batch); changeMargin what any other change adds
+	// (a status, a count, a ref of the same kind).
+	addMargin    = 512
+	changeMargin = 128
 )
 
 // Statuses.
@@ -96,10 +110,15 @@ type state struct {
 type Feature struct {
 	mu sync.Mutex
 	st state
+	// measured is the part's size as stored at its last full measure, -1
+	// for none yet; grown bounds from above what changed since (an added
+	// item as stored and a margin, a small change's margin). A full
+	// measure is taken only when the two could reach the term.
+	measured, grown int
 }
 
 // New returns an empty feed.
-func New() *Feature { return &Feature{st: state{Guides: map[string]uint64{}}} }
+func New() *Feature { return &Feature{st: state{Guides: map[string]uint64{}}, measured: -1} }
 
 var owners = []string{vault.KindApp, vault.KindDesktop}
 
@@ -135,13 +154,30 @@ func (f *Feature) Load(data json.RawMessage) error {
 		st.Guides = map[string]uint64{}
 	}
 	f.st = st
+	f.measured, f.grown = -1, 0
 	return nil
 }
 
-// Save implements vault.Feature.
+// Save implements vault.Feature. What it returns is what the vault
+// measures against the feed's term (§7.5), so it is measured exactly here,
+// whatever changed it (an update, a batch, a load): past the term, items
+// are dropped first (fit).
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// What is kept besides the items is bounded first (an older part may
+	// hold more guide versions than kept), whatever the size: it never
+	// costs an item.
+	f.pruneBatches(time.Time{})
+	f.pruneGuides()
+	b, err := json.Marshal(f.st)
+	if err != nil || len(b) <= vault.FeedTerm-feedSlack {
+		if err == nil {
+			f.measured, f.grown = len(b), 0
+		}
+		return b, err
+	}
+	f.fit(len(b))
 	return json.Marshal(f.st)
 }
 
@@ -166,13 +202,16 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	case a.Batch > 0:
 		key = a.Kind + "|" + a.ConnectionID
 	}
-	if key != "" && f.batched(s, key, a.Ref) {
+	if key != "" && f.batched(s, key, a.Ref, a.Count) {
 		return
 	}
 	if a.Replace != "" && a.Key != "" && a.ConnectionID != "" && f.replaced(s, a, p) {
 		return
 	}
 	it := &Item{Kind: a.Kind, Priority: p, ConnectionID: a.ConnectionID, Name: a.Name, DeviceID: a.DeviceID, Ref: a.Ref, Key: a.Key}
+	if a.Count > 1 {
+		it.Count = a.Count // (0.101.4) one activity for several messages
+	}
 	f.add(s, it)
 	if key != "" {
 		if f.st.Batches == nil {
@@ -183,6 +222,7 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 			w = a.Batch
 		}
 		f.st.Batches[key] = &Batch{ItemID: it.ID, Start: it.At, Window: w, WhileActive: a.BatchWhileActive}
+		f.grown += len(key) + 256 // stored after add's measure
 	}
 }
 
@@ -190,7 +230,7 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 // ask within 10 minutes of the batch's first updates the batch's item (a
 // new seq, the same item_id, count) instead of creating one; it reports
 // false when no batch is open (none, ended, or its item deleted).
-func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
+func (f *Feature) batched(s *vault.Session, conn, ref string, n int) bool {
 	now := s.Now()
 	for c, b := range f.st.Batches {
 		w := b.Window
@@ -216,8 +256,9 @@ func (f *Feature) batched(s *vault.Session, conn, ref string) bool {
 	if it.Count < 1 {
 		it.Count = 1
 	}
-	it.Count++
+	it.Count += max(n, 1)
 	f.st.Seq++
+	f.grown += changeMargin
 	it.Seq = f.st.Seq
 	s.NotifyAllDevices("sync.event", strictjson.NewBuilder().String("kind", "feed.updated").String("item_id", it.ID).
 		Uint("seq", it.Seq).Bytes())
@@ -248,7 +289,9 @@ func (f *Feature) replaced(s *vault.Session, a vault.Activity, priority string) 
 	f.st.Items = append(append(f.st.Items[:at:at], f.st.Items[at+1:]...), it)
 	f.endWhileActive(it.ID)
 	f.st.Seq++
+	f.grown += changeMargin
 	it.Kind, it.Priority, it.Ref = a.Kind, priority, a.Ref
+	f.grown += len(a.Kind) + len(priority) + len(a.Ref) + 64 // its fields as replaced, whatever their length
 	it.Seq, it.At, it.Status = f.st.Seq, s.Now().UTC().Truncate(time.Millisecond), StatusActive
 	s.NotifyAllDevices("feed.event", ItemJSON(it))
 	return true
@@ -267,12 +310,23 @@ func (f *Feature) endWhileActive(itemID string) {
 func (f *Feature) add(s *vault.Session, it *Item) {
 	now := s.Now().UTC().Truncate(time.Millisecond)
 	f.st.Seq++
+	f.grown += changeMargin
 	it.ID, it.Seq, it.At, it.Status = s.NewID(), f.st.Seq, now, StatusActive
 	f.st.Items = append(f.st.Items, it)
+	if b, err := json.Marshal(it); err == nil {
+		f.grown += len(b) + addMargin // its comma, a guide version, a batch
+	}
 	f.prune(now, s.Settings().FeedRetention())
 	s.NotifyAllDevices("feed.event", ItemJSON(it))
 }
 
+// prune drops items past MaxItems or the retention, then bounds what is
+// kept besides them, then drops items until the feed's part, as stored,
+// fits vault.FeedTerm (§7.5): the least needed first (deleted, then read
+// or archived, then guides, then the rest, and active high or urgent
+// items last), the oldest first within each. The newest item is never
+// dropped for size: one item always fits. Once over, it drops to
+// feedLowWater below the term.
 func (f *Feature) prune(now time.Time, keep time.Duration) {
 	i := 0
 	for i < len(f.st.Items) && (len(f.st.Items)-i > MaxItems || now.Sub(f.st.Items[i].At) > keep) {
@@ -280,6 +334,126 @@ func (f *Feature) prune(now time.Time, keep time.Duration) {
 	}
 	if i > 0 {
 		f.st.Items = append([]*Item(nil), f.st.Items[i:]...)
+	}
+	f.pruneBatches(now)
+	f.pruneGuides()
+	if f.measured >= 0 && f.measured+f.grown <= vault.FeedTerm-feedSlack {
+		return // cannot have reached the term since the last measure
+	}
+	f.fit(f.size())
+}
+
+// fit drops items, when the part measured n bytes as stored and that is
+// past the term, until it is feedLowWater below the term (§7.5).
+func (f *Feature) fit(n int) {
+	if n <= vault.FeedTerm-feedSlack {
+		return
+	}
+	for f.size() > vault.FeedTerm-feedSlack-feedLowWater && len(f.st.Items) > 1 {
+		f.dropForSize()
+	}
+}
+
+// size is the feed's part as stored.
+// It also records the measure (measured, grown).
+func (f *Feature) size() int {
+	b, err := json.Marshal(f.st)
+	if err != nil {
+		return 0
+	}
+	f.measured, f.grown = len(b), 0
+	return len(b)
+}
+
+// dropRank orders items for dropping by size: lower goes first.
+func dropRank(it *Item) int {
+	switch {
+	case it.Status == StatusDeleted:
+		return 0
+	case it.Status != StatusActive:
+		return 1
+	case it.Kind == "guide":
+		return 2
+	case it.Priority == "high" || it.Priority == "urgent":
+		return 4
+	}
+	return 3
+}
+
+// dropForSize drops items, the least needed and oldest first, never the
+// newest, until the feed fits its term or one item is left. Sizes are
+// counted per item, so a large feed is not encoded once per item dropped.
+func (f *Feature) dropForSize() {
+	over := f.size() - (vault.FeedTerm - feedSlack - feedLowWater)
+	last := len(f.st.Items) - 1
+	drop := map[*Item]bool{}
+	for rank := 0; rank <= 4 && over > 0; rank++ {
+		for _, it := range f.st.Items[:last] {
+			if over <= 0 {
+				break
+			}
+			if dropRank(it) != rank {
+				continue
+			}
+			if b, err := json.Marshal(it); err == nil {
+				over -= len(b) + 1 // its comma
+			}
+			drop[it] = true
+		}
+	}
+	kept := f.st.Items[:0]
+	for _, it := range f.st.Items {
+		if !drop[it] {
+			kept = append(kept, it)
+		}
+	}
+	f.st.Items = kept
+	f.pruneBatches(time.Time{})
+}
+
+// pruneBatches drops open batches whose item is gone, deleted or (with
+// now) past its window, so that there are never more batches than items.
+func (f *Feature) pruneBatches(now time.Time) {
+	for k, b := range f.st.Batches {
+		w := b.Window
+		if w <= 0 {
+			w = vault.AskBatchWindow
+		}
+		it := f.find(b.ItemID)
+		if it == nil || it.Status == StatusDeleted || !now.IsZero() && !now.Before(b.Start.Add(w)) {
+			delete(f.st.Batches, k)
+		}
+	}
+}
+
+// pruneGuides bounds the guide versions kept to MaxGuideIDs: past it,
+// those of guides with no item in the feed go first, in id order. A
+// guide forgotten so is shown again if a device syncs it again.
+func (f *Feature) pruneGuides() {
+	if len(f.st.Guides) <= MaxGuideIDs {
+		return
+	}
+	shown := map[string]bool{}
+	for _, it := range f.st.Items {
+		if it.Kind == "guide" && it.Status != StatusDeleted {
+			shown[it.Ref] = true
+		}
+	}
+	ids := make([]string, 0, len(f.st.Guides))
+	for id := range f.st.Guides {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b string) int {
+		if shown[a] != shown[b] {
+			if shown[a] {
+				return 1
+			}
+			return -1
+		}
+		return strings.Compare(a, b)
+	})
+	for _, id := range ids[:len(ids)-MaxGuideIDs] {
+		delete(f.st.Guides, id)
 	}
 }
 
@@ -358,6 +532,7 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 			it.Priority = u.Priority
 		}
 		f.st.Seq++
+		f.grown += changeMargin
 		it.Seq = f.st.Seq
 		s.SyncEvent("feed.updated", strictjson.NewBuilder().String("item_id", it.ID).Uint("seq", it.Seq).Bytes())
 		return ItemJSON(it), nil
@@ -371,6 +546,7 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 			return nil, errNotFound
 		}
 		f.st.Seq++
+		f.grown += changeMargin
 		it.Status, it.Seq, it.Title, it.Body = StatusDeleted, f.st.Seq, "", ""
 		s.SyncEvent("feed.deleted", strictjson.NewBuilder().String("item_id", it.ID).Uint("seq", it.Seq).Bytes())
 		return nil, nil

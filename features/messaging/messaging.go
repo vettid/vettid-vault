@@ -3,8 +3,10 @@
 package messaging
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"sort"
 	"sync"
 	"time"
 
@@ -48,6 +50,19 @@ type Message struct {
 	// Refused is an incoming attachment refused on arrival, which has no
 	// index entry: its device view, failed with its reason.
 	Refused *RefusedAtt `json:"refused,omitempty"`
+	// Tried is a sent text message's fact (0.101.4 §8.3 "Each message's
+	// outcome"): a copy of it may have reached the relay. Set once, never
+	// cleared.
+	Tried bool `json:"tried,omitempty"`
+	// Outcome is its stored outcome, final until a receipt:
+	// not_delivered, not_confirmed or refused.
+	Outcome string `json:"outcome,omitempty"`
+	// Deadline is set when a 201 came more than an hour after SentAt: that
+	// 201 plus ConfirmWindow. Otherwise the deadline is SentAt plus it.
+	Deadline time.Time `json:"deadline,omitzero"`
+	// Told is the deadline for which the computed case told the member of
+	// it (a message is told at most once per deadline).
+	Told time.Time `json:"told,omitzero"`
 }
 
 // RefusedAtt is what is kept of an attachment refused on arrival.
@@ -72,10 +87,42 @@ func (m *Message) hiddenFromAgents() bool { return m.hasAttachment() && m.Text =
 type Feature struct {
 	mu    sync.Mutex
 	convs map[string][]*Message // connection id -> messages, in arrival order
+	// confirmed is each connection's confirmed_through (0.101.4 §8.3).
+	confirmed map[string]time.Time
+	// told is when each connection's computed case last made a feed item.
+	told map[string]time.Time
+	// upgrade: loaded from a state before 0.101.4; each connection's
+	// confirmed_through starts at the first time the feature is used.
+	// Stored until then, so that a write before it does not lose it.
+	upgrade bool
+	// next (not stored) is, per connection, the earliest deadline of an
+	// open message not yet covered, as last found: confirmed_through
+	// moving short of it covers nothing, so no scan.
+	next map[string]time.Time
+	// byID (not stored) indexes each chat's messages by id: a lookup in a
+	// removal or an outcome hook holds the vault's lock (§8.3).
+	byID map[string]map[string]*Message
+	// sizes (not stored) is each conversation's stored size, as last
+	// saved (§7.5).
+	sizes map[string]int
 }
 
 // New returns an empty messaging feature.
-func New() *Feature { return &Feature{convs: map[string][]*Message{}} }
+func New() *Feature {
+	return &Feature{convs: map[string][]*Message{}, confirmed: map[string]time.Time{}, told: map[string]time.Time{}}
+}
+
+// stored is the feature's part from 0.101.4; before it, the part was the
+// conversations alone.
+type stored struct {
+	V         int                   `json:"v"`
+	Convs     map[string][]*Message `json:"convs"`
+	Confirmed map[string]time.Time  `json:"confirmed_through,omitempty"`
+	Told      map[string]time.Time  `json:"told,omitempty"`
+	Upgrade   bool                  `json:"upgrade,omitempty"`
+}
+
+const storedV = 2
 
 var (
 	owners = []string{vault.KindApp, vault.KindDesktop}
@@ -156,11 +203,35 @@ func getShapeOK(body []byte) bool {
 func (f *Feature) Load(data json.RawMessage) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	var st stored
+	if err := json.Unmarshal(data, &st); err == nil && st.V == storedV {
+		f.convs, f.confirmed, f.told, f.upgrade, f.next, f.byID = st.Convs, st.Confirmed, st.Told, st.Upgrade, nil, nil
+		if f.convs == nil {
+			f.convs = map[string][]*Message{}
+		}
+		if f.confirmed == nil {
+			f.confirmed = map[string]time.Time{}
+		}
+		if f.told == nil {
+			f.told = map[string]time.Time{}
+		}
+		return nil
+	}
 	c := map[string][]*Message{}
 	if err := json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	f.convs = c
+	// A state from before 0.101.4: the fact is set on every outgoing
+	// message without a receipt, and confirmed_through starts now, so that
+	// older messages make no feed item.
+	for _, ms := range c {
+		for _, m := range ms {
+			if m.Dir == DirOut && !m.Delivered && !m.Read {
+				m.Tried = true
+			}
+		}
+	}
+	f.convs, f.confirmed, f.told, f.upgrade, f.next, f.byID = c, map[string]time.Time{}, map[string]time.Time{}, true, nil, nil
 	return nil
 }
 
@@ -168,7 +239,62 @@ func (f *Feature) Load(data json.RawMessage) error {
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return json.Marshal(f.convs)
+	// Each conversation is encoded once, in the encoder's order (keys
+	// sorted), and its size kept for the state's budget (§7.5); the part
+	// is the stored form from 0.101.4 around them.
+	keys := make([]string, 0, len(f.convs))
+	for k := range f.convs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	sizes := make(map[string]int, len(keys))
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, k := range keys {
+		kb, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		cb, err := json.Marshal(f.convs[k])
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.Write(kb)
+		b.WriteByte(':')
+		b.Write(cb)
+		sizes[k] = len(kb) + len(cb) + 1 // "key":conversation
+	}
+	b.WriteByte('}')
+	out, err := json.Marshal(storedRaw{V: storedV, Convs: b.Bytes(), Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
+	if err != nil {
+		return nil, err
+	}
+	f.sizes = sizes
+	return out, nil
+}
+
+// storedRaw is stored with its conversations already encoded (Save).
+type storedRaw struct {
+	V         int                  `json:"v"`
+	Convs     json.RawMessage      `json:"convs"`
+	Confirmed map[string]time.Time `json:"confirmed_through,omitempty"`
+	Told      map[string]time.Time `json:"told,omitempty"`
+	Upgrade   bool                 `json:"upgrade,omitempty"`
+}
+
+// ConnSizes implements vault.ConnSizer: each conversation's stored size,
+// as last saved (§7.5).
+func (f *Feature) ConnSizes() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.sizes))
+	for k, n := range f.sizes {
+		out[k] = n
+	}
+	return out
 }
 
 var errBad = vault.NewError("bad_request", "")
@@ -178,6 +304,7 @@ var errNotFound = vault.NewError("not_found", "")
 func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner) (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.upgraded(s)
 	o, err := strictjson.ParseObject(in.Body)
 	if err != nil {
 		return nil, errBad
@@ -213,22 +340,60 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 }
 
 func (f *Feature) find(conn, id string) *Message {
-	for _, m := range f.convs[conn] {
-		if m.ID == id {
-			return m
-		}
+	if f.byID == nil {
+		f.reindex()
 	}
-	return nil
+	return f.byID[conn][id]
 }
 
-func msgJSON(conn string, m *Message) []byte { return msgView(conn, m, nil) }
+// reindex builds the index by message id (find), at a load.
+func (f *Feature) reindex() {
+	f.byID = map[string]map[string]*Message{}
+	for conn, ms := range f.convs {
+		for _, m := range ms {
+			f.index(conn, m)
+		}
+	}
+}
+
+// unindex takes a deleted message out of the index by message id, and
+// the chat's next deadline, which it may have set, is found again: every
+// removal of a message goes through it.
+func (f *Feature) unindex(conn, id string) {
+	if f.byID != nil {
+		delete(f.byID[conn], id)
+		if len(f.byID[conn]) == 0 {
+			delete(f.byID, conn)
+		}
+	}
+	delete(f.next, conn)
+}
+
+// index adds m to the index by message id.
+func (f *Feature) index(conn string, m *Message) {
+	if f.byID == nil {
+		f.reindex()
+		return // m is in convs already
+	}
+	if f.byID[conn] == nil {
+		f.byID[conn] = map[string]*Message{}
+	}
+	f.byID[conn][m.ID] = m
+}
+
+func (f *Feature) msgJSON(s *vault.Session, conn string, m *Message) []byte {
+	return msgView(conn, m, nil, f.outcomeOf(s, conn, m))
+}
 
 // msgView renders a message.new body; att, if set, is its attachment's
-// device view (§10.5.1).
-func msgView(conn string, m *Message, att []byte) []byte {
+// device view (§10.5.1); outcome, if set, is its outcome (0.101.4).
+func msgView(conn string, m *Message, att []byte, outcome string) []byte {
 	b := strictjson.NewBuilder().String("connection_id", conn).String("message_id", m.ID).String("direction", m.Dir).
 		String("text", m.Text).String("sent_at", envelope.FormatTS(m.SentAt)).Bool("delivered", m.Delivered).
 		Bool("read", m.Read)
+	if outcome != "" {
+		b.String("outcome", outcome)
+	}
 	if att != nil {
 		b.Raw("attachment", att)
 	}
@@ -283,25 +448,30 @@ func attView(s *vault.Session, m *Message, v viewer, thumb []byte) []byte {
 	return av.JSON(thumb != nil, v == viewDesktop)
 }
 
-// render is a message for v: an agent gets the caption alone (§10.5.1).
-func render(s *vault.Session, conn string, m *Message, v viewer, thumb []byte) []byte {
-	return msgView(conn, m, attView(s, m, v, thumb))
+// render is a message for v: an agent gets the caption alone (§10.5.1),
+// and no outcome (0.101.4).
+func (f *Feature) render(s *vault.Session, conn string, m *Message, v viewer, thumb []byte) []byte {
+	out := ""
+	if v != viewAgent {
+		out = f.outcomeOf(s, conn, m)
+	}
+	return msgView(conn, m, attView(s, m, v, thumb), out)
 }
 
 // notifyNew sends message.new to the owner's devices (except the sender
 // of the current message when exceptSender): the app with the thumbnail,
 // a desktop without thumbnail and name (§10.5.1); agents never get it.
-func notifyNew(s *vault.Session, conn string, m *Message, thumb []byte, exceptSender bool) {
+func (f *Feature) notifyNew(s *vault.Session, conn string, m *Message, thumb []byte, exceptSender bool) {
 	except := ""
 	if exceptSender {
 		except = s.From().ID
 	}
 	if !m.hasAttachment() {
-		s.NotifyDevicesWith("message.new", msgJSON(conn, m), except, vault.SendOptions{})
+		s.NotifyDevicesWith("message.new", f.msgJSON(s, conn, m), except, vault.SendOptions{})
 		return
 	}
-	s.NotifyDevicesWith("message.new", render(s, conn, m, viewApp, thumb), except, vault.SendOptions{Kind: vault.KindApp})
-	s.NotifyDevicesWith("message.new", render(s, conn, m, viewDesktop, nil), except, vault.SendOptions{Kind: vault.KindDesktop})
+	s.NotifyDevicesWith("message.new", f.render(s, conn, m, viewApp, thumb), except, vault.SendOptions{Kind: vault.KindApp})
+	s.NotifyDevicesWith("message.new", f.render(s, conn, m, viewDesktop, nil), except, vault.SendOptions{Kind: vault.KindDesktop})
 }
 
 func activeConn(s *vault.Session, o strictjson.Object) (string, error) {
@@ -333,6 +503,9 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 	if err != nil || text == "" || len(text) > MaxText {
 		return nil, errBad
 	}
+	if err := s.ConnectionRoom(conn); err != nil {
+		return nil, err // §7.5: that contact's part is at its quarter
+	}
 	m := &Message{ID: s.NewID(), Dir: DirOut, Text: text, SentAt: s.Now().UTC().Truncate(time.Millisecond)}
 	body := strictjson.NewBuilder().String("message_id", m.ID).String("text", text).
 		String("sent_at", envelope.FormatTS(m.SentAt)).Bytes()
@@ -340,7 +513,9 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 		return nil, vault.NewError("connection_unavailable", "")
 	}
 	f.convs[conn] = append(f.convs[conn], m)
-	s.NotifyDevices("message.new", msgJSON(conn, m))
+	f.index(conn, m)
+	delete(f.next, conn) // a new deadline, maybe earlier than the one found
+	s.NotifyDevices("message.new", f.msgJSON(s, conn, m))
 	s.Record(vault.Activity{Kind: "message.sent", ConnectionID: conn, Ref: m.ID, Direction: DirOut, Audit: true})
 	return strictjson.NewBuilder().String("message_id", m.ID).String("sent_at", envelope.FormatTS(m.SentAt)).Bytes(), nil
 }
@@ -382,6 +557,10 @@ func (f *Feature) sendAttachment(s *vault.Session, conn string, o strictjson.Obj
 		refuseBlob(s, o)
 		return nil, errBad
 	}
+	if err := s.ConnectionRoom(conn); err != nil {
+		refuseBlob(s, o) // §10.5.1: a refused send deletes its blob
+		return nil, err
+	}
 	a, err := o.Object("attachment")
 	if err != nil {
 		refuseBlob(s, o)
@@ -403,7 +582,8 @@ func (f *Feature) sendAttachment(s *vault.Session, conn string, o strictjson.Obj
 	}
 	m.AttID = attID
 	f.convs[conn] = append(f.convs[conn], m)
-	notifyNew(s, conn, m, d.Thumb, true)
+	f.index(conn, m)
+	f.notifyNew(s, conn, m, d.Thumb, true)
 	return strictjson.NewBuilder().String("message_id", m.ID).String("sent_at", envelope.FormatTS(m.SentAt)).
 		String("att_id", attID).Bytes(), nil
 }
@@ -467,7 +647,8 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 		m.AttID, thumb = attID, v.Thumb
 	}
 	f.convs[conn] = append(f.convs[conn], m)
-	notifyNew(s, conn, m, thumb, false)
+	f.index(conn, m)
+	f.notifyNew(s, conn, m, thumb, false)
 	s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
 	return s.SendToConnection(conn, "message.receipt", receiptJSON(id, "delivered", s.Now()))
 }
@@ -545,7 +726,8 @@ func (f *Feature) deliver(s *vault.Session, body []byte) error {
 	if f.find(conn, d.MessageID) == nil {
 		m := &Message{ID: d.MessageID, Dir: DirIn, Text: d.Text, SentAt: d.SentAt}
 		f.convs[conn] = append(f.convs[conn], m)
-		s.NotifyAllDevices("message.new", msgJSON(conn, m))
+		f.index(conn, m)
+		s.NotifyAllDevices("message.new", f.msgJSON(s, conn, m))
 		s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
 	}
 	return s.SendToConnection(conn, "message.receipt", receiptJSON(d.MessageID, "delivered", s.Now()))
@@ -592,16 +774,7 @@ func (f *Feature) receipt(s *vault.Session, body []byte) error {
 	if err != nil {
 		return err
 	}
-	m := f.find(conn, r.MessageID)
-	if m == nil || m.Dir != DirOut {
-		return nil
-	}
-	m.Delivered = true
-	if r.Kind == "read" {
-		m.Read = true
-	}
-	s.NotifyAllDevices("sync.event", strictjson.NewBuilder().String("kind", "message.receipt").
-		String("connection_id", conn).String("message_id", r.MessageID).String("receipt", r.Kind).Bytes())
+	f.applyReceipt(s, conn, r)
 	return nil
 }
 
@@ -661,7 +834,7 @@ func (f *Feature) listFor(s *vault.Session, o strictjson.Object) (json.RawMessag
 	var items [][]byte
 	start := end
 	for start > 0 && len(items) < int(limit) {
-		item := render(s, conn, ms[start-1], v, nil)
+		item := f.render(s, conn, ms[start-1], v, nil)
 		n := size + len(item)
 		if len(items) > 0 {
 			n++ // the comma
@@ -709,7 +882,7 @@ func (f *Feature) get(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 	if m == nil || v == viewAgent && m.hiddenFromAgents() {
 		return nil, errNotFound
 	}
-	return render(s, conn, m, v, nil), nil
+	return f.render(s, conn, m, v, nil), nil
 }
 
 // read marks an incoming message read and sends a read receipt.
@@ -734,8 +907,18 @@ func (f *Feature) read(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 
 func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, error) {
 	conn, err1 := o.String("connection_id")
+	if err1 != nil {
+		return nil, errBad
+	}
+	if !o.Has("message_id") {
+		through, err := o.String("through")
+		if err != nil {
+			return nil, errBad
+		}
+		return f.delConversation(s, conn, through)
+	}
 	id, err2 := o.String("message_id")
-	if err1 != nil || err2 != nil {
+	if err2 != nil {
 		return nil, errBad
 	}
 	ms := f.convs[conn]
@@ -745,6 +928,7 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 				return nil, errNotFound // not there for an agent (§10.5.1 "Agents")
 			}
 			f.convs[conn] = append(ms[:i:i], ms[i+1:]...)
+			f.unindex(conn, id)
 			if s != nil && m.Dir == DirOut {
 				s.KeptDeleted(conn, id) // §8.3 "A local delete": a copy kept for a rotation's telling stays
 			}
@@ -758,6 +942,58 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 		}
 	}
 	return nil, errNotFound
+}
+
+// delConversation deletes a whole conversation in one request (§7.5,
+// 0.101.3), also one with a connection already removed, as each of its
+// messages would be deleted: a sent one's kept copy stays (§8.3 "A local
+// delete"), a stored attachment is erased. Its dedupe marks stay, so
+// that a copy of a deleted message does not come back. Not for an agent.
+// It deletes up to and including through, the newest message the member
+// saw, in the vault's own order: a copy run again later deletes nothing
+// newer, and nothing unseen goes. through gone: nothing is deleted,
+// not_found.
+func (f *Feature) delConversation(s *vault.Session, conn, through string) (json.RawMessage, error) {
+	if viewerOf(s) == viewAgent {
+		return nil, errBad
+	}
+	all, ok := f.convs[conn]
+	if !ok {
+		return nil, errNotFound
+	}
+	end := -1
+	for i, m := range all {
+		if m.ID == through {
+			end = i
+		}
+	}
+	if end < 0 {
+		return nil, errNotFound
+	}
+	ms := all[: end+1 : end+1]
+	kept := append([]*Message(nil), all[end+1:]...)
+	if len(kept) > 0 {
+		f.convs[conn] = kept
+	} else {
+		delete(f.convs, conn)
+	}
+	for _, m := range ms {
+		f.unindex(conn, m.ID) // gone for message.get and message.read at once
+	}
+	if s == nil {
+		return nil, nil
+	}
+	for _, m := range ms {
+		if m.Dir == DirOut {
+			s.KeptDeleted(conn, m.ID)
+		}
+		if m.AttID != "" {
+			if ah := s.Attachments(); ah != nil {
+				ah.AttachErase(s, m.AttID)
+			}
+		}
+	}
+	return nil, nil
 }
 
 // Conversation returns a copy of a conversation (tests, tools).

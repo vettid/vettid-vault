@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/vettid/vettid-vault/vms/recovery"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/altchan"
@@ -28,7 +30,7 @@ const (
 	EnrollWindow       = 24 * time.Hour      // provisional window (§11.3)
 	// MaxRequests bounds incoming and outgoing connection requests, each
 	// (§10.4).
-	MaxRequests = 256
+	MaxRequests = 128
 )
 
 func policyFor(kind string) handshake.Policy {
@@ -80,7 +82,7 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		testPendingInitHook(pi)
 	}
 	body := pi.Init()
-	if body.Purpose == handshake.PurposeReconnect && m.initAnswered(pi.Th1()) {
+	if body.Purpose == handshake.PurposeReconnect && p != nil && m.initAnswered(p.ID, pi.Th1()) {
 		// §6.6 "Replay" (0.72.0): a reconnect hs.init already answered is
 		// refused first, before anything is done with it: dropped without
 		// an answer. An older ctx no longer stops a replay once the epoch
@@ -207,14 +209,23 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		m.record(Activity{Kind: "device.transfer.attestation_failed", Ref: inv.ID, Audit: true}, now)
 		return ackAfterFlush
 	}
-	if inv.Kind == KindConnection && !peerwire.ValidHandshakeProfile(body.Profile) {
+	if inv.Kind == KindConnection && (!peerwire.ValidHandshakeProfile(body.Profile) || strangerShown(body.Profile) == "") {
+		// (§7.5: the kept names must show a name: blank ones are refused
+		// as no names are.)
 		// §6.2 (0.18.0): a vault's connection hs.init carries the
 		// account's first and last name.
 		m.audit(now, "profile_malformed", "")
 		return ackAfterFlush
 	}
 	if inv.Kind == KindConnection && m.countRequests(ReqIn) >= MaxRequests {
-		m.audit(now, "request_limit", "") // §10.4: at most 256 incoming requests
+		m.audit(now, "request_limit", "") // §10.4: at most MaxRequests (128) incoming requests; the invitation stays unused
+		return ackAfterFlush
+	}
+	if inv.Kind == KindConnection && !m.roomForContact() {
+		// §7.5: the room went between the invitation and its use. Not
+		// answered; the invitation stays unused, and the member is told.
+		m.audit(now, "connection_refused_storage", "")
+		m.record(Activity{Kind: "storage.connection_refused", Ref: "vault", Feed: true}, now)
 		return ackAfterFlush
 	}
 	inv.Used = true
@@ -226,6 +237,42 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 	return ackAfterFlush
 }
 
+// strangerNameChars: a stranger's name, as kept with its request, at most
+// this many characters (§7.5).
+const strangerNameChars = 64
+
+// strangerShown is the name a stranger's request shows: its kept first
+// and last name (§7.5: never an empty one; its own display name comes with
+// the full profile once the connection stands).
+func strangerShown(raw json.RawMessage) string {
+	kept := strangerNames(raw)
+	o, err := strictjson.ParseObject(kept)
+	if err != nil {
+		return ""
+	}
+	f, _, _ := o.OptString("first_name")
+	l, _, _ := o.OptString("last_name")
+	return strings.TrimSpace(strings.TrimSpace(f) + " " + strings.TrimSpace(l))
+}
+
+// strangerNames is a stranger's hs.init profile reduced to its names, each
+// cut to strangerNameChars characters (§7.5).
+func strangerNames(raw json.RawMessage) json.RawMessage {
+	o, err := strictjson.ParseObject(raw)
+	if err != nil {
+		return nil
+	}
+	b := strictjson.NewBuilder()
+	for _, k := range []string{"first_name", "last_name"} {
+		v, _, _ := o.OptString(k)
+		if r := []rune(v); len(r) > strangerNameChars {
+			v = string(r[:strangerNameChars])
+		}
+		b.String(k, v)
+	}
+	return b.Bytes()
+}
+
 // respondFirst answers a first-contact hs.init at once (§6.4, §6.7,
 // 0.10.3): the SAS exists only after hs.fin, so the handshake runs before
 // anyone approves. hs.resp carries a request token, except for the
@@ -235,8 +282,18 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 	body := pi.Init()
 	direct := inv.EnrollIK != nil
 	p := peerFromPrincipal(m.newID(now), inv.Kind, body.From, now)
-	p.Name = profileName(body.Profile)
 	p.Profile = body.Profile
+	if inv.Kind == KindConnection {
+		// §7.5: a stranger's request keeps only the names of its profile,
+		// each its first 64 characters (at most 384 bytes as stored,
+		// escaped); the full profile comes with the first profile.update
+		// once the connection stands.
+		p.Profile = strangerNames(body.Profile)
+	}
+	p.Name = profileName(p.Profile)
+	if inv.Kind == KindConnection {
+		p.Name = strangerShown(body.Profile)
+	}
 	p.Attestation = binding
 	p.APIKey = append([]byte(nil), body.APIKey...) // a transfer's new app (0.15.0); the parsed one is wiped
 	if inv.CreatedBy == inviteByRecovery {
@@ -287,7 +344,19 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 	m.st.Awaiting[id] = &AwaitingHS{ID: id, PeerID: p.ID, New: p, Purpose: body.Purpose, Created: now, Resp: rs, Issued: issued,
 		InviteID: inv.ID, Remote: inv.Remote, IntroBy: inv.IntroBy, Expires: exp, Direct: direct, OwnChain: m.ownChainNow()}
 	m.awaiting[id] = resp
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: body.Token, Payload: env}, now)
+	if !m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: body.Token, Payload: env, Acct: AcctRequests}, now) {
+		// §7.5: no room for the answer in the requests' term: the answer
+		// goes, its tokens are denied, and the member is told, as for a
+		// first contact refused for room.
+		delete(m.st.Awaiting, id)
+		delete(m.awaiting, id)
+		rs.Wipe()
+		resp.Abort()
+		m.denyPeerTokens(p, now)
+		m.audit(now, "connection_refused_storage", "")
+		m.record(Activity{Kind: "storage.connection_refused", Ref: "vault", Feed: true}, now)
+		return
+	}
 	if inv.Transfer {
 		m.transferStarted(inv.ID, id, exp, now)
 		// Release R: the new phone's secret, in memory only until the
@@ -346,8 +415,11 @@ func profileName(raw json.RawMessage) string {
 func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed25519.PublicKey, now time.Time) {
 	body := pi.Init()
 	rk8 := m.rk8Applies(p, body.RelayLinks)
-	// A suspended connection answers nothing (§3.4, §6.6).
-	if p.suspended() {
+	// A suspended connection answers nothing (§3.4, §6.6). One paused for
+	// storage only has rule C run on the links its hs.init carries, after
+	// the sender checks below, and is then refused too (§7.5).
+	storagePaused := p.suspended() && p.Conflict == nil && p.Fork != nil && p.Fork.Reason == "storage"
+	if p.suspended() && !storagePaused {
 		if rk8 {
 			// acceptFrom step 1 with §3.4.2 RK12: the relay links that pass
 			// rule C are kept as seen.
@@ -361,6 +433,17 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	// rotation) an earlier one; any other sender is foreign.
 	rstate := m.relayStateOf(p, sender)
 	if rstate == relayForeign {
+		m.audit(now, "reconnect_refused", p.ID)
+		pi.Discard()
+		return
+	}
+	if storagePaused {
+		if rk8 {
+			// acceptFrom step 1 with §3.4.2 RK12, as for any suspended
+			// record: the relay links that pass rule C are kept as seen.
+			m.relayLinksEvidence(p, sender, body.From.Relay.PK, body.RelayLinks, now)
+		}
+		m.storageEvidence(p, body.Rotations, now) // evidence replaces the reason storage (§7.5)
 		m.audit(now, "reconnect_refused", p.ID)
 		pi.Discard()
 		return
@@ -590,6 +673,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		deny()
 		return
 	}
+	m.heard(p, now) // §7.5: a reconnect of theirs opened
 	rs, err := resp.Export()
 	if err != nil {
 		resp.Abort()
@@ -614,16 +698,57 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 			pend.Rotations = append(pend.Rotations, r.Marshal())
 		}
 	}
-	m.markInit(th1, now)
 	id := m.newID(now)
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: answerTo.URL, Mailbox: answerTo.Mailbox,
 		Token:   st.Token, // the standing token the hs.init brought: ours may have expired
-		Payload: env, Handshake: true, CarriedTok: true}
-	m.queueDeposit(oe, now)
-	m.st.Awaiting[id] = &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
+		Payload: env, Handshake: true, CarriedTok: true, Acct: AcctContent, For: p.ID, ID: m.newID(now)}
+	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
 		OwnChain: m.ownChainNow(), RespOutbox: oe.ID, Reconnect: pend, Th1: th1[:],
 		NamedConfirmed: namedConf, InitTS: pi.Inner().TS,
-		Signer: append([]byte(nil), body.From.IK...)}
+		Signer: append([]byte(nil), body.From.IK...), Acct: AcctContent, For: p.ID}
+	// §7.5: the contact's answer goes into its reservation (the door), as a
+	// whole, before anything of it is kept. With content full, the newest
+	// takes the place of the oldest answers (H5's 4 while there is room).
+	// The answer, its queued hs.resp and its hs.init's mark (§7.5).
+	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL)) +
+		m.markSize(AcctEvidence, p.ID, th1, now)
+	if m.relayBlocked(p.ID) {
+		// Not queued whatever the room: decided before any door evicts or
+		// frees anything for it.
+		m.audit(now, "reconnect_not_taken", p.ID)
+		rs.Wipe()
+		resp.Abort()
+		deny()
+		return
+	}
+	taken := false
+	if pend.Fork {
+		// Fork evidence (a reconnect naming a forked epoch): the evidence
+		// term, so that a full vault still notices a copy.
+		aw.Acct, oe.Acct = AcctEvidence, AcctEvidence
+		taken = m.takeEvidence(p, size, now)
+	}
+	for !taken && !pend.Fork {
+		if taken = m.takeReserved(p, size); !taken && !m.freeOldestReconnectAnswer(p, now) {
+			break
+		}
+	}
+	if !taken && !pend.Fork {
+		// Past its reservation (a chain longer than reserved): the newest
+		// answer may take the spare term, one contact at a time (§7.5).
+		if taken = m.takeSpare(p, size, now); taken {
+			aw.Acct, aw.For, oe.Acct, oe.For = AcctSpare, p.ID, AcctSpare, p.ID
+		}
+	}
+	if !taken || !m.enqueueTaken(oe, now) {
+		m.audit(now, "reconnect_not_taken", p.ID)
+		rs.Wipe()
+		resp.Abort()
+		deny() // the tokens minted for it are never sent
+		return
+	}
+	m.markInit(aw.Acct, p.ID, th1, now)
+	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
 	m.capReconnectAnswers(p, now)
 	// §6.6 "Between two persons" (0.74.0): with our own reconnect open as
@@ -870,7 +995,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	if testPendingInitHook != nil {
 		testPendingInitHook(pi)
 	}
-	if m.initAnswered(pi.Th1()) {
+	if m.initAnswered(p.ID, pi.Th1()) {
 		// (0.88.2, the final review's F2) The same rekey hs.init again (I
 		// re-deposited it after a crash, under a new msg_id): answered once
 		// only, as a reconnect's (§6.6 "Replay"); a second answer would wait
@@ -933,6 +1058,44 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		pi.Discard()
 		return ackAfterFlush
 	}
+	// §7.5: one open rekey answer per line (the hs.init's signer and the
+	// epoch it rekeys): a later hs.init replaces only within its line; an
+	// older or equal one is not answered. At most maxRekeyAnswers per
+	// contact, maxOtherLineAnswer of them on other lines than its current
+	// one: the oldest of the other lines goes first.
+	initIK := pi.Init().From.IK
+	current := suite.EqualPublic(initIK, p.IK) && bytes.Equal(epID[:], curID(m.sessions[p.ID]))
+	var same string
+	var others []string
+	for _, id := range sortedKeys(m.st.Awaiting) {
+		aw := m.st.Awaiting[id]
+		if aw.New != nil || aw.PeerID != p.ID || aw.Purpose != handshake.PurposeRekey {
+			continue
+		}
+		if suite.EqualPublic(aw.Signer, initIK) && bytes.Equal(aw.InitEpoch, epID[:]) {
+			if !in.TS.After(aw.InitTS) {
+				m.audit(now, "rekey_init_not_later", p.ID)
+				pi.Discard()
+				return ackAfterFlush
+			}
+			same = id
+			continue
+		}
+		if aw.Acct == AcctEvidence {
+			others = append(others, id)
+		}
+	}
+	if same != "" {
+		m.freeAnswer(p, same, now)
+	}
+	if !current {
+		sort.SliceStable(others, func(i, j int) bool { return m.st.Awaiting[others[i]].Created.Before(m.st.Awaiting[others[j]].Created) })
+		for len(others) >= maxOtherLineAnswer {
+			m.freeAnswer(p, others[0], now)
+			m.audit(now, "rekey_line_dropped", p.ID) // §7.5: the oldest other line, for the cap
+			others = others[1:]
+		}
+	}
 	cfg := handshake.ResponderConfig{
 		Identity: m.keys.ik, Policy: policyFor(p.Kind), PinnedSuite: p.Suite,
 		CollectSender: sender, RecordRelayKey: m.recordRelayKey(p, sender), KnownInitiatorIK: p.IK,
@@ -950,7 +1113,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 		m.audit(now, "rekey_refused", p.ID)
 		return ackAfterFlush
 	}
-	m.markInit(pi.Th1(), now) // answered once (the final review's F2)
+	m.heard(p, now) // §7.5: a rekey of theirs opened
 	rs, err := resp.Export()
 	if err != nil {
 		return ackAfterFlush
@@ -958,15 +1121,41 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	id := m.newID(now)
 	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeRekey, Created: now, Resp: rs, OwnChain: m.ownChainNow(),
 		NamedConfirmed: namedConf, InitTS: in.TS, InitEpoch: append([]byte(nil), epID[:]...),
-		Signer: append([]byte(nil), body.From.IK...), Th1: func() []byte { t := pi.Th1(); return t[:] }()}
+		Signer: append([]byte(nil), body.From.IK...), Th1: func() []byte { t := pi.Th1(); return t[:] }(),
+		Acct: AcctContent, For: p.ID}
 	for _, r := range body.Rotations {
 		aw.Links = append(aw.Links, r.Marshal())
 	}
+	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: env, Handshake: true,
+		Acct: AcctContent, For: p.ID, ID: m.newID(now)}
+	aw.RespOutbox = oe.ID // set before it is measured, as it is stored
+	// §7.5: the contact's answer, as a whole, before anything of it is
+	// kept: its current line's in its reservation, another line's (fork
+	// evidence) in the evidence term.
+	size := awaitingSize(aw) + m.outboxCost(len(oe.Payload)) + 6*(len(oe.Token)+len(oe.RelayURL)) +
+		m.markSize(AcctEvidence, p.ID, pi.Th1(), now)
+	if m.relayBlocked(p.ID) {
+		m.audit(now, "rekey_not_taken", p.ID) // decided before any door evicts for it
+		rs.Wipe()
+		resp.Abort()
+		return ackAfterFlush
+	}
+	var taken bool
+	if current {
+		taken = m.takeReserved(p, size)
+	} else {
+		aw.Acct, aw.For, oe.Acct, oe.For = AcctEvidence, p.ID, AcctEvidence, p.ID
+		taken = m.takeEvidence(p, size, now)
+	}
+	if !taken || !m.enqueueTaken(oe, now) {
+		m.audit(now, "rekey_not_taken", p.ID)
+		rs.Wipe()
+		resp.Abort()
+		return ackAfterFlush
+	}
+	m.markInit(aw.Acct, p.ID, pi.Th1(), now) // answered once (the final review's F2)
 	m.st.Awaiting[id] = aw
 	m.awaiting[id] = resp
-	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: env, Handshake: true}
-	m.queueDeposit(oe, now)
-	aw.RespOutbox = oe.ID
 	return ackAfterFlush
 }
 
@@ -1083,6 +1272,7 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		fr.Epoch.Destroy()
 		return ackAfterFlush
 	}
+	m.heard(p, now) // §7.5: an hs.fin of theirs opened
 	finRefused := oldOrRejected(p, aw.Resp.VerifyIK)
 	finLinks := parseRotations(aw.Links)
 	if aw.Reconnect != nil {
@@ -1159,6 +1349,23 @@ func (m *Manager) responderEstablish(p *Peer, aw *AwaitingHS, fr *handshake.FinR
 			fr.Epoch.Destroy()
 			m.audit(now, "hs_fin_dropped", p.ID)
 			return
+		}
+		for _, r := range all[n:] {
+			// §7.5: rule C again before the first is followed: a second
+			// successor may have arrived since the hs.init.
+			if rejectedLink(p, r) || p.rejected(r.OldIK) {
+				continue // refused below by Table B (rejected_ik)
+			}
+			if m.rotationConflictRec(p, r, false, now) {
+				fr.Epoch.Destroy()
+				for _, t := range aw.Issued {
+					m.revokeIssued(t, p.ID, now)
+				}
+				if p.Conflict == nil {
+					m.audit(now, "hs_fin_dropped", p.ID)
+				}
+				return
+			}
 		}
 		// Nothing is restarted beside the epoch this hs.fin establishes
 		// (the vault's own open handshakes are abandoned below). Strict F1
@@ -1265,6 +1472,22 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 			return
 		}
 		fresh, kem = all[n:], k
+		for _, r := range fresh {
+			// §7.5: rule C again before the first is followed: a second
+			// successor may have arrived since the hs.init (one the member
+			// dropped is refused).
+			if rejectedLink(p, r) || p.rejected(r.OldIK) {
+				continue // refused below by Table B (rejected_ik)
+			}
+			if m.rotationConflictRec(p, r, false, now) {
+				fr.Epoch.Destroy()
+				denyIssued()
+				if p.Conflict == nil {
+					m.audit(now, "reconnect_refused", p.ID)
+				}
+				return
+			}
+		}
 	}
 	// §3.4.2 RK8: rule U's checks that do not depend on the ik, rule T on
 	// the hs.init's token for the announced key's mailbox, and RK5's ik
@@ -1429,6 +1652,7 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 	rotated := !isNew && m.rotationPending(p)
 	if isNew {
 		if p.Kind == KindConnection {
+			m.dropRemovalNotices(p, now)
 			m.st.Connections[p.ID] = p
 		} else {
 			m.st.Devices[p.ID] = p
@@ -1457,6 +1681,12 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 	case actInstalled:
 	default:
 		kr.Activate(ep, now)
+	}
+	if p.Owed&(owedRekey|owedReconnect) != 0 {
+		p.Owed &^= owedRekey | owedReconnect // §7.5: a new epoch is what they were owed for
+		if p.Owed == 0 {
+			p.OwedAt = time.Time{}
+		}
 	}
 	id := ep.ID()
 	if !isNew && !m.restoring { // 0ee0078 handshakes.go:712: no such step
@@ -1654,6 +1884,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 			testRespResultHook(res)
 		}
 		m.s1Heard(m.peer(og.PeerID), now) // §3.4.2 RK13: sig_R verified
+		m.heard(m.peer(og.PeerID), now)   // §7.5: an hs.resp of theirs opened
 	}
 	if err != nil {
 		if ini.Done() { // Export would marshal the hs.init again
@@ -1676,10 +1907,12 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		}
 		return ackAfterFlush
 	}
+	ogAcct, ogFor := m.outgoingAcct(og)
+	ogCost := outgoingCost(id, og) // before the record goes: its hs.fin takes its room
 	m.forgetOutgoing(id)
 	delete(m.outgoing, id)
 	if og.New != nil {
-		m.outgoingEstablished(og, res, now)
+		m.outgoingEstablished(og, res, ogAcct, ogFor, ogCost, now)
 		return ackAfterFlush
 	}
 	p := m.peer(og.PeerID)
@@ -1860,11 +2093,18 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	// profile.update after an ik rotation, §10.8) follows it.
 	newID := res.Epoch.ID()
 	fin := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: res.Fin,
-		Handshake: true, FinEpoch: newID[:]}
+		Handshake: true, FinEpoch: newID[:], Acct: ogAcct, For: ogFor}
 	if carried != nil && carried.Standing.Token != "" {
 		fin.Token, fin.CarriedTok = carried.Standing.Token, true
 	}
-	m.queueDeposit(fin, now)
+	// §7.5: hs.fin takes the room of the outgoing record it replaces, in
+	// the same write, in its account: completing a handshake is never
+	// refused (and the epoch is made pending only with its hs.fin queued).
+	if !m.finInRecordRoom(fin, ogAcct, ogFor, ogCost, now) {
+		res.Epoch.Destroy() // no hs.fin, no pending epoch
+		m.audit(now, "hs_fin_not_queued", p.ID)
+		return ackAfterFlush
+	}
 	if og.Purpose == handshake.PurposeReconnect {
 		// §6.6 "Crossing reconnects" (0.72.1; between two persons 0.74.0,
 		// where our th1 was the lower): our reconnect completed first
@@ -1977,7 +2217,9 @@ func (m *Manager) forgetOutgoing(id string) {
 // snapshot wiped first.
 func (m *Manager) forgetAwaiting(id string) {
 	if aw := m.st.Awaiting[id]; aw != nil {
+		m.keepAnswerLinks(aw) // §7.5: its links are kept as seen when it ends without its hs.fin
 		aw.Resp.Wipe()
+		m.dropTermMark(aw) // §7.5: a mark in the evidence or spare term goes with its answer, however it ends
 	}
 	delete(m.st.Awaiting, id)
 }
@@ -2001,10 +2243,32 @@ func (m *Manager) recordOutgoing(ini *handshake.Initiator, peerID string, newPee
 	th1 := ini.Th1()
 	og := &OutgoingHS{ID: id, PeerID: peerID, New: newPeer, Purpose: purpose,
 		EphKid: kid[:], Th1: th1[:], Created: now, Init: s, Issued: issued, OwnChain: m.ownChainNow()}
+	// §7.5: the record store is a door too: a stranger's request in the
+	// requests' term, the vault's own handshake in own work (its class).
+	og.Acct, og.For = m.class.acct, m.class.peer
+	if newPeer != nil {
+		og.Acct, og.For = AcctRequests, ""
+	} else if og.Acct == "" {
+		m.unclassed++
+		m.unclassedTypes = append(m.unclassedTypes, "outgoing/"+string(purpose))
+		og.Acct, og.For = AcctOwn, peerID
+	}
+	b, _ := json.Marshal(og)
+	n := len(b)
+	suite.Wipe(b) // it holds the handshake's secrets
+	if !m.take(og.Acct, og.For, n) {
+		m.notTaken = true
+		s.Wipe()
+		return nil, errNotTaken
+	}
+	m.stateCharge(n)
 	m.st.Outgoing[id] = og
 	m.outgoing[id] = ini
 	return og, nil
 }
+
+// errNotTaken: the door did not take what was to be stored (§7.5).
+var errNotTaken = errors.New("vault: not taken")
 
 func (m *Manager) hasOutgoing(peerID string, purpose handshake.Purpose) bool {
 	for _, sortedK := range sortedKeys(m.st.Outgoing) {
@@ -2038,6 +2302,10 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 		// never rekeyed: Q reconnects (restartAfterDemotion).
 		return
 	}
+	if !m.admit(p, owedRekey, costRekey, now) {
+		return // §7.5: owed, served when there is room
+	}
+	defer m.admitted(p)()
 	cfg := handshake.InitiatorConfig{
 		Purpose: handshake.PurposeRekey, Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.rekeyAddr(p),
 		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderRelayKey: p.Relay.PK, Current: kr.Current(),
@@ -2050,10 +2318,17 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 	}
 	og, err := m.recordOutgoing(ini, p.ID, nil, handshake.PurposeRekey, nil, now)
 	if err != nil {
+		if errors.Is(err, errNotTaken) {
+			m.oweWork(p, owedRekey, now) // §7.5: its real bytes did not fit
+		}
 		return
 	}
 	oe := &OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Payload: ini.Envelope(), Handshake: true}
-	m.queueDeposit(oe, now)
+	if !m.queueDeposit(oe, now) {
+		m.dropOutgoing(og.ID)
+		m.oweWork(p, owedRekey, now)
+		return
+	}
 	og.InitOutbox = oe.ID // so a rekey abandoned before the deposit sends nothing (restoreLive)
 	if m.relayRotation() {
 		og.RelaySub = encodeRelayKey(cfg.Relay.PK) // §3.4.1 S2: the key this hs.init announced
@@ -2113,6 +2388,10 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 	if err != nil {
 		return nil
 	}
+	if !m.admit(p, owedReconnect, costReconnect, now) {
+		return nil // §7.5: owed, served when there is room (reconnects first)
+	}
+	defer m.admitted(p)()
 	// §3.4.2 RK8: deposited with an earlier key of the vault's (the
 	// reconnect token's sub), the hs.init carries the links to the current
 	// key it announces. Without links that chain, it would announce the
@@ -2152,11 +2431,18 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 	}
 	og, err := m.recordOutgoing(ini, p.ID, nil, handshake.PurposeReconnect, issued, now)
 	if err != nil {
-		return nil
+		if errors.Is(err, errNotTaken) {
+			m.oweWork(p, owedReconnect, now) // §7.5: its real bytes did not fit
+		}
+		return nil // its tokens never left the vault
 	}
 	oe := &OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox,
 		Token: p.Reconnect.Token, Payload: ini.Envelope(), Handshake: true}
-	m.queueDeposit(oe, now)
+	if !m.queueDeposit(oe, now) {
+		m.dropOutgoing(og.ID) // its tokens never left the vault
+		m.oweWork(p, owedReconnect, now)
+		return nil
+	}
 	og.InitOutbox = oe.ID // so a reconnect abandoned before the deposit sends nothing (§6.6, 0.72.1)
 	og.Named = append([]byte(nil), ctx...)
 	if m.relayRotation() {
@@ -2174,7 +2460,9 @@ func (m *Manager) reconnectExpired(now time.Time) {
 			continue // removed earlier in this loop
 		}
 		if p.State != PeerPending && handshake.ShouldUseReconnect(false, p.Standing.Exp, now) {
-			m.noStandingReconnect(p, now) // 0.88.2: not while carried tokens wait (§6.3.1), nor during §3.4.2 RK11
+			// 0.88.2: not while carried tokens wait (§6.3.1), nor during
+			// §3.4.2 RK11; §7.5: admitted, or owed.
+			m.noStandingReconnect(p, now)
 		}
 	}
 }
@@ -2184,7 +2472,7 @@ func (m *Manager) reconnectExpired(now time.Time) {
 func parseRotations(raw []json.RawMessage) []*handshake.Rotation {
 	var out []*handshake.Rotation
 	for _, x := range raw {
-		if r, err := handshake.ParseRotation(x); err == nil {
+		if r, err := handshake.ParseKnown(x); err == nil {
 			out = append(out, r)
 		}
 	}
@@ -2327,8 +2615,14 @@ func (m *Manager) acceptInvite(ctx context.Context, link, introBy string, now ti
 	og.Remote, og.Name, og.IntroBy = b.Remote, truncateUTF8(b.HintName, invite.MaxHintName), introBy
 	og.Expires = now.Add(OutgoingRequestTTL)
 	oe := &OutboxEntry{Op: OpDeposit, RelayURL: b.Vault.Relay.URL, Mailbox: b.Vault.Relay.Mailbox,
-		Token: b.Token, Payload: ini.Envelope()}
-	m.queueDeposit(oe, now)
+		Token: b.Token, Payload: ini.Envelope(), Acct: AcctRequests}
+	if !m.queueDeposit(oe, now) {
+		// §7.5: no room for the request in the requests' term: nothing of
+		// it is kept.
+		m.dropOutgoing(og.ID)
+		m.denyPeerTokens(p, now)
+		return nil, LimitError("storage", m.stateLimit())
+	}
 	og.InitOutbox = oe.ID // so a request abandoned before the deposit sends nothing (restoreLive)
 	return og, nil
 }
@@ -2427,7 +2721,9 @@ func (m *Manager) enrollApp(ctx context.Context, app *EnrollApp, now time.Time) 
 	if err != nil {
 		return err
 	}
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env}, now)
+	if !m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: app.Relay.URL, Mailbox: app.Relay.Mailbox, Token: app.OpenToken, Payload: env, Acct: AcctContent}, now) {
+		return LimitError("storage", m.stateLimit())
+	}
 	return nil
 }
 

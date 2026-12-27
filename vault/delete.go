@@ -373,6 +373,7 @@ func (m *Manager) finishDelete(ctx context.Context) error {
 		if sctx, cancel := step2Context(ctx); sctx != nil {
 			m.deleteMailbox(sctx)
 			m.drainOutbox(sctx)
+			m.deliverOwed(sctx) // §7.5: the notices that did not fit, from memory
 			cancel()
 		}
 	}

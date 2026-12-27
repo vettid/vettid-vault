@@ -85,6 +85,11 @@ func TestResolveRefusalSaysWhy(t *testing.T) {
 						t.Fatal("the dropped statement stays seen")
 					}
 				}
+				for i, raw := range f.p.Chain {
+					if compact := raw[0] == '"'; compact != (i < len(f.p.Chain)-1) {
+						t.Fatalf("link %d of %d compact %v: all but the newest are kept compact (§7.5)", i+1, len(f.p.Chain), compact)
+					}
+				}
 				return
 			}
 			if err != errNotFound || f.p.Conflict == nil || !bytes.Equal(f.p.IK, f.ik1()) || len(f.p.Chain) != 1 || len(f.p.RejectedLine) != lineBefore ||

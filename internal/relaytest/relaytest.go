@@ -151,6 +151,8 @@ func Run(bin, dbPath string, logs io.Writer, opts Options) (*Relay, error) {
 		"RELAY_MAX_TOKEN_LIFETIME":         "9600h",
 		"RELAY_RATE_IP_RPS":                "10000",
 		"RELAY_RATE_IP_BURST":              "10000",
+		"RELAY_RATE_KEY_RPS":               "10000",
+		"RELAY_RATE_KEY_BURST":             "10000",
 		"RELAY_RATE_SENDER_RPS":            "10000",
 		"RELAY_RATE_SENDER_BURST":          "10000",
 		"RELAY_RATE_CLAIM_GET_RPS":         "10000",

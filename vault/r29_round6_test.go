@@ -87,6 +87,15 @@ func (f *r29Fx) denied(s int, jti string) bool {
 			return true
 		}
 	}
+	// §7.5: a denied record goes once the relay has the denial.
+	r := f.d[s].relay
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, v := range r.revoked {
+		if strings.Contains(v, jti) {
+			return true
+		}
+	}
 	return false
 }
 

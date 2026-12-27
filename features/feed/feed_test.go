@@ -3,6 +3,8 @@ package feed
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -395,3 +397,281 @@ func TestReplaceNeedsAKey(t *testing.T) {
 		t.Fatalf("replaced without a key: %+v", its)
 	}
 }
+
+// bigGuides is a guide.sync of n guides from id prefix p, each with the
+// longest title and message, of characters the encoder escapes (six
+// bytes each as stored).
+func bigGuides(p string, n int, prio string) string {
+	var gs []string
+	for i := range n {
+		gs = append(gs, `{"guide_id":"`+p+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)+`","version":1,"title":"`+strings.Repeat("<", MaxGuideTitle)+
+			`","message":"`+strings.Repeat("<", MaxGuideMessage)+`","priority":"`+prio+`"}`)
+	}
+	return `{"guides":[` + strings.Join(gs, ",") + `]}`
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+// The feed's part, as stored, stays within its term (§7.5), whatever its
+// items: a feed of the largest guides is pruned by size, the newest kept,
+// and its guide versions stay bounded.
+func TestFeedFitsItsTermWithLargestGuides(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for round := range 40 {
+		r := featuretest.Call(f, h, t0.Add(time.Duration(round)*time.Minute), "app", "guide.sync", bigGuides(string(rune('a'+round%26))+itoa(round), MaxGuides, "normal"))
+		if !r.OK() {
+			t.Fatalf("guide.sync: %q", r.Code)
+		}
+		if n := f.size(); n > vault.FeedTerm {
+			t.Fatalf("round %d: the feed is %d bytes, over its term %d", round, n, vault.FeedTerm)
+		}
+		if len(f.st.Guides) > MaxGuideIDs {
+			t.Fatalf("round %d: %d guide versions kept", round, len(f.st.Guides))
+		}
+	}
+	its := f.Items()
+	if len(its) == 0 || its[len(its)-1].Ref != "n39063" {
+		t.Fatalf("the newest guide is not kept: %d items", len(its))
+	}
+	if one, _ := json.Marshal(its[len(its)-1]); len(one) < 25000 {
+		t.Fatalf("setup: the largest guide is only %d bytes as stored", len(one))
+	}
+}
+
+// The largest item another kind can make (a name of 128 bytes of escaped
+// characters, a match key of three keys, ids): a full feed of them fits.
+func TestFeedFitsItsTermWithLargestItems(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	name := strings.Repeat("<", 128)
+	key := strings.Repeat("A", 3*44+2)
+	for i := range MaxItems + 50 {
+		rec(f, h, t0.Add(time.Duration(i)*time.Second), vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: strings.Repeat("C", 26), Name: name,
+			DeviceID: strings.Repeat("D", 26), Ref: strings.Repeat("R", 64), Key: key, Feed: true, Priority: "high"})
+		if n := f.size(); n > vault.FeedTerm {
+			t.Fatalf("item %d: the feed is %d bytes, over its term", i, n)
+		}
+	}
+	if len(f.Items()) == 0 {
+		t.Fatal("nothing kept")
+	}
+}
+
+// Dropped for size, an urgent item not yet read goes after the guides,
+// read items and ordinary ones, however old it is.
+func TestFeedSizeKeepsUrgentUnread(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	rec(f, h, t0, vault.Activity{Kind: "connection.fork_suspected", ConnectionID: "c1", Ref: "relay_revoked", Feed: true, Priority: "urgent"})
+	urgent := f.Items()[0].ID
+	for round := range 40 {
+		featuretest.Call(f, h, t0.Add(time.Duration(round+1)*time.Minute), "app", "guide.sync", bigGuides("g"+itoa(round), MaxGuides, "urgent"))
+	}
+	if f.find(urgent) == nil {
+		t.Fatal("the urgent unread item went before guides")
+	}
+	if n := f.size(); n > vault.FeedTerm {
+		t.Fatalf("the feed is %d bytes", n)
+	}
+}
+
+// Open batches never outnumber the items: one whose item the size prune
+// dropped goes with it.
+func TestFeedBatchesGoWithTheirItems(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for i := range 20 {
+		rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c" + itoa(i), Ref: "m", Feed: true, Batch: time.Hour})
+	}
+	for _, it := range f.st.Items {
+		it.Status = StatusRead // read: dropped for size before the guides
+	}
+	for round := range 40 {
+		// One guide a call, so that a size prune is the call's last step.
+		for g := range MaxGuides {
+			featuretest.Call(f, h, t0.Add(time.Duration(round+1)*time.Second), "app", "guide.sync", bigGuides("b"+itoa(round)+"x"+itoa(g)+"y", 1, "normal"))
+			for k, b := range f.st.Batches {
+				if f.find(b.ItemID) == nil {
+					t.Fatalf("round %d: batch %s outlived its item", round, k)
+				}
+			}
+		}
+	}
+	if len(f.st.Batches) > len(f.st.Items) {
+		t.Fatalf("%d batches, %d items", len(f.st.Batches), len(f.st.Items))
+	}
+}
+
+// A feed loaded over its term (a state from before the bound) is saved
+// within it, and brought within it at the next item, also in a feature
+// that had measured a small feed before.
+func TestFeedLoadedOverItsTerm(t *testing.T) {
+	big, h := New(), featuretest.NewHost()
+	for round := range 40 {
+		featuretest.Call(big, h, t0.Add(time.Duration(round)*time.Second), "app", "guide.sync", bigGuides("l"+itoa(round), MaxGuides, "normal"))
+	}
+	var items []*Item
+	for range 3 {
+		items = append(items, big.st.Items...)
+	}
+	for i, it := range items {
+		c := *it
+		c.ID = it.ID + itoa(i)
+		items[i] = &c
+	}
+	big.st.Items = items
+	raw, err := json.Marshal(big.st) // as a state from before the bound was stored
+	if err != nil || len(raw) <= vault.FeedTerm {
+		t.Fatalf("setup: %d bytes, %v", len(raw), err)
+	}
+	f := New()
+	rec(f, h, t0, vault.Activity{Kind: "connection.added", ConnectionID: "c1", Feed: true}) // measured, small
+	if err := f.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := f.Save(); len(out) > vault.FeedTerm {
+		t.Fatalf("saved at %d bytes after the load", len(out))
+	}
+	if err := f.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec(f, h, t0.Add(time.Minute), vault.Activity{Kind: "connection.added", ConnectionID: "c2", Feed: true})
+	if n := len(mustJSON(t, f.st)); n > vault.FeedTerm {
+		t.Fatalf("still %d bytes after the next item", n)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// padded is an item of about 100 KB as stored (its match key), of the
+// given kind, status and priority, at minute i.
+func padded(i int, kind, status, prio string) *Item {
+	return &Item{ID: ulidFor(i), Seq: uint64(i + 1), Kind: kind, At: t0.Add(time.Duration(i) * time.Minute), Status: status,
+		Priority: prio, ConnectionID: "c", Ref: "r" + itoa(i), Key: strings.Repeat("K", 100000)}
+}
+
+// keptIdx is the minutes of the items left.
+func keptIdx(f *Feature) []int {
+	var out []int
+	for _, it := range f.st.Items {
+		out = append(out, int(it.At.Sub(t0)/time.Minute))
+	}
+	return out
+}
+
+// §7.5's order of dropping for size, at Save: deleted, then read or
+// archived, then guides, then other active items, high or urgent active
+// items last; the oldest first within each; never the newest. Each item is
+// about 100 KB, so 8 fit below the low-water mark and 9 do not.
+func TestFeedDropOrder(t *testing.T) {
+	t.Run("deleted, read, archived, then the oldest guides", func(t *testing.T) {
+		f := New()
+		kinds := []struct{ kind, status, prio string }{
+			{"x", StatusActive, "urgent"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "urgent"}, {"x", StatusRead, "normal"},
+			{"x", StatusDeleted, "normal"}, {"x", StatusActive, "high"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "low"},
+			{"x", StatusRead, "urgent"}, {"x", StatusDeleted, "urgent"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "normal"},
+			{"x", StatusArchived, "high"}, {"x", StatusActive, "normal"}, {"guide", StatusActive, "low"},
+		}
+		for i, k := range kinds {
+			f.st.Items = append(f.st.Items, padded(i, k.kind, k.status, k.prio))
+		}
+		out, err := f.Save()
+		if err != nil || len(out) > vault.FeedTerm-feedSlack-feedLowWater {
+			t.Fatalf("saved %d bytes (%v), past the low-water mark", len(out), err)
+		}
+		// Dropped: deleted 4 and 9; read 3 and 8, archived 12; then the
+		// oldest guides 2 and 7. Guide 11 stays, and so does the newest
+		// (14, a guide too).
+		if got, want := fmt.Sprint(keptIdx(f)), fmt.Sprint([]int{0, 1, 5, 6, 10, 11, 13, 14}); got != want {
+			t.Fatalf("kept %s, want %s", got, want)
+		}
+	})
+	t.Run("ordinary before high or urgent", func(t *testing.T) {
+		f := New()
+		for i := range 12 {
+			prio := "normal"
+			if i%2 == 1 {
+				prio = []string{"high", "urgent"}[i%4/2]
+			}
+			f.st.Items = append(f.st.Items, padded(i, "x", StatusActive, prio))
+		}
+		if _, err := f.Save(); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := fmt.Sprint(keptIdx(f)), fmt.Sprint([]int{1, 3, 5, 7, 8, 9, 10, 11}); got != want {
+			t.Fatalf("kept %s, want %s", got, want)
+		}
+	})
+}
+
+// A change that adds no item (archiving every item) is caught at Save:
+// the part stays within its term.
+func TestFeedFitsAfterUpdates(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for i := 0; len(mustJSON(t, f.st)) < vault.FeedTerm-feedSlack-200; i++ {
+		f.st.Items = append(f.st.Items, &Item{ID: ulidFor(i), Seq: uint64(i + 1), Kind: "x", At: t0, Status: StatusActive, Priority: "low",
+			Ref: "r", Key: strings.Repeat("K", 900)})
+	}
+	f.st.Seq = uint64(len(f.st.Items))
+	for _, it := range f.st.Items {
+		r := featuretest.Call(f, h, t0, "app", "feed.update", `{"item_id":"`+it.ID+`","status":"archived","priority":"urgent"}`)
+		if !r.OK() {
+			t.Fatalf("feed.update: %q", r.Code)
+		}
+	}
+	if n := len(mustJSON(t, f.st)); n <= vault.FeedTerm {
+		t.Fatalf("setup: the updates left the feed at %d bytes, within its term", n)
+	}
+	if out, _ := f.Save(); len(out) > vault.FeedTerm {
+		t.Fatalf("saved %d bytes after the updates", len(out))
+	}
+}
+
+// Past MaxGuideIDs, the guide versions of guides no longer in the feed go
+// first, in id order; those still shown are kept.
+func TestFeedGuideVersionsKept(t *testing.T) {
+	f := New()
+	for i := range MaxGuideIDs + 44 {
+		f.st.Guides["g"+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)] = 1
+	}
+	for i := MaxGuideIDs; i < MaxGuideIDs+44; i++ { // the 44 newest ids are shown
+		f.st.Items = append(f.st.Items, &Item{ID: ulidFor(i), Kind: "guide", Status: StatusActive, Ref: "g" + itoa(i)})
+	}
+	f.pruneGuides()
+	if len(f.st.Guides) != MaxGuideIDs {
+		t.Fatalf("%d guide versions kept", len(f.st.Guides))
+	}
+	for i := range MaxGuideIDs + 44 {
+		id := "g" + strings.Repeat("0", 3-len(itoa(i))) + itoa(i)
+		_, kept := f.st.Guides[id]
+		if want := i >= 44; kept != want {
+			t.Fatalf("guide %s kept %v, want %v", id, kept, want)
+		}
+	}
+}
+
+// The newest item is never dropped for size, even when it is the least
+// needed: a guide added to a feed of urgent items stays, older urgent
+// items go instead.
+func TestFeedNewestStaysForSize(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	name := strings.Repeat("<", 128)
+	for i := 0; f.size() < vault.FeedTerm-feedSlack-2048; i++ {
+		rec(f, h, t0.Add(time.Duration(i)*time.Millisecond), vault.Activity{Kind: "connection.fork_suspected", ConnectionID: ulidFor(i), Name: name,
+			Ref: strings.Repeat("R", 64), Key: strings.Repeat("K", 400), Feed: true, Priority: "urgent"})
+	}
+	featuretest.Call(f, h, t0.Add(time.Hour), "app", "guide.sync", bigGuides("new", 1, "low"))
+	its := f.Items()
+	if last := its[len(its)-1]; last.Kind != "guide" {
+		t.Fatalf("the newest item, a guide, was dropped for size (last is %s)", last.Kind)
+	}
+	if n := f.size(); n > vault.FeedTerm {
+		t.Fatalf("the feed is %d bytes", n)
+	}
+}
+
+func ulidFor(i int) string { return "01J" + strings.Repeat("0", 23-len(itoa(i))) + itoa(i) }

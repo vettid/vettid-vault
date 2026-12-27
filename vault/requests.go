@@ -83,7 +83,7 @@ func (m *Manager) issuedKind(jti string) string {
 }
 
 // countRequests counts connection requests in one direction, including
-// those whose handshake is still running (§10.4: at most 256 each).
+// those whose handshake is still running (§10.4: at most MaxRequests each).
 func (m *Manager) countRequests(dir string) int {
 	n := 0
 	for _, sortedK := range sortedKeys(m.st.Requests) {
@@ -156,7 +156,7 @@ func (m *Manager) newRequest(aw *AwaitingHS, fr *handshake.FinResult, now time.T
 // outgoingEstablished runs at the accepting vault once hs.resp verified:
 // hs.fin goes out at once on the inviter's request token, and the SAS to
 // every app and desktop (§6.4, 0.10.3).
-func (m *Manager) outgoingEstablished(og *OutgoingHS, res *handshake.Result, now time.Time) {
+func (m *Manager) outgoingEstablished(og *OutgoingHS, res *handshake.Result, ogAcct Account, ogFor string, ogCost int, now time.Time) {
 	p := og.New
 	m.noteFeatures(p, res.Inner.Features) // 0.86.0, §10.8
 	held, err := m.heldToken(res.Resp.Token, p, TokStanding)
@@ -173,9 +173,17 @@ func (m *Manager) outgoingEstablished(og *OutgoingHS, res *handshake.Result, now
 	if r.Expires.IsZero() {
 		r.Expires = og.Created.Add(OutgoingRequestTTL)
 	}
+	// §7.5: hs.fin in the room of the outgoing record it replaces (A2);
+	// the request is kept only with it queued.
+	if !m.finInRecordRoom(&OutboxEntry{Op: OpDeposit, PeerID: p.ID, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: held.Token, Payload: res.Fin,
+		Acct: ogAcct, For: ogFor}, ogAcct, ogFor, ogCost, now) {
+		res.Epoch.Destroy()
+		m.denyPeerTokens(p, now)
+		m.audit(now, "hs_fin_not_queued", p.ID)
+		return
+	}
 	m.st.Requests[r.ID] = r
 	m.reqEpochs[r.ID] = res.Epoch
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: held.Token, Payload: res.Fin}, now)
 	// ik: the invitation bundle's vault.ik, which hs.resp's signature was
 	// just checked against; sent only with the SAS (§10.4, 0.83.7).
 	b := strictjson.NewBuilder().String("connection_id", r.ID).String("sas", r.SAS).Base64("ik", res.ResponderIK).Bool("remote", r.Remote).
@@ -200,6 +208,9 @@ func (m *Manager) approveRequest(r *Request, now time.Time) error {
 	if r.Approved {
 		return nil
 	}
+	if r.Peer != nil && r.Peer.Kind == KindConnection && !m.roomForContact() {
+		return LimitError("storage", m.stateLimit()) // §7.5: no room for its reservation
+	}
 	ep := m.reqEpochs[r.ID]
 	if ep == nil {
 		return errNotFound
@@ -217,8 +228,12 @@ func (m *Manager) approveRequest(r *Request, now time.Time) error {
 	if err != nil {
 		return NewError("internal", "")
 	}
+	if !m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token, Payload: raw, Acct: AcctRequests}, now) {
+		// §7.5: no room for connection.approved: not approved, its tokens
+		// never sent nor recorded.
+		return LimitError("storage", m.stateLimit())
+	}
 	m.st.Issued = append(m.st.Issued, issued...)
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: p.Standing.Token, Payload: raw}, now)
 	r.Approved = true
 	if r.Dir == ReqIn {
 		r.Expires = r.Created.Add(ApprovedRetention) // §6.4 retention after approval
@@ -327,8 +342,12 @@ func (m *Manager) sendEnded(r *Request, typ string, until time.Time, now time.Ti
 		until = tok.Exp
 	}
 	p := r.Peer
-	m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: tok.Token, Payload: raw,
-		NotAfter: until}, now)
+	if !m.queueDeposit(&OutboxEntry{Op: OpDeposit, RelayURL: p.Relay.URL, Mailbox: p.Relay.Mailbox, Token: tok.Token, Payload: raw,
+		NotAfter: until, Acct: AcctRequests}, now) {
+		// §7.5: no room: the request ends without its notice (the peer's
+		// side ends it at its own expiry); audited.
+		m.audit(now, "request_end_not_sent", p.ID)
+	}
 }
 
 // declineRequest is our member's decline (or block) of a connection

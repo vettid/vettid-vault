@@ -529,3 +529,30 @@ func TestAnAnswerAfterTheStateIsReadBack(t *testing.T) {
 		t.Fatalf("B's event: %s", ev.Body)
 	}
 }
+
+// §7.5: an intro.closed the queue does not take is owed,
+// sent again at housekeeping once there is room, and its introduction is
+// not pruned before.
+func TestCloseOwedWhenNotTaken(t *testing.T) {
+	a, b, c := world()
+	id := start(t, a, b, c)
+	b.h.Sent = nil
+	b.h.DownConns[bA] = true // the queue refuses for A
+	b.ok(t, vault.KindApp, "intro.cancel", `{"intro_id":"`+id+`"}`)
+	if got := b.h.SentOfType("intro.closed"); len(got) != 1 || got[0].To != bC {
+		t.Fatalf("told %v", got)
+	}
+	if m := b.f.MadeList()[0]; len(m.ClosedUntold) != 1 || m.ClosedUntold[0] != bA {
+		t.Fatalf("not owed: %v", m.ClosedUntold)
+	}
+	b.now = b.now.Add(Retention + time.Hour)
+	b.ok(t, vault.KindApp, "intro.list", `{}`) // expire: past its retention, but owed
+	if len(b.f.MadeList()) != 1 {
+		t.Fatal("pruned before A was told")
+	}
+	delete(b.h.DownConns, bA)
+	b.f.RetryWithdrawals(vault.NewSession(context.Background(), b.h, vault.PeerInfo{}, b.now, nil))
+	if got := b.h.SentOfType("intro.closed"); len(got) != 2 || len(b.f.MadeList()[0].ClosedUntold) != 0 {
+		t.Fatalf("not told once there is room: %d sent, owed %v", len(got), b.f.MadeList()[0].ClosedUntold)
+	}
+}

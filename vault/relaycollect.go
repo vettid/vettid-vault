@@ -948,6 +948,19 @@ func (c *multiCollector) heldBy(t time.Time) []string {
 	return ids
 }
 
+// heldSendersBy is the senders of the messages held here deposited by t.
+func (c *multiCollector) heldSendersBy(t time.Time) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, h := range c.held {
+		if !depositedAfter(h.msg, t) {
+			out = append(out, h.msg.Sender)
+		}
+	}
+	return out
+}
+
 // heldMsgs is the messages held here, collected and not yet given to a
 // batch.
 func (c *multiCollector) heldMsgs() []keptMsg {

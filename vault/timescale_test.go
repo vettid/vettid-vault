@@ -362,7 +362,7 @@ func TestTimeScaleLeavesTheRestAlone(t *testing.T) {
 	// and the recovered phone's invite renewed by a resumed unlock is
 	// usable for 24 h (RecoveredInviteWindow), both at scale 24.
 	t0 := time.Now()
-	if err := d.send("vault.status", []byte(`{}`)); err != nil {
+	if err := d.send("settings.set", []byte(`{}`)); err != nil {
 		t.Fatal(err)
 	}
 	if len(d.m.st.Responses) == 0 {

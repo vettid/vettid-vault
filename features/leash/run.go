@@ -166,11 +166,14 @@ func (f *Feature) itemRun(s *vault.Session, agent string, rules []itemspec.Agent
 	}
 	f.note(s, agent, f.agent(s, agent), vault.Activity{Kind: KindRun, Ref: r.ItemID, Feed: true})
 	s.CacheResponseAs(runCached(r.ItemID, r.FieldID)) // no value or folders in the response cache (#14595)
-	b := strictjson.NewBuilder().String("item_id", r.ItemID).String("field_id", r.FieldID).String("value", value)
+	// The value goes last, so that no member written after it can make the
+	// builder grow and leave a copy of it behind (the closing brace still
+	// can, and the value is a Go string: this narrows, it does not wipe).
+	b := strictjson.NewBuilder().String("item_id", r.ItemID).String("field_id", r.FieldID)
 	if j.Folders {
 		b = b.Raw("folders", answerFolders(j))
 	}
-	return b.Bytes(), nil
+	return b.String("value", value).Bytes(), nil
 }
 
 // answerFolders is an item.run answer's folders (§10.11, 0.100.31): the

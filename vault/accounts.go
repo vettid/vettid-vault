@@ -314,9 +314,13 @@ func (m *Manager) entryAccount(field, key string, e json.RawMessage) (Account, s
 	return AcctContent, ""
 }
 
-// stateFeedTerm is the feed's fixed term in bytes: MaxItems items of at
-// most 1 KiB as stored (the feed drops its oldest past it).
-const stateFeedTerm = 1000 << 10
+// FeedTerm is the feed's fixed term in bytes (§7.5): the feed's whole
+// part as stored, its items, guide versions and open batches. The feed
+// drops items past it, the least needed and oldest first.
+const FeedTerm = 1000 << 10
+
+// stateFeedTerm is FeedTerm, the feed account's term.
+const stateFeedTerm = FeedTerm
 
 // accountBound is each account's bound; content's is L.
 func (m *Manager) accountBound(a Account) int {

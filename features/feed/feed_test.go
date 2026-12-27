@@ -3,6 +3,7 @@ package feed
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -393,5 +394,100 @@ func TestReplaceNeedsAKey(t *testing.T) {
 		Replace: "identity.rotate_conflict"})
 	if its := f.Items(); len(its) != 2 || its[0].Kind != "identity.rotate_conflict" {
 		t.Fatalf("replaced without a key: %+v", its)
+	}
+}
+
+// bigGuides is a guide.sync of n guides from id prefix p, each with the
+// longest title and message, of characters the encoder escapes (six
+// bytes each as stored).
+func bigGuides(p string, n int, prio string) string {
+	var gs []string
+	for i := range n {
+		gs = append(gs, `{"guide_id":"`+p+strings.Repeat("0", 3-len(itoa(i)))+itoa(i)+`","version":1,"title":"`+strings.Repeat("<", MaxGuideTitle)+
+			`","message":"`+strings.Repeat("<", MaxGuideMessage)+`","priority":"`+prio+`"}`)
+	}
+	return `{"guides":[` + strings.Join(gs, ",") + `]}`
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
+
+// The feed's part, as stored, stays within its term (§7.5), whatever its
+// items: a feed of the largest guides is pruned by size, the newest kept,
+// and its guide versions stay bounded.
+func TestFeedFitsItsTermWithLargestGuides(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for round := range 40 {
+		r := featuretest.Call(f, h, t0.Add(time.Duration(round)*time.Minute), "app", "guide.sync", bigGuides(string(rune('a'+round%26))+itoa(round), MaxGuides, "normal"))
+		if !r.OK() {
+			t.Fatalf("guide.sync: %q", r.Code)
+		}
+		if n := f.size(); n > vault.FeedTerm {
+			t.Fatalf("round %d: the feed is %d bytes, over its term %d", round, n, vault.FeedTerm)
+		}
+		if len(f.st.Guides) > MaxGuideIDs {
+			t.Fatalf("round %d: %d guide versions kept", round, len(f.st.Guides))
+		}
+	}
+	its := f.Items()
+	if len(its) == 0 || its[len(its)-1].Ref != "n39063" {
+		t.Fatalf("the newest guide is not kept: %d items", len(its))
+	}
+	if one, _ := json.Marshal(its[len(its)-1]); len(one) < 25000 {
+		t.Fatalf("setup: the largest guide is only %d bytes as stored", len(one))
+	}
+}
+
+// The largest item another kind can make (a name of 128 bytes of escaped
+// characters, a match key of three keys, ids): a full feed of them fits.
+func TestFeedFitsItsTermWithLargestItems(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	name := strings.Repeat("<", 128)
+	key := strings.Repeat("A", 3*44+2)
+	for i := range MaxItems + 50 {
+		rec(f, h, t0.Add(time.Duration(i)*time.Second), vault.Activity{Kind: "identity.rotate_conflict", ConnectionID: strings.Repeat("C", 26), Name: name,
+			DeviceID: strings.Repeat("D", 26), Ref: strings.Repeat("R", 64), Key: key, Feed: true, Priority: "high"})
+		if n := f.size(); n > vault.FeedTerm {
+			t.Fatalf("item %d: the feed is %d bytes, over its term", i, n)
+		}
+	}
+	if len(f.Items()) == 0 {
+		t.Fatal("nothing kept")
+	}
+}
+
+// Dropped for size, an urgent item not yet read goes after the guides,
+// read items and ordinary ones, however old it is.
+func TestFeedSizeKeepsUrgentUnread(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	rec(f, h, t0, vault.Activity{Kind: "connection.fork_suspected", ConnectionID: "c1", Ref: "relay_revoked", Feed: true, Priority: "urgent"})
+	urgent := f.Items()[0].ID
+	for round := range 40 {
+		featuretest.Call(f, h, t0.Add(time.Duration(round+1)*time.Minute), "app", "guide.sync", bigGuides("g"+itoa(round), MaxGuides, "urgent"))
+	}
+	if f.find(urgent) == nil {
+		t.Fatal("the urgent unread item went before guides")
+	}
+	if n := f.size(); n > vault.FeedTerm {
+		t.Fatalf("the feed is %d bytes", n)
+	}
+}
+
+// Open batches never outnumber the items: one whose item the size prune
+// dropped goes with it.
+func TestFeedBatchesGoWithTheirItems(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for i := range 20 {
+		rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c" + itoa(i), Ref: "m", Feed: true, Batch: time.Hour})
+	}
+	for round := range 40 {
+		featuretest.Call(f, h, t0.Add(time.Duration(round+1)*time.Second), "app", "guide.sync", bigGuides("b"+itoa(round), MaxGuides, "normal"))
+	}
+	for k, b := range f.st.Batches {
+		if f.find(b.ItemID) == nil {
+			t.Fatalf("batch %s outlived its item", k)
+		}
+	}
+	if len(f.st.Batches) > len(f.st.Items) {
+		t.Fatalf("%d batches, %d items", len(f.st.Batches), len(f.st.Items))
 	}
 }

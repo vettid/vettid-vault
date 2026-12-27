@@ -480,14 +480,50 @@ func TestFeedBatchesGoWithTheirItems(t *testing.T) {
 		rec(f, h, t0, vault.Activity{Kind: "message.not_delivered", ConnectionID: "c" + itoa(i), Ref: "m", Feed: true, Batch: time.Hour})
 	}
 	for round := range 40 {
-		featuretest.Call(f, h, t0.Add(time.Duration(round+1)*time.Second), "app", "guide.sync", bigGuides("b"+itoa(round), MaxGuides, "normal"))
-	}
-	for k, b := range f.st.Batches {
-		if f.find(b.ItemID) == nil {
-			t.Fatalf("batch %s outlived its item", k)
+		// One guide a call, so that a size prune is the call's last step.
+		for g := range MaxGuides {
+			featuretest.Call(f, h, t0.Add(time.Duration(round+1)*time.Second), "app", "guide.sync", bigGuides("b"+itoa(round)+"x"+itoa(g)+"y", 1, "normal"))
+			for k, b := range f.st.Batches {
+				if f.find(b.ItemID) == nil {
+					t.Fatalf("round %d: batch %s outlived its item", round, k)
+				}
+			}
 		}
 	}
 	if len(f.st.Batches) > len(f.st.Items) {
 		t.Fatalf("%d batches, %d items", len(f.st.Batches), len(f.st.Items))
+	}
+}
+
+// A feed loaded over its term (a state from before the bound) is brought
+// within it at the next item, also in a feature that had measured a small
+// feed before.
+func TestFeedLoadedOverItsTerm(t *testing.T) {
+	big, h := New(), featuretest.NewHost()
+	for round := range 40 {
+		featuretest.Call(big, h, t0.Add(time.Duration(round)*time.Second), "app", "guide.sync", bigGuides("l"+itoa(round), MaxGuides, "normal"))
+	}
+	var items []*Item
+	for range 3 {
+		items = append(items, big.st.Items...)
+	}
+	for i, it := range items {
+		c := *it
+		c.ID = it.ID + itoa(i)
+		items[i] = &c
+	}
+	big.st.Items = items
+	raw, err := big.Save()
+	if err != nil || len(raw) <= vault.FeedTerm {
+		t.Fatalf("setup: %d bytes, %v", len(raw), err)
+	}
+	f := New()
+	rec(f, h, t0, vault.Activity{Kind: "connection.added", ConnectionID: "c1", Feed: true}) // measured, small
+	if err := f.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec(f, h, t0.Add(time.Minute), vault.Activity{Kind: "connection.added", ConnectionID: "c2", Feed: true})
+	if out, _ := f.Save(); len(out) > vault.FeedTerm {
+		t.Fatalf("still %d bytes after the next item", len(out))
 	}
 }

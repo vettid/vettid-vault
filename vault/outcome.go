@@ -74,6 +74,9 @@ type MessageOutcomes interface {
 	// deadline is not more than RefusedLate past, stores refused. It
 	// reports whether it stored it (a repeat stores nothing).
 	OutcomeRefused(s *Session, conn, messageID string, copyOpen bool) bool
+	// OutcomeWouldTake reports whether the handler would take a
+	// message.deliver or message.attachment.deliver body, by its own checks.
+	OutcomeWouldTake(s *Session, typ string, body []byte) bool
 	// OutcomeHasReceipt reports whether the member's own message messageID
 	// to conn, text or photo, has a delivered or read receipt.
 	OutcomeHasReceipt(conn, messageID string) bool
@@ -509,8 +512,12 @@ func receiptIDKind(body []byte) (id, kind string) {
 	}
 	id, err1 := o.String("message_id")
 	kind, err2 := o.String("receipt")
-	if err1 != nil || err2 != nil || !envelope.ValidULID(id) {
+	at, err3 := o.String("at")
+	if err1 != nil || err2 != nil || err3 != nil || !envelope.ValidULID(id) {
 		return "", ""
+	}
+	if _, err := envelope.ParseTS(at); err != nil {
+		return "", "" // a receipt the handler would refuse: not taken
 	}
 	return id, kind
 }
@@ -615,18 +622,22 @@ func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
 	if p.Kind != KindConnection || p.isService() || in.Type != "message.deliver" && in.Type != TypeAttDeliver {
 		return
 	}
-	if m.registry[in.Type] == nil {
-		return // not a type the vault takes: unsupported_type, not refused
+	if m.registry[in.Type] == nil || in.Re != "" || !m.credentialAllows(p, in.Type) {
+		return // not a type the vault takes, an answer, or refused for its credential first: not refused for room
+	}
+	out := m.outcomes()
+	if out == nil || !out.OutcomeWouldTake(m.session(now), in.Type, in.Body) {
+		return // the handler would not take it: a malformed one is never answered refused
 	}
 	o, err := strictjson.ParseObject(in.Body)
 	if err != nil {
 		return
 	}
 	id, err := o.String("message_id")
-	if err != nil || !envelope.ValidULID(id) || !deliverReads(in.Type, o) {
+	if err != nil || !envelope.ValidULID(id) {
 		return
 	}
-	if out := m.outcomes(); out != nil && out.OutcomeHasIn(p.ID, id) {
+	if out.OutcomeHasIn(p.ID, id) {
 		return // a copy of one the member has: nothing was refused
 	}
 	if m.refusedSent[p.ID] >= RefusedPerBatch {
@@ -642,29 +653,6 @@ func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
 	m.refusedSent[p.ID]++
 }
 
-// maxDeliverText is a text message's longest text (the messaging
-// feature's MaxText): a longer one is malformed.
-const maxDeliverText = 16 * 1024
-
-// deliverReads reports whether a connection's message.deliver or
-// message.attachment.deliver reads as one the messaging feature would
-// take: a malformed one is never answered refused.
-func deliverReads(typ string, o strictjson.Object) bool {
-	at, err := o.String("sent_at")
-	if err != nil {
-		return false
-	}
-	if _, err := envelope.ParseTS(at); err != nil {
-		return false
-	}
-	if typ == TypeAttDeliver {
-		_, err := o.Object("attachment")
-		return err == nil
-	}
-	text, err := o.String("text")
-	return err == nil && text != "" && len(text) <= maxDeliverText
-}
-
 // batchOutcomes is a batch end's outcome steps (0.101.4 §8.3). The seen
 // door (§7.5) is asked first, as at the write: a pause it makes ends its
 // contact's waiting messages, whose definite outcome then comes before
@@ -677,4 +665,10 @@ func (m *Manager) batchOutcomes(c Collector, end time.Time) {
 	m.outcomeSettle(m.now())
 	m.outcomeTick(end)
 	m.outcomeCollected(c, end)
+}
+
+// credentialAllows reports whether dispatch's credential gate (§3.5.7) lets
+// a message of type typ from p through.
+func (m *Manager) credentialAllows(p *Peer, typ string) bool {
+	return allowedWithoutCredential[typ] || m.credentialReady() || p.Recovering && recoveryAllowed[typ] && m.credentialExists()
 }

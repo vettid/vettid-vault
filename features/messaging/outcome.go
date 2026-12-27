@@ -194,6 +194,29 @@ func (f *Feature) OutcomeRefused(s *vault.Session, conn, messageID string, copyO
 	return true
 }
 
+// OutcomeWouldTake implements vault.MessageOutcomes: whether the handler
+// would take this message.deliver or message.attachment.deliver, by the
+// handler's own checks (a refused receipt is sent only for such a one).
+func (f *Feature) OutcomeWouldTake(s *vault.Session, typ string, body []byte) bool {
+	switch typ {
+	case "message.deliver":
+		_, err := ParseDeliver(body)
+		return err == nil
+	case vault.TypeAttDeliver:
+		ah := s.Attachments()
+		if ah == nil {
+			return false
+		}
+		o, err := strictjson.ParseObject(body)
+		if err != nil {
+			return false
+		}
+		_, _, _, _, ok := attDeliverReads(ah, o)
+		return ok
+	}
+	return false
+}
+
 // OutcomeHasReceipt implements vault.MessageOutcomes: whether the
 // member's own message messageID to conn, text or photo, has a delivered or
 // read receipt.

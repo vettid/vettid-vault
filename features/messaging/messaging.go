@@ -623,32 +623,8 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 		s.Record(vault.Activity{Kind: "drop.attachment_malformed", ConnectionID: conn, Audit: true})
 		return nil
 	}
-	id, err := o.String("message_id")
-	if err != nil || !envelope.ValidULID(id) {
-		return drop()
-	}
-	text, _, err := o.OptString("text")
-	if err != nil || len(text) > MaxText {
-		return drop()
-	}
-	sa, err := o.String("sent_at")
-	if err != nil {
-		return drop()
-	}
-	sentAt, err := envelope.ParseTS(sa)
-	if err != nil {
-		return drop()
-	}
-	a, err := o.Object("attachment")
-	if err != nil {
-		return drop()
-	}
-	max := ah.AttachMaxContent()
-	if max == 0 {
-		max = attwire.ReferenceMaxContent // checked for shape; refused below
-	}
-	v, err := attwire.ParsePeerView(a, max)
-	if err != nil {
+	id, text, sentAt, v, ok := attDeliverReads(ah, o)
+	if !ok {
 		return drop()
 	}
 	if m := f.find(conn, id); m != nil {
@@ -673,6 +649,39 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 	f.notifyNew(s, conn, m, thumb, false)
 	s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
 	return s.SendToConnection(conn, "message.receipt", receiptJSON(id, "delivered", s.Now()))
+}
+
+// attDeliverReads is a message.attachment.deliver's checks (§10.5.1): a
+// message_id, a text of at most MaxText, a sent_at, and an attachment view
+// that reads within the content limit. attDeliver and OutcomeWouldTake
+// share them.
+func attDeliverReads(ah vault.AttachmentHost, o strictjson.Object) (id, text string, sentAt time.Time, v *attwire.PeerView, ok bool) {
+	id, err := o.String("message_id")
+	if err != nil || !envelope.ValidULID(id) {
+		return
+	}
+	if text, _, err = o.OptString("text"); err != nil || len(text) > MaxText {
+		return
+	}
+	sa, err := o.String("sent_at")
+	if err != nil {
+		return
+	}
+	if sentAt, err = envelope.ParseTS(sa); err != nil {
+		return
+	}
+	a, err := o.Object("attachment")
+	if err != nil {
+		return
+	}
+	max := ah.AttachMaxContent()
+	if max == 0 {
+		max = attwire.ReferenceMaxContent // checked for shape; refused below
+	}
+	if v, err = attwire.ParsePeerView(a, max); err != nil {
+		return
+	}
+	return id, text, sentAt, v, true
 }
 
 // attGet: message.attachment.get (§10.5.1 "Fetching").

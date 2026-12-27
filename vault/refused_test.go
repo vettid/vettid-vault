@@ -82,6 +82,7 @@ func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string
 	sink := &msgSink{}
 	b.m.mu.Lock()
 	b.m.addFeature(sink)
+	b.m.addFeature(outOnly{newOutFake()}) // the handler's checks, with no types of its own
 	conn := b.m.size.conn[firstConn0(b.m)]
 	b.m.opt.StateLimit = 4 * (conn + 48<<10)
 	if used := b.m.size.used; b.m.opt.StateLimit < used+256<<10 {
@@ -409,7 +410,7 @@ func TestRefusedNotForMalformed(t *testing.T) {
 	for i, c := range []struct{ typ, body string }{
 		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000001","text":"x"}`},
 		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000002","text":"","sent_at":"` + at + `"}`},
-		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000003","text":"` + strings.Repeat("a", maxDeliverText+1) + `","sent_at":"` + at + `"}`},
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000003","text":"` + strings.Repeat("a", 16*1024+1) + `","sent_at":"` + at + `"}`},
 		{"message.deliver", `{"message_id":"not-an-id","text":"x","sent_at":"` + at + `"}`},
 		{"message.attachment.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000005","sent_at":"` + at + `"}`},
 		// Well formed, but a type the vault does not take here (nothing
@@ -709,4 +710,42 @@ func TestDeliveredWhenTheVaultIsFull(t *testing.T) {
 	if d == "" || r != "" || queued != 0 || kinds["delivered"] != 1 || kinds["read"] != 0 {
 		t.Fatalf("delivered %q read %q queued %d kinds %v", d, r, queued, kinds)
 	}
+}
+
+// outOnly is an outFake that registers no types: the outcomes beside
+// another feature that takes the messages.
+type outOnly struct{ *outFake }
+
+func (outOnly) Name() string      { return "outonly" }
+func (outOnly) Types() []TypeSpec { return nil }
+
+// Only what the handlers would take: a delivery with re set (an answer)
+// and an attachment view the handler does not take are not refused; a
+// refused receipt whose at does not read is not taken.
+func TestRefusedHandlersChecks(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	o := newOutFake()
+	b.m.addFeature(o)
+	p := b.m.peer(firstConn0(b.m))
+	now := b.m.now()
+	at := envelope.FormatTS(now)
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7V000101", Type: "message.deliver", TS: now, Re: "01JB2Z6V9K3M4N5P6Q7V000100",
+		Body: []byte(`{"message_id":"01JB2Z6V9K3M4N5P6Q7W000101","text":"x","sent_at":"` + at + `"}`)}
+	b.m.sendRefused(p, in, now)
+	if b.m.refusedSent[p.ID] != 0 {
+		b.m.mu.Unlock()
+		t.Fatal("an answer (re set) was refused")
+	}
+	b.m.mu.Unlock()
+
+	f, fo := outFx(t)
+	_, id := textMsg(f, fo, false)
+	f.do(0, func(m *Manager, p *Peer) {
+		fo.refuse = true
+		m.outcomeReceipt(p, "message.receipt", []byte(`{"message_id":"`+id+`","receipt":"refused","at":"yesterday"}`), f.clk)
+		if len(fo.refused) != 0 {
+			t.Fatal("a refused receipt whose at does not read was taken")
+		}
+	})
 }

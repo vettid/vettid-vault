@@ -36,6 +36,7 @@ type outFake struct {
 	hasIn     map[string]bool   // conn/id the member has
 	stored    map[string]bool   // conn/id with a stored outcome (OutcomeRefused, OutcomeEnded)
 	receipted map[string]bool   // conn/id with a delivered or read receipt
+	badView   bool              // an attachment view the handler would not take
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -86,6 +87,21 @@ func (o *outFake) OutcomeRefused(_ *Session, conn, id string, copyOpen bool) boo
 }
 func (o *outFake) OutcomeHasIn(conn, id string) bool      { return o.hasIn[conn+"/"+id] }
 func (o *outFake) OutcomeHasReceipt(conn, id string) bool { return o.receipted[conn+"/"+id] }
+func (o *outFake) OutcomeWouldTake(_ *Session, typ string, body []byte) bool {
+	ob, err := strictjson.ParseObject(body)
+	if err != nil {
+		return false
+	}
+	if _, err := ob.String("sent_at"); err != nil {
+		return false
+	}
+	if typ == TypeAttDeliver {
+		_, err := ob.Object("attachment")
+		return err == nil && !o.badView
+	}
+	text, err := ob.String("text")
+	return err == nil && text != "" && len(text) <= 16*1024
+}
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
 	o.receipts++
 	o.calls = append(o.calls, "receipt")

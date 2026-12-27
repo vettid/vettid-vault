@@ -123,7 +123,7 @@ func TestStateStorageAndEvidenceEitherOrder(t *testing.T) {
 // replaces the reason storage. An unsigned one, or the same link again, is
 // nothing.
 func TestStateStorageEvidence(t *testing.T) {
-	for _, kept := range []string{"compact", "full", "seen"} {
+	for _, kept := range []string{"compact", "full", "seen", "rejected"} {
 		t.Run(kept, func(t *testing.T) {
 			f, _ := storageSuspended(t)
 			q := f.m(1)
@@ -145,6 +145,9 @@ func TestStateStorageEvidence(t *testing.T) {
 				p.Chain = append(p.Chain, honest.Marshal()) // as if the newest
 			case "seen":
 				p.Seen = append(p.Seen, honest.Marshal())
+			case "rejected": // dropped at an earlier resolve: no successor
+				p.Seen = append(p.Seen, honest.Marshal())
+				p.Rejected = append(p.Rejected, RejectedSuccessor{OldIK: honest.OldIK, NewIK: honest.NewIK})
 			}
 			unsigned := &handshake.Rotation{OldIK: oldPub, NewIK: copyPriv.Public().(ed25519.PublicKey)}
 			if q.storageEvidence(p, []*handshake.Rotation{unsigned, honest}, f.clk) || p.Fork.Reason != "storage" {
@@ -153,6 +156,12 @@ func TestStateStorageEvidence(t *testing.T) {
 			signed, err := handshake.NewRotation(oldPriv, copyPriv, kem)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if kept == "rejected" {
+				if q.storageEvidence(p, []*handshake.Rotation{signed}, f.clk) || p.Fork.Reason != "storage" {
+					t.Fatalf("a successor of a rejected link counted as evidence: %+v", p.Fork)
+				}
+				return
 			}
 			if !q.storageEvidence(p, []*handshake.Rotation{signed}, f.clk) || p.Fork.Reason != "" {
 				t.Fatalf("a valid other successor is not evidence: %+v", p.Fork)
@@ -191,7 +200,15 @@ func TestStateStorageEvidenceCarried(t *testing.T) {
 			q := f.m(1)
 			q.mu.Lock()
 			reason := f.p(1).Fork.Reason
+			answered := false
+			for _, aw := range q.st.Awaiting {
+				answered = answered || aw != nil && aw.PeerID == f.p(1).ID
+			}
+			refused := auditedIn(q, "reconnect_refused")
 			q.mu.Unlock()
+			if via == "reconnect" && (answered || !refused) {
+				t.Fatalf("planted %v: a paused contact's reconnect answered %v, refused %v", planted, answered, refused)
+			}
 			if want := map[bool]string{false: "storage", true: ""}[planted]; reason != want {
 				t.Fatalf("%s, planted %v: reason %q, want %q", via, planted, reason, want)
 			}

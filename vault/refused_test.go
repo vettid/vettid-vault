@@ -351,3 +351,32 @@ func TestRetiredCappedNoted(t *testing.T) {
 		t.Fatalf("retired_epoch_capped rows %+v, want one with ref 2 and no contact", rows)
 	}
 }
+
+// A refused receipt for the member's own photo makes it failed
+// (undelivered), treated as unconfirmed: a later stored status still makes
+// it delivered (0.101.4 §8.3, §10.5.1). A delivered photo is left alone.
+func TestRefusedPhoto(t *testing.T) {
+	f, _ := outFx(t)
+	q := f.m(0)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	p := q.st.Connections[f.id[0]]
+	msg := "01JB2Z6V9K3M4N5P6Q7R8SPH01"
+	e := &AttEntry{ID: "att-refused", Conn: p.ID, Msg: msg, Dir: DirOut, State: AttSending, DeliverAt: f.clk}
+	q.st.attach().Entries[e.ID] = e
+	body := func(kind string) []byte {
+		return strictjson.NewBuilder().String("message_id", msg).String("receipt", kind).String("at", envelope.FormatTS(f.clk)).Bytes()
+	}
+	q.outcomeReceipt(p, "message.receipt", body("refused"), f.clk)
+	if e.State != AttFailed || e.Reason != ReasonUndelivered {
+		t.Fatalf("photo %s/%s, want failed/undelivered", e.State, e.Reason)
+	}
+	q.outcomeReceipt(p, TypeAttStatus, strictjson.NewBuilder().String("message_id", msg).String("status", StatusStored).String("at", envelope.FormatTS(f.clk)).Bytes(), f.clk)
+	if e.State != AttDelivered {
+		t.Fatalf("a stored status after refused left the photo %s", e.State)
+	}
+	q.outcomeReceipt(p, "message.receipt", body("refused"), f.clk)
+	if e.State != AttDelivered {
+		t.Fatal("a refused receipt changed a delivered photo")
+	}
+}

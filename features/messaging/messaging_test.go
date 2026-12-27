@@ -414,3 +414,55 @@ func TestDeleteWholeConversationErasesAttachments(t *testing.T) {
 		t.Fatalf("erased %v", h.erased)
 	}
 }
+
+// A deleted message is gone at once for message.get and message.read,
+// whatever deleted it: the whole conversation, part of it (through), or
+// the one message. The index by message id is built before the delete.
+func TestDeletedGoneFromTheIndex(t *testing.T) {
+	ids := []string{"01JB2Z6V9K3M4N5P6Q7R8S0A01", "01JB2Z6V9K3M4N5P6Q7R8S0A02", "01JB2Z6V9K3M4N5P6Q7R8S0A03"}
+	call := func(f *Feature, h *keptHost, typ, body string) error {
+		in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Type: typ, TS: time.Now(), Body: []byte(body)}
+		s := vault.NewSession(context.Background(), h, vault.PeerInfo{ID: "dev1", Kind: vault.KindApp}, time.Now(), in)
+		_, err := f.Handle(context.Background(), s, in)
+		return err
+	}
+	cases := []struct {
+		name string
+		body string
+		gone []string
+	}{
+		{"the whole conversation", `{"connection_id":"c1","through":"` + ids[2] + `"}`, ids},
+		{"part of it", `{"connection_id":"c1","through":"` + ids[1] + `"}`, ids[:2]},
+		{"one message", `{"connection_id":"c1","message_id":"` + ids[1] + `"}`, ids[1:2]},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f, h := New(), &keptHost{}
+			f.convs["c1"] = []*Message{{ID: ids[0], Dir: DirIn}, {ID: ids[1], Dir: DirIn}, {ID: ids[2], Dir: DirIn}}
+			for _, id := range ids {
+				if f.find("c1", id) == nil {
+					t.Fatal("setup: not indexed")
+				}
+			}
+			if err := call(f, h, "message.delete", c.body); err != nil {
+				t.Fatal(err)
+			}
+			gone := map[string]bool{}
+			for _, id := range c.gone {
+				gone[id] = true
+			}
+			for _, id := range ids {
+				body := `{"connection_id":"c1","message_id":"` + id + `"}`
+				for _, typ := range []string{"message.get", "message.read"} {
+					err := call(f, h, typ, body)
+					if gone[id] && err == nil {
+						t.Fatalf("%s found the deleted %s", typ, id)
+					}
+					if !gone[id] && err != nil {
+						t.Fatalf("%s lost the kept %s: %v", typ, id, err)
+					}
+				}
+			}
+		})
+	}
+}

@@ -1341,7 +1341,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			m.auditRef(now, "rate_limited", p.ID, in.ID)
 			return ackAfterFlush
 		}
-		// §7.5 (0.101.2): the one admission point, before anything is
+		// §7.5 (0.101.3): the one admission point, before anything is
 		// stored for the message (no mark, no hold, no handler). One it
 		// holds back to come again gives its bucket's token back.
 		if d, done := m.gateIn(p, in, te, raw, false, now); done {

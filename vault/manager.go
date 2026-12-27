@@ -1366,9 +1366,11 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		}
 		return ErrLocked
 	}
-	m.outcomeSettle(m.now())     // 0.101.4 §8.3: outcomes once no copy of the message is open
 	m.noteRetiredCapped(m.now()) // §7.5: counted without the contact
 	m.settleSeen(m.now())        // §7.5: the seen door, for the links kept since the last write
+	// 0.101.4 §8.3: outcomes once no copy of the message is open; last, so
+	// that a message the seen door's pause ended has its outcome in this write.
+	m.outcomeSettle(m.now())
 	m.stateWritten = false
 	err := m.persistState(ctx, create)
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {

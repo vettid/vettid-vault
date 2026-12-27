@@ -356,6 +356,19 @@ func (f *Feature) reindex() {
 	}
 }
 
+// unindex takes a deleted message out of the index by message id, and
+// the chat's next deadline, which it may have set, is found again: every
+// removal of a message goes through it.
+func (f *Feature) unindex(conn, id string) {
+	if f.byID != nil {
+		delete(f.byID[conn], id)
+		if len(f.byID[conn]) == 0 {
+			delete(f.byID, conn)
+		}
+	}
+	delete(f.next, conn)
+}
+
 // index adds m to the index by message id.
 func (f *Feature) index(conn string, m *Message) {
 	if f.byID == nil {
@@ -915,7 +928,7 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 				return nil, errNotFound // not there for an agent (§10.5.1 "Agents")
 			}
 			f.convs[conn] = append(ms[:i:i], ms[i+1:]...)
-			delete(f.byID[conn], id)
+			f.unindex(conn, id)
 			if s != nil && m.Dir == DirOut {
 				s.KeptDeleted(conn, id) // §8.3 "A local delete": a copy kept for a rotation's telling stays
 			}
@@ -932,7 +945,7 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 }
 
 // delConversation deletes a whole conversation in one request (§7.5,
-// 0.101.2), also one with a connection already removed, as each of its
+// 0.101.3), also one with a connection already removed, as each of its
 // messages would be deleted: a sent one's kept copy stays (§8.3 "A local
 // delete"), a stored attachment is erased. Its dedupe marks stay, so
 // that a copy of a deleted message does not come back. Not for an agent.
@@ -963,6 +976,9 @@ func (f *Feature) delConversation(s *vault.Session, conn, through string) (json.
 		f.convs[conn] = kept
 	} else {
 		delete(f.convs, conn)
+	}
+	for _, m := range ms {
+		f.unindex(conn, m.ID) // gone for message.get and message.read at once
 	}
 	if s == nil {
 		return nil, nil

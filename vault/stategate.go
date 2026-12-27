@@ -7,7 +7,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
-// §7.5 (0.101.2): one admission point for everything that comes in, of
+// §7.5 (0.101.3): one admission point for everything that comes in, of
 // every kind and from every sender, before anything is stored for it: no
 // mark, no hold, no held copy, no handler, no notice. Each inbound type,
 // for each kind of sender that may send it, has an entry in the table

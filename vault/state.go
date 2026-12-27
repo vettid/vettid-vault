@@ -81,7 +81,7 @@ type State struct {
 	// MsgIDPeer: the device or agent each of its relay msg_id marks came
 	// from (§7.5): counted in its part, removed with it.
 	MsgIDPeer map[string]string `json:"msg_id_peer"` // always present: its key's framing is fixed (§7.5)
-	// §7.5 (0.101.2): StorageWarned while the state is past 80% of its
+	// §7.5 (0.101.3): StorageWarned while the state is past 80% of its
 	// limit (the warning came); when the full notices last came, for the
 	// vault and for a connection.
 	StorageWarned  bool                 `json:"storage_warned,omitempty"`

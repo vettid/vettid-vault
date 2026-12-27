@@ -857,7 +857,7 @@ func TestStateAuditTerm(t *testing.T) {
 	}
 }
 
-// §6.6 "Epoch history" (0.101.2): at most maxEpochRecords a contact, the
+// §6.6 "Epoch history" (0.101.3): at most maxEpochRecords a contact, the
 // oldest superseded first, never one still named; a superseded record
 // whose keys are gone is slim.
 func TestStateEpochRecordsCapped(t *testing.T) {

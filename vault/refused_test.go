@@ -393,12 +393,22 @@ func TestRefusedNotForMalformed(t *testing.T) {
 	p := b.m.peer(firstConn0(b.m))
 	now := b.m.now()
 	at := envelope.FormatTS(now)
+	ok := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7V000009", Type: "message.deliver", TS: now,
+		Body: []byte(`{"message_id":"01JB2Z6V9K3M4N5P6Q7W000009","text":"x","sent_at":"` + at + `"}`)}
+	b.m.sendRefused(p, ok, now)
+	if b.m.refusedSent[p.ID] != 1 {
+		t.Fatal("setup: a well-formed delivery was not refused")
+	}
+	b.m.refusedSent = nil
 	for i, c := range []struct{ typ, body string }{
-		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000001","text":"x"}`},
-		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000002","text":"","sent_at":"` + at + `"}`},
-		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000003","text":"` + strings.Repeat("a", maxDeliverText+1) + `","sent_at":"` + at + `"}`},
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000001","text":"x"}`},
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000002","text":"","sent_at":"` + at + `"}`},
+		{"message.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000003","text":"` + strings.Repeat("a", maxDeliverText+1) + `","sent_at":"` + at + `"}`},
 		{"message.deliver", `{"message_id":"not-an-id","text":"x","sent_at":"` + at + `"}`},
-		{"message.attachment.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7U000005","sent_at":"` + at + `"}`},
+		{"message.attachment.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000005","sent_at":"` + at + `"}`},
+		// Well formed, but a type the vault does not take here (nothing
+		// registers it in this fixture): unsupported_type, not refused.
+		{"message.attachment.deliver", `{"message_id":"01JB2Z6V9K3M4N5P6Q7W000006","sent_at":"` + at + `","attachment":{}}`},
 	} {
 		b.m.sendRefused(p, &envelope.Inner{ID: fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7V%06d", i), Type: c.typ, TS: now, Body: []byte(c.body)}, now)
 		if b.m.refusedSent[p.ID] != 0 {

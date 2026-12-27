@@ -867,7 +867,22 @@ func (m *Manager) measuredYes(door func() bool) bool {
 	if door() {
 		return true
 	}
-	if pt, err := json.Marshal(m.st); err == nil {
+	// Measured as the write will store it: a seen link not yet through
+	// the seen door is left out (the write settles it first).
+	restore := map[*Peer][]json.RawMessage{}
+	for _, l := range []map[string]*Peer{m.st.Connections, m.st.Devices} {
+		for _, p := range l {
+			if len(p.seenHeld) > 0 {
+				restore[p] = p.Seen
+				p.Seen = chargedSeen(p)
+			}
+		}
+	}
+	pt, err := json.Marshal(m.st)
+	for p, seen := range restore {
+		p.Seen = seen
+	}
+	if err == nil {
 		m.measureState(pt)
 		suite.Wipe(pt) // the state's plaintext
 	}

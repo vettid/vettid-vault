@@ -36,7 +36,9 @@ func linksAtOnce(t *testing.T, k int, termFull bool) *r29Fx {
 	q.mu.Lock()
 	q.opt.StateLimit = q.acctUsed(AcctContent)
 	if termFull {
-		q.opt.StateLinks = 1
+		// Content stays full whatever its slack (marks that end, the
+		// exact measure): no compact link finds room there.
+		q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent)-4096, 1
 	}
 	q.mu.Unlock()
 	f.rotate(0)
@@ -299,7 +301,9 @@ func reconnectLinks(t *testing.T, k int, termFull bool) *r29Fx {
 	q.mu.Lock()
 	q.opt.StateLimit = q.acctUsed(AcctContent)
 	if termFull {
-		q.opt.StateLinks = 1
+		// Content stays full whatever its slack (marks that end, the
+		// exact measure): no compact link finds room there.
+		q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent)-4096, 1
 	}
 	q.mu.Unlock()
 	f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
@@ -497,4 +501,96 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 			t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))
 		}
 	})
+}
+
+// §7.5: evidence keeps its precedence over the storage pause also when the
+// links of the answers a conflict abandoned find no room at the write:
+// the contact stays suspended for the conflict alone (so resolving it is
+// all it takes), and those links are not kept.
+func TestStateConflictNotPausedForStorage(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	f.rotate(0)
+	f.settle()
+	held := append(ed25519.PrivateKey(nil), f.d[0].m.keys.ik...)
+	for range 2 {
+		f.rotate(0)
+		f.lose(0, 1, kAny)
+	}
+	f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+	f.deliver(0, 1, kHSInit)
+	f.lose(1, 0, kHSResp)
+	q, p, unlock := q1(f)
+	defer unlock()
+	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	c, err := handshake.NewRotation(held, other, f.d[0].m.keys.kem.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !q.rotationConflict(p, c, f.clk) || p.Conflict == nil {
+		t.Fatal("setup: no conflict")
+	}
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if p.Fork != nil || p.Conflict == nil || len(p.seenHeld) != 0 {
+		t.Fatalf("conflict %v, fork %+v, held %d: want the conflict alone", p.Conflict != nil, p.Fork, len(p.seenHeld))
+	}
+}
+
+// §7.5: a link from a key that only a pending answer's links reach is kept
+// as seen (rule C), as when those links were seen.
+func TestStateSeenBeyondAnswerChain(t *testing.T) {
+	f := reconnectLinks(t, 2, false)
+	f.deliver(0, 1, kHSInit)
+	f.lose(1, 0, kHSResp)
+	q, p, unlock := q1(f)
+	defer unlock()
+	if len(p.Seen) != 0 || len(q.answerLinks(p)) == 0 {
+		t.Fatalf("setup: seen %d, answer links %d", len(p.Seen), len(q.answerLinks(p)))
+	}
+	l, _ := newLink(t, f, f.d[0].m.keys.ik) // from side 0's current key, which only the answer reaches
+	r, _ := handshake.ParseRotation(l)
+	q.rotationConflict(p, r, f.clk)
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Seen) != 1 {
+		t.Fatalf("seen %d: a link beyond the answer's chain is not kept", len(p.Seen))
+	}
+}
+
+// §7.5: rule C runs again at a rekey's hs.fin, before its links are
+// followed: a second successor arrived since the hs.init leaves none
+// followed.
+func TestStateRekeyFinRuleCAgain(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	f.rotate(0)
+	f.settle()
+	f.rotate(0) // its rekey's hs.init carries the link
+	f.lose(0, 1, kRotate)
+	if b, _ := f.peekKind(0, 1, kHSInit); b == nil {
+		t.Fatal("setup: no rekey hs.init")
+	}
+	f.deliver(0, 1, kHSInit)
+	q, p, unlock := q1(f)
+	if len(q.answerLinks(p)) == 0 {
+		unlock()
+		t.Fatal("setup: the rekey's answer holds no link")
+	}
+	n := len(p.Chain)
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	p.Seen = append(p.Seen, (&handshake.Rotation{OldIK: append([]byte(nil), p.IK...), NewIK: other.Public().(ed25519.PublicKey),
+		NewKEM: f.d[0].m.keys.kem.Public(), SigOld: make([]byte, 64), SigNew: make([]byte, 64)}).Marshal())
+	unlock()
+	f.settle()
+	q, p, unlock = q1(f)
+	defer unlock()
+	if p.Conflict == nil || len(p.Chain) != n {
+		t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))
+	}
 }

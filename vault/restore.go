@@ -294,6 +294,12 @@ func (m *Manager) suspendStorage(p *Peer, now time.Time) {
 }
 
 func (m *Manager) suspendWith(p *Peer, ref, reason string, now time.Time) {
+	if reason == "storage" && p.Conflict != nil {
+		// Evidence keeps its precedence (§7.5): a contact suspended for a
+		// conflict is not paused for storage as well, so that resolving
+		// the conflict is all it takes.
+		return
+	}
 	if p.Fork != nil {
 		if p.Fork.Reason == "storage" && reason != "storage" {
 			// §7.5: evidence replaces the reason storage, never the other

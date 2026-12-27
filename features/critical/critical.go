@@ -516,12 +516,13 @@ func (f *Feature) incoming(s *vault.Session, body []byte) error {
 	// Results owed to the connection count as pending (§7.5): approving
 	// a pending request only makes it owed, so a secret is never used for
 	// a result past the cap that could be lost.
-	pending := f.untoldFor(conn)
+	asks := 0 // the requests held for the member (the ask checks count these)
 	for _, x := range f.d.In {
 		if x.Conn == conn {
-			pending++
+			asks++
 		}
 	}
+	pending := asks + f.untoldFor(conn)
 	if !ok || pending >= MaxPendingIn {
 		// Not usable by this connection (or too many pending): answered
 		// without asking the member; an item no rule includes is not told
@@ -533,7 +534,7 @@ func (f *Feature) incoming(s *vault.Session, body []byte) error {
 	// Then (0.23.0) the ask checks of §10.4.1: mute, pause, the cooldown
 	// of the same item_id and field_id, the pending cap and the ask rate.
 	// A suppressed request is answered `denied`, later, by the vault.
-	v := s.Ask(conn, vault.Ask{Source: f.Name(), Ref: r.ID, Idents: []string{askIdent(r)}, Pending: pending, Exp: r.Exp,
+	v := s.Ask(conn, vault.Ask{Source: f.Name(), Ref: r.ID, Idents: []string{askIdent(r)}, Pending: asks, Exp: r.Exp,
 		AnswerType: "critical-secret.result", Answer: resultBody(r.ID, StatusDenied)})
 	if !v.Passed() {
 		f.d.Done[r.ID] = s.Now().Add(OutgoingTTL) // a repeated request_id is ignored

@@ -400,9 +400,10 @@ func (m *Manager) followLinksF1(p *Peer, app []*handshake.Rotation, msgEpoch, f1
 		r := app[n]
 		p.IK, p.KEM = append([]byte(nil), r.NewIK...), r.NewKEM.Bytes()
 		p.Chain = append(p.Chain, r.Marshal())
-		compactChain(p) // the one before it is kept compact (§7.5)
+		compactChain(p)                   // the one before it is kept compact (§7.5)
+		pruneSeen(p, m.answerLinks(p)...) // a followed link is no longer only seen, before the next door measures
 	}
-	pruneSeen(p) // a followed link is no longer only seen; irrelevant ones go
+	pruneSeen(p, m.answerLinks(p)...) // irrelevant ones go
 	m.dirty = true
 	if n < len(app) {
 		m.keepRefusedLink(p, app[n:])
@@ -1355,7 +1356,7 @@ func (m *Manager) keepRefusedLink(p *Peer, refused []*handshake.Rotation) {
 	for _, raw := range p.Seen {
 		have = have || bytes.Equal(raw, first)
 	}
-	if !have && seenRelevant(p, refused[0].OldIK) && len(p.Seen) < MaxSeen {
+	if !have && seenRelevant(p, refused[0].OldIK, m.answerLinks(p)...) && len(p.Seen) < MaxSeen {
 		p.Seen = append(p.Seen, first)
 		if m.acct.measured != nil {
 			p.seenHeld = append(p.seenHeld, first)

@@ -218,3 +218,48 @@ func TestRefusedBounds(t *testing.T) {
 }
 
 var _ = time.Second
+
+// Past a connection's quarter no receipt is queued to it, but a delivered
+// receipt goes from memory instead of not at all (0.101.4 §8.3); a read
+// receipt does not go.
+func TestDeliveredReceiptPastTheQuarter(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	b.m.opt.StateLimit = 4 * b.m.size.conn[id] // the connection is at its quarter
+	if !b.m.connPastQuarter(id) {
+		b.m.mu.Unlock()
+		t.Fatal("setup: not past the quarter")
+	}
+	p, now := b.m.peer(id), b.m.now()
+	msg := "01JB2Z6V9K3M4N5P6Q7T000001"
+	rcpt := func(kind string) []byte {
+		return strictjson.NewBuilder().String("message_id", msg).String("receipt", kind).String("at", envelope.FormatTS(now)).Bytes()
+	}
+	queued := len(b.m.st.Outbox)
+	read := b.m.sendWith(p, "message.receipt", rcpt("read"), SendOptions{}, now)
+	delivered := b.m.sendWith(p, "message.receipt", rcpt("delivered"), SendOptions{}, now)
+	b.m.mu.Unlock()
+	if read != "" {
+		t.Fatal("a read receipt went to a connection past its quarter")
+	}
+	if delivered == "" {
+		t.Fatal("a delivered receipt past the quarter did not go")
+	}
+	b.m.mu.Lock()
+	if len(b.m.st.Outbox) != queued {
+		b.m.mu.Unlock()
+		t.Fatal("a receipt was queued to a connection past its quarter")
+	}
+	b.m.mu.Unlock()
+	kinds := map[string]bool{}
+	for _, in := range openAt(t, a, srTake(t, b, a)) {
+		if in.Type == "message.receipt" {
+			_, k := receiptIDKind(in.Body)
+			kinds[k] = true
+		}
+	}
+	if !kinds["delivered"] || kinds["read"] {
+		t.Fatalf("receipts deposited: %v; want delivered only", kinds)
+	}
+}

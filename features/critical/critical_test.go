@@ -605,7 +605,7 @@ func TestResultOwedWhenNotTaken(t *testing.T) {
 			if len(a.h.SentOfType("critical-secret.result")) != 0 || len(a.f.Pending()) != 0 {
 				t.Fatal("sent, or the request kept")
 			}
-			if _, owed := a.f.d.Untold[id]; !owed {
+			if _, owed := a.f.d.Untold[conn+"|"+id]; !owed {
 				t.Fatal("not owed")
 			}
 			if r := a.approve(id, payload, "app"); r.Code != "not_found" {
@@ -613,7 +613,7 @@ func TestResultOwedWhenNotTaken(t *testing.T) {
 			}
 			s := vault.NewSession(context.Background(), a.h, vault.PeerInfo{}, a.clk.T, nil)
 			a.f.RetryWithdrawals(s) // still refused: still owed
-			if _, owed := a.f.d.Untold[id]; !owed {
+			if _, owed := a.f.d.Untold[conn+"|"+id]; !owed {
 				t.Fatal("forgotten while still refused")
 			}
 			delete(a.h.DownConns, conn)
@@ -630,5 +630,33 @@ func TestResultOwedWhenNotTaken(t *testing.T) {
 				t.Fatalf("status %q", field(t, res[0].Body, "status"))
 			}
 		})
+	}
+}
+
+// §7.5: only a result the member decided is owed. An automatic answer
+// (here, an expiry) the queue does not take is not kept: the connection's
+// request times out as for any lost answer. Owed results are at most
+// MaxPendingIn a connection.
+func TestOnlyDecidedResultsOwed(t *testing.T) {
+	a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
+	conn := ""
+	for c := range a.h.Conns {
+		conn = c
+	}
+	a.ask(sid, []byte("p"))
+	a.h.DownConns[conn] = true
+	a.clk.Advance(RequestTTL + time.Hour)
+	a.call(a.f, "app", "critical-secret-use.list", `{}`)
+	if len(a.f.Pending()) != 0 || len(a.f.d.Untold) != 0 {
+		t.Fatalf("an expiry owed: pending %d, owed %d", len(a.f.Pending()), len(a.f.d.Untold))
+	}
+	for i := range MaxPendingIn + 2 {
+		id := a.ask(sid, []byte{byte(i)})
+		if r := a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`); !r.OK() {
+			t.Fatalf("deny %d: %s", i, r.Code)
+		}
+	}
+	if n := len(a.f.d.Untold); n != MaxPendingIn {
+		t.Fatalf("%d owed, want at most %d", n, MaxPendingIn)
 	}
 }

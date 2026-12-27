@@ -438,6 +438,11 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		return
 	}
 	if storagePaused {
+		if rk8 {
+			// acceptFrom step 1 with §3.4.2 RK12, as for any suspended
+			// record: the relay links that pass rule C are kept as seen.
+			m.relayLinksEvidence(p, sender, body.From.Relay.PK, body.RelayLinks, now)
+		}
 		m.storageEvidence(p, body.Rotations, now) // evidence replaces the reason storage (§7.5)
 		m.audit(now, "reconnect_refused", p.ID)
 		pi.Discard()

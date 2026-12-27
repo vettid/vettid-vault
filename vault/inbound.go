@@ -1117,8 +1117,10 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// nothing, identity.rotate included. One paused for storage accepts
 		// nothing either, but rule C runs first on the links it carries
 		// (§7.5): fork evidence keeps its precedence.
-		if links := carriedLinks(in); len(links) > 0 {
-			m.storageEvidence(p, links, now)
+		if kr := m.sessions[p.ID]; kr != nil && ep != nil && kr.Current() == ep {
+			if links := carriedLinks(in); len(links) > 0 {
+				m.storageEvidence(p, links, now) // under its current epoch only
+			}
 		}
 		m.audit(now, "fork_suspended_drop", p.ID)
 		return ackAfterFlush

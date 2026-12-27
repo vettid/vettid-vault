@@ -9,7 +9,7 @@ import (
 	"github.com/vettid/vettid-vault/vault"
 )
 
-// §7.5 (card GC #34225): a revoked grant whose data.revoked the queue did
+// §7.5: a revoked grant whose data.revoked the queue did
 // not take (RevokeUntold) is not pruned past EndedRetention: its record
 // is the "not told" mark. Once told, it is pruned.
 func TestStateProducerRevokeUntoldNotPruned(t *testing.T) {

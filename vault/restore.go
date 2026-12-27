@@ -469,8 +469,11 @@ func (m *Manager) storageEvidence(p *Peer, links []*handshake.Rotation, now time
 		return false
 	}
 	for _, r := range links {
-		if r == nil || r.Verify() != nil {
-			continue // an unsigned link is nothing
+		if r == nil || r.Verify() != nil || rejectedLink(p, r) || p.rejected(r.OldIK) {
+			// An unsigned link is nothing; one the member dropped at a
+			// resolve, or from a rejected key, is refused, not evidence
+			// (as rule C judges it, rotationConflictRec).
+			continue
 		}
 		for _, k := range m.keptLinks(p) {
 			if bytes.Equal(k.OldIK, r.OldIK) && !bytes.Equal(k.NewIK, r.NewIK) && !rejectedLink(p, &handshake.Rotation{OldIK: k.OldIK, NewIK: k.NewIK}) {

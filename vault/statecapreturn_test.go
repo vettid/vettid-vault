@@ -157,6 +157,19 @@ func TestStateStorageEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if kept == "full" {
+				// The member dropped this very successor at a resolve: the
+				// copy sending it again is refused, not evidence.
+				dropped, err := handshake.NewRotation(oldPriv, copyPriv, kem)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.Rejected = append(p.Rejected, RejectedSuccessor{OldIK: dropped.OldIK, NewIK: dropped.NewIK})
+				if q.storageEvidence(p, []*handshake.Rotation{dropped}, f.clk) || p.Fork.Reason != "storage" {
+					t.Fatalf("a dropped successor sent again counted as evidence: %+v", p.Fork)
+				}
+				p.Rejected = nil
+			}
 			if kept == "rejected" {
 				if q.storageEvidence(p, []*handshake.Rotation{signed}, f.clk) || p.Fork.Reason != "storage" {
 					t.Fatalf("a successor of a rejected link counted as evidence: %+v", p.Fork)

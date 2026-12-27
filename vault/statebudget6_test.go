@@ -68,6 +68,7 @@ var gateBoundFiller = strings.Repeat("f", 200)
 //     most the sender's reserve past its quarter;
 //   - keep: at most its bounded marks.
 func TestStateGateBoundThroughDispatch(t *testing.T) {
+	heavyState(t)
 	if testing.Short() {
 		t.Skip("long")
 	}

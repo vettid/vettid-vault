@@ -43,6 +43,7 @@ func TestStateCeiling60Days(t *testing.T) {
 }
 
 func TestStateCeiling60DaysCI(t *testing.T) {
+	heavyState(t)
 	ceiling60(t, "half", 40)
 }
 

@@ -19,6 +19,7 @@ import (
 // This test, not a search of the code, is what finds the next path that
 // stores work outside the one question.
 func TestStateRandomProducers(t *testing.T) {
+	heavyState(t)
 	seeds := []uint64{1, 2, 3, 4, 5, 6, 7, 8}
 	if testing.Short() {
 		seeds = seeds[:2]

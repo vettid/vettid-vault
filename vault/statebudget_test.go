@@ -761,6 +761,7 @@ func sbFlood(t *testing.T, d *devFixture, td *tdev, typ string, n int) {
 // requests of every kind from an agent leave the stored state under the
 // limit and a small margin; then a lock and an unlock still commit.
 func TestStateFloodAtTheLimit(t *testing.T) {
+	heavyState(t)
 	d := newDevFixture(t)
 	ag := d.addDevice(t, "agent1", KindAgent, 0x70)
 	ss := &sizeStore{Store: d.store}
@@ -803,6 +804,7 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 // one connection to a nearly empty vault: none is dropped; those the
 // estimate holds back come again after the batch's write (left unacked).
 func TestStateNeverDropsOnTheEstimate(t *testing.T) {
+	heavyState(t)
 	for _, size := range []int{1000, 16000, 60000, 150000, 230000} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			a, b, _ := sbPair(t, 0)

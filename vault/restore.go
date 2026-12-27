@@ -287,8 +287,8 @@ func (m *Manager) suspendForkRef(p *Peer, ref string, now time.Time) {
 // suspendStorage suspends p because a verified identity link found no room
 // (§7.5): the same suspension as fork evidence (nothing sent or accepted,
 // handshakes abandoned, waiting messages told), with its own reason and
-// feed item. It ends only by a new invitation, which replaces the
-// connection, or by the contact's removal.
+// feed item. It ends by the contact's removal: then either side connects
+// again with a new invitation.
 func (m *Manager) suspendStorage(p *Peer, now time.Time) {
 	m.suspendWith(p, "storage", "storage", now)
 }

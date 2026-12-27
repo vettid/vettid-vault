@@ -635,8 +635,8 @@ func TestResultOwedWhenNotTaken(t *testing.T) {
 
 // §7.5: only a result the member decided is owed. An automatic answer
 // (here, an expiry) the queue does not take is not kept: the connection's
-// request times out as for any lost answer. Owed results are at most
-// MaxPendingIn a connection.
+// request times out as for any lost answer. Owed results count as pending,
+// MaxPendingIn a connection together.
 func TestOnlyDecidedResultsOwed(t *testing.T) {
 	a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
 	conn := ""
@@ -650,13 +650,33 @@ func TestOnlyDecidedResultsOwed(t *testing.T) {
 	if len(a.f.Pending()) != 0 || len(a.f.d.Untold) != 0 {
 		t.Fatalf("an expiry owed: pending %d, owed %d", len(a.f.Pending()), len(a.f.d.Untold))
 	}
-	for i := range MaxPendingIn + 2 {
+	for i := range MaxPendingIn / 2 {
 		id := a.ask(sid, []byte{byte(i)})
 		if r := a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`); !r.OK() {
 			t.Fatalf("deny %d: %s", i, r.Code)
 		}
 	}
-	if n := len(a.f.d.Untold); n != MaxPendingIn {
-		t.Fatalf("%d owed, want at most %d", n, MaxPendingIn)
+	// Owed results count as pending: with half owed, only the other half
+	// is taken as pending; the next is refused at intake, so no approval
+	// can use a secret for a result past the cap.
+	pay := map[string][]byte{}
+	for i := range MaxPendingIn/2 + 1 {
+		b := []byte{byte(100 + i)}
+		pay[a.ask(sid, b)] = b
+	}
+	if p, o := len(a.f.Pending()), len(a.f.d.Untold); p != MaxPendingIn/2 || o != MaxPendingIn/2 {
+		t.Fatalf("pending %d, owed %d: want %d each", p, o, MaxPendingIn/2)
+	}
+	for _, id := range a.f.Pending() {
+		if res := a.approve(id, pay[id], "app"); !res.OK() {
+			t.Fatalf("approve: %s", res.Code)
+		}
+	}
+	if p, o := len(a.f.Pending()), len(a.f.d.Untold); p != 0 || o != MaxPendingIn {
+		t.Fatalf("pending %d, owed %d: every approved result owed", p, o)
+	}
+	a.ask(sid, []byte("next"))
+	if len(a.f.Pending()) != 0 {
+		t.Fatal("taken past the cap of pending and owed")
 	}
 }

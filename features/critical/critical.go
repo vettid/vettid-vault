@@ -513,7 +513,10 @@ func (f *Feature) incoming(s *vault.Session, body []byte) error {
 		s.Record(vault.Activity{Kind: "critical-secret.use.denied", ConnectionID: conn, Ref: u.RequestID, Direction: "in", Audit: true})
 		return nil
 	}
-	pending := 0
+	// Results owed to the connection count as pending (§7.5): approving
+	// a pending request only makes it owed, so a secret is never used for
+	// a result past the cap that could be lost.
+	pending := f.untoldFor(conn)
 	for _, x := range f.d.In {
 		if x.Conn == conn {
 			pending++

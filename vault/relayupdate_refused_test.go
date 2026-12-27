@@ -250,3 +250,27 @@ func TestRelayAddressUpdateFromOldCopyRedirectsNothing(t *testing.T) {
 	}
 	f.talks() // the real side 1 is still reached at its own address
 }
+
+// (0.100.32) A copy that comes after §8.2 forgot the first is still a
+// copy by RK14 step 2's dedupe: audited once.
+func TestRelayAddressUpdateResendPastSeenInner(t *testing.T) {
+	d := newDevFixture(t)
+	sinkOf(d)
+	td := d.asConnection(t, "per", 0x74)
+	p := d.m.st.Connections["per"]
+	before := snapDev(t, d, p)
+	body := string(updateBody(t, d.m.keys.relay.Public().(ed25519.PublicKey), 0x96, time.Now()))
+	id, _ := envelope.NewULID(time.Now())
+	for i := 0; i < 2; i++ {
+		raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: "relay.address.update", TS: time.Now(), Body: []byte(body)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := Message{MsgID: fmt.Sprintf("dup%d", i), Sender: relayauth.EncodeKey(p.Relay.PK), JTI: "standing-per", Payload: raw}
+		if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg}); err != nil {
+			t.Fatal(err)
+		}
+		d.withLock(func(m *Manager) { m.st.SeenInner = map[string]time.Time{} }) // §8.2 forgot it
+	}
+	checkUnchanged(t, d, p, before) // audited exactly once
+}

@@ -469,6 +469,7 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 		return 0, nil // a hand-off's batch replaced the collector: the next step takes the new one
 	}
 	m.collecting = c
+	m.loneStart = m.now() // the start of this collect (a settled collect's, §3.4.2 RK14 step 1)
 	m.mu.Unlock()
 	msgs, err := c.Next(ctx)
 	if collectsCurrent(c) {
@@ -1310,7 +1311,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// mark, no kept answer (a copy runs it again, which changes nothing).
 	volatile = volatile || te != nil && te.spec.Request && in.Re == "" && p.Kind != KindConnection && stateReadOnly[in.Type]
 	if !eph {
-		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
+		if m.seenDup(p, key, in.ID, now) {
 			if m.msgID != "" {
 				delete(m.st.SeenMsgIDs, m.msgID) // §7.5: a copy keeps no relay mark of its own
 			}
@@ -1326,6 +1327,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 					return ackAfterFlush
 				}
 				m.resendCached(p, cr.Inner)
+			}
+			if !volatile {
+				m.noteKept(p, in.ID, in.Type, true, now) // §3.4.2 RK14 step 2: a copy dropped
 			}
 			return ackAfterFlush
 		}
@@ -1347,8 +1351,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			return d
 		}
 		if !volatile {
-			m.st.SeenInner[key] = now
-			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
+			m.markSeen(p, key, in.ID, in.Type, now) // with §3.4.2 RK14 step 2's dedupe
 
 			if p.Kind != KindConnection {
 				// §7.5: a device's or an agent's request refused before

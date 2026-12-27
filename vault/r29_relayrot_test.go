@@ -337,6 +337,10 @@ func (w *rpWorld) rrSetup() {
 			w.t.Fatalf("side %d: lock: %v", s, err)
 		}
 		w.open(s)
+		// The relay of the shared state numbers its own msg_ids: the
+		// mailbox's record (RK14 step 1) begins with it, not with the
+		// pairing's stand-in ids.
+		d.withLock(func(m *Manager) { m.st.Relay.Collect = MailboxCollect{} })
 	}
 }
 

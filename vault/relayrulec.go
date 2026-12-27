@@ -209,10 +209,10 @@ func (m *Manager) updateRelayEvidence(p *Peer, in *envelope.Inner, sender ed2551
 		// duplicate, acked without a second audit entry. Rule C still ran
 		// on it above (it finds the same conflict and records nothing new).
 		key := p.ID + "|" + in.ID
-		if _, dup := m.st.SeenInner[key]; dup {
+		if m.seenDup(p, key, in.ID, now) {
 			return true
 		}
-		m.st.SeenInner[key] = now
+		m.markSeen(p, key, in.ID, in.Type, now)
 		m.refusePeerKey(p, "conflict", now)
 		return true
 	}

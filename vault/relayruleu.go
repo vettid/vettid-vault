@@ -14,7 +14,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
-// Rule U, a relay.address.update (VAULT-MESSAGING 0.90.4 §3.4.1), with
+// Rule U, a relay.address.update (VAULT-MESSAGING 0.90.6 §3.4.1), with
 // §3.4.2 RK5 (the update's identity links, applied first, and the ik
 // requirement) and RK6 (the vault's own reconnects at a follow). Only with
 // Options.RelayKeyRotation; without it hAddressUpdate refuses every update
@@ -81,10 +81,10 @@ func (m *Manager) updateParseRefuses(p *Peer, in *envelope.Inner, now time.Time)
 		return false
 	}
 	key := p.ID + "|" + in.ID
-	if _, dup := m.st.SeenInner[key]; dup {
+	if m.seenDup(p, key, in.ID, now) {
 		return true
 	}
-	m.st.SeenInner[key] = now
+	m.markSeen(p, key, in.ID, in.Type, now)
 	m.refusePeerKey(p, "relay_unlinked", now)
 	return true
 }
@@ -437,8 +437,9 @@ func updateIKOK(ik, signer []byte, rots []*handshake.Rotation) bool {
 // and the spec should confirm them.
 //
 // §3.4.2 RK14: a deposit held for mailbox_unknown (at old or an earlier
-// mailbox) moves too, sealed again with a fresh ts and seq, and the hold's
-// episode ends.
+// mailbox) moves too, sealed again with a new seq (a fresh ts if it was
+// never tried, its kept ts if it was; readdress), and the hold's episode
+// ends.
 func (m *Manager) readdressQueued(p *Peer, old PeerRelay, now time.Time) {
 	fresh := false
 	for _, e := range m.st.Outbox {

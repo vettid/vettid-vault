@@ -217,30 +217,37 @@ func TestUnopenedSealedResendExpires(t *testing.T) {
 	}
 }
 
-// A resend sealed again fresh (a follow's re-address) carries its new ts:
-// case 2 is judged from it.
+// (0.100.32, RK14 "Deposits sent again") A resend is tried, so a follow's
+// re-address seals it again with its kept ts, and case 2 is judged from
+// that ts: it ends 16 days after it, not after the re-address.
 func TestUnopenedReaddressedResendTS(t *testing.T) {
 	fx, c := keepFx(t)
 	k := qKept(t, fx, c, "m-1")
 	var rs *OutboxEntry
+	var ts time.Time
 	fx.do(func(m *Manager) {
 		qEligible(m, c)
 		m.peer(c).Keep.Entries[0].Deposits[0].Epoch = []byte("another epoch...")
 		qNotice(m, c, k.Mailbox, k.MsgID)
 		rs = qResends(m, c)[0]
+		ts = rs.ResendTS
 	})
 	fx.setClk(fx.clk.Add(10 * 24 * time.Hour))
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		m.readdress(p, rs, true, m.now())
 		m.sealHeld(p)
-		if !rs.ResendTS.Equal(m.now().UTC()) {
-			t.Fatalf("ResendTS %v, sealed at %v", rs.ResendTS, m.now())
+		if !rs.Tried || !rs.ResendTS.Equal(ts) || rs.Held != nil {
+			t.Fatalf("tried %v, ResendTS %v (kept %v), sealed %v", rs.Tried, rs.ResendTS, ts, rs.Held == nil)
 		}
 		rs.AwaitToken = true
-		m.resendTicks(m.now().Add(8 * 24 * time.Hour))
+		m.resendTicks(ts.Add(envelope.MaxDurableAge - time.Second))
 		if rs.Done {
-			t.Fatal("ended by the ts it had before it was sealed again")
+			t.Fatal("ended before 16 days of its kept ts")
+		}
+		m.resendTicks(ts.Add(envelope.MaxDurableAge + time.Second))
+		if !rs.Done {
+			t.Fatal("not ended 16 days after its kept ts")
 		}
 	})
 }

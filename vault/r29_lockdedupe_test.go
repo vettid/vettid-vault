@@ -8,7 +8,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
-// The RK14 lock case (GC #33805): P processes a note M2 from its mailbox
+// The RK14 lock case: P processes a note M2 from its mailbox
 // while an earlier message M1 is still open, so last_msg_id stays below
 // M1 and M2 is above it. P rotates its relay key and locks within a
 // minute, and unlocks more than 16 days later, after the old mailbox's
@@ -93,7 +93,7 @@ func TestRK14LockPastDedupeRunsOnce(t *testing.T) {
 	}
 }
 
-// The retry case (#828's review): Q's deposit of the note X is stored as
+// The retry case: Q's deposit of the note X is stored as
 // mA but its answer is lost. P processes mA, so last_msg_id passes it and
 // nothing is open. P rotates its relay key and locks; Q's retry lands in
 // the old mailbox as mB, above last_msg_id, and Q keeps X under mB. P
@@ -162,7 +162,7 @@ func TestRK14RetryPastDedupeRunsOnce(t *testing.T) {
 	}
 }
 
-// F8 (#828's review): Q's deposit of the note X is stored as mA but its
+// A lost answer, then mailbox_unknown: Q's deposit of the note X is stored as mA but its
 // answer is lost, and Q locks before its retry. P processes mA, rotates
 // its relay key and goes on collecting; the relay ends the old mailbox.
 // Q unlocks on day 15: its retry meets mailbox_unknown, which shows only
@@ -170,6 +170,18 @@ func TestRK14RetryPastDedupeRunsOnce(t *testing.T) {
 // re-addressed at Q's follow. P, locked over day 16, must still not run X
 // a second time.
 func TestRK14UnknownAfterLostAnswerRunsOnce(t *testing.T) {
+	t.Run("both", func(t *testing.T) { rk14UnknownAfterLostAnswer(t) })
+	// Q's rule alone: the tried deposit keeps its ts through mailbox_unknown
+	// and its re-address, so P refuses the late copy for its ts, whatever
+	// its dedupe still holds.
+	t.Run("q-alone", func(t *testing.T) {
+		keptRecord = false
+		defer func() { keptRecord = true }()
+		rk14UnknownAfterLostAnswer(t)
+	})
+}
+
+func rk14UnknownAfterLostAnswer(t *testing.T) {
 	w := rpNewWorld(t, 33805, testing.Verbose(), rpModes{relayrot: true, lost: true})
 	const p, q = 0, 1
 	w.fail[q] = 1
@@ -206,7 +218,7 @@ func TestRK14UnknownAfterLostAnswerRunsOnce(t *testing.T) {
 	}
 }
 
-// The expired retry (#828's recheck): Q's deposit of the note X is stored
+// The expired retry: Q's deposit of the note X is stored
 // as mA but its answer is lost; P processes mA and locks. Q's retry gets
 // a 201 as mB in P's mailbox, and the relay drops it at its retention,
 // never collected. P unlocks on day 17 and its collects of the mailbox
@@ -247,5 +259,56 @@ func TestRK14ExpiredRetryPastDedupeRunsOnce(t *testing.T) {
 	}
 	if got := w.f.handledIDs(p)[x]; got != 1 {
 		t.Fatalf("X handled %d times", got)
+	}
+}
+
+// (0.100.32, rule (c)) Through the real dispatch with a real sealed copy:
+// side 0's note reaches side 1 and is run, but side 0 never gets the
+// answer, and its retry meets mailbox_unknown and is held. Re-addressed
+// on day 15 it keeps its ts; side 1 collects it on day 17, when its
+// dedupe no longer holds the id, and refuses it for its ts. A copy sealed
+// with a fresh ts (the rule before) would run a second time.
+func TestRK14TriedReaddressRefusedForItsTS(t *testing.T) {
+	for _, keepTried := range []bool{true, false} {
+		f := newR29Fx(t)
+		f.longTokens()
+		e, in := f.waitingNote(0, "tried-x")
+		id := in.ID
+		f.release(0)
+		f.settle()
+		if n := f.arrived(1, "tried-x"); n != 1 {
+			t.Fatalf("setup: arrived %d times", n)
+		}
+		f.advance(15 * 24 * time.Hour)
+		f.do(0, func(m *Manager, p *Peer) {
+			// Its answer was lost, and its retry met mailbox_unknown: held,
+			// tried; then the follow re-addresses it.
+			if !slices.Contains(m.st.Outbox, e) {
+				m.st.Outbox = append(m.st.Outbox, e)
+			}
+			e.Done, e.Tried, e.RelayHeld = false, keepTried, true
+			m.readdress(p, e, true, f.clk)
+			m.sealHeld(p)
+			if e.Held != nil || len(e.Payload) == 0 {
+				t.Fatal("setup: not sealed again")
+			}
+		})
+		f.advance(2 * 24 * time.Hour)
+		f.do(1, func(m *Manager, p *Peer) {
+			m.prune()          // §8.2 forgets the first copy
+			p.DedupeKept = nil // and the dedupe after a telling has ended
+			p.TellDedupe = nil
+		})
+		f.deliver(0, 1, kAny)
+		want := 1
+		if !keepTried {
+			want = 2
+		}
+		if n := f.arrived(1, "tried-x"); n != want {
+			t.Fatalf("keep tried %v: arrived %d times, want %d", keepTried, n, want)
+		}
+		if keepTried && !f.auditedRef(1, "stale_or_future", id) {
+			t.Fatal("not refused for its ts")
+		}
 	}
 }

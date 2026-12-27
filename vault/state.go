@@ -100,6 +100,9 @@ type State struct {
 	// of them). A deposit whose answer was lost has none.
 	DepositTimes map[string]*DepositTimes `json:"deposit_times,omitempty"`
 	SeenInner    map[string]time.Time     `json:"seen_inner"` // principal|inner id (16 d)
+	// KeptBegun: the connections' DedupeKept (§3.4.2 RK14 step 2) began,
+	// with the ids SeenInner held then (keptBegin).
+	KeptBegun bool `json:"kept_begun,omitempty"`
 	// SeenInit are the transcript hashes th1 of the reconnect hs.init the
 	// vault answered (§6.6 "Replay", 0.72.0), hex, kept 16 days + 5 minutes.
 	SeenInit  map[string]time.Time      `json:"seen_init"` // always present: its key's framing is fixed (§7.5)
@@ -308,15 +311,23 @@ type MailboxCollect struct {
 	CeilingAt   time.Time            `json:"ceiling_at,omitzero"`
 	Stopped     time.Time            `json:"stopped,omitzero"`
 	TellingDue  bool                 `json:"telling_due,omitempty"`
-	// Above maps the msg_ids processed from the mailbox above LastMsgID to
-	// their §8.2 dedupe keys (peer|inner id), for the dedupe after the
-	// telling (§3.4.2 RK14 step 2): pruned as LastMsgID passes them and when
-	// §8.2 forgets the key, and handed to each connection's TellHold when
-	// the telling is queued.
+	// Above is an earlier release's record of the msg_ids processed from
+	// the mailbox above LastMsgID, with their §8.2 dedupe keys (peer|inner
+	// id): read once into the connections' DedupeKept (keptFromAbove) and
+	// no longer written.
 	Above map[string]string `json:"above,omitempty"`
-	// Told: the telling for the mailbox was queued, so what is still
-	// processed from it goes to the connections' holds (noteAbove).
+	// Told: the telling for the mailbox was queued; from then on each
+	// connection's TellHold judges what the mailbox keeps for it.
 	Told bool `json:"told,omitempty"`
+	// Settled is the start of the mailbox's last settled collect (§3.4.2
+	// RK14 step 1, 0.100.32): one in which the relay gave at least one
+	// message and returned fewer than its limit, after which nothing from
+	// the mailbox is open and LastMsgID is the highest msg_id processed
+	// there. Zero: none yet. SettleAt and SettleTop are a collect that may
+	// still settle: its start and the highest msg_id it gave.
+	Settled   time.Time `json:"settled,omitzero"`
+	SettleAt  time.Time `json:"settle_at,omitzero"`
+	SettleTop string    `json:"settle_top,omitempty"`
 }
 
 // PendingRelay is a relay key stored before the relay's rotate (§3.4 step
@@ -726,6 +737,10 @@ type Peer struct {
 	// processed from it above its last_msg_id, kept 76 days after the
 	// telling's 201.
 	TellDedupe []TellHold `json:"tell_dedupe,omitempty"`
+	// DedupeKept (§3.4.2 RK14 step 2, 0.100.32) are the inner ids from this
+	// connection that can still reach the vault again from one of its
+	// mailboxes, whatever §8.2's 16 days say, by inner id (keptdedupe.go).
+	DedupeKept map[string]*KeptID `json:"dedupe_kept,omitempty"`
 	// RelayClosures are §3.4.2 RK7's records: per epoch, the latest relay
 	// key of the peer's that a message accepted under it came from, kept
 	// only while the peer has an earlier relay key and pruned to those no

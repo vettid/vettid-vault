@@ -589,6 +589,9 @@ type Manager struct {
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector
+	// loneStart is when Step began its latest collect: the start of a
+	// lone collector's collect, for a settled collect (§3.4.2 RK14 step 1).
+	loneStart time.Time
 	// inHandOff: the batch being processed is a dropped collector's
 	// (handOff), not a collect.
 	inHandOff bool
@@ -1128,9 +1131,11 @@ func (st *State) init() {
 	//     accepted, before the write that stored its Tried);
 	//   - 0.88.7 §8.3: a release 29 state (its answers were not told
 	//     apart, and an attempt cut off by a lock or a crash not counted).
+	// One held for mailbox_unknown is not sent while held, so it keeps what
+	// it was (0.100.32: an untried one is sealed again fresh at its follow).
 	if !st.CleanEnd || !st.OutboxTried {
 		for _, e := range st.Outbox {
-			if e == nil || e.Done || e.Op != OpDeposit || len(e.Payload) == 0 {
+			if e == nil || e.Done || e.Op != OpDeposit || len(e.Payload) == 0 || e.RelayHeld {
 				continue
 			}
 			if env, err := envelope.Parse(e.Payload); err == nil && env.Mode() == envelope.ModeSession {

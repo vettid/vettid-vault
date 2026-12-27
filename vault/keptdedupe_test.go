@@ -1,0 +1,409 @@
+package vault
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-vault/vms/envelope"
+)
+
+// keptPast is a kept id of class class processed at at, as RK14 step 2
+// stores it.
+func keptPast(at time.Time, class int, in ...KeptIn) *KeptID {
+	return &KeptID{At: at.UTC(), Class: class, In: in}
+}
+
+// With no anchor (rotation off, or none attempted), a mailbox keeps an id
+// 78 days after it was processed, or a copy of it was last dropped, and
+// no longer; from the anchor on, for no age.
+func TestKeptNoAnchorSeventyEightDays(t *testing.T) {
+	for _, anchored := range []bool{false, true} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			p := m.peer(c)
+			m.st.Relay.Old = nil // the current mailbox alone
+			if anchored {
+				m.st.Relay.Anchor = m.now()
+			}
+			keptProcessed(m, p, "a", m.st.Relay.Mailbox, ulidAt(t, m.now()))
+			keptProcessed(m, p, "b", m.st.Relay.Mailbox, ulidAt(t, m.now()))
+			t0 := p.DedupeKept["a"].At
+			p.DedupeKept["b"].Copy = t0.Add(10 * 24 * time.Hour) // a copy of b dropped on day 10
+			m.keptTicks(t0.Add(KeptNoAnchor - time.Second))
+			if !m.keptDup(p, "a", m.now()) || !m.keptDup(p, "b", m.now()) {
+				t.Fatalf("anchored %v: dropped before 78 days", anchored)
+			}
+			m.keptTicks(t0.Add(KeptNoAnchor))
+			if m.keptDup(p, "a", m.now()) == !anchored || !m.keptDup(p, "b", m.now()) {
+				t.Fatalf("anchored %v: at 78 days a kept %v, b kept %v", anchored, m.keptDup(p, "a", m.now()), m.keptDup(p, "b", m.now()))
+			}
+			m.keptTicks(t0.Add(10*24*time.Hour + KeptNoAnchor))
+			if m.keptDup(p, "b", m.now()) == !anchored {
+				t.Fatalf("anchored %v: 78 days after its last copy, b kept %v", anchored, m.keptDup(p, "b", m.now()))
+			}
+		})
+	}
+}
+
+// An id another mailbox still keeps stays when one mailbox's settled
+// collect drops it, and goes only when no mailbox keeps it.
+func TestKeptPerMailbox(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.st.Relay.Old = nil
+		m.st.Relay.Anchor = m.now() // no age drop
+		cur := m.st.Relay.Mailbox
+		old := oldMailbox(m, "")
+		lastOld(m).Anchor = m.now()
+		msgOld := ulidAt(t, m.now())
+		m.msgID, m.msgMailbox = msgOld, old
+		m.markSeen(p, c+"|x", "x", "message.deliver", m.now())
+		m.msgID, m.msgMailbox = "", ""
+		if k := p.DedupeKept["x"]; k == nil || len(k.In) != 1 || k.In[0].Mailbox != old {
+			t.Fatalf("recorded %+v", k)
+		}
+		later := m.now().Add(SeenInnerRetention + time.Hour)
+		m.st.Relay.Collect.Settled, m.st.Relay.Collect.LastMsgID = later, ulidAt(t, later)
+		lastOld(m).Collect.Settled = later // settled too, but x is above its last_msg_id
+		m.keptTicks(later)
+		if !m.keptDup(p, "x", later) {
+			t.Fatal("the current mailbox's settled collect dropped an id the old one keeps")
+		}
+		if k := p.DedupeKept["x"]; len(k.In) != 1 {
+			t.Fatalf("the old mailbox's msg_id dropped: %+v", k)
+		}
+		lastOld(m).Collect.LastMsgID = msgOld // last_msg_id passes it
+		m.keptTicks(later)
+		if m.keptDup(p, "x", later) {
+			t.Fatal("kept with no mailbox keeping it")
+		}
+		_ = cur
+	})
+}
+
+// Past dedupe_kept (only those past §8.2's own window count): those whose
+// type step 3 does not keep go first, then receipts, statuses and
+// message.deliver, then the rest; within each the earliest processed
+// first, then the lower msg_id; each audited dedupe_cap_dropped.
+func TestKeptCapOrder(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		old := now.Add(-20 * 24 * time.Hour)
+		p.DedupeKept = map[string]*KeptID{}
+		for i := range DedupeKeptMax - 3 {
+			p.DedupeKept[fmt.Sprintf("rest-%d", i)] = keptPast(old.Add(time.Duration(i)*time.Second), keptRest)
+		}
+		p.DedupeKept["recent"] = keptPast(now, keptNotKept)                      // within §8.2's window: not counted
+		p.DedupeKept["notkept"] = keptPast(old.Add(time.Hour), keptNotKept)      // dropped first, though later
+		p.DedupeKept["cheap-late"] = keptPast(old.Add(2*time.Hour), keptCheap)   // then the earliest cheap ones
+		p.DedupeKept["cheap-b"] = keptPast(old, keptCheap, KeptIn{"m", "01J0B"}) // same time: the lower msg_id first
+		p.DedupeKept["cheap-a"] = keptPast(old, keptCheap, KeptIn{"m", "01J0A"}) //
+		p.DedupeKept["rest-early"] = keptPast(old.Add(-time.Hour), keptRest)     // the rest only after them
+		m.keptCap(p, now)
+		for _, id := range []string{"notkept", "cheap-a"} {
+			if _, ok := p.DedupeKept[id]; ok {
+				t.Fatalf("%s not dropped", id)
+			}
+		}
+		for _, id := range []string{"recent", "cheap-b", "cheap-late", "rest-early"} {
+			if _, ok := p.DedupeKept[id]; !ok {
+				t.Fatalf("%s dropped", id)
+			}
+		}
+		n := 0
+		for _, a := range m.st.Audit {
+			if a.Event == "dedupe_cap_dropped" {
+				n++
+			}
+		}
+		if n != 2 {
+			t.Fatalf("%d drops audited", n)
+		}
+	})
+}
+
+// A collect that gave messages and returned fewer than its limit settles
+// once nothing from the mailbox is open and last_msg_id is at or past what
+// it gave; an empty collect does not, nor one after the stop. A later one
+// keeps the earlier settled time until it settles.
+func TestKeptSettledCollect(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	a, b := "01J0000000000000000000000A", "01J0000000000000000000000B"
+	r := &MailboxCollect{}
+	r.settleCandidate(t0, nil)
+	if !r.SettleAt.IsZero() {
+		t.Fatal("an empty collect is a candidate")
+	}
+	r.given(a, t0)
+	r.given(b, t0)
+	r.settleCandidate(t0, []string{b, a})
+	if r.SettleTop != b || !r.Settled.IsZero() {
+		t.Fatalf("candidate %+v", r)
+	}
+	r.processed(a)
+	r.advance()
+	if !r.Settled.IsZero() {
+		t.Fatal("settled with b open")
+	}
+	r.processed(b)
+	r.advance()
+	if !r.Settled.Equal(t0) || !r.SettleAt.IsZero() {
+		t.Fatalf("not settled at the collect's start: %+v", r)
+	}
+	// A later collect whose message stays open: the earlier settled time stays.
+	c := "01J0000000000000000000000C"
+	r.given(c, t0.Add(time.Hour))
+	r.settleCandidate(t0.Add(time.Hour), []string{c})
+	if !r.Settled.Equal(t0) {
+		t.Fatal("moved by a collect not settled")
+	}
+	r.Stopped = t0.Add(2 * time.Hour)
+	r.processed(c)
+	r.advance()
+	if !r.Settled.Equal(t0) {
+		t.Fatal("settled after the stop")
+	}
+}
+
+// With rotation off, the current mailbox's last_msg_id and settled collect
+// are recorded too, and the ids processed (§3.4.2 RK14 step 1, 0.100.32).
+func TestKeptRecordedWithRotationOff(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		m.opt.RelayKeyRotation = false
+		m.st.Relay.Collect = MailboxCollect{}
+		p := m.peer(c)
+		id := ulidAt(t, m.now())
+		msgs := []Message{{MsgID: id}}
+		m.noteGiven(m.st.Relay.Mailbox, []string{id})
+		keptProcessed(m, p, "x", m.st.Relay.Mailbox, id)
+		m.noteCollected(&wsCollector{}, msgs, []bool{true})
+		r := &m.st.Relay.Collect
+		if r.LastMsgID != id {
+			t.Fatalf("last_msg_id %q with rotation off", r.LastMsgID)
+		}
+		r.settleCandidate(m.now(), []string{id})
+		if r.Settled.IsZero() || p.DedupeKept["x"] == nil {
+			t.Fatalf("not settled, or not recorded: %+v", r)
+		}
+	})
+}
+
+// A lone collector's collect settles from the start Step recorded, not the
+// batch's time.
+func TestKeptSettledFromTheLoneStart(t *testing.T) {
+	fx, _ := keepFx(t)
+	fx.do(func(m *Manager) {
+		r := &m.st.Relay.Collect
+		*r = MailboxCollect{}
+		start := m.now().Add(-time.Minute)
+		m.loneStart = start
+		id := ulidAt(t, m.now())
+		msgs := []Message{{MsgID: id}}
+		m.noteCollected(fakeLone{}, msgs, []bool{true})
+		m.noteBatchDrained(fakeLone{}, msgs, m.now())
+		if !r.Settled.Equal(start.UTC()) {
+			t.Fatalf("settled %v, the collect started %v", r.Settled, start)
+		}
+	})
+}
+
+type fakeLone struct{}
+
+func (fakeLone) Next(context.Context) ([]Message, error) { return nil, nil }
+func (fakeLone) Ack(context.Context, string) error       { return nil }
+func (fakeLone) Close() error                            { return nil }
+
+// More than 256 tracked ids (collectTrack): with a message left open below
+// them, P processes 300 more, so last_msg_id stays below them all and Done
+// drops the highest. Past §8.2's 16 days and a settled collect of every
+// mailbox, the copies Q would deposit again after a telling are all still
+// refused.
+func TestKeptPastTheTrackedIDs(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		calls := 0
+		reg := m.registry["message.receipt"]
+		defer func() { m.registry["message.receipt"] = reg }()
+		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { calls++; return nil, nil })}
+		p := m.peer(c)
+		mb := m.st.Relay.Mailbox
+		r := &m.st.Relay.Collect
+		*r = MailboxCollect{}
+		base := m.now().Add(-time.Hour)
+		open := ulidAt(t, base)
+		m.noteGiven(mb, []string{open}) // given, never processed: open
+		const n = 300
+		var msgs []Message
+		var inners []*envelope.Inner
+		for i := range n {
+			at := m.now().Add(time.Duration(i) * 1100 * time.Millisecond) // within the rate limit
+			msgID := ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond))
+			in := &envelope.Inner{ID: ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond)), Type: "message.receipt", TS: at,
+				Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
+			m.msgID, m.msgMailbox = msgID, mb
+			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at)
+			msgs = append(msgs, Message{MsgID: msgID})
+			inners = append(inners, in)
+		}
+		m.msgID, m.msgMailbox = "", ""
+		processed := make([]bool, n)
+		for i := range processed {
+			processed[i] = true
+		}
+		m.noteCollected(fakeLone{}, msgs, processed)
+		if calls != n || len(r.Done) != collectTrack || r.LastMsgID != "" {
+			t.Fatalf("setup: %d handled, %d tracked, last_msg_id %q", calls, len(r.Done), r.LastMsgID)
+		}
+		later := m.now().Add(SeenInnerRetention + 24*time.Hour)
+		settledAll(m, later.Add(-time.Hour), open) // last_msg_id below every one of them
+		m.st.SeenInner = map[string]time.Time{}    // §8.2 forgot them all
+		m.keptTicks(later)
+		for i, in := range inners {
+			at := later.Add(time.Duration(i) * 1100 * time.Millisecond)
+			in.TS = at // a re-deposit's fresh ts
+			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at)
+		}
+		if calls != n {
+			t.Fatalf("%d of the %d copies run again", calls-n, n)
+		}
+		at := later.Add(time.Duration(n) * 1100 * time.Millisecond)
+		fresh := &envelope.Inner{ID: ulidAt(t, at), Type: "message.receipt", TS: at, Body: inners[0].Body}
+		m.dispatch(context.Background(), p, fresh, m.sessions[c].Current(), nil, nil, at)
+		if calls != n+1 {
+			t.Fatal("a new id was not run: the copies were refused for another reason")
+		}
+	})
+}
+
+// A device's messages are not recorded (RK14 step 2).
+func TestKeptNotForADevice(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		conn := m.peer(c)
+		dev := &Peer{ID: "dev-x", Kind: KindApp}
+		m.markSeen(dev, "dev-x|a", "a", "settings.set", m.now())
+		m.markSeen(conn, c+"|b", "b", "message.deliver", m.now())
+		if dev.DedupeKept != nil || conn.DedupeKept["b"] == nil {
+			t.Fatalf("device %v, connection %v", dev.DedupeKept, conn.DedupeKept)
+		}
+	})
+}
+
+// A settled collect needs nothing from the mailbox open, also above what
+// it gave, and last_msg_id at or past what it gave; a candidate never
+// moves the settled time back.
+func TestKeptSettledNeeds(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	a, c := "01J0000000000000000000000A", "01J0000000000000000000000C"
+	// Open above it: a given and processed, c given since and still open.
+	r := &MailboxCollect{}
+	r.given(a, t0)
+	r.processed(a)
+	r.advance()
+	r.given(c, t0)
+	r.settleCandidate(t0, []string{a})
+	if !r.Settled.IsZero() {
+		t.Fatal("settled with a message open above it")
+	}
+	// Nothing tracked yet (a candidate before its messages are noted), last_msg_id below it.
+	r = &MailboxCollect{LastMsgID: a}
+	r.settleCandidate(t0, []string{c})
+	if !r.Settled.IsZero() {
+		t.Fatal("settled below what it gave")
+	}
+	// A ceiling (a message past the tracked ones, still open) holds it.
+	r = &MailboxCollect{LastMsgID: c, Ceiling: "01J0000000000000000000000Z"}
+	r.settleCandidate(t0, []string{a})
+	if !r.Settled.IsZero() {
+		t.Fatal("settled with a ceiling")
+	}
+	// An earlier candidate settling after a later one keeps the later time.
+	r = &MailboxCollect{LastMsgID: c, Settled: t0.Add(time.Hour)}
+	r.settleCandidate(t0, []string{a})
+	if !r.Settled.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("moved back to %v", r.Settled)
+	}
+}
+
+// A kept time is whole seconds, never earlier than the time it stands for.
+func TestKeptAtRoundsUp(t *testing.T) {
+	t0 := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	if got := keptAt(t0.Add(300 * time.Millisecond)); !got.Equal(t0.Add(time.Second)) {
+		t.Fatalf("%v", got)
+	}
+	if got := keptAt(t0); !got.Equal(t0) {
+		t.Fatalf("%v", got)
+	}
+}
+
+// The collector of several mailboxes settles a collect from its start, as
+// it reports its drain.
+func TestKeptSettledFromTheMultiCollector(t *testing.T) {
+	fx, _, _ := rotated(t)
+	var mc *multiCollector
+	var mb, id string
+	fx.do(func(m *Manager) {
+		c, ok := m.rotationCollector(context.Background(), &countCollector{}).(*multiCollector)
+		if !ok {
+			t.Fatal("no collector of several mailboxes")
+		}
+		mc = c
+		o := &m.st.Relay.Old[0]
+		mb, id = o.Mailbox, ulidAt(t, m.now())
+		o.Collect = MailboxCollect{LastMsgID: id}
+	})
+	at := fx.clk.Add(-time.Minute)
+	mc.drained(mb, map[string]bool{id: true}, nil, at)
+	fx.do(func(m *Manager) {
+		if got := m.st.Relay.Old[0].Collect.Settled; !got.Equal(at.UTC()) {
+			t.Fatalf("settled %v, the collect started %v", got, at)
+		}
+	})
+}
+
+// A lock while a collect of several mailboxes runs: its drain arrives with
+// no state, and is dropped.
+func TestKeptMultiCollectorDrainAfterALock(t *testing.T) {
+	fx, _, _ := rotated(t)
+	var mc *multiCollector
+	var mb string
+	fx.do(func(m *Manager) {
+		c, ok := m.rotationCollector(context.Background(), &countCollector{}).(*multiCollector)
+		if !ok {
+			t.Fatal("no collector of several mailboxes")
+		}
+		mc, mb = c, m.st.Relay.Old[0].Mailbox
+		m.zeroize()
+	})
+	mc.drained(mb, map[string]bool{"01J0000000000000000000000A": true}, nil, fx.clk) // no panic
+}
+
+// The record begins once with the ids §8.2 holds for each connection then
+// (not a device's), from when it saw them.
+func TestKeptBeginsWithWhatSeenInnerHolds(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		p.DedupeKept = nil
+		at := m.now().Add(-3 * 24 * time.Hour)
+		m.st.KeptBegun = false
+		m.st.SeenInner = map[string]time.Time{c + "|before": at, "dev-x|dev": at}
+		m.keptTicks(m.now())
+		if k := p.DedupeKept["before"]; k == nil || !k.At.Equal(keptAt(at)) || !m.st.KeptBegun {
+			t.Fatalf("not begun with it: %+v", p.DedupeKept)
+		}
+		m.st.SeenInner[c+"|later"] = m.now()
+		m.keptTicks(m.now())
+		if _, ok := p.DedupeKept["later"]; ok {
+			t.Fatal("begun again")
+		}
+	})
+}

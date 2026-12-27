@@ -307,7 +307,7 @@ func TestRPExpireBooksDrops(t *testing.T) {
 	})
 	w.sent[1] = []string{note}
 	w.expire()
-	if !w.ttlNote[note] || len(w.ttlAt[note]) != 1 || w.ttlAt[note][0] != (rpDropped{mb: "mbx", id: "00000000000000000000000007"}) {
+	if !w.ttlNote[note] || len(w.ttlAt[note]) != 1 || w.ttlAt[note][0] != (rpDropped{mb: "mbx", id: "00000000000000000000000007", cause: "expired", at: w.f.clk}) {
 		t.Fatalf("the drop not booked: %v %v", w.ttlNote[note], w.ttlAt[note])
 	}
 	if len(w.tellDropped[0]) != 1 {
@@ -460,5 +460,29 @@ func TestRPStaleEndWindowNeedsNotice(t *testing.T) {
 				t.Fatalf("window tally %d, want %d", win, want)
 			}
 		})
+	}
+}
+
+// The notes excused by a long lock are sorted by why the relay dropped
+// them, how long the receiver's lock was and what the sender's app shows;
+// an untold one is a class of its own, accepted (#33935).
+func TestRPExcusedBreakdown(t *testing.T) {
+	const id = "01MW2NP9PG7T6WNZN95AZ2KPJQ"
+	w := rpNewWorld(t, 1, false, rpModes{})
+	w.sent[0] = []string{id}
+	w.ttlNote[id] = true
+	drop := w.f.clk.Add(-time.Hour)
+	w.ttlAt[id] = []rpDropped{{mb: "mbx", id: "00000000000000000000000009", cause: "expired", at: drop}}
+	w.locks[1] = [][2]time.Time{{drop.Add(-15 * 24 * time.Hour), drop.Add(time.Hour)}} // the receiver locked over 14 days
+	got := w.excusedBreakdown()
+	if got["expired, lock >14d, app shows sent"] != 1 || len(got) != 1 {
+		t.Fatalf("breakdown %v", got)
+	}
+	w.f.sink[0].got = append(w.f.sink[0].got, Activity{Kind: NoticeUnconfirmed, Ref: id, Feed: true})
+	if got := w.excusedBreakdown(); got["expired, lock >14d, app shows not confirmed"] != 1 {
+		t.Fatalf("told: %v", got)
+	}
+	if !rpAccepted("lock-untold") {
+		t.Fatal("lock-untold not accepted")
 	}
 }

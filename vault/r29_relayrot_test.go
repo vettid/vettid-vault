@@ -430,7 +430,7 @@ func (w *rpWorld) rrDrop(mb string, x *rrMailbox, at time.Time) {
 			w.expired++
 			if m.note != "" {
 				w.ttlNote[m.note] = true
-				w.ttlAt[m.note] = append(w.ttlAt[m.note], rpDropped{mb: m.mb, id: m.m.MsgID})
+				w.ttlAt[m.note] = append(w.ttlAt[m.note], rpDropped{mb: m.mb, id: m.m.MsgID, cause: "removed", at: w.f.clk})
 			}
 			if m.typ == peerwire.TypeRelayMailboxClosed {
 				w.tellDropped[x.side] = append(w.tellDropped[x.side], m.at)

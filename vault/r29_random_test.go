@@ -173,7 +173,8 @@ var rpTotals struct {
 	// specified (an accepted end, the member told), and excused by a long
 	// lock, split by whether the sender's member was told in the end.
 	specRuns, specNotes                                   int
-	windowRuns, windowNotes                               int // told by undelivered_window, or unconfirmed_late (toldRef)
+	windowRuns, windowNotes                               int            // told by undelivered_window, or unconfirmed_late (toldRef)
+	excusedBy                                             map[string]int // excused by a long lock, by cause, lock and what the app shows
 	excusedRuns, excusedNotes, excusedTold, excusedUntold int
 }
 var rpJumps = [...]time.Duration{61 * time.Second, 10 * time.Minute, time.Hour + time.Second, 24*time.Hour + time.Second,
@@ -809,7 +810,7 @@ func (w *rpWorld) expire() {
 				w.expired++
 				if x.note != "" {
 					w.ttlNote[x.note] = true
-					w.ttlAt[x.note] = append(w.ttlAt[x.note], rpDropped{mb: x.mb, id: x.m.MsgID})
+					w.ttlAt[x.note] = append(w.ttlAt[x.note], rpDropped{mb: x.mb, id: x.m.MsgID, cause: "expired", at: w.f.clk})
 				}
 				if x.typ == peerwire.TypeRelayMailboxClosed {
 					w.tellDropped[s] = append(w.tellDropped[s], x.at)
@@ -1262,7 +1263,7 @@ func (w *rpWorld) lockShape() (overlapping, single bool) {
 // (rapid rotations ending by quota_exceeded, overlapping long locks) and a
 // single lock longer than T ("lock>T:single", converged or not).
 func rpAccepted(class string) bool {
-	return strings.HasPrefix(class, "residual:") || strings.HasPrefix(class, "lock>T:single")
+	return strings.HasPrefix(class, "residual:") || strings.HasPrefix(class, "lock>T:single") || class == "lock-untold"
 }
 
 // lockClass: a failure's class when long locks explain it.
@@ -1421,7 +1422,13 @@ const rpToldResidual = "residual:told-after-5xx (#6875)"
 const rpCrashToldResidual = "residual:told-after-crash (#6875)"
 
 // rpDropped is a copy the relay dropped at T: its mailbox and msg_id.
-type rpDropped struct{ mb, id string }
+// rpDropped is a copy the relay dropped at T: its mailbox and msg_id, why
+// (expired: its T ran out in a mailbox still there; removed: its mailbox
+// was removed at a relay-key rotation) and when.
+type rpDropped struct {
+	mb, id, cause string
+	at            time.Time
+}
 
 // rk14Covers reports whether a telling covers a copy of side s's note id
 // that the relay dropped at T: the receiver told s, and the relay
@@ -1664,8 +1671,14 @@ func (w *rpWorld) fingerprint() string {
 }
 
 // rpRun runs one seed; it returns the verdict and, if verbose, the trace.
+// rpRun runs one seed for the pinned-seed tests, which check that no note
+// is lost: a long lock's untold loss (lock-untold) is an accepted class,
+// shown as "" here until card GC #33615 closes it (then it must be gone).
 func rpRun(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, []string) {
 	v, tr, _ := rpRunFP(t, rs, steps, burst, verbose)
+	if v == "lock-untold" {
+		v = ""
+	}
 	return v, tr
 }
 
@@ -1780,6 +1793,21 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 		rpTotals.excusedNotes += exc
 		rpTotals.excusedTold += excTold
 		rpTotals.excusedUntold += exc - excTold
+		for k, n := range w.excusedBreakdown() {
+			if rpTotals.excusedBy == nil {
+				rpTotals.excusedBy = map[string]int{}
+			}
+			rpTotals.excusedBy[k] += n
+		}
+	}
+	// A note lost to a long lock with nobody told is a class of its own,
+	// so that it cannot hide under "converged" (#33935).
+	if exc-excTold > 0 {
+		if v == "" {
+			v = "lock-untold"
+		} else {
+			v += " +lock-untold"
+		}
 	}
 	if w.shuffled > 0 {
 		rpTotals.shuffleRuns++
@@ -1905,6 +1933,14 @@ func TestR29RandomPair(t *testing.T) {
 	t.Logf("notes told by a window end (undelivered_window, or unconfirmed_late with the peer's stale_or_future), with the member's notice, whatever the run's label: %d in %d runs", rpTotals.windowNotes, rpTotals.windowRuns)
 	t.Logf("notes excused by a long lock (not handled), whatever the run's label: %d in %d runs; the sender's member told %d, nobody told %d",
 		rpTotals.excusedNotes, rpTotals.excusedRuns, rpTotals.excusedTold, rpTotals.excusedUntold)
+	var keys []string
+	for k := range rpTotals.excusedBy {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		t.Logf("  excused by a long lock: %-60s %d", k, rpTotals.excusedBy[k])
+	}
 	t.Logf("runs in which relay.token.issued delivered a token already revoked (follow-up, not R29-T1): %d", len(rpIssuedRevokedRuns))
 	t.Logf("RK17 (0.100.2): carried reconnect tokens for the key for the issuer adopted already revoked (RK9 meets them, not R29-T1): %d in %d runs",
 		rpRK17CarriedRevoked, len(rpRK17CarriedRevokedRuns))
@@ -2007,6 +2043,60 @@ func (w *rpWorld) toldHow(s int, id string) int {
 		}
 	}
 	return how
+}
+
+// excusedBreakdown sorts the notes excused by a long lock by why the
+// relay dropped their newest copy (expired, or its mailbox removed), how
+// long the receiver's lock around that drop was, and what the sender's
+// app shows: "not confirmed" (its member was told, or the connection is
+// stale) or "sent" (nothing tells it otherwise).
+func (w *rpWorld) excusedBreakdown() map[string]int {
+	out := map[string]int{}
+	over, single := w.lockShape()
+	for s := 0; s < 2; s++ {
+		if w.f.m(s).st == nil {
+			continue
+		}
+		got := w.f.handledIDs(1 - s)
+		for _, id := range w.sent[s] {
+			if got[id] > 0 || !w.ttlExcused(s, id, over, single) {
+				continue
+			}
+			cause, lock := "unknown", "no lock"
+			if ds := w.ttlAt[id]; len(ds) > 0 {
+				d := ds[len(ds)-1]
+				cause = d.cause
+				var longest time.Duration
+				for _, iv := range w.locks[1-s] {
+					end := iv[1]
+					if end.IsZero() {
+						end = w.f.clk
+					}
+					// A lock that overlaps the copy's time at the relay (its T
+					// of 14 days, ending at the drop).
+					if !iv[0].After(d.at) && end.After(d.at.Add(-14*24*time.Hour)) {
+						longest = max(longest, end.Sub(iv[0]))
+					}
+				}
+				switch {
+				case longest == 0:
+					lock = "no lock"
+				case longest < 7*24*time.Hour:
+					lock = "lock <7d"
+				case longest <= 14*24*time.Hour:
+					lock = "lock 7-14d"
+				default:
+					lock = "lock >14d"
+				}
+			}
+			app := "sent"
+			if w.noticed(s, id) || w.f.p(s) != nil && w.f.p(s).State == PeerStale {
+				app = "not confirmed"
+			}
+			out[cause+", "+lock+", app shows "+app]++
+		}
+	}
+	return out
 }
 
 // noteTally counts the notes not handled: told as specified (rpToldNotice),

@@ -801,7 +801,7 @@ func termOf(ls []json.RawMessage, k, skip int) int {
 // reserveCompactLinks before it); of its seen ones, the k before the
 // newest.
 func termLinkBytes(p *Peer) int {
-	return termOf(p.Chain, p.LinkTerm, reserveCompactLinks) + termOf(p.Seen, p.SeenTerm, 0)
+	return termOf(p.Chain, p.LinkTerm, reserveCompactLinks) + termOf(chargedSeen(p), p.SeenTerm, 0)
 }
 
 // seenRoom is the door for a seen link about to be kept (§7.5), as

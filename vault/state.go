@@ -647,6 +647,11 @@ type Peer struct {
 	// (§3.4.1 rule C, 0.86.0): a later different successor of that key is
 	// a second successor.
 	Seen []json.RawMessage `json:"seen_links,omitempty"`
+	// seenHeld are the links of Seen kept since the last state write that
+	// have not been through the seen door yet (§7.5): one the same message
+	// then follows needs no place. The door is asked for the others at the
+	// write (settleSeen). Memory only: a write never stores one held.
+	seenHeld []json.RawMessage
 	// ConfirmAt is when the vault last queued hs.confirm to the peer
 	// (§6.3.1 "Responder": again ConfirmResend after it while the epoch
 	// is unconfirmed).

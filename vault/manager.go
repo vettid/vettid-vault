@@ -1360,6 +1360,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		return ErrLocked
 	}
 	m.noteRetiredCapped(m.now()) // §7.5: counted without the contact
+	m.settleSeen(m.now())        // §7.5: the seen door, for the links kept since the last write
 	m.stateWritten = false
 	err := m.persistState(ctx, create)
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {

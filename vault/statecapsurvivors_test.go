@@ -172,9 +172,9 @@ func TestStateIssuedCapProtects(t *testing.T) {
 	}
 }
 
-// A link to keep as seen (rule C) that finds no room pauses the contact
-// for storage, the link named as seen: what could later show
-// a second successor is never dropped silently.
+// A link to keep as seen (rule C) that finds no room at the write pauses
+// the contact for storage: what could later show a second successor is
+// never dropped silently.
 func TestStateSeenLinkNoRoomPauses(t *testing.T) {
 	f := newR29Fx(t)
 	f.longTokens()
@@ -200,8 +200,18 @@ func TestStateSeenLinkNoRoomPauses(t *testing.T) {
 	}
 	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1 // no room
 	q.rotationConflict(p, r, f.clk)
+	if p.Fork != nil {
+		t.Fatal("paused before the write: the seen door is asked at the write")
+	}
+	q.dirty = true
+	if err := q.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
 	if fk := p.Fork; fk == nil || fk.Reason != "storage" {
 		t.Fatalf("not paused for the seen link: %+v", fk)
+	}
+	if len(p.Seen) != 1 || len(p.seenHeld) != 0 {
+		t.Fatalf("seen %d, held %d: the link with no room is not kept", len(p.Seen), len(p.seenHeld))
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,14 +94,14 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 		// key (another would be the conflict above); only links from the
 		// current ik, an ancestor, or a key a seen link reaches, and at
 		// most MaxSeen of them.
-		if !m.seenRoom(p) {
-			// §7.5: no room to keep it, and since it could be what shows a
-			// second successor later, the connection is suspended (fail
-			// secure).
-			m.suspendStorage(p, now)
-			return false
+		raw := r.Marshal()
+		p.Seen = append(p.Seen, raw)
+		if m.acct.measured != nil {
+			// §7.5: its place is asked for at the state's write
+			// (settleSeen), so that a link the same message follows
+			// needs none.
+			p.seenHeld = append(p.seenHeld, raw)
 		}
-		p.Seen = append(p.Seen, r.Marshal())
 		m.dirty = true
 	}
 	return false
@@ -129,7 +131,68 @@ func pruneSeen(p *Peer) {
 		}
 	}
 	p.Seen = kept
-	p.SeenTerm = min(p.SeenTerm, max(0, len(p.Seen)-1)) // §7.5: those just before the newest
+	p.SeenTerm = min(p.SeenTerm, max(0, len(chargedSeen(p))-1)) // §7.5: those just before the newest
+}
+
+// heldSeen reports whether raw is one of p's seen links not yet through
+// the seen door.
+func heldSeen(p *Peer, raw json.RawMessage) bool {
+	for _, h := range p.seenHeld {
+		if bytes.Equal(h, raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// chargedSeen is p's seen links that have been through the seen door: the
+// ones the accounts hold (§7.5).
+func chargedSeen(p *Peer) []json.RawMessage {
+	if len(p.seenHeld) == 0 {
+		return p.Seen
+	}
+	var out []json.RawMessage
+	for _, raw := range p.Seen {
+		if !heldSeen(p, raw) {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
+// settleSeen asks the seen door (§7.5) for each link kept as seen since
+// the last write that is still seen: not followed since, nor dropped. In
+// the order they were kept; the first that finds no room is not kept, and
+// the connection is paused: since it could be what shows a second
+// successor later, it is fail secure. Those after it are not kept. It runs
+// before every state write, so that what is stored has been through the
+// door.
+func (m *Manager) settleSeen(now time.Time) {
+	for _, l := range []map[string]*Peer{m.st.Connections, m.st.Devices} {
+		for _, id := range slices.Sorted(maps.Keys(l)) { // the same order every run
+			p := l[id]
+			if len(p.seenHeld) == 0 {
+				continue
+			}
+			var held, rest []json.RawMessage
+			for _, raw := range p.Seen {
+				if heldSeen(p, raw) {
+					held = append(held, raw)
+				} else {
+					rest = append(rest, raw)
+				}
+			}
+			p.Seen, p.seenHeld = rest, nil
+			for _, raw := range held {
+				if !m.seenRoom(p) {
+					m.suspendStorage(p, now) // held[i:] are not kept
+					break
+				}
+				p.Seen = append(p.Seen, raw)
+			}
+			m.dirty = true
+		}
+	}
 }
 
 func rejectedLink(p *Peer, r *handshake.Rotation) bool {

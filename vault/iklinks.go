@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -387,19 +388,27 @@ func (m *Manager) followLinksF1(p *Peer, app []*handshake.Rotation, msgEpoch, f1
 	if len(app) == 0 {
 		return
 	}
-	if !m.linkRoom(p, app) {
-		// §7.5: no room for the links that verify. Not followed and not
-		// left on the old key either: the connection is suspended.
-		m.suspendStorage(p, now)
-		return
-	}
-	for _, r := range app {
+	// §7.5: each link that verifies is followed in turn while there is
+	// room for it. The first that finds none is the refused link: kept as
+	// seen (the seen door, at the write), those after it not kept, and the
+	// connection is paused on the last key followed. All in this write.
+	n := 0
+	for ; n < len(app); n++ {
+		if !m.linkRoom(p, app[n:n+1]) {
+			break
+		}
+		r := app[n]
 		p.IK, p.KEM = append([]byte(nil), r.NewIK...), r.NewKEM.Bytes()
 		p.Chain = append(p.Chain, r.Marshal())
 		compactChain(p) // the one before it is kept compact (§7.5)
 	}
 	pruneSeen(p) // a followed link is no longer only seen; irrelevant ones go
 	m.dirty = true
+	if n < len(app) {
+		m.keepRefusedLink(p, app[n:])
+		m.suspendStorage(p, now)
+		return
+	}
 	// Following a link abandons the pending epoch whose sig_R the link's
 	// old_ik made (the peer dropped that answer at its rotation, S5),
 	// unless the message traveled under it (it has just confirmed it).
@@ -1334,4 +1343,30 @@ func noticeName(p *Peer) string {
 	}
 	// Trimmed again after the cut, which may end on a space.
 	return strings.TrimSpace(truncateUTF8(strings.Join(parts, " "), 128))
+}
+
+// keepRefusedLink keeps refused[0], the first link no room was found to
+// follow (§7.5), as seen, as rule C keeps a link not followed; the seen
+// door is asked at the write (settleSeen). The links after it are not
+// kept: those kept since the last write go.
+func (m *Manager) keepRefusedLink(p *Peer, refused []*handshake.Rotation) {
+	first := refused[0].Marshal()
+	have := false
+	for _, raw := range p.Seen {
+		have = have || bytes.Equal(raw, first)
+	}
+	if !have && seenRelevant(p, refused[0].OldIK) && len(p.Seen) < MaxSeen {
+		p.Seen = append(p.Seen, first)
+		if m.acct.measured != nil {
+			p.seenHeld = append(p.seenHeld, first)
+		}
+	}
+	for _, r := range refused[1:] {
+		raw := r.Marshal()
+		if !heldSeen(p, raw) {
+			continue // through the door in an earlier write: it stays
+		}
+		p.Seen = slices.DeleteFunc(p.Seen, func(x json.RawMessage) bool { return bytes.Equal(x, raw) })
+		p.seenHeld = slices.DeleteFunc(p.seenHeld, func(x json.RawMessage) bool { return bytes.Equal(x, raw) })
+	}
 }

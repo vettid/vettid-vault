@@ -268,6 +268,15 @@ func (f *Feature) Save() (json.RawMessage, error) {
 		sizes[k] = len(kb) + len(cb) + 1 // "key":conversation
 	}
 	b.WriteByte('}')
+	// (0.101.4) A connection's confirmed_through and told time are in its
+	// part too: each "id":"time" and its comma.
+	for _, m := range []map[string]time.Time{f.confirmed, f.told} {
+		for k, at := range m {
+			kb, _ := json.Marshal(k)
+			ab, _ := json.Marshal(at)
+			sizes[k] += len(kb) + len(ab) + 2
+		}
+	}
 	out, err := json.Marshal(storedRaw{V: storedV, Convs: b.Bytes(), Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
 	if err != nil {
 		return nil, err
@@ -285,8 +294,21 @@ type storedRaw struct {
 	Upgrade   bool                 `json:"upgrade,omitempty"`
 }
 
+// ConnectionRemoved implements vault.ConnectionRemovedObserver: a removed
+// connection's confirmed_through and told time go (0.101.4 §8.3); its
+// conversation stays until the member deletes it, every open message of
+// it showing not_confirmed.
+func (f *Feature) ConnectionRemoved(_ *vault.Session, conn string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.confirmed, conn)
+	delete(f.told, conn)
+	delete(f.next, conn)
+}
+
 // ConnSizes implements vault.ConnSizer: each conversation's stored size,
-// as last saved (§7.5).
+// with its connection's confirmed_through and told time, as last saved
+// (§7.5).
 func (f *Feature) ConnSizes() map[string]int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

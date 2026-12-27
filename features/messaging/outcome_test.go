@@ -541,3 +541,35 @@ func TestOutcomeRefused(t *testing.T) {
 		t.Fatal("a refused receipt does not parse")
 	}
 }
+
+// A connection's confirmed_through and told time count in its part (§7.5,
+// 0.101.4), also with no conversation, and go when it is removed.
+func TestOutcomeBytesInTheConnectionsPart(t *testing.T) {
+	f := New()
+	at := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	f.convs["c1"] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0D01", Dir: DirOut, SentAt: at}}
+	f.confirmed["c1"], f.told["c1"] = at, at
+	f.confirmed["c2"] = at
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	conv, _ := json.Marshal(f.convs["c1"])
+	entry := len(`"c1"`) + len(`"2026-12-27T10:00:00Z"`) + 2
+	sizes := f.ConnSizes()
+	if want := len(`"c1"`) + len(conv) + 1 + 2*entry; sizes["c1"] != want {
+		t.Fatalf("c1's part %d, want %d (its conversation, confirmed_through and told)", sizes["c1"], want)
+	}
+	if sizes["c2"] != entry {
+		t.Fatalf("c2's part %d, want %d (confirmed_through alone)", sizes["c2"], entry)
+	}
+	f.ConnectionRemoved(nil, "c1")
+	if _, ok := f.confirmed["c1"]; ok {
+		t.Fatal("a removed connection's confirmed_through stays")
+	}
+	if _, ok := f.told["c1"]; ok {
+		t.Fatal("a removed connection's told time stays")
+	}
+	if len(f.convs["c1"]) != 1 {
+		t.Fatal("removal deleted the conversation")
+	}
+}

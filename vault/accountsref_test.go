@@ -241,7 +241,7 @@ func linkTermBytesRef(e json.RawMessage) int {
 	if json.Unmarshal(e, &rec) != nil {
 		return 0
 	}
-	return termOf(rec.Chain, rec.LinkTerm) + termOf(rec.Seen, rec.SeenTerm)
+	return termOf(rec.Chain, rec.LinkTerm, reserveCompactLinks) + termOf(rec.Seen, rec.SeenTerm, 0)
 }
 
 // compareRaw checks one write: the raw split places each byte where

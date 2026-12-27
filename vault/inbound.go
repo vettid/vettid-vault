@@ -1112,10 +1112,14 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// successor is refused here (conflict).
 		return ackAfterFlush
 	}
-	if p.Kind == KindConnection && p.Fork != nil && !m.storageReturn(p, in, ep, now) {
+	if p.Kind == KindConnection && p.Fork != nil {
 		// §6.6 (0.72.0): a connection suspended on fork evidence accepts
-		// nothing, identity.rotate included; one suspended for storage only
-		// its return (§7.5), then all as usual.
+		// nothing, identity.rotate included. One paused for storage accepts
+		// nothing either, but rule C runs first on the links it carries
+		// (§7.5): fork evidence keeps its precedence.
+		if links := carriedLinks(in); len(links) > 0 {
+			m.storageEvidence(p, links, now)
+		}
 		m.audit(now, "fork_suspended_drop", p.ID)
 		return ackAfterFlush
 	}
@@ -1976,19 +1980,19 @@ func (m *Manager) rejectedEpochMessage(p *Peer, ep *handshake.Epoch, in *envelop
 	return true
 }
 
-// storageReturn tries a storage pause's return with the links of an
-// identity.rotate that opened under p's current epoch (§7.5,
-// storageResume; a reconnect's in respondReconnect and finishReconnect).
-// It reports whether the pause ended.
-func (m *Manager) storageReturn(p *Peer, in *envelope.Inner, ep *handshake.Epoch, now time.Time) bool {
-	kr := m.sessions[p.ID]
-	if p.Fork == nil || p.Fork.Reason != "storage" || ep == nil || kr == nil || kr.Current() != ep || in.Type != "identity.rotate" {
-		return false
+// carriedLinks is the identity links an identity.rotate or a rekey hs.init
+// carries (none if it does not read).
+func carriedLinks(in *envelope.Inner) []*handshake.Rotation {
+	switch in.Type {
+	case "identity.rotate":
+		links, err := rotateLinks(in.Body)
+		if err == nil {
+			return links
+		}
+	case handshake.TypeInit:
+		if b, err := handshake.ParseInit(in.Body); err == nil {
+			return b.Rotations
+		}
 	}
-	links, err := rotateLinks(in.Body)
-	if err != nil {
-		return false
-	}
-	id := ep.ID()
-	return m.storageResume(p, links, id[:], now)
+	return nil
 }

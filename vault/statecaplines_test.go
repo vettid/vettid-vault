@@ -255,10 +255,11 @@ func (f *r29Fx) evidenceTh1s(s int) map[string]bool {
 	return out
 }
 
-// §7.5: identity links with content full. A contact's first further link
-// fits in its reservation, the next four go to the link term, the sixth
-// suspends it (storage, not fork evidence; a feed item names storage).
-// Two contacts: neither uses up the other's four.
+// §7.5: identity links with content full. A contact's newest link and the
+// reserveCompactLinks compact ones before it fit in its reservation, the
+// next four go to the link term, the one after suspends it (storage, not
+// fork evidence; a feed item names storage). Two contacts: neither uses up
+// the other's four.
 func TestStateLinkTerm(t *testing.T) {
 	d := newDevFixture(t)
 	a, b := d.addSessionConn(t, 0), d.addSessionConn(t, 1)
@@ -267,7 +268,8 @@ func TestStateLinkTerm(t *testing.T) {
 	defer d.m.mu.Unlock()
 	now := d.m.now()
 	var rots []*handshake.Rotation
-	for range 12 {
+	held := 1 + reserveCompactLinks + maxTermLinks // the newest, the compact ones, the term's
+	for range 2*held + 1 {
 		if err := d.m.rotateIdentity(now); err != nil {
 			t.Fatal(err)
 		}
@@ -295,7 +297,7 @@ func TestStateLinkTerm(t *testing.T) {
 			t.Fatalf("the link term at %d, past %d", d.m.acctUsed(AcctLinks), d.m.accountBound(AcctLinks))
 		}
 	}
-	for i := range 5 {
+	for i := range held {
 		follow(a, rots[i])
 		if a.Fork != nil || !bytes.Equal(a.IK, rots[i].NewIK) {
 			t.Fatalf("a's link %d not followed at once", i+1)
@@ -304,15 +306,18 @@ func TestStateLinkTerm(t *testing.T) {
 	if a.LinkTerm != maxTermLinks {
 		t.Fatalf("a holds %d links in the term, want %d", a.LinkTerm, maxTermLinks)
 	}
-	for i := 5; i < 10; i++ { // b's own four, untouched by a's
+	for i := held; i < 2*held; i++ { // b's own four, untouched by a's
 		follow(b, rots[i])
 		if b.Fork != nil || !bytes.Equal(b.IK, rots[i].NewIK) {
-			t.Fatalf("b's link %d not followed", i-4)
+			t.Fatalf("b's link %d not followed", i-held+1)
 		}
 	}
-	follow(a, rots[10])
-	if a.Fork == nil || a.Fork.Reason != "storage" || bytes.Equal(a.IK, rots[10].NewIK) {
-		t.Fatalf("a's sixth link: suspended %+v, followed %v", a.Fork, bytes.Equal(a.IK, rots[10].NewIK))
+	if b.LinkTerm != maxTermLinks {
+		t.Fatalf("b holds %d links in the term, want %d", b.LinkTerm, maxTermLinks)
+	}
+	follow(a, rots[2*held])
+	if a.Fork == nil || a.Fork.Reason != "storage" || bytes.Equal(a.IK, rots[2*held].NewIK) {
+		t.Fatalf("a's link %d: suspended %+v, followed %v", held+1, a.Fork, bytes.Equal(a.IK, rots[2*held].NewIK))
 	}
 	told := false
 	for _, it := range sink.got {
@@ -332,9 +337,9 @@ func TestStateLinkTerm(t *testing.T) {
 	}
 }
 
-// §7.5 through the real dispatch: Q full, P rotates twice. Q follows each
-// link at once (the first in P's reservation, the second pushing it into
-// the link term); once space is freed the pair goes on and the term is
+// §7.5 through the real dispatch: Q full, P rotates 12 times. Q follows
+// each link at once (in P's reservation, the newest and 10 compact, the
+// last pushing the first into the link term); once space is freed the pair goes on and the term is
 // free again. Every write checks the accounts.
 func TestStateLinksFollowedWhenFull(t *testing.T) {
 	checkEveryWrite(t)
@@ -347,7 +352,8 @@ func TestStateLinksFollowedWhenFull(t *testing.T) {
 		}
 		m.opt.StateLimit = m.stateUsed() // content full
 	})
-	for i := range 2 {
+	n := reserveCompactLinks + 2 // the last pushes the first compact link into the term
+	for i := range n {
 		f.rotate(0)
 		f.settle()
 		var pIK []byte
@@ -356,7 +362,7 @@ func TestStateLinksFollowedWhenFull(t *testing.T) {
 			if p.Fork != nil || !bytes.Equal(p.IK, pIK) {
 				t.Fatalf("rotation %d: Q did not follow (suspended %+v)", i+1, p.Fork)
 			}
-			if i == 1 && p.LinkTerm != 1 {
+			if i == n-1 && p.LinkTerm != 1 {
 				t.Fatalf("Q holds %d of P's links in the term, want 1", p.LinkTerm)
 			}
 		})

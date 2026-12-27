@@ -390,12 +390,13 @@ func (m *Manager) followLinksF1(p *Peer, app []*handshake.Rotation, msgEpoch, f1
 	if !m.linkRoom(p, app) {
 		// §7.5: no room for the links that verify. Not followed and not
 		// left on the old key either: the connection is suspended.
-		m.suspendStorage(p, now, false, app...)
+		m.suspendStorage(p, now)
 		return
 	}
 	for _, r := range app {
 		p.IK, p.KEM = append([]byte(nil), r.NewIK...), r.NewKEM.Bytes()
 		p.Chain = append(p.Chain, r.Marshal())
+		compactChain(p) // the one before it is kept compact (§7.5)
 	}
 	pruneSeen(p) // a followed link is no longer only seen; irrelevant ones go
 	m.dirty = true

@@ -200,7 +200,7 @@ func TestStateSeenLinkNoRoomPauses(t *testing.T) {
 	}
 	q.opt.StateLimit, q.opt.StateLinks = q.acctUsed(AcctContent), 1 // no room
 	q.rotationConflict(p, r, f.clk)
-	if fk := p.Fork; fk == nil || fk.Reason != "storage" || len(fk.Refused) != 1 || !fk.Refused[0].Seen {
+	if fk := p.Fork; fk == nil || fk.Reason != "storage" {
 		t.Fatalf("not paused for the seen link: %+v", fk)
 	}
 }

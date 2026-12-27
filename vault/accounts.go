@@ -443,21 +443,26 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		// a door, so its reservation holds it.
 		// A service's epoch history is content in its quarter too, at
 		// its own door (historyRoom).
-		// So are its identity links but the newest (one always fits in
-		// the flat amount) and the links it was seen with (their doors:
-		// followLinksF1, rotationConflictRec).
+		// So are its identity links but the newest and the
+		// reserveCompactLinks compact ones before it (they fit in the flat
+		// amount), and the links it was seen with but the newest (their
+		// doors: followLinksF1, rotationConflictRec).
 		f, err := rawFields(e, "name", "profile", "epoch_history", "chain", "seen_links")
 		if err != nil {
 			return 0
 		}
 		links := 0
-		for _, raw := range f[3:] {
+		for i, raw := range f[3:] {
 			ls, err := rawArray(raw)
 			if err != nil {
 				return 0
 			}
-			if n := len(ls); n > 1 {
-				for _, l := range ls[:n-1] {
+			keep := 1 // the newest
+			if i == 0 {
+				keep += reserveCompactLinks
+			}
+			if n := len(ls); n > keep {
+				for _, l := range ls[:n-keep] {
 					links += len(l) + 1
 				}
 			}
@@ -486,6 +491,13 @@ const (
 	// reserveConfirm: the responder's hs.confirm, one queued at a time
 	// (confirmQueued), in the contact's reservation (TestStateConfirmSize).
 	reserveConfirm = 1792 // 1,682 as the door charges it
+	// reserveCompactLinks: the contact's followed identity links kept
+	// compact (§7.5) just before its newest, in its flat upkeep
+	// (TestStateStandingFlat measures them); older ones are content, or
+	// the link term's.
+	reserveCompactLinks = 10
+	// compactLinkSize is one compact link as stored, with its comma.
+	compactLinkSize = 131
 )
 
 // reserveFor is contact p's reservation: max(upkeep, flat), its open
@@ -762,7 +774,7 @@ func linkTermBytes(e json.RawMessage) int {
 	if err1 != nil || err2 != nil {
 		return 0
 	}
-	return termOf(asRaw(chain), rawInt(f[2])) + termOf(asRaw(seen), rawInt(f[3]))
+	return termOf(asRaw(chain), rawInt(f[2]), reserveCompactLinks) + termOf(asRaw(seen), rawInt(f[3]), 0)
 }
 
 // asRaw retypes split elements for termOf.
@@ -775,16 +787,22 @@ func asRaw(ls [][]byte) []json.RawMessage {
 }
 
 // termOf is what the k links just before the newest of ls take.
-func termOf(ls []json.RawMessage, k int) int {
+func termOf(ls []json.RawMessage, k, skip int) int {
 	n := 0
-	for i := max(0, len(ls)-1-k); i < len(ls)-1; i++ {
+	end := max(0, len(ls)-1-skip)
+	for i := max(0, end-k); i < end; i++ {
 		n += len(ls[i]) + 1
 	}
 	return n
 }
 
-// termLinkBytes is p's links held in the link term now.
-func termLinkBytes(p *Peer) int { return termOf(p.Chain, p.LinkTerm) + termOf(p.Seen, p.SeenTerm) }
+// termLinkBytes is p's links held in the link term now: of its followed
+// links, the k just before those in its reservation (the newest and the
+// reserveCompactLinks before it); of its seen ones, the k before the
+// newest.
+func termLinkBytes(p *Peer) int {
+	return termOf(p.Chain, p.LinkTerm, reserveCompactLinks) + termOf(p.Seen, p.SeenTerm, 0)
+}
 
 // seenRoom is the door for a seen link about to be kept (§7.5), as
 // linkRoom for a followed one: the newest is in the reservation, the one
@@ -820,14 +838,12 @@ func (m *Manager) linkRoom(p *Peer, links []*handshake.Rotation) bool {
 		return true
 	}
 	m.releaseTermLinks(p)
-	moved, count := 0, 0
-	if n := len(p.Chain); n > 0 {
-		moved, count = len(p.Chain[n-1])+1, 1
-	}
-	for _, r := range links[:len(links)-1] {
-		moved += len(r.Marshal()) + 1
-		count++
-	}
+	// Following them makes the newest before them and all but the last of
+	// them compact; those that then fall out of the reservation (the newest
+	// and reserveCompactLinks before it) need room.
+	out := func(n int) int { return max(0, n-1-reserveCompactLinks) }
+	count := out(len(p.Chain)+len(links)) - out(len(p.Chain))
+	moved := count * compactLinkSize
 	if moved == 0 {
 		return true
 	}

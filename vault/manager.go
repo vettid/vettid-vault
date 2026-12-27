@@ -731,10 +731,6 @@ type Manager struct {
 	unclassed      int
 	unclassedTypes []string // what had no class (tests)
 	notTaken       bool     // the door's last answer was "not taken"
-	// resumeTry: a storage suspension's return is being tried
-	// (storageResume): a refusal for room then fails the try
-	// (resumeFailed) instead of suspending again.
-	resumeTry, resumeFailed bool
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool
@@ -1104,6 +1100,13 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 
 func (st *State) init() {
 	st.Relay.seqs()
+	// §7.5: a state from before compact followed links keeps every one but
+	// the newest compact from its first load.
+	for _, p := range st.Connections {
+		if p != nil {
+			compactChain(p)
+		}
+	}
 	// Any waiting session-mode deposit may have reached the relay:
 	//   - card GC #6875: not a clean end (a crash after a deposit the relay
 	//     accepted, before the write that stored its Tried);

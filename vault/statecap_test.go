@@ -385,13 +385,8 @@ func TestStateStandingFlat(t *testing.T) {
 	// and owed something.
 	p.HeardAt, p.LastActiveAt, p.OwedAt, p.ConfirmAt = now.Add(time.Nanosecond), now.Add(time.Nanosecond), now.Add(time.Nanosecond), now.Add(time.Nanosecond)
 	p.Owed, p.Heard = owedReconnect|owedIdentity|owedRekey|owedTokens|owedRefresh|owedWithdraw, true
-	// A storage pause naming the most links it keeps (§7.5): kept in the
-	// record, so in the flat amount.
+	// A storage pause (§7.5): kept in the record, so in the flat amount.
 	p.Fork = &ForkSuspension{At: now.Add(time.Nanosecond), Reason: "storage"}
-	for i := range maxRefusedLinks {
-		k := bytes.Repeat([]byte{byte(i + 1)}, 32)
-		p.Fork.Refused = append(p.Fork.Refused, RefusedLink{OldIK: k, NewIK: k, Seen: true})
-	}
 	record := upkeep()
 	for i := 0; i < handshake.MaxRetired+1; i++ {
 		ep := freshEpoch(t, d.m, 0, now)
@@ -415,11 +410,18 @@ func TestStateStandingFlat(t *testing.T) {
 	}
 	d.m.slimEpochs(p)
 	beforeLink := upkeep()
-	// One identity link of the contact's, followed (§7.5: one always fits).
-	if err := d.m.rotateIdentity(now); err != nil {
-		t.Fatal(err)
+	// The contact's followed identity links its reservation holds (§7.5):
+	// the newest, and reserveCompactLinks compact ones before it.
+	for range reserveCompactLinks + 1 {
+		if err := d.m.rotateIdentity(now); err != nil {
+			t.Fatal(err)
+		}
+		p.Chain = append(p.Chain, d.m.st.Rotations[len(d.m.st.Rotations)-1])
 	}
-	p.Chain = append(p.Chain, d.m.st.Rotations[len(d.m.st.Rotations)-1])
+	compactChain(p)
+	if got := len(p.Chain[0]) + 1; got != compactLinkSize {
+		t.Fatalf("a compact link is %d bytes with its comma, counted %d", got, compactLinkSize)
+	}
 	withLink := upkeep()
 	// And one link it was seen with (§7.5: the newest seen one fits too).
 	if err := d.m.rotateIdentity(now); err != nil {

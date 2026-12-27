@@ -877,21 +877,9 @@ type ForkWatch struct {
 type ForkSuspension struct {
 	At time.Time `json:"at"`
 	// Reason is "storage" for a suspension because a verified identity
-	// link found no room (§7.5): not fork evidence. Empty otherwise.
+	// link found no room (§7.5): not fork evidence, and it ends only by a
+	// new invitation or the contact's removal. Empty otherwise.
 	Reason string `json:"reason,omitempty"`
-	// Refused are, for a storage suspension, the verified links that found
-	// no room (their old and new ik; at most maxRefusedLinks): the return
-	// needs each again, and another successor of one of their old iks is
-	// fork evidence (§7.5).
-	Refused []RefusedLink `json:"refused,omitempty"`
-}
-
-// RefusedLink names a link a storage suspension refused.
-type RefusedLink struct {
-	OldIK []byte `json:"old_ik"`
-	NewIK []byte `json:"new_ik"`
-	// Seen: refused as a seen link (rule C); otherwise as one to follow.
-	Seen bool `json:"seen,omitempty"`
 }
 
 // suspended reports whether p sends nothing and accepts nothing: two
@@ -1124,10 +1112,6 @@ type AwaitingHS struct {
 	// Reconnect is what an answered reconnect applies once hs.fin
 	// verified: nothing changes before sig_I (§6.6 "Replay", 0.72.0).
 	Reconnect *PendingReconnect `json:"reconnect,omitempty"`
-	// StorageReturn: a reconnect answered while the connection was paused
-	// for storage (§7.5), its hs.init bringing the refused links: at its
-	// hs.fin, once sig_I verified, it may end the pause (storageResume).
-	StorageReturn bool `json:"storage_return,omitempty"`
 	// Replaced marks a rekey answer open when a restore was accepted: it
 	// was made on an epoch of the line the restore replaced (§6.6).
 	Replaced bool `json:"replaced,omitempty"`

@@ -415,16 +415,11 @@ func profileName(raw json.RawMessage) string {
 func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed25519.PublicKey, now time.Time) {
 	body := pi.Init()
 	rk8 := m.rk8Applies(p, body.RelayLinks)
-	// A suspended connection answers nothing (§3.4, §6.6); one paused for
-	// storage only is answered when this hs.init brings back the links it
-	// refused, from the last one's new key (§7.5): it passes every check
-	// of an ordinary reconnect, and the pause ends only at its hs.fin, once
-	// sig_I proves that key (finishReconnect).
-	storageReturn := p.suspended() && m.storageReturnCandidate(p, body.Rotations, body.From.IK)
-	// A valid other successor of a refused link's old ik is evidence,
-	// applied after the sender checks below (§6.6 "Replay").
-	storageEvidence := p.suspended() && !storageReturn && m.storageReturnEvidence(p, body.Rotations)
-	if p.suspended() && !storageReturn && !storageEvidence {
+	// A suspended connection answers nothing (§3.4, §6.6). One paused for
+	// storage only has rule C run on the links its hs.init carries, after
+	// the sender checks below, and is then refused too (§7.5).
+	storagePaused := p.suspended() && p.Conflict == nil && p.Fork != nil && p.Fork.Reason == "storage"
+	if p.suspended() && !storagePaused {
 		if rk8 {
 			// acceptFrom step 1 with §3.4.2 RK12: the relay links that pass
 			// rule C are kept as seen.
@@ -442,8 +437,8 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 		pi.Discard()
 		return
 	}
-	if storageEvidence {
-		m.suspendForkRef(p, "storage_return", now) // replaces the reason storage (§7.5)
+	if storagePaused {
+		m.storageEvidence(p, body.Rotations, now) // evidence replaces the reason storage (§7.5)
 		m.audit(now, "reconnect_refused", p.ID)
 		pi.Discard()
 		return
@@ -705,7 +700,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	aw := &AwaitingHS{ID: id, PeerID: p.ID, Purpose: handshake.PurposeReconnect, Created: now, Resp: rs, Issued: issued,
 		OwnChain: m.ownChainNow(), RespOutbox: oe.ID, Reconnect: pend, Th1: th1[:],
 		NamedConfirmed: namedConf, InitTS: pi.Inner().TS,
-		Signer: append([]byte(nil), body.From.IK...), Acct: AcctContent, For: p.ID, StorageReturn: storageReturn}
+		Signer: append([]byte(nil), body.From.IK...), Acct: AcctContent, For: p.ID}
 	// §7.5: the contact's answer goes into its reservation (the door), as a
 	// whole, before anything of it is kept. With content full, the newest
 	// takes the place of the oldest answers (H5's 4 while there is room).
@@ -1420,16 +1415,6 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 		for _, t := range aw.Issued {
 			m.denyJTI(t.JTI, now)
 		}
-	}
-	// §7.5: a return from a storage pause, sig_I verified with the last
-	// refused link's new key: the pause is lifted for the ordinary path
-	// below, with all its checks (strict F1 with the named epoch, rule U,
-	// the refused keys); it ends only if each refused link is then stored,
-	// otherwise the pause and the links are as they were.
-	if p.suspended() && aw.StorageReturn && !pend.Fork && suite.EqualPublic(pend.IK, aw.Signer) &&
-		m.storageReturnLinks(p, parseRotations(pend.Rotations)) {
-		end := m.storageTry(p, now)
-		defer func() { end() }()
 	}
 	if p.suspended() {
 		fr.Epoch.Destroy()
@@ -2448,7 +2433,7 @@ func (m *Manager) reconnectExpired(now time.Time) {
 func parseRotations(raw []json.RawMessage) []*handshake.Rotation {
 	var out []*handshake.Rotation
 	for _, x := range raw {
-		if r, err := handshake.ParseRotation(x); err == nil {
+		if r, err := handshake.ParseKnown(x); err == nil {
 			out = append(out, r)
 		}
 	}

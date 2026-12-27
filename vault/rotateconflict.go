@@ -65,7 +65,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 	prior := append([]json.RawMessage(nil), p.Chain...)
 	prior = append(prior, p.Seen...) // 0ee0078 rotateconflict.go:32: followed links only
 	for _, raw := range prior {
-		prev, err := handshake.ParseRotation(raw)
+		prev, err := handshake.ParseKnown(raw)
 		if err != nil || !suite.EqualPublic(prev.OldIK, r.OldIK) || rejectedLink(p, prev) {
 			continue // a link dropped at a resolution is no successor
 		}
@@ -96,7 +96,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 			// §7.5: no room to keep it, and since it could be what shows a
 			// second successor later, the connection is suspended (fail
 			// secure).
-			m.suspendStorage(p, now, true, r)
+			m.suspendStorage(p, now)
 			return false
 		}
 		p.Seen = append(p.Seen, r.Marshal())
@@ -168,7 +168,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		return nil, errNotFound
 	}
 	for _, raw := range p.Conflict.Statements {
-		r, err := handshake.ParseRotation(raw)
+		r, err := handshake.ParseKnown(raw)
 		if err != nil || !suite.EqualPublic(r.NewIK, want) {
 			continue
 		}
@@ -191,6 +191,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		p.Rejected = append(p.Rejected, plan.dropped...)
 		p.RejectedLine = append(p.RejectedLine, plan.line...)
 		p.Chain = plan.chain
+		compactChain(p)
 		if plan.tip != nil {
 			p.IK, p.KEM = append([]byte(nil), plan.tip.NewIK...), plan.tip.NewKEM.Bytes()
 		}
@@ -218,7 +219,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 func candidates(c *RotationConflict) string {
 	var fps []string
 	for _, raw := range c.Statements {
-		if r, err := handshake.ParseRotation(raw); err == nil {
+		if r, err := handshake.ParseKnown(raw); err == nil {
 			fps = append(fps, fingerprint(r.NewIK))
 		}
 	}
@@ -250,7 +251,7 @@ func edgesOf(p *Peer) []rotEdge {
 	var out []rotEdge
 	for _, l := range [][]json.RawMessage{p.Chain, p.Seen} {
 		for _, raw := range l {
-			if r, err := handshake.ParseRotation(raw); err == nil {
+			if r, err := handshake.ParseKnown(raw); err == nil {
 				out = append(out, rotEdge{r.OldIK, r.NewIK})
 			}
 		}
@@ -311,7 +312,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	var pl keptPlan
 	var droppedKeys keySet
 	for _, c := range p.Conflict.Statements {
-		if o, err := handshake.ParseRotation(c); err == nil && !suite.EqualPublic(o.NewIK, r.NewIK) {
+		if o, err := handshake.ParseKnown(c); err == nil && !suite.EqualPublic(o.NewIK, r.NewIK) {
 			pl.dropped = append(pl.dropped, RejectedSuccessor{OldIK: o.OldIK, NewIK: o.NewIK})
 			droppedKeys = append(droppedKeys, o.NewIK)
 		}
@@ -324,7 +325,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	}
 	i := -1
 	for j, c := range p.Chain {
-		if prev, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(prev.OldIK, oldIK) {
+		if prev, err := handshake.ParseKnown(c); err == nil && suite.EqualPublic(prev.OldIK, oldIK) {
 			i = j
 			break
 		}
@@ -332,7 +333,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	var keptLine keySet // the kept line's roots
 	addKeys := func(links []json.RawMessage) {
 		for _, l := range links {
-			if x, err := handshake.ParseRotation(l); err == nil {
+			if x, err := handshake.ParseKnown(l); err == nil {
 				keptLine = append(keptLine, x.OldIK, x.NewIK)
 			}
 		}
@@ -341,7 +342,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	switch {
 	case i >= 0:
 		prefix = p.Chain[:i]
-		followed, _ := handshake.ParseRotation(p.Chain[i])
+		followed, _ := handshake.ParseKnown(p.Chain[i])
 		addKeys(p.Chain[:i])
 		keptLine = append(keptLine, oldIK)
 		if followed != nil && suite.EqualPublic(followed.NewIK, r.NewIK) {
@@ -352,7 +353,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 			// Every followed link after oldIK continues the dropped line;
 			// should one reach the chosen new_ik, the chain fails repeat.
 			for _, c := range p.Chain[i:] {
-				if x, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(x.NewIK, r.NewIK) {
+				if x, err := handshake.ParseKnown(c); err == nil && suite.EqualPublic(x.NewIK, r.NewIK) {
 					pl.reason = "repeat"
 				}
 			}
@@ -436,7 +437,7 @@ func admissible(chain []json.RawMessage, rejected keySet) string {
 	var on keySet
 	var prev []byte
 	for _, raw := range chain {
-		r, err := handshake.ParseRotation(raw)
+		r, err := handshake.ParseKnown(raw)
 		if err != nil {
 			return "no_path"
 		}

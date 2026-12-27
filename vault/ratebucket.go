@@ -75,6 +75,24 @@ func (m *Manager) bucketTake(peer, typ string, upkeep bool, now time.Time) bool 
 	return true
 }
 
+// bucketRefund gives back what bucketTake took for a message of type typ
+// that the state's gate holds back to come again (§7.5): it takes from
+// the bucket again when it comes.
+func (m *Manager) bucketRefund(peer, typ string, upkeep bool) {
+	b := m.buckets[peer]
+	if b == nil {
+		return
+	}
+	n := &b.msg
+	switch {
+	case keepReceiptType(typ):
+		n = &b.rcpt
+	case upkeep:
+		n = &b.upk
+	}
+	*n = min(peerBucketCap, *n+peerBucketCost)
+}
+
 // inboundUpkeep reports whether a registered message of type typ from a
 // connection is its vault's upkeep (the relay token messages,
 // relay.address.update, relay.mailbox.closed, relay.deposit.unopened,

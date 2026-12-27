@@ -93,14 +93,14 @@ func TestPairConnectMessage(t *testing.T) {
 }
 
 // V2 exit: revoke a connection and see the peer's deposit rejected. A's
-// best-effort connection.removed notice is dropped (fault injection), so B
+// connection.removed notice is dropped (fault injection), so B
 // keeps sending; the relay refuses B's deposit (token_revoked, §8.6) and B
 // marks the connection stale.
 func TestRevokeConnection(t *testing.T) {
 	r := relaytest.Start(t, nil)
 	var dropNotices atomic.Bool
 	a := newTestVault(t, r.URL, "a", func(o *vault.Options) {
-		o.Hooks.DropDeposit = func(e *vault.OutboxEntry) bool { return e.BestEffort && dropNotices.Load() }
+		o.Hooks.DropDeposit = func(e *vault.OutboxEntry) bool { return e.RemovedIK != nil && dropNotices.Load() }
 	})
 	b := newTestVault(t, r.URL, "b", nil)
 	aConn, bConn := connect(t, a, b, 600)

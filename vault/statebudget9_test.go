@@ -1,0 +1,302 @@
+package vault
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/suite"
+)
+
+// addSessionConn adds connection i with a real epoch (as addDevice does,
+// its keys from i, so that many can be made).
+func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
+	t.Helper()
+	m := d.m
+	seed := func(tag string) []byte { h := sha256.Sum256([]byte(fmt.Sprintf("%s-%d", tag, i))); return h[:] }
+	ik := ed25519.NewKeyFromSeed(seed("ik"))
+	rk := ed25519.NewKeyFromSeed(seed("rk"))
+	kem, _ := suite.NewPrivateKey(seed("kem"))
+	pk := rk.Public().(ed25519.PublicKey)
+	addr := handshake.RelayAddr{URL: "https://relay.example.org", Mailbox: relayauth.MailboxID(pk), PK: pk}
+	now := time.Now()
+	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{Purpose: handshake.PurposeConnection, Ctx: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
+		Identity: ik, StaticKEM: kem.Public(), Relay: addr, Token: "v4.public.VEVTVA",
+		ResponderIK: m.keys.ik.Public().(ed25519.PublicKey), ResponderEK: m.keys.kem.Public(), ResponderRelayKey: m.keys.relay.Public().(ed25519.PublicKey),
+		Policy: handshake.PolicyVaultToVault, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pi, err := handshake.OpenInit(ini.Envelope(), m.lookupKEM, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, renv, err := pi.Respond(handshake.ResponderConfig{Identity: m.keys.ik, Token: "v4.public.VEVTVA", Policy: handshake.PolicyVaultToVault, CollectSender: pk, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := ini.HandleResp(renv, m.keys.relay.Public().(ed25519.PublicKey), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vfr, err := resp.HandleFin(res.Fin, pk, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprintf("c%04d", i)
+	p := &Peer{ID: id, Kind: KindConnection, Name: id, State: PeerActive, IK: ik.Public().(ed25519.PublicKey), KEM: kem.Public().Bytes(),
+		CreatedAt: now, Relay: PeerRelay{URL: addr.URL, Mailbox: addr.Mailbox, PK: pk}, Standing: HeldToken{Token: "v4.public.VEVTVA", Exp: now.Add(20 * 24 * time.Hour)}}
+	m.mu.Lock()
+	m.st.Connections[id] = p
+	m.sessions[id] = &handshake.Keyring{}
+	m.sessions[id].Activate(vfr.Epoch, now)
+	p.Reconnect = HeldToken{Token: "v4.public.VEVTVA", Exp: now.Add(365 * 24 * time.Hour)}
+	eid := vfr.Epoch.ID()
+	p.LastEpochID = append([]byte(nil), eid[:]...)
+	p.Epochs = append(p.Epochs, EpochMeta{ID: append([]byte(nil), eid[:]...), Signer: append([]byte(nil), p.IK...)}) // its record, as an activation keeps
+	p.Confirmed = append([]byte(nil), eid[:]...)
+	m.mu.Unlock()
+	return p
+}
+
+// D: keep and read requests pass a held-back queue; a normal one waits.
+func TestStateKeepAndReadPastHeldBack(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.heldBack = map[string]heldBackEntry{d.devPeer.ID: {id: "held", until: d.m.now().Add(time.Minute)}}
+	for typ, wait := range map[string]bool{"vault.lock": false, "vault.status": false, "connection.update": true} {
+		te := d.m.registry[typ]
+		in := &envelope.Inner{ID: "x-" + typ, Type: typ}
+		disp, done := d.m.gateIn(d.devPeer, in, te, make([]byte, 300), false, d.m.now())
+		if got := done && disp == noAck; got != wait {
+			t.Errorf("%s behind a held-back message: waits %v, want %v", typ, got, wait)
+		}
+	}
+}
+
+// D: the per-conversation warning's latch holds across a real reopen.
+func TestStateConvWarnLatchAfterReopen(t *testing.T) {
+	d := newDevFixture(t)
+	c := d.addConnection("c1", 0x9a)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 4000
+	d.m.size = stateSize{used: 100, conn: map[string]int{c.ID: 900}}
+	d.m.stateWarn(d.m.now())
+	if !d.m.st.StorageConvWarned[c.ID] {
+		d.m.mu.Unlock()
+		t.Fatal("setup: not warned")
+	}
+	if err := d.m.persist(context.Background(), false); err != nil {
+		d.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	d.m.mu.Unlock()
+	if err := d.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := Unlock(context.Background(), UnlockParams{Options: d.opts, VaultID: d.vid, PIN: testPIN, UnlockSecret: testSecret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Crash()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rs := &recSink{}
+	m.addFeature(rs)
+	m.opt.StateLimit = 4000
+	m.size = stateSize{used: 100, conn: map[string]int{c.ID: 950}}
+	m.stateWarn(m.now())
+	for _, a := range rs.got {
+		if a.Kind == "storage.conversation_warning" {
+			t.Fatal("the conversation warned again after a reopen")
+		}
+	}
+}
+
+// D: the real path keeps only a stranger's names, and a 129th stranger is
+// refused (request_limit) with its invitation left unused.
+func TestStateStrangerRealPath(t *testing.T) {
+	a, b := newVaultPair(t)
+	inv, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	for _, aw := range a.m.st.Awaiting {
+		if aw.New == nil || aw.New.Kind != KindConnection {
+			continue
+		}
+		var v map[string]any
+		if err := json.Unmarshal(aw.New.Profile, &v); err != nil || len(v) != 2 || v["first_name"] == nil || v["last_name"] == nil {
+			a.m.mu.Unlock()
+			t.Fatalf("a stranger's kept profile: %s", aw.New.Profile)
+		}
+		if aw.New.Name == "" {
+			a.m.mu.Unlock()
+			t.Fatal("a stranger shown without a name")
+		}
+	}
+	a.m.mu.Unlock()
+	_ = inv
+}
+
+// D: a 129th stranger is refused (request_limit), its invitation unused.
+func TestStateRequest129Refused(t *testing.T) {
+	a, b := newVaultPair(t)
+	a.m.mu.Lock()
+	now := a.m.now()
+	for i := 0; a.m.countRequests(ReqIn) < MaxRequests; i++ {
+		id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R%06d", i)
+		a.m.st.Requests[id] = &Request{ID: id, Dir: ReqIn, Peer: &Peer{ID: id, Kind: KindConnection}, Created: now, Expires: now.Add(time.Hour)}
+	}
+	a.m.mu.Unlock()
+	inv, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	refused := false
+	for _, e := range a.m.st.Audit {
+		if e.Event == "request_limit" {
+			refused = true
+		}
+	}
+	if !refused || a.m.st.Invites[inv.ID] == nil || a.m.st.Invites[inv.ID].Used {
+		t.Fatalf("the 129th: refused %v, invitation %+v", refused, a.m.st.Invites[inv.ID])
+	}
+}
+
+// stepupStub stands in for a feature's type that a desktop may send only
+// with the app's approval (a step-up), of the normal class.
+type stepupStub struct{}
+
+func (stepupStub) Name() string { return "stepup" }
+func (stepupStub) Types() []TypeSpec {
+	return []TypeSpec{{Type: "x.stepup", Request: true, From: []string{KindApp, KindDesktop}, DesktopApproval: true}}
+}
+func (stepupStub) Load(json.RawMessage) error     { return nil }
+func (stepupStub) Save() (json.RawMessage, error) { return nil, nil }
+func (stepupStub) Handle(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) {
+	return json.RawMessage(`{}`), nil
+}
+
+// B2: a desktop's step-up (a normal type held for the app's approval),
+// past its quarter within its reserve, is judged as the hold it becomes:
+// held, not refused.
+func TestStateDesktopStepUpJudgedAsHold(t *testing.T) {
+	d := newDevFixture(t)
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x9c)
+	d.m.mu.Lock()
+	d.m.addFeature(stepupStub{})
+	desk.peer.Access = &AccessSession{ID: "s", Expires: time.Now().Add(time.Hour)}
+	if c, _ := gateClassOf(KindDesktop, "x.stepup", false, true); c != gateNormal {
+		d.m.mu.Unlock()
+		t.Fatalf("setup: x.stepup is class %d, not normal", c)
+	}
+	d.m.opt.StateLimit = 1 << 20
+	d.m.size = stateSize{used: 1000, conn: map[string]int{desk.peer.ID: (1<<20)/4 + 1000}}
+	d.m.mu.Unlock()
+	d.sendFrom(t, desk, &envelope.Inner{Type: "x.stepup", Body: []byte(`{}`)})
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if len(d.m.st.Held) != 1 {
+		t.Fatalf("%d held: a step-up past the quarter was refused as a normal request", len(d.m.st.Held))
+	}
+}
+
+// B4: a stranger whose kept names show nothing (blank) is refused as one
+// without names is.
+func TestStateStrangerBlankNamesRefused(t *testing.T) {
+	a, b := newVaultPair(t)
+	b.m.mu.Lock()
+	b.m.st.Account.FirstName, b.m.st.Account.LastName = "  ", " "
+	b.m.mu.Unlock()
+	_, link := a.linkFor(t, time.Hour)
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	refused := false
+	for _, e := range a.m.st.Audit {
+		if e.Event == "profile_malformed" {
+			refused = true
+		}
+	}
+	if !refused || len(a.m.st.Awaiting) != 0 {
+		t.Fatalf("a stranger with blank names: refused %v, %d waiting", refused, len(a.m.st.Awaiting))
+	}
+}
+
+// B1: copies of a handled message (the same inner id under new relay
+// ids) keep no relay mark of their own.
+func TestStateCopiesKeepNoRelayMark(t *testing.T) {
+	d := newDevFixture(t)
+	id, _ := envelope.NewULID(time.Now())
+	raw, err := d.ep.Seal(&envelope.Inner{ID: id, Type: "settings.set", TS: time.Now(), Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender := relayauth.EncodeKey(d.devPeer.Relay.PK)
+	for i := 0; i < 20; i++ {
+		_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{{MsgID: fmt.Sprintf("copy-%d", i), Sender: sender, Payload: raw}})
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	n := 0
+	for k := range d.m.st.SeenMsgIDs {
+		if strings.HasPrefix(k, "copy-") {
+			n++
+		}
+	}
+	if n > 1 {
+		t.Fatalf("%d relay marks for one message and its copies, want at most 1", n)
+	}
+}
+
+// §7.5: an invitation made while there was room, used after the room went:
+// the hs.init is not answered, the invitation stays unused, and the member
+// is told (storage.connection_refused).
+func TestStateFirstContactNoRoom(t *testing.T) {
+	a, b := newVaultPair(t)
+	sink := sinkOf(a)
+	inv, link := a.linkFor(t, time.Hour)
+	a.m.mu.Lock()
+	a.m.dirty = true
+	if err := a.m.persist(context.Background(), false); err != nil {
+		a.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	a.m.opt.StateLimit = a.m.stateUsed() + contactReservation - 1 // the room went
+	a.m.mu.Unlock()
+	b.request(t, "connection.invite.accept", `{"link":"`+link+`"}`)
+	pump(t, b, a)
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	if !slices.Contains(auditEvents(a.m), "connection_refused_storage") {
+		t.Fatalf("not refused for room; audits %v", auditEvents(a.m))
+	}
+	if a.m.st.Invites[inv.ID] == nil || a.m.st.Invites[inv.ID].Used {
+		t.Fatal("the invitation was used up")
+	}
+	for _, aw := range a.m.st.Awaiting {
+		if aw.New != nil && aw.New.Kind == KindConnection {
+			t.Fatal("an answer was kept for it")
+		}
+	}
+	told := false
+	for _, it := range sink.got {
+		told = told || it.Kind == "storage.connection_refused"
+	}
+	if !told {
+		t.Fatal("the member was not told")
+	}
+}

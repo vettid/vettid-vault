@@ -92,6 +92,18 @@ type data struct {
 	// Done remembers answered incoming request ids for a while, so that a
 	// repeated request_id is ignored.
 	Done map[string]time.Time `json:"done,omitempty"`
+	// Untold (§7.5): connection|request_id → a result the member decided
+	// (approved or denied) that the queue did not take, sent again at
+	// housekeeping (RetryWithdrawals) until it is: the connection is told,
+	// never left waiting. At most MaxPendingIn a connection, as its
+	// pending requests are.
+	Untold map[string]UntoldResult `json:"untold,omitempty"`
+}
+
+// UntoldResult is a critical-secret.result owed to connection Conn.
+type UntoldResult struct {
+	Conn string          `json:"conn"`
+	Body json.RawMessage `json:"body"`
 }
 
 // Credential performs each use as a credential operation (§3.5.3).
@@ -354,7 +366,7 @@ func (f *Feature) expire(s *vault.Session) {
 	now := s.Now()
 	for _, r := range f.sortedIn() {
 		if !now.Before(r.Exp) {
-			f.answer(s, r, StatusExpired, nil)
+			f.answer(s, r, StatusExpired, false, nil)
 		} else if r.Kind == "" {
 			// Recorded before 0.21.0: the field's kind as it is now.
 			if _, _, kind, _, ok := f.usable.UsableField(r.Conn, r.ItemID, r.FieldID, now); ok {
@@ -384,14 +396,60 @@ func (f *Feature) sortedIn() []*Incoming {
 }
 
 // answer sends the connection a final result and forgets the request.
-func (f *Feature) answer(s *vault.Session, r *Incoming, status string, extra func(*strictjson.Builder)) {
+// decided: the member decided it (approved or denied); one the queue does
+// not take is then owed. An automatic answer (expired, unsuitable,
+// unavailable) is not: the connection's request times out as for any
+// lost answer.
+func (f *Feature) answer(s *vault.Session, r *Incoming, status string, decided bool, extra func(*strictjson.Builder)) {
 	b := strictjson.NewBuilder().String("request_id", r.ID).String("status", status)
 	if extra != nil {
 		extra(b)
 	}
-	_ = s.SendToConnection(r.Conn, "critical-secret.result", b.Bytes())
+	body := b.Bytes()
+	if s.SendToConnection(r.Conn, "critical-secret.result", body) != nil && decided && f.untoldFor(r.Conn) < MaxPendingIn {
+		// Not taken (§7.5): owed, and sent again at housekeeping. The
+		// request ends now all the same, so it is never used twice.
+		if f.d.Untold == nil {
+			f.d.Untold = map[string]UntoldResult{}
+		}
+		f.d.Untold[r.Conn+"|"+r.ID] = UntoldResult{Conn: r.Conn, Body: body}
+	}
 	delete(f.d.In, r.ID)
 	f.d.Done[r.ID] = s.Now().Add(OutgoingTTL)
+}
+
+// untoldFor is how many results are owed to conn.
+func (f *Feature) untoldFor(conn string) int {
+	n := 0
+	for _, u := range f.d.Untold {
+		if u.Conn == conn {
+			n++
+		}
+	}
+	return n
+}
+
+// RetryWithdrawals implements vault.WithdrawRetrier (§7.5): each final
+// result the queue did not take is sent again; it goes once the queue took
+// it, or the connection is gone.
+func (f *Feature) RetryWithdrawals(s *vault.Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ids := make([]string, 0, len(f.d.Untold))
+	for id := range f.d.Untold {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		u := f.d.Untold[id]
+		if _, ok := s.Connection(u.Conn); !ok || s.SendToConnection(u.Conn, "critical-secret.result", u.Body) == nil {
+			delete(f.d.Untold, id) // told, or no one left to tell
+			s.StateChanged()
+		}
+	}
+	if len(f.d.Untold) == 0 {
+		f.d.Untold = nil
+	}
 }
 
 // request: an owner device asks a connection's member to use a secret.
@@ -451,28 +509,32 @@ func (f *Feature) incoming(s *vault.Session, body []byte) error {
 		// to the member (no .pending, no feed item, not in .list); the
 		// audit log records it. The connection already sees the kind in
 		// its catalog.
-		f.answer(s, r, StatusUnsuitable, nil)
+		f.answer(s, r, StatusUnsuitable, false, nil)
 		s.Record(vault.Activity{Kind: "critical-secret.use.denied", ConnectionID: conn, Ref: u.RequestID, Direction: "in", Audit: true})
 		return nil
 	}
-	pending := 0
+	// Results owed to the connection count as pending (§7.5): approving
+	// a pending request only makes it owed, so a secret is never used for
+	// a result past the cap that could be lost.
+	asks := 0 // the requests held for the member (the ask checks count these)
 	for _, x := range f.d.In {
 		if x.Conn == conn {
-			pending++
+			asks++
 		}
 	}
+	pending := asks + f.untoldFor(conn)
 	if !ok || pending >= MaxPendingIn {
 		// Not usable by this connection (or too many pending): answered
 		// without asking the member; an item no rule includes is not told
 		// apart from a missing one.
-		f.answer(s, r, StatusUnavailable, nil)
+		f.answer(s, r, StatusUnavailable, false, nil)
 		s.Record(vault.Activity{Kind: "critical-secret.use.denied", ConnectionID: conn, Ref: u.RequestID, Direction: "in", Audit: true})
 		return nil
 	}
 	// Then (0.23.0) the ask checks of §10.4.1: mute, pause, the cooldown
 	// of the same item_id and field_id, the pending cap and the ask rate.
 	// A suppressed request is answered `denied`, later, by the vault.
-	v := s.Ask(conn, vault.Ask{Source: f.Name(), Ref: r.ID, Idents: []string{askIdent(r)}, Pending: pending, Exp: r.Exp,
+	v := s.Ask(conn, vault.Ask{Source: f.Name(), Ref: r.ID, Idents: []string{askIdent(r)}, Pending: asks, Exp: r.Exp,
 		AnswerType: "critical-secret.result", Answer: resultBody(r.ID, StatusDenied)})
 	if !v.Passed() {
 		f.d.Done[r.ID] = s.Now().Add(OutgoingTTL) // a repeated request_id is ignored
@@ -589,7 +651,7 @@ func (f *Feature) approve(s *vault.Session, in *envelope.Inner) (json.RawMessage
 	commit() // the item's new key is in the sealed credential: install its ciphertext
 	out := strictjson.NewBuilder().String("request_id", r.ID).String("status", status).Base64("credential", res.Credential).
 		Uint("version", res.Version).Raw("utks", res.UTKs).Bytes()
-	f.answer(s, r, status, func(b *strictjson.Builder) {
+	f.answer(s, r, status, true, func(b *strictjson.Builder) {
 		if status == StatusOK {
 			b.Base64("signature", sig).Base64("public_key", pub)
 		}
@@ -612,7 +674,7 @@ func (f *Feature) deny(s *vault.Session, body []byte) (json.RawMessage, error) {
 	if r == nil {
 		return nil, errNotFound
 	}
-	f.answer(s, r, StatusDenied, nil)
+	f.answer(s, r, StatusDenied, true, nil)
 	s.Record(vault.Activity{Kind: "critical-secret.use.denied", ConnectionID: r.Conn, Ref: r.ID, Direction: "out", Audit: true})
 	s.AskDeclined(r.Conn, []string{askIdent(r)}) // §10.4.1
 	s.SyncEvent("critical-secret-use.decided", strictjson.NewBuilder().String("request_id", r.ID).Bool("approved", false).Bytes())

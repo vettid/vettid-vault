@@ -41,8 +41,14 @@ func (f *Feature) IssueRuleGrants(s *vault.Session, conn, ruleID string, metas [
 	var chunk []Descriptor
 	size := 0
 	flush := func() {
-		if len(chunk) > 0 {
-			_ = s.SendToConnection(conn, "data.shared", strictjson.NewBuilder().Raw("grants", descriptorsJSON(chunk)).Bytes())
+		if len(chunk) > 0 && s.SendToConnection(conn, "data.shared", strictjson.NewBuilder().Raw("grants", descriptorsJSON(chunk)).Bytes()) != nil {
+			if _, ok := s.Connection(conn); ok {
+				for _, d := range chunk { // §7.5: owed, each sent again on its own
+					if g := f.d.Given[d.GrantID]; g != nil {
+						g.ShareUntold = d.JSON()
+					}
+				}
+			}
 		}
 		chunk, size = nil, 0
 	}

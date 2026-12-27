@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -64,8 +66,9 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 	followed := false
 	prior := append([]json.RawMessage(nil), p.Chain...)
 	prior = append(prior, p.Seen...) // 0ee0078 rotateconflict.go:32: followed links only
+	prior = append(prior, m.answerLinks(p)...)
 	for _, raw := range prior {
-		prev, err := handshake.ParseRotation(raw)
+		prev, err := handshake.ParseKnown(raw)
 		if err != nil || !suite.EqualPublic(prev.OldIK, r.OldIK) || rejectedLink(p, prev) {
 			continue // a link dropped at a resolution is no successor
 		}
@@ -87,24 +90,32 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 		}
 		return true
 	}
-	if record && !followed && seenRelevant(p, r.OldIK) && len(p.Seen) < MaxSeen {
+	if record && !followed && seenRelevant(p, r.OldIK, m.answerLinks(p)...) && len(p.Seen) < MaxSeen {
 		// 0.86.0 rule C: kept as seen, followed or not, at most one per old
 		// key (another would be the conflict above); only links from the
 		// current ik, an ancestor, or a key a seen link reaches, and at
 		// most MaxSeen of them.
-		p.Seen = append(p.Seen, r.Marshal())
+		raw := r.Marshal()
+		p.Seen = append(p.Seen, raw)
+		if m.acct.measured != nil {
+			// §7.5: its place is asked for at the state's write
+			// (settleSeen), so that a link the same message follows
+			// needs none.
+			p.seenHeld = append(p.seenHeld, raw)
+		}
 		m.dirty = true
 	}
 	return false
 }
 
 // seenRelevant reports whether a link from old is kept as seen: old is p's
-// current ik, an ancestor, or reached through seen links.
-func seenRelevant(p *Peer, old []byte) bool {
+// current ik, an ancestor, or reached through seen links or the links a
+// pending answer holds (answers, §7.5: they count as kept).
+func seenRelevant(p *Peer, old []byte, answers ...json.RawMessage) bool {
 	if suite.EqualPublic(old, p.IK) || p.ancestor(old) {
 		return true
 	}
-	for _, raw := range p.Seen {
+	for _, raw := range append(append([]json.RawMessage(nil), p.Seen...), answers...) {
 		if s, err := handshake.ParseRotation(raw); err == nil && suite.EqualPublic(s.NewIK, old) {
 			return true
 		}
@@ -112,16 +123,185 @@ func seenRelevant(p *Peer, old []byte) bool {
 	return false
 }
 
-// pruneSeen keeps the seen links that are still relevant.
-func pruneSeen(p *Peer) {
+// pruneSeen keeps the seen links that are still relevant, the links p's
+// pending answers hold counting (they reach keys too). It parses the chain
+// once; followLinksF1 runs it once per message, not per link followed.
+func (m *Manager) pruneSeen(p *Peer) {
+	m.seenPrunes++
+	answers := m.answerLinks(p)
+	known := parseRotations(p.Chain)
 	kept := p.Seen[:0]
 	for _, raw := range p.Seen {
-		if s, err := handshake.ParseRotation(raw); err == nil && handshake.KnownPrefix(parseRotations(p.Chain), []*handshake.Rotation{s}) == 0 &&
-			seenRelevant(p, s.OldIK) {
+		if s, err := handshake.ParseRotation(raw); err == nil && handshake.KnownPrefix(known, []*handshake.Rotation{s}) == 0 &&
+			seenRelevant(p, s.OldIK, answers...) {
 			kept = append(kept, raw)
 		}
 	}
 	p.Seen = kept
+	p.SeenTerm = min(p.SeenTerm, max(0, len(chargedSeen(p))-1)) // §7.5: those just before the newest
+}
+
+// dropSeenLink takes r, just followed, out of p's seen links and out of
+// those waiting for the seen door: following it is all a link needs.
+// Nothing else becomes irrelevant by following one link, so the full
+// prune can wait for the end of the message.
+func dropSeenLink(p *Peer, r *handshake.Rotation) {
+	same := func(raw json.RawMessage) bool {
+		s, err := handshake.ParseRotation(raw)
+		return err == nil && handshake.KnownPrefix([]*handshake.Rotation{r}, []*handshake.Rotation{s}) == 1
+	}
+	kept := p.Seen[:0]
+	for _, raw := range p.Seen {
+		if !same(raw) {
+			kept = append(kept, raw)
+		}
+	}
+	p.Seen = kept
+	held := p.seenHeld[:0]
+	for _, raw := range p.seenHeld {
+		if !same(raw) {
+			held = append(held, raw)
+		}
+	}
+	p.seenHeld = held
+	p.SeenTerm = min(p.SeenTerm, max(0, len(chargedSeen(p))-1))
+}
+
+// heldSeen reports whether raw is one of p's seen links not yet through
+// the seen door.
+func heldSeen(p *Peer, raw json.RawMessage) bool {
+	for _, h := range p.seenHeld {
+		if bytes.Equal(h, raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// answerLinks is the identity links p's pending answers hold, followed at
+// their hs.fin: a rekey's (Links) and a reconnect's (Reconnect.Rotations).
+// Rule C counts them as kept (§7.5): a link an answer holds needs no
+// place as seen until the answer ends without its hs.fin.
+func (m *Manager) answerLinks(p *Peer) []json.RawMessage {
+	var out []json.RawMessage
+	for _, id := range sortedKeys(m.st.Awaiting) { // the same order every run
+		if aw := m.st.Awaiting[id]; aw == nil || aw.PeerID != p.ID {
+			continue
+		}
+		aw := m.st.Awaiting[id]
+		out = append(out, aw.Links...)
+		if aw.Reconnect != nil {
+			out = append(out, aw.Reconnect.Rotations...)
+		}
+	}
+	return out
+}
+
+// keepAnswerLinks keeps as seen the links of an answer that ends (§7.5),
+// as rule C keeps a link not followed: not those followed by then, nor
+// those already seen, rejected or not relevant (seenRelevant). The seen
+// door is asked at the write (settleSeen), where a link another pending
+// answer still holds needs none.
+func (m *Manager) keepAnswerLinks(aw *AwaitingHS) {
+	p := m.peer(aw.PeerID)
+	if p == nil || p.Kind != KindConnection {
+		return
+	}
+	links := aw.Links
+	if aw.Reconnect != nil {
+		links = append(append([]json.RawMessage(nil), links...), aw.Reconnect.Rotations...)
+	}
+	known := parseRotations(p.Chain)
+	for _, raw := range links {
+		r, err := handshake.ParseRotation(raw)
+		if err != nil || r.Verify() != nil || handshake.KnownPrefix(known, []*handshake.Rotation{r}) == 1 ||
+			rejectedLink(p, r) || p.rejected(r.OldIK) || !seenRelevant(p, r.OldIK, m.answerLinks(p)...) || len(p.Seen) >= MaxSeen {
+			continue
+		}
+		dup := false
+		for _, s := range p.Seen {
+			if prev, err := handshake.ParseRotation(s); err == nil && bytes.Equal(prev.OldIK, r.OldIK) {
+				dup = true // one per old key (a different one was a conflict)
+			}
+		}
+		if dup {
+			continue
+		}
+		raw = r.Marshal()
+		p.Seen = append(p.Seen, raw)
+		if m.acct.measured != nil {
+			p.seenHeld = append(p.seenHeld, raw)
+		}
+		m.dirty = true
+	}
+}
+
+// chargedSeen is p's seen links that have been through the seen door: the
+// ones the accounts hold (§7.5).
+func chargedSeen(p *Peer) []json.RawMessage {
+	if len(p.seenHeld) == 0 {
+		return p.Seen
+	}
+	var out []json.RawMessage
+	for _, raw := range p.Seen {
+		if !heldSeen(p, raw) {
+			out = append(out, raw)
+		}
+	}
+	return out
+}
+
+// settleSeen asks the seen door (§7.5) for each link kept as seen since
+// the last write that is still seen: not followed since, nor dropped. In
+// the order they were kept; the first that finds no room is not kept, and
+// the connection is paused: since it could be what shows a second
+// successor later, it is fail secure. Those after it are not kept. It runs
+// before every state write, so that what is stored has been through the
+// door.
+func (m *Manager) settleSeen(now time.Time) {
+	// Again while a pause it caused keeps more (the links of the answers it
+	// abandoned): a write stores none held.
+	for m.settleSeenOnce(now) {
+	}
+}
+
+// settleSeenOnce is one pass of settleSeen; it reports whether it paused a
+// contact that then holds links again.
+func (m *Manager) settleSeenOnce(now time.Time) bool {
+	again := false
+	for _, l := range []map[string]*Peer{m.st.Connections, m.st.Devices} {
+		for _, id := range slices.Sorted(maps.Keys(l)) { // the same order every run
+			p := l[id]
+			if len(p.seenHeld) == 0 {
+				continue
+			}
+			var held, rest []json.RawMessage
+			inAnswer := m.answerLinks(p)
+			for _, raw := range p.Seen {
+				switch {
+				case !heldSeen(p, raw):
+					rest = append(rest, raw)
+				case slices.ContainsFunc(inAnswer, func(x json.RawMessage) bool { return bytes.Equal(x, raw) }):
+					// Held by a pending answer, followed at its hs.fin:
+					// kept there, and as seen only if it lapses
+					// (forgetAwaiting).
+				default:
+					held = append(held, raw)
+				}
+			}
+			p.Seen, p.seenHeld = rest, nil
+			for _, raw := range held {
+				if !m.seenRoom(p) {
+					m.suspendStorage(p, now) // held[i:] are not kept
+					again = again || len(p.seenHeld) > 0
+					break
+				}
+				p.Seen = append(p.Seen, raw)
+			}
+			m.dirty = true
+		}
+	}
+	return again
 }
 
 func rejectedLink(p *Peer, r *handshake.Rotation) bool {
@@ -160,7 +340,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		return nil, errNotFound
 	}
 	for _, raw := range p.Conflict.Statements {
-		r, err := handshake.ParseRotation(raw)
+		r, err := handshake.ParseKnown(raw)
 		if err != nil || !suite.EqualPublic(r.NewIK, want) {
 			continue
 		}
@@ -183,6 +363,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		p.Rejected = append(p.Rejected, plan.dropped...)
 		p.RejectedLine = append(p.RejectedLine, plan.line...)
 		p.Chain = plan.chain
+		compactChain(p)
 		if plan.tip != nil {
 			p.IK, p.KEM = append([]byte(nil), plan.tip.NewIK...), plan.tip.NewKEM.Bytes()
 		}
@@ -210,7 +391,7 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 func candidates(c *RotationConflict) string {
 	var fps []string
 	for _, raw := range c.Statements {
-		if r, err := handshake.ParseRotation(raw); err == nil {
+		if r, err := handshake.ParseKnown(raw); err == nil {
 			fps = append(fps, fingerprint(r.NewIK))
 		}
 	}
@@ -242,7 +423,7 @@ func edgesOf(p *Peer) []rotEdge {
 	var out []rotEdge
 	for _, l := range [][]json.RawMessage{p.Chain, p.Seen} {
 		for _, raw := range l {
-			if r, err := handshake.ParseRotation(raw); err == nil {
+			if r, err := handshake.ParseKnown(raw); err == nil {
 				out = append(out, rotEdge{r.OldIK, r.NewIK})
 			}
 		}
@@ -303,7 +484,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	var pl keptPlan
 	var droppedKeys keySet
 	for _, c := range p.Conflict.Statements {
-		if o, err := handshake.ParseRotation(c); err == nil && !suite.EqualPublic(o.NewIK, r.NewIK) {
+		if o, err := handshake.ParseKnown(c); err == nil && !suite.EqualPublic(o.NewIK, r.NewIK) {
 			pl.dropped = append(pl.dropped, RejectedSuccessor{OldIK: o.OldIK, NewIK: o.NewIK})
 			droppedKeys = append(droppedKeys, o.NewIK)
 		}
@@ -316,7 +497,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	}
 	i := -1
 	for j, c := range p.Chain {
-		if prev, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(prev.OldIK, oldIK) {
+		if prev, err := handshake.ParseKnown(c); err == nil && suite.EqualPublic(prev.OldIK, oldIK) {
 			i = j
 			break
 		}
@@ -324,7 +505,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	var keptLine keySet // the kept line's roots
 	addKeys := func(links []json.RawMessage) {
 		for _, l := range links {
-			if x, err := handshake.ParseRotation(l); err == nil {
+			if x, err := handshake.ParseKnown(l); err == nil {
 				keptLine = append(keptLine, x.OldIK, x.NewIK)
 			}
 		}
@@ -333,7 +514,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 	switch {
 	case i >= 0:
 		prefix = p.Chain[:i]
-		followed, _ := handshake.ParseRotation(p.Chain[i])
+		followed, _ := handshake.ParseKnown(p.Chain[i])
 		addKeys(p.Chain[:i])
 		keptLine = append(keptLine, oldIK)
 		if followed != nil && suite.EqualPublic(followed.NewIK, r.NewIK) {
@@ -344,7 +525,7 @@ func proposeKept(p *Peer, oldIK []byte, raw json.RawMessage, r *handshake.Rotati
 			// Every followed link after oldIK continues the dropped line;
 			// should one reach the chosen new_ik, the chain fails repeat.
 			for _, c := range p.Chain[i:] {
-				if x, err := handshake.ParseRotation(c); err == nil && suite.EqualPublic(x.NewIK, r.NewIK) {
+				if x, err := handshake.ParseKnown(c); err == nil && suite.EqualPublic(x.NewIK, r.NewIK) {
 					pl.reason = "repeat"
 				}
 			}
@@ -428,7 +609,7 @@ func admissible(chain []json.RawMessage, rejected keySet) string {
 	var on keySet
 	var prev []byte
 	for _, raw := range chain {
-		r, err := handshake.ParseRotation(raw)
+		r, err := handshake.ParseKnown(raw)
 		if err != nil {
 			return "no_path"
 		}

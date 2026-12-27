@@ -197,6 +197,9 @@ func (h managerHost) CreateIntroInvite(ctx context.Context, expectIK []byte, int
 }
 
 func (h managerHost) AcceptInviteLink(ctx context.Context, link, introBy string, now time.Time) (string, error) {
+	if !h.m.roomForContact() {
+		return "", LimitError("storage", h.m.stateLimit()) // §7.5: before anything is kept
+	}
 	og, err := h.m.acceptInvite(ctx, link, introBy, now)
 	if err != nil {
 		return "", err
@@ -306,6 +309,8 @@ func (m *Manager) record(a Activity, now time.Time) {
 		return
 	}
 	m.countHeld(a)
+	// §7.5: a feed item must not be lost: it is always stored (the feed's
+	// own cap, 1,000 items, bounds it within the margin above the ceiling).
 	var s *Session
 	for _, f := range m.features {
 		if sink, ok := f.(ActivitySink); ok {

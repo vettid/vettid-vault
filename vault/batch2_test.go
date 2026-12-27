@@ -364,8 +364,11 @@ func (c *connObserver) ConnectionRemoved(_ *Session, id string) { c.removed = ap
 func (d *devFixture) addConnection(id string, seed byte) *Peer {
 	ik := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed}, 32)).Public().(ed25519.PublicKey)
 	rk := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{seed + 1}, 32)).Public().(ed25519.PublicKey)
+	// A token from it, as a connection always holds (§7.5: no re-mint for
+	// one whose token has ended).
 	p := &Peer{ID: id, Kind: KindConnection, Name: "Peer " + id, State: PeerActive, IK: ik, CreatedAt: time.Now(),
-		Relay: PeerRelay{URL: "https://relay.example.org", Mailbox: relayauth.MailboxID(rk), PK: rk}}
+		Relay:    PeerRelay{URL: "https://relay.example.org", Mailbox: relayauth.MailboxID(rk), PK: rk},
+		Standing: HeldToken{Token: "v4.public.VEVTVA", Exp: time.Now().Add(20 * 24 * time.Hour)}}
 	d.m.mu.Lock()
 	d.m.st.Connections[id] = p
 	d.m.mu.Unlock()

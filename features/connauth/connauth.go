@@ -402,6 +402,26 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 	return nil
 }
 
+// Withdraws implements vault.WithdrawMatcher: a withdrawal matches an open
+// challenge from the sender, or a held answer to one (§7.5).
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+	if typ != peerwire.TypeConnAuthWithdraw {
+		return false, false
+	}
+	id, ok := peerwire.ParseConnAuthWithdraw(body)
+	if !ok {
+		return true, false
+	}
+	conn := s.From().ID
+	if s.HeldAnswerFor(conn, peerwire.TypeConnAuthResponse, id) {
+		return true, true
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c := f.d.In[id]
+	return true, c != nil && c.Conn == conn
+}
+
 // withdraw: the challenger will no longer accept a challenge (0.80.0,
 // §10.4 "Withdrawing a challenge"). The id is matched only against the
 // open challenges received on the connection the message arrived on. An

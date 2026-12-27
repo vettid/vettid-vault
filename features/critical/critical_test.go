@@ -2,6 +2,7 @@ package critical
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -576,4 +577,136 @@ func FuzzParseResult(f *testing.F) {
 func FuzzRequestID(f *testing.F) {
 	f.Add([]byte(`{"request_id":"01JB2Z6V9K3M4N5P6Q7R8S9T0V","credential":"x"}`))
 	f.Fuzz(func(t *testing.T, b []byte) { _, _ = RequestID(b) })
+}
+
+// §7.5: a final result the queue does not take is owed and sent again at
+// housekeeping until it is (a denial, and an approval whose secret was
+// used); the request ends at once all the same, so it is never used twice.
+func TestResultOwedWhenNotTaken(t *testing.T) {
+	for _, how := range []string{"deny", "approve"} {
+		t.Run(how, func(t *testing.T) {
+			a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
+			payload := []byte("p")
+			id := a.ask(sid, payload)
+			conn := ""
+			for c := range a.h.Conns {
+				conn = c
+			}
+			a.h.DownConns[conn] = true // the queue refuses
+			var r featuretest.Result
+			if how == "deny" {
+				r = a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`)
+			} else {
+				r = a.approve(id, payload, "app")
+			}
+			if !r.OK() {
+				t.Fatalf("%s: %s", how, r.Code)
+			}
+			if len(a.h.SentOfType("critical-secret.result")) != 0 || len(a.f.Pending()) != 0 {
+				t.Fatal("sent, or the request kept")
+			}
+			if _, owed := a.f.d.Untold[conn+"|"+id]; !owed {
+				t.Fatal("not owed")
+			}
+			if r := a.approve(id, payload, "app"); r.Code != "not_found" {
+				t.Fatalf("the request could be used again: %q", r.Code)
+			}
+			s := vault.NewSession(context.Background(), a.h, vault.PeerInfo{}, a.clk.T, nil)
+			a.f.RetryWithdrawals(s) // still refused: still owed
+			if _, owed := a.f.d.Untold[conn+"|"+id]; !owed {
+				t.Fatal("forgotten while still refused")
+			}
+			delete(a.h.DownConns, conn)
+			a.f.RetryWithdrawals(s)
+			res := a.h.SentOfType("critical-secret.result")
+			if len(res) != 1 || res[0].To != conn || field(t, res[0].Body, "request_id") != id || a.f.d.Untold != nil {
+				t.Fatalf("not sent once there is room: %d sent, owed %v", len(res), a.f.d.Untold)
+			}
+			want := StatusDenied
+			if how == "approve" {
+				want = StatusOK
+			}
+			if field(t, res[0].Body, "status") != want {
+				t.Fatalf("status %q", field(t, res[0].Body, "status"))
+			}
+		})
+	}
+}
+
+// §7.5: only a result the member decided is owed. An automatic answer
+// (here, an expiry) the queue does not take is not kept: the connection's
+// request times out as for any lost answer. Owed results count as pending,
+// MaxPendingIn a connection together.
+func TestOnlyDecidedResultsOwed(t *testing.T) {
+	a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
+	conn := ""
+	for c := range a.h.Conns {
+		conn = c
+	}
+	a.ask(sid, []byte("p"))
+	a.h.DownConns[conn] = true
+	a.clk.Advance(RequestTTL + time.Hour)
+	a.call(a.f, "app", "critical-secret-use.list", `{}`)
+	if len(a.f.Pending()) != 0 || len(a.f.d.Untold) != 0 {
+		t.Fatalf("an expiry owed: pending %d, owed %d", len(a.f.Pending()), len(a.f.d.Untold))
+	}
+	for i := range MaxPendingIn / 2 {
+		id := a.ask(sid, []byte{byte(i)})
+		if r := a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`); !r.OK() {
+			t.Fatalf("deny %d: %s", i, r.Code)
+		}
+	}
+	// Owed results count as pending: with half owed, only the other half
+	// is taken as pending; the next is refused at intake, so no approval
+	// can use a secret for a result past the cap.
+	pay := map[string][]byte{}
+	for i := range MaxPendingIn/2 + 1 {
+		b := []byte{byte(100 + i)}
+		pay[a.ask(sid, b)] = b
+	}
+	if p, o := len(a.f.Pending()), len(a.f.d.Untold); p != MaxPendingIn/2 || o != MaxPendingIn/2 {
+		t.Fatalf("pending %d, owed %d: want %d each", p, o, MaxPendingIn/2)
+	}
+	for _, id := range a.f.Pending() {
+		if res := a.approve(id, pay[id], "app"); !res.OK() {
+			t.Fatalf("approve: %s", res.Code)
+		}
+	}
+	if p, o := len(a.f.Pending()), len(a.f.d.Untold); p != 0 || o != MaxPendingIn {
+		t.Fatalf("pending %d, owed %d: every approved result owed", p, o)
+	}
+	a.ask(sid, []byte("next"))
+	if len(a.f.Pending()) != 0 {
+		t.Fatal("taken past the cap of pending and owed")
+	}
+}
+
+// Owed results count among the connection's critical requests, not in the
+// ask checks shared with other features (§10.4.1), which count only the
+// requests held for the member.
+func TestOwedResultsNotInAskChecks(t *testing.T) {
+	a, sid := setupA(t, bytes.Repeat([]byte{0x55}, 32), true)
+	conn := ""
+	for c := range a.h.Conns {
+		conn = c
+	}
+	a.h.DownConns[conn] = true
+	for i := range 3 {
+		id := a.ask(sid, []byte{byte(i)})
+		if r := a.call(a.f, "desktop", "critical-secret-use.deny", `{"request_id":"`+id+`"}`); !r.OK() {
+			t.Fatalf("deny %d: %s", i, r.Code)
+		}
+	}
+	if len(a.f.d.Untold) != 3 {
+		t.Fatalf("setup: %d owed", len(a.f.d.Untold))
+	}
+	a.h.AsksOn = true
+	if a.h.OtherPending == nil {
+		a.h.OtherPending = map[string]int{}
+	}
+	a.h.OtherPending[conn] = vault.AskMaxPending - 3
+	a.ask(sid, []byte("next"))
+	if len(a.f.Pending()) != 1 {
+		t.Fatal("owed results were counted in the shared ask checks")
+	}
 }

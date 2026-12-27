@@ -88,8 +88,21 @@ func newR29Fx(t *testing.T) *r29Fx {
 	// From here on the scenario's batches drain as a vault's do (0.100.6
 	// §12.2): the first one completes the unlock's drain.
 	f.d[0].liveDrain, f.d[1].liveDrain = true, true
+	if r29ContentFull {
+		// §7.5: content full on both sides from here (TestStateEvidenceContentFull).
+		for _, d := range f.d[:2] {
+			d.m.mu.Lock()
+			d.m.dirty = true
+			_ = d.m.persist(context.Background(), false)
+			d.m.opt.StateLimit = d.m.stateUsed()
+			d.m.mu.Unlock()
+		}
+	}
 	return f
 }
+
+// r29ContentFull: newR29Fx leaves content full (§7.5's evidence tests).
+var r29ContentFull bool
 
 // handled counts a test.note side s's handler ran, by its inner id.
 func (f *r29Fx) handled(s int, in *envelope.Inner) {

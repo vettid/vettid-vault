@@ -3,8 +3,10 @@
 package messaging
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"sort"
 	"sync"
 	"time"
 
@@ -100,6 +102,9 @@ type Feature struct {
 	// byID (not stored) indexes each chat's messages by id: a lookup in a
 	// removal or an outcome hook holds the vault's lock (§8.3).
 	byID map[string]map[string]*Message
+	// sizes (not stored) is each conversation's stored size, as last
+	// saved (§7.5).
+	sizes map[string]int
 }
 
 // New returns an empty messaging feature.
@@ -234,7 +239,62 @@ func (f *Feature) Load(data json.RawMessage) error {
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return json.Marshal(stored{V: storedV, Convs: f.convs, Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
+	// Each conversation is encoded once, in the encoder's order (keys
+	// sorted), and its size kept for the state's budget (§7.5); the part
+	// is the stored form from 0.101.4 around them.
+	keys := make([]string, 0, len(f.convs))
+	for k := range f.convs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	sizes := make(map[string]int, len(keys))
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, k := range keys {
+		kb, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		cb, err := json.Marshal(f.convs[k])
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.Write(kb)
+		b.WriteByte(':')
+		b.Write(cb)
+		sizes[k] = len(kb) + len(cb) + 1 // "key":conversation
+	}
+	b.WriteByte('}')
+	out, err := json.Marshal(storedRaw{V: storedV, Convs: b.Bytes(), Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
+	if err != nil {
+		return nil, err
+	}
+	f.sizes = sizes
+	return out, nil
+}
+
+// storedRaw is stored with its conversations already encoded (Save).
+type storedRaw struct {
+	V         int                  `json:"v"`
+	Convs     json.RawMessage      `json:"convs"`
+	Confirmed map[string]time.Time `json:"confirmed_through,omitempty"`
+	Told      map[string]time.Time `json:"told,omitempty"`
+	Upgrade   bool                 `json:"upgrade,omitempty"`
+}
+
+// ConnSizes implements vault.ConnSizer: each conversation's stored size,
+// as last saved (§7.5).
+func (f *Feature) ConnSizes() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.sizes))
+	for k, n := range f.sizes {
+		out[k] = n
+	}
+	return out
 }
 
 var errBad = vault.NewError("bad_request", "")
@@ -430,6 +490,9 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 	if err != nil || text == "" || len(text) > MaxText {
 		return nil, errBad
 	}
+	if err := s.ConnectionRoom(conn); err != nil {
+		return nil, err // §7.5: that contact's part is at its quarter
+	}
 	m := &Message{ID: s.NewID(), Dir: DirOut, Text: text, SentAt: s.Now().UTC().Truncate(time.Millisecond)}
 	body := strictjson.NewBuilder().String("message_id", m.ID).String("text", text).
 		String("sent_at", envelope.FormatTS(m.SentAt)).Bytes()
@@ -480,6 +543,10 @@ func (f *Feature) sendAttachment(s *vault.Session, conn string, o strictjson.Obj
 	if err != nil || len(text) > MaxText {
 		refuseBlob(s, o)
 		return nil, errBad
+	}
+	if err := s.ConnectionRoom(conn); err != nil {
+		refuseBlob(s, o) // §10.5.1: a refused send deletes its blob
+		return nil, err
 	}
 	a, err := o.Object("attachment")
 	if err != nil {
@@ -827,8 +894,18 @@ func (f *Feature) read(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 
 func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, error) {
 	conn, err1 := o.String("connection_id")
+	if err1 != nil {
+		return nil, errBad
+	}
+	if !o.Has("message_id") {
+		through, err := o.String("through")
+		if err != nil {
+			return nil, errBad
+		}
+		return f.delConversation(s, conn, through)
+	}
 	id, err2 := o.String("message_id")
-	if err1 != nil || err2 != nil {
+	if err2 != nil {
 		return nil, errBad
 	}
 	ms := f.convs[conn]
@@ -852,6 +929,55 @@ func (f *Feature) del(s *vault.Session, o strictjson.Object) (json.RawMessage, e
 		}
 	}
 	return nil, errNotFound
+}
+
+// delConversation deletes a whole conversation in one request (§7.5,
+// 0.101.2), also one with a connection already removed, as each of its
+// messages would be deleted: a sent one's kept copy stays (§8.3 "A local
+// delete"), a stored attachment is erased. Its dedupe marks stay, so
+// that a copy of a deleted message does not come back. Not for an agent.
+// It deletes up to and including through, the newest message the member
+// saw, in the vault's own order: a copy run again later deletes nothing
+// newer, and nothing unseen goes. through gone: nothing is deleted,
+// not_found.
+func (f *Feature) delConversation(s *vault.Session, conn, through string) (json.RawMessage, error) {
+	if viewerOf(s) == viewAgent {
+		return nil, errBad
+	}
+	all, ok := f.convs[conn]
+	if !ok {
+		return nil, errNotFound
+	}
+	end := -1
+	for i, m := range all {
+		if m.ID == through {
+			end = i
+		}
+	}
+	if end < 0 {
+		return nil, errNotFound
+	}
+	ms := all[: end+1 : end+1]
+	kept := append([]*Message(nil), all[end+1:]...)
+	if len(kept) > 0 {
+		f.convs[conn] = kept
+	} else {
+		delete(f.convs, conn)
+	}
+	if s == nil {
+		return nil, nil
+	}
+	for _, m := range ms {
+		if m.Dir == DirOut {
+			s.KeptDeleted(conn, m.ID)
+		}
+		if m.AttID != "" {
+			if ah := s.Attachments(); ah != nil {
+				ah.AttachErase(s, m.AttID)
+			}
+		}
+	}
+	return nil, nil
 }
 
 // Conversation returns a copy of a conversation (tests, tools).

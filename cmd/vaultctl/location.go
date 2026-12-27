@@ -37,6 +37,7 @@ func cmdLocation(ctx context.Context, g *globals, args []string) error {
 	acc := fs.Float64("accuracy", 0, "accuracy in metres")
 	from := fs.String("from", "", "range start (RFC 3339)")
 	to := fs.String("to", "", "range end (RFC 3339)")
+	through := fs.String("through", "", "history-delete: the newest sample's time as listed (RFC 3339; default now)")
 	after := fs.String("after", "", "page after (history)")
 	limit := fs.Int("limit", 0, "page size (history)")
 	_ = fs.Parse(rest)
@@ -72,7 +73,13 @@ func cmdLocation(ctx context.Context, g *globals, args []string) error {
 			case "history":
 				return d.LocationHistoryList(ctx, f, t, *after, *limit)
 			case "history-delete":
-				n, err := d.LocationHistoryDelete(ctx, f, t)
+				th := time.Now()
+				if *through != "" {
+					if th, err = time.Parse(time.RFC3339Nano, *through); err != nil {
+						return nil, errors.New("-through: RFC 3339")
+					}
+				}
+				n, err := d.LocationHistoryDelete(ctx, f, t, th)
 				return map[string]uint64{"deleted": n}, err
 			}
 			n, err := d.LocationHistoryShare(ctx, *id, f, t)

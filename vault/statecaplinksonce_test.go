@@ -423,19 +423,36 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 	})
 	t.Run("retried", func(t *testing.T) {
 		f := answered(t)
-		for range 3 {
+		for i := range MaxReconnectAnswers + 1 { // the last retry drops the oldest answer (the cap)
 			f.advance(time.Hour)
 			f.do(0, func(m *Manager, p *Peer) {
+				// Side 0 gives up on its try and starts another: a new
+				// hs.init, whose answer replaces the one side 1 holds.
+				for _, id := range sortedKeys(m.st.Outgoing) {
+					if og := m.st.Outgoing[id]; og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
+						m.abandonOutgoing(id, f.clk)
+					}
+				}
 				m.abandonPending(p, "test", false, f.clk)
 				m.startReconnect(p, f.clk)
 			})
-			f.deliver(0, 1, kHSInit)
-			f.lose(1, 0, kHSResp)
+			if n := f.deliver(0, 1, kHSInit); n != 1 {
+				t.Fatalf("retry: %d hs.init delivered", n)
+			}
+			if f.lose(1, 0, kHSResp) != 1 {
+				t.Fatal("retry: no hs.resp")
+			}
 			f.tick(1)
 			q, p, unlock := q1(f)
-			if p.Fork != nil || len(p.Seen) != 0 {
+			answers := 0
+			for _, aw := range q.st.Awaiting {
+				if aw.PeerID == p.ID {
+					answers++
+				}
+			}
+			if p.Fork != nil || len(p.Seen) != 0 || answers != min(i+2, MaxReconnectAnswers) || len(q.answerLinks(p)) == 0 {
 				unlock()
-				t.Fatalf("after a retry: fork %+v, seen %d; audits %v", p.Fork, len(p.Seen), auditEvents(q))
+				t.Fatalf("after a retry: fork %+v, seen %d, answers %d holding %d links; audits %v", p.Fork, len(p.Seen), answers, len(q.answerLinks(p)), auditEvents(q))
 			}
 			unlock()
 		}
@@ -485,8 +502,8 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 	t.Run("rule C again at the hs.fin", func(t *testing.T) {
 		f := reconnectLinks(t, 2, false)
 		f.deliver(0, 1, kHSInit)
-		_, p, unlock := q1(f)
-		n := len(p.Chain)
+		q, p, unlock := q1(f)
+		n, issued := len(p.Chain), answerIssued(t, q, p)
 		// A second successor of the answer's first fresh link arrives
 		// before its hs.fin: kept as seen (planted).
 		fresh, _ := handshake.ParseRotation(f.d[0].m.st.Rotations[1])
@@ -495,11 +512,12 @@ func TestStateAnswerLinksLapse(t *testing.T) {
 			NewKEM: f.d[0].m.keys.kem.Public(), SigOld: make([]byte, 64), SigNew: make([]byte, 64)}).Marshal())
 		unlock()
 		f.settle()
-		q, p, unlock := q1(f)
+		q, p, unlock = q1(f)
 		defer unlock()
 		if p.Conflict == nil || len(p.Chain) != n {
 			t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))
 		}
+		deniedAll(t, q, f.d[1], issued) // the reconnect's tokens
 	})
 }
 
@@ -582,7 +600,13 @@ func TestStateRekeyFinRuleCAgain(t *testing.T) {
 		unlock()
 		t.Fatal("setup: the rekey's answer holds no link")
 	}
-	n := len(p.Chain)
+	n, epoch := len(p.Chain), append([]byte(nil), p.LastEpochID...)
+	for _, aw := range q.st.Awaiting {
+		if aw.PeerID == p.ID && len(aw.Issued) != 0 {
+			unlock()
+			t.Fatal("setup: a rekey answer holds tokens") // none is minted for a rekey
+		}
+	}
 	_, other, _ := ed25519.GenerateKey(rand.Reader)
 	p.Seen = append(p.Seen, (&handshake.Rotation{OldIK: append([]byte(nil), p.IK...), NewIK: other.Public().(ed25519.PublicKey),
 		NewKEM: f.d[0].m.keys.kem.Public(), SigOld: make([]byte, 64), SigNew: make([]byte, 64)}).Marshal())
@@ -592,6 +616,9 @@ func TestStateRekeyFinRuleCAgain(t *testing.T) {
 	defer unlock()
 	if p.Conflict == nil || len(p.Chain) != n {
 		t.Fatalf("conflict %v, chain %d→%d; audits %v", p.Conflict != nil, n, len(p.Chain), auditEvents(q))
+	}
+	if !bytes.Equal(p.LastEpochID, epoch) {
+		t.Fatal("the refused rekey established its epoch")
 	}
 }
 

@@ -123,18 +123,48 @@ func seenRelevant(p *Peer, old []byte, answers ...json.RawMessage) bool {
 	return false
 }
 
-// pruneSeen keeps the seen links that are still relevant (answers: the
-// links p's pending answers hold, which reach keys too).
-func pruneSeen(p *Peer, answers ...json.RawMessage) {
+// pruneSeen keeps the seen links that are still relevant, the links p's
+// pending answers hold counting (they reach keys too). It parses the chain
+// once; followLinksF1 runs it once per message, not per link followed.
+func (m *Manager) pruneSeen(p *Peer) {
+	m.seenPrunes++
+	answers := m.answerLinks(p)
+	known := parseRotations(p.Chain)
 	kept := p.Seen[:0]
 	for _, raw := range p.Seen {
-		if s, err := handshake.ParseRotation(raw); err == nil && handshake.KnownPrefix(parseRotations(p.Chain), []*handshake.Rotation{s}) == 0 &&
+		if s, err := handshake.ParseRotation(raw); err == nil && handshake.KnownPrefix(known, []*handshake.Rotation{s}) == 0 &&
 			seenRelevant(p, s.OldIK, answers...) {
 			kept = append(kept, raw)
 		}
 	}
 	p.Seen = kept
 	p.SeenTerm = min(p.SeenTerm, max(0, len(chargedSeen(p))-1)) // §7.5: those just before the newest
+}
+
+// dropSeenLink takes r, just followed, out of p's seen links and out of
+// those waiting for the seen door: following it is all a link needs.
+// Nothing else becomes irrelevant by following one link, so the full
+// prune can wait for the end of the message.
+func dropSeenLink(p *Peer, r *handshake.Rotation) {
+	same := func(raw json.RawMessage) bool {
+		s, err := handshake.ParseRotation(raw)
+		return err == nil && handshake.KnownPrefix([]*handshake.Rotation{r}, []*handshake.Rotation{s}) == 1
+	}
+	kept := p.Seen[:0]
+	for _, raw := range p.Seen {
+		if !same(raw) {
+			kept = append(kept, raw)
+		}
+	}
+	p.Seen = kept
+	held := p.seenHeld[:0]
+	for _, raw := range p.seenHeld {
+		if !same(raw) {
+			held = append(held, raw)
+		}
+	}
+	p.seenHeld = held
+	p.SeenTerm = min(p.SeenTerm, max(0, len(chargedSeen(p))-1))
 }
 
 // heldSeen reports whether raw is one of p's seen links not yet through

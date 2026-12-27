@@ -152,12 +152,13 @@ func TestStatePriorIdentityCompact(t *testing.T) {
 
 // §7.5 "Transitive rejection" over compact links: a key the dropped line
 // reaches is not newly rejected when the kept line reaches it through a
-// followed link kept compact.
+// followed link kept compact (k1 to x, the only way from the kept line
+// to z).
 func TestStateTransitiveRejectionCompact(t *testing.T) {
 	f := newIKL(t, "")
-	y, z, w := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90)
+	y, z, w, x := rcKey(t, 0x30), rcKey(t, 0x60), rcKey(t, 0x90), rcKey(t, 0xa0)
 	chosen, dropped := rcLink(t, f.k0, f.k1), rcLink(t, f.k0, y)
-	p := &Peer{IK: rcPub(z), Chain: []json.RawMessage{chosen.CompactKnown(), rcLink(t, f.k1, z).Marshal()},
+	p := &Peer{IK: rcPub(z), Chain: []json.RawMessage{chosen.CompactKnown(), rcLink(t, f.k1, x).CompactKnown(), rcLink(t, x, z).Marshal()},
 		Seen:     rawLinks(rcLink(t, y, z), rcLink(t, y, w)),
 		Conflict: &RotationConflict{OldIK: f.ik0(), Statements: rawLinks(dropped, chosen)},
 	}

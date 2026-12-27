@@ -393,6 +393,9 @@ type Manager struct {
 	// noLinkRestart: followLinks runs inside handleResp, whose own
 	// handshake is about to make the new epoch: it restarts nothing.
 	noLinkRestart bool
+	// seenPrunes counts the full prunes of seen links (pruneSeen), for
+	// the tests that check a message's links cost one, not one each.
+	seenPrunes int
 	// reconfirm are the peers a batch held a message from under their
 	// confirmed epoch while it is not current: each gets hs.confirm again
 	// after the batch unless one is still in the outbox (§6.3.1).

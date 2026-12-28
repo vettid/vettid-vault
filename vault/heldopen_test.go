@@ -2,7 +2,6 @@ package vault
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
@@ -22,23 +21,22 @@ func TestHeldOpenClock(t *testing.T) {
 	const gap = 100 * time.Second
 	t0 := time.Date(2027, 1, 10, 12, 0, 0, 0, time.UTC)
 	r := &MailboxCollect{}
-	r.openTick(t0, gap)
-	r.openTick(t0.Add(time.Minute), gap)
+	r.openTick(t0, gap, false)
+	r.openTick(t0.Add(time.Minute), gap, false)
 	if r.OpenFor != 0 || !r.OpenSeen.IsZero() {
 		t.Fatalf("nothing open, yet counted %v", r.OpenFor)
 	}
-	r.Unprocessed = []string{"g1"}
 	at := t0
 	for i := range 10 {
-		r.openTick(at, gap)
+		r.openTick(at, gap, true)
 		at = at.Add(time.Duration(25+i) * time.Second)
 	}
 	want := r.OpenFor
 	if want <= 0 {
 		t.Fatal("open rounds not counted")
 	}
-	r.openTick(at.Add(20*24*time.Hour), gap) // a 20-day lock, or a clock that jumped ahead
-	r.openTick(at.Add(20*24*time.Hour-time.Hour), gap)
+	r.openTick(at.Add(20*24*time.Hour), gap, true) // a 20-day lock, or a clock that jumped ahead
+	r.openTick(at.Add(20*24*time.Hour-time.Hour), gap, true)
 	if r.OpenFor != want {
 		t.Fatalf("a lock or a jump counted: %v, want %v", r.OpenFor, want)
 	}
@@ -58,56 +56,75 @@ func TestHeldOpenClock(t *testing.T) {
 	}
 }
 
-// A contact that never sends hs.fin: with the mailbox held open past
-// OpenLimit without settling, its messages under the new epoch are acked
-// and dropped (drop.held_open), not left open, and the mailbox can
-// settle; the handshake still finishes when its hs.fin comes.
+// A contact that sends under its rekey's new epoch before its hs.fin (an
+// honest one never does, §6.3.1) with the mailbox past OpenLimit: those
+// messages are acked and dropped (drop.held_open), not left open; the
+// rekey still finishes when its hs.fin comes, and the next message is
+// handled.
 func TestHeldOpenDropsWhatWouldBeLeft(t *testing.T) {
-	d := newDevFixture(t)
-	inv := d.invite(t, KindConnection, time.Hour)
-	n := newNewcomer(t, 0x62)
-	n.hsInit(t, d.m, "connection", inv.ID, "c1")
-	fin := n.finishPayload(t, d) // the epoch, but its hs.fin held back
-	d.m.mu.Lock()
-	d.m.st.Relay.Collect.OpenFor = OpenLimit
-	d.m.mu.Unlock()
-	var batch []Message
-	for i := range 3 {
-		id, _ := envelope.NewULID(time.Now())
-		raw, err := n.ep.Seal(&envelope.Inner{ID: id, Type: "message.deliver", TS: time.Now(), Body: []byte(`{}`)})
-		if err != nil {
-			t.Fatal(err)
+	f := newR29Fx(t)
+	f.longTokens()
+	f.rekey(0)
+	f.deliver(0, 1, kHSInit)
+	f.deliver(1, 0, kHSResp)
+	d0 := f.d[0]
+	d0.relay.mu.Lock()
+	var fin []stubDeposit
+	kept := d0.relay.deposits[:0]
+	for _, dep := range d0.relay.deposits {
+		if dep.mailbox == f.m(1).st.Relay.Mailbox {
+			fin = append(fin, dep)
+			continue
 		}
-		batch = append(batch, Message{MsgID: fmt.Sprintf("held-%d", i), Sender: relayauth.EncodeKey(n.addr.PK), Payload: raw})
+		kept = append(kept, dep)
 	}
-	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, batch)
-	d.m.mu.Lock()
-	left := 0
-	for _, ids := range d.m.leftIDs {
-		left += len(ids)
+	d0.relay.deposits = kept
+	d0.relay.mu.Unlock()
+	if len(fin) != 1 {
+		t.Fatalf("setup: %d deposits after the hs.resp, want the hs.fin", len(fin))
 	}
+	f.do(1, func(m *Manager, _ *Peer) { m.st.Relay.Collect.OpenFor = OpenLimit })
+	f.do(0, func(m *Manager, p *Peer) {
+		ep := m.sessions[p.ID].Pending()
+		if ep == nil {
+			t.Fatal("setup: no pending epoch")
+		}
+		for i := range 3 {
+			id, _ := envelope.NewULID(f.clk)
+			raw, err := ep.Seal(&envelope.Inner{ID: id, Type: "test.note", TS: f.clk, Body: []byte(fmt.Sprintf(`{"n":"early-%d"}`, i))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			early := fin[0]
+			early.payload = raw
+			d0.relay.mu.Lock()
+			d0.relay.deposits = append(d0.relay.deposits, early)
+			d0.relay.mu.Unlock()
+		}
+	})
+	f.deliver(0, 1, kAny)
 	drops := 0
-	for _, a := range d.m.st.Audit {
+	for _, a := range f.m(1).st.Audit {
 		if a.Event == "drop.held_open" {
 			drops++
 		}
 	}
-	acked := 0
-	for i := range 3 {
-		if _, ok := d.m.st.SeenMsgIDs[fmt.Sprintf("held-%d", i)]; ok {
-			acked++
-		}
+	left := 0
+	for _, ids := range f.m(1).leftIDs {
+		left += len(ids)
 	}
-	d.m.mu.Unlock()
-	if left != 0 || drops != 3 || acked != 3 {
-		t.Fatalf("left open %d, dropped %d, acked %d; want 0, 3, 3", left, drops, acked)
+	if drops != 3 || left != 0 || len(f.got[1]) != 0 {
+		t.Fatalf("dropped %d, left open %d, handled %d; want 3, 0, 0", drops, left, len(f.got[1]))
 	}
-	n.deliver(t, d, fin)
-	d.m.mu.Lock()
-	defer d.m.mu.Unlock()
-	if len(d.m.st.Awaiting) != 0 {
-		t.Fatal("the handshake did not finish after the drops")
+	d0.relay.mu.Lock()
+	d0.relay.deposits = append(d0.relay.deposits, fin...)
+	d0.relay.mu.Unlock()
+	f.settle()
+	if !f.sameEpoch() || f.p(0).Pending != nil {
+		f.dump()
+		t.Fatal("the rekey did not finish after the drops")
 	}
+	f.talks()
 }
 
 // The clock is the mailbox's, not a contact's: contacts that take turns
@@ -120,15 +137,14 @@ func TestHeldOpenTurnsShareTheClock(t *testing.T) {
 	r := &d.m.st.Relay.Collect
 	at := d.m.now()
 	for turn := 0; r.OpenFor < OpenLimit; turn++ { // A1, A2, A3 in turns: each holds it open for a day
-		r.Unprocessed = []string{fmt.Sprintf("a%d", turn%3)}
 		for range 24 * time.Hour / (90 * time.Second) {
-			r.openTick(at, 100*time.Second)
+			r.openTick(at, 100*time.Second, true)
 			at = at.Add(90 * time.Second)
 		}
 	}
 	for i, peer := range []string{"a1", "a2", "a3"} {
 		d.m.msgID = fmt.Sprintf("turn-%d", i)
-		if d.m.leaveForRedelivery(leftRule{answer: "x" + peer}, peer, true, at) {
+		if d.m.leaveForRedelivery(leftRule{answer: "x" + peer, epoch: true}, peer, true, at) {
 			t.Fatalf("%s: left open past OpenLimit (open %v)", peer, r.OpenFor)
 		}
 	}
@@ -142,8 +158,8 @@ func TestHeldOpenNotAcrossALock(t *testing.T) {
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	r := &d.m.st.Relay.Collect
-	r.Unprocessed = []string{"g1"}
 	now := d.m.now()
+	leftOpenEpoch(d.m, "g1", now)
 	d.m.keptTicks(now)
 	d.m.keptTicks(now.Add(25 * time.Second)) // rounds while it runs count
 	if r.OpenFor != 25*time.Second {
@@ -155,7 +171,7 @@ func TestHeldOpenNotAcrossALock(t *testing.T) {
 		t.Fatalf("a lock counted %v", r.OpenFor)
 	}
 	d.m.msgID = "after-unlock"
-	if !d.m.leaveForRedelivery(leftRule{answer: "aw"}, "c1", true, now.Add(20*24*time.Hour)) {
+	if !d.m.leaveForRedelivery(leftRule{answer: "aw", epoch: true}, "c1", true, now.Add(20*24*time.Hour)) {
 		t.Fatal("an honest message left open at the unlock was dropped")
 	}
 	d.m.msgID = ""
@@ -312,13 +328,12 @@ func TestHeldOpenRekeyAndReconnectComplete(t *testing.T) {
 }
 
 // A new contact that sends early, with the mailbox past OpenLimit: what
-// it sends under the new epoch before its hs.fin, and while its approved
-// request awaits its connection.approved, is acked and dropped
-// (drop.held_open), never processed; the handshake and the activation
-// still complete, and the next message is processed. (A dropped
-// message.deliver had its 201 and gets no receipt, so its sender shows it
-// "Not confirmed", never delivered.)
-func TestHeldOpenNewcomerLosesOnlyTheEarlyOnes(t *testing.T) {
+// it sends under its new epoch before its hs.fin, and while its approved
+// request awaits its connection.approved, is left open as on main, not
+// dropped (each is bounded on its own: the handshake's 16 days, the
+// request's ApprovedRetention and the member's approval); once active,
+// what it sent while approved is handled.
+func TestHeldOpenNewContactAsBefore(t *testing.T) {
 	d := newDevFixture(t)
 	c := &counterFeature{}
 	d.m.addFeature(c)
@@ -338,13 +353,24 @@ func TestHeldOpenNewcomerLosesOnlyTheEarlyOnes(t *testing.T) {
 		}
 		return n
 	}
+	left := func() int {
+		d.m.mu.Lock()
+		defer d.m.mu.Unlock()
+		n := 0
+		for _, ids := range d.m.leftIDs {
+			n += len(ids)
+		}
+		return n
+	}
 	inv := d.invite(t, KindConnection, time.Hour)
 	n := newNewcomer(t, 0x64)
 	n.hsInit(t, d.m, "connection", inv.ID, "c1")
 	fin := n.finishPayload(t, d)
 	hold()
 	n.send(t, d, "test.ring", []byte(`{}`)) // before its hs.fin
-	n.send(t, d, "test.ring", []byte(`{}`))
+	if drops() != 0 || left() != 1 {
+		t.Fatalf("before its hs.fin: dropped %d, left open %d; want 0, 1", drops(), left())
+	}
 	n.deliver(t, d, fin)
 	var pid string
 	d.m.mu.Lock()
@@ -353,7 +379,7 @@ func TestHeldOpenNewcomerLosesOnlyTheEarlyOnes(t *testing.T) {
 	}
 	d.m.mu.Unlock()
 	if pid == "" {
-		t.Fatal("the handshake did not finish after the drops")
+		t.Fatal("the handshake did not finish")
 	}
 	d.sendAs(d.self(), "connection.approve", `{"pending_id":"`+pid+`"}`)
 	got := n.received(d)
@@ -361,7 +387,15 @@ func TestHeldOpenNewcomerLosesOnlyTheEarlyOnes(t *testing.T) {
 		t.Fatalf("connection.approved: %+v", got)
 	}
 	hold()
-	n.send(t, d, "test.ring", []byte(`{}`)) // the approved request awaits its connection.approved
+	id, _ := envelope.NewULID(time.Now())
+	early, err := n.ep.Seal(&envelope.Inner{ID: id, Type: "test.ring", TS: time.Now(), Body: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.deliver(t, d, early) // the approved request awaits its connection.approved
+	if drops() != 0 {
+		t.Fatalf("an approved request's message dropped (%d)", drops())
+	}
 	vaultPK := d.m.keys.relay.Public().(ed25519.PublicKey)
 	mint := func(q int64) string {
 		tok, err := relayclient.New(n.addr.URL, n.relay).MintToken(relayauth.EncodeKey(vaultPK), n.addr.URL,
@@ -375,13 +409,77 @@ func TestHeldOpenNewcomerLosesOnlyTheEarlyOnes(t *testing.T) {
 	if len(d.m.st.Connections) != 1 {
 		t.Fatal("not active after both approvals")
 	}
-	if c.n != 0 || drops() != 3 {
-		t.Fatalf("before activation: processed %d, dropped %d; want 0, 3", c.n, drops())
-	}
 	n.tok = bodyStr(t, got[0], "token")
 	hold()
+	n.deliver(t, d, early) // its redelivery, once active
 	n.send(t, d, "test.ring", []byte(`{}`))
-	if c.n != 1 || drops() != 3 {
-		t.Fatalf("after activation: processed %d, dropped %d; want 1, 3", c.n, drops())
+	if c.n != 2 || drops() != 0 {
+		t.Fatalf("after activation: processed %d, dropped %d; want 2, 0", c.n, drops())
 	}
+}
+
+// leftOpenEpoch records relay message id as left open by an existing
+// connection's answer awaiting its hs.fin, from m's current mailbox, as
+// leaveForRedelivery and noteObl do. With m.mu held.
+func leftOpenEpoch(m *Manager, id string, now time.Time) {
+	if m.obls == nil {
+		m.obls = map[string]obligation{}
+	}
+	m.obls[id] = obligation{dep: now, seen: now, mailbox: m.st.Relay.Mailbox}
+	m.msgID = id
+	m.leaveForRedelivery(leftRule{answer: "aw-" + id, epoch: true}, "c1", true, now)
+	m.msgID = ""
+}
+
+// The clock counts only the time an existing connection's messages under
+// a new epoch are left open: an approved request that holds the mailbox
+// open for 15 days uses none of it, so a rekey that begins then has its
+// early message left open the next day, not dropped.
+func TestHeldOpenClockCountsOnlyItsKind(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	r := &d.m.st.Relay.Collect
+	at := d.m.now()
+	if d.m.obls == nil {
+		d.m.obls = map[string]obligation{}
+	}
+	tick := func(days int) {
+		for range time.Duration(days) * 24 * time.Hour / (90 * time.Second) {
+			at = at.Add(90 * time.Second)
+			for id, o := range d.m.obls { // the relay gives each left message again: never expired
+				o.dep, o.seen = at, at
+				d.m.obls[id] = o
+			}
+			d.m.keptTicks(at)
+		}
+	}
+	d.m.obls["req-1"] = obligation{dep: at, seen: at, mailbox: d.m.st.Relay.Mailbox}
+	d.m.msgID = "req-1"
+	if !d.m.leaveForRedelivery(leftRule{request: "r1"}, "c2", true, at) {
+		t.Fatal("setup: the request's message not left open")
+	}
+	d.m.msgID = ""
+	r.Unprocessed = []string{"req-1"}
+	tick(15)
+	if r.OpenFor != 0 {
+		t.Fatalf("an approved request's 15 days counted %v", r.OpenFor)
+	}
+	leftOpenEpoch(d.m, "rekey-1", at)
+	tick(1)
+	if r.OpenFor <= 0 || r.OpenFor > 25*time.Hour {
+		t.Fatalf("a day of a rekey's message left open counted %v", r.OpenFor)
+	}
+	d.m.msgID = "rekey-2"
+	d.m.obls["rekey-2"] = obligation{dep: at, seen: at, mailbox: d.m.st.Relay.Mailbox}
+	if !d.m.leaveForRedelivery(leftRule{answer: "aw-rekey-1", epoch: true}, "c1", true, at) {
+		t.Fatal("the rekey's next early message was dropped a day in")
+	}
+	d.m.msgID = ""
+	tick(16)
+	d.m.msgID = "rekey-3"
+	if d.m.leaveForRedelivery(leftRule{answer: "aw-rekey-1", epoch: true}, "c1", true, at) {
+		t.Fatalf("left open past OpenLimit of its own kind (%v)", r.OpenFor)
+	}
+	d.m.msgID = ""
 }

@@ -353,9 +353,10 @@ func (m *Manager) keptTicks(now time.Time) {
 	// Each mailbox's open time, counted while the vault runs: rounds come
 	// at least every housekeepEvery, so a longer gap is a lock or a jump.
 	gap := 4 * m.housekeepEvery()
-	m.st.Relay.Collect.openTick(now, gap)
+	m.st.Relay.Collect.openTick(now, gap, m.epochLeftOpen(m.st.Relay.Mailbox, now))
 	for i := range m.st.Relay.Old {
-		m.st.Relay.Old[i].Collect.openTick(now, gap)
+		o := &m.st.Relay.Old[i]
+		o.Collect.openTick(now, gap, m.epochLeftOpen(o.Mailbox, now))
 	}
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		if p := m.st.Connections[id]; p != nil {
@@ -408,18 +409,27 @@ func (r *MailboxCollect) trySettle() {
 // it, nothing more of it is left open (openTooLong). Real time; not scaled.
 const OpenLimit = SeenInnerRetention
 
-// open reports whether something from the mailbox is open: given and not
-// processed, a ceiling, or processed above last_msg_id.
-func (r *MailboxCollect) open() bool {
-	return len(r.Unprocessed) > 0 || r.Ceiling != "" || len(r.Done) > 0
+// epochLeftOpen reports whether a message from mailbox mb is left open
+// by the kind "A mailbox held open" bounds: an existing connection's,
+// under a new epoch before its hs.fin (leftRule.epoch), its retention not
+// run out.
+func (m *Manager) epochLeftOpen(mb string, now time.Time) bool {
+	for id, r := range m.leftFor {
+		if o, ok := m.obls[id]; r.epoch && ok && o.mailbox == mb && !m.oblExpired(o, now) {
+			return true
+		}
+	}
+	return false
 }
 
-// openTick counts the time since the last tick in r's OpenFor while
-// something of it is open. A gap longer than gap (a lock, a restart, a
-// clock that jumped ahead) or a clock that went back counts nothing, so
-// that the time is the vault's own running time.
-func (r *MailboxCollect) openTick(now time.Time, gap time.Duration) {
-	if !r.open() {
+// openTick counts the time since the last tick in r's OpenFor while open
+// (epochLeftOpen): only the time such messages are left open counts, not
+// what else holds the mailbox open (an approved request, a first
+// contact). A gap longer than gap (a lock, a restart, a clock that jumped
+// ahead) or a clock that went back counts nothing, so that the time is
+// the vault's own running time.
+func (r *MailboxCollect) openTick(now time.Time, gap time.Duration, open bool) {
+	if !open {
 		r.OpenSeen = time.Time{}
 		return
 	}

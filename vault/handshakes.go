@@ -1243,7 +1243,8 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		// A message in the new epoch that arrived before hs.fin: the epoch
 		// is not established yet, so leave it unacked for redelivery
 		// (within 0.100.7's cap: past it, acked and dropped).
-		if !m.leaveForRedelivery(leftRule{answer: id}, aw.PeerID, awaitingConn(m, aw), now) {
+		conn := awaitingConn(m, aw)
+		if !m.leaveForRedelivery(leftRule{answer: id, epoch: conn && aw.New == nil}, aw.PeerID, conn, now) {
 			return ackAfterFlush
 		}
 		return noAck

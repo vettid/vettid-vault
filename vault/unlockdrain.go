@@ -162,8 +162,13 @@ type obligation struct {
 // leftRule is the rule of this specification that leaves a message
 // unacked for redelivery (0.100.7 §12.2 "Handled"): an open handshake
 // answer awaiting its hs.fin (§6.3), or a pending request after the
-// member's own approval (§6.4).
-type leftRule struct{ answer, request string }
+// member's own approval (§6.4). epoch: the answer is to an existing
+// connection's rekey or reconnect, the one kind "A mailbox held open"
+// (§3.4.2 RK14 step 1) bounds.
+type leftRule struct {
+	answer, request string
+	epoch           bool
+}
 
 // LeftUnackedCap is the most distinct relay IDs left unacked per open
 // answer or pending request (0.100.7 §12.2 "A cap on left-unacked
@@ -206,9 +211,12 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 		return true
 	}
 	ids := m.leftIDs[r]
-	if !ids[id] && m.openTooLong(m.collectedFrom()) {
-		// §3.4.2 RK14 step 1, "A mailbox held open": past OpenLimit
-		// without settling, nothing more is left open; acked and dropped.
+	if r.epoch && !ids[id] && m.openTooLong(m.collectedFrom()) {
+		// §3.4.2 RK14 step 1, "A mailbox held open": past OpenLimit of
+		// such messages left open without a settled collect, no more of
+		// an existing connection's are left open under a new epoch before
+		// its hs.fin; acked and dropped. (An approved request and a first
+		// contact are bounded on their own, §6.4.)
 		m.auditPeer(now, "drop.held_open", peer, "", conn)
 		return false
 	}

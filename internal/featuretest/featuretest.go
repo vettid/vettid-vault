@@ -59,6 +59,7 @@ type Host struct {
 	Sinks     []vault.ActivitySink
 	ids       int
 	DownConns map[string]bool // SendToConnection fails for these
+	FullConns map[string]bool // SendToConnection refuses these for room (limit storage)
 	Completed []string        // CompleteRecovery calls
 	Devices   map[string]vault.PeerInfo
 	IK        ed25519.PublicKey
@@ -417,7 +418,7 @@ func (h *Host) ReportAlarm(kind string) { h.Alarms = append(h.Alarms, kind) }
 func NewHost() *Host {
 	id := ed25519.NewKeyFromSeed(identitySeed())
 	ik := id.Public().(ed25519.PublicKey)
-	return &Host{Identity: id, ID: "test-vault", Conns: map[string]vault.PeerInfo{}, Profiles: map[string]json.RawMessage{}, DownConns: map[string]bool{},
+	return &Host{Identity: id, ID: "test-vault", Conns: map[string]vault.PeerInfo{}, Profiles: map[string]json.RawMessage{}, DownConns: map[string]bool{}, FullConns: map[string]bool{},
 		Devices: map[string]vault.PeerInfo{}, IK: ik, FirstName: "Ada", LastName: "Lovelace",
 		PIN: "135792"} // release R: credential.create verifies the PIN
 }
@@ -585,6 +586,9 @@ func (h *Host) Connections() []vault.PeerInfo {
 func (h *Host) SendToConnection(id, typ string, body json.RawMessage, _ time.Time) error {
 	if _, ok := h.Conns[id]; !ok || h.DownConns[id] {
 		return vault.ErrNoSession
+	}
+	if h.FullConns[id] {
+		return vault.LimitError("storage", 0)
 	}
 	h.Sent = append(h.Sent, Sent{To: id, Type: typ, Body: append(json.RawMessage(nil), body...)})
 	return nil

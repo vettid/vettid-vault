@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// fill sends side 0's texts until the contact's share of content is far
-// larger than the rest of the vault, so that the whole limit keeps room
-// when the quarter is set close.
+// fill sends side 0's texts, delivered, so that the contact's part is far
+// larger than the rest of the vault: the whole limit keeps room when the
+// quarter is set close.
 func (x *extPair) fill(t *testing.T) {
 	t.Helper()
 	for i := range 160 {
@@ -17,55 +17,74 @@ func (x *extPair) fill(t *testing.T) {
 		}
 	}
 	x.Tick(0)
+	x.Settle()
+	x.Tick(0)
 }
 
-// listed counts side 0's messages in the conversation, as message.list
-// gives them.
-func (x *extPair) listed(t *testing.T) int {
-	t.Helper()
-	code, b := x.RequestCode(t, 0, "message.list", `{"connection_id":"`+x.Conn(0)+`"}`)
-	if code != "" {
-		t.Fatalf("message.list: %s", code)
+func (x *extPair) sends(n int, text string) []string {
+	var b []string
+	for range n {
+		b = append(b, `{"connection_id":"`+x.Conn(0)+`","text":"`+text+`"}`)
 	}
-	return strings.Count(string(b), `"message_id"`)
+	return b
 }
 
-// §7.5: a member's send the door refuses for room (the contact's share of
-// content 2,000 bytes below its quarter, its part below it too, so that
-// ConnectionRoom lets it through) answers limit storage, as ConnectionRoom
-// does, and leaves nothing queued or stored.
-func TestDoorRefusalAnswersLimit(t *testing.T) {
+// §7.5: ConnectionRoom asks what was stored at the last write and what the
+// contact sent since; the member's own sends of one batch are not in it.
+// The sends of the batch that reaches the quarter are taken, and every
+// later one is refused limit.
+func TestTheBatchThatReachesTheQuarterIsTaken(t *testing.T) {
 	x := newExt(t)
 	x.fill(t)
-	x.OwnDoorRoom(0, 2000)
-	n0 := x.listed(t)
-	q0, _ := x.OwnState(0)
-	code, b := x.RequestCode(t, 0, "message.send", `{"connection_id":"`+x.Conn(0)+`","text":"`+strings.Repeat("x", 4096)+`"}`)
-	if code != "limit" || !strings.Contains(string(b), `"storage"`) {
-		t.Fatalf("answered %q %s, want limit storage", code, b)
+	x.OwnPartRoom(0, 1)
+	text := strings.Repeat("y", 4000)
+	for i, c := range x.AppBatch(t, 0, "message.send", x.sends(10, text)...) {
+		if c != "" {
+			t.Fatalf("send %d of the batch that reaches the quarter answered %q", i, c)
+		}
 	}
-	if q1, _ := x.OwnState(0); q1 != q0 || x.listed(t) != n0 {
-		t.Fatalf("queued %d (was %d), listed %d (was %d)", q1, q0, x.listed(t), n0)
+	x.Tick(0)
+	if over := x.OwnPartOver(0); over <= 0 {
+		t.Fatalf("the part is %d bytes from its quarter, want past it", over)
+	}
+	if c := x.AppBatch(t, 0, "message.send", x.sends(1, text)...); c[0] != "limit" {
+		t.Fatalf("a send after the write answered %q, want limit", c[0])
 	}
 }
 
-// An approved send (a desktop's message.send held for the app) goes
-// through the same door: refused for room, the desktop is answered limit
-// storage and nothing is queued or stored.
-func TestDoorRefusalAnswersLimitForAnApprovedSend(t *testing.T) {
+// §7.5: many of the member's sends in one batch near the whole limit:
+// what the batch has taken so far counts, so most are held back (they come
+// again after the write) or refused, and what is stored after the write is
+// not past the limit. (Here the app's own part, which the gate charges for
+// each send, reaches its quarter before the whole limit does.)
+func TestSendsOfOneBatchStayInTheWholeLimit(t *testing.T) {
 	x := newExt(t)
-	x.fill(t)
-	aid, req := x.HeldDesktopSend(t, 0, strings.Repeat("y", 4096))
-	x.OwnDoorRoom(0, 2000)
-	n0 := x.listed(t)
-	q0, _ := x.OwnState(0)
-	if code, b := x.RequestCode(t, 0, "approval.decide", `{"approval_id":"`+aid+`","approve":true}`); code != "" {
-		t.Fatalf("decide: %s %s", code, b)
+	x.Tick(0)
+	u0, _, _ := x.OwnUsed(0)
+	lim := u0 + 250000 // past the contact's reservation, which the limit counts
+	x.OwnLimit(0, lim)
+	codes := x.AppBatch(t, 0, "message.send", x.sends(30, strings.Repeat("z", 4000))...)
+	taken, refused, held := 0, 0, 0
+	for _, c := range codes {
+		switch c {
+		case "":
+			taken++
+		case "limit":
+			refused++
+		case "none":
+			held++ // held back on the estimate: it comes again after the write
+		default:
+			t.Fatalf("answered %q", c)
+		}
 	}
-	if got := x.DesktopAnswer(0, req); got != "limit" {
-		t.Fatalf("the desktop was answered %q, want limit", got)
+	if taken == 0 || refused+held == 0 {
+		t.Fatalf("taken %d, refused %d, held %d: the setup does not reach the whole limit", taken, refused, held)
 	}
-	if q1, _ := x.OwnState(0); q1 != q0 || x.listed(t) != n0 {
-		t.Fatalf("queued %d (was %d), listed %d (was %d)", q1, q0, x.listed(t), n0)
+	t.Logf("taken %d, refused %d, held back %d", taken, refused, held)
+	x.Tick(0)
+	x.Restart(0)
+	x.OwnLimit(0, lim) // (a restart sets the default limit again)
+	if u, _, _ := x.OwnUsed(0); u > lim {
+		t.Fatalf("stored %d past the whole limit %d (taken %d, refused %d, held %d)", u-lim, lim, taken, refused, held)
 	}
 }

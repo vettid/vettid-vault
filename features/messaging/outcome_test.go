@@ -727,3 +727,25 @@ func TestOutcomeNothingAfterTheReceipt(t *testing.T) {
 		}
 	}
 }
+
+// §7.5: a send the vault's door refuses for room is answered limit, as at
+// the quarter, for the app and a desktop alike (an agent sends no
+// message.send), and nothing of it is stored; another refusal stays
+// connection_unavailable.
+func TestSendRefusedForRoomIsALimit(t *testing.T) {
+	for _, kind := range []string{vault.KindApp, vault.KindDesktop} {
+		f, h := outFixture(t)
+		h.FullConns["c1"] = true
+		r := featuretest.Call(f, h, t0, kind, "message.send", `{"connection_id":"c1","text":"hi"}`)
+		if r.Code != "limit" || !strings.Contains(string(r.Body), `"storage"`) {
+			t.Fatalf("%s: answered %q %s, want limit storage", kind, r.Code, r.Body)
+		}
+		if len(f.convs["c1"]) != 0 || len(h.Sent) != 0 {
+			t.Fatalf("%s: stored %d, sent %d", kind, len(f.convs["c1"]), len(h.Sent))
+		}
+		h.FullConns["c1"], h.DownConns["c1"] = false, true
+		if r := featuretest.Call(f, h, t0, kind, "message.send", `{"connection_id":"c1","text":"hi"}`); r.Code != "connection_unavailable" {
+			t.Fatalf("%s: another refusal answered %q", kind, r.Code)
+		}
+	}
+}

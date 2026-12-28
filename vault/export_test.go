@@ -16,10 +16,7 @@ import (
 // messaging feature, which package vault cannot import).
 
 // OutcomePair is the r29 two-vault fixture: side 0 invited side 1.
-type OutcomePair struct {
-	f    *r29Fx
-	desk *tdev // HeldDesktopSend's desktop
-}
+type OutcomePair struct{ f *r29Fx }
 
 // NewOutcomePair connects two vaults; feat(s) is side s's extra feature,
 // kept across a restart.

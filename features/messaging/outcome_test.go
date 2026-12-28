@@ -709,3 +709,21 @@ func TestConnGrowthNoneForADeliveredText(t *testing.T) {
 		t.Fatalf("growth %d for texts delivered and read", g)
 	}
 }
+
+// A copy accepted after the message's receipt adds no outcome fields:
+// neither tried nor a deadline, so a received text gains no bytes.
+func TestOutcomeNothingAfterTheReceipt(t *testing.T) {
+	for _, rcpt := range []string{"delivered", "read"} {
+		f, h := outFixture(t)
+		m := addOut(f, "m1", t0)
+		m.Delivered, m.Read = rcpt == "delivered", rcpt == "read"
+		before := outcomeBytes(m)
+		now := t0.Add(2 * day)
+		if f.OutcomeWaiting("c1", "m1") || f.OutcomeTried(sessAt(h, now), "c1", "m1", true) {
+			t.Fatalf("%s: a late copy changed the message", rcpt)
+		}
+		if m.Tried || !m.Deadline.IsZero() || outcomeBytes(m) != before {
+			t.Fatalf("%s: tried %v, deadline %v, bytes %d (was %d)", rcpt, m.Tried, m.Deadline, outcomeBytes(m), before)
+		}
+	}
+}

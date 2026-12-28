@@ -65,6 +65,10 @@ var farFuture = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 // open reports whether m has neither a receipt nor a stored outcome.
 func open(m *Message) bool { return !m.Delivered && !m.Read && m.Outcome == "" }
 
+// received reports whether m has its delivered or read receipt: a copy
+// accepted after it adds no outcome fields (they would count nowhere).
+func received(m *Message) bool { return m.Delivered || m.Read }
+
 // confirmedThrough is conn's confirmed_through as it counts at now: one
 // later than now counts as now.
 func (f *Feature) confirmedThrough(conn string, now time.Time) time.Time {
@@ -110,7 +114,7 @@ func (f *Feature) OutcomeTried(s *vault.Session, conn, messageID string, accepte
 	defer f.mu.Unlock()
 	f.upgraded(s)
 	m := f.find(conn, messageID)
-	if !textOut(m) {
+	if !textOut(m) || received(m) {
 		return false
 	}
 	ch := !m.Tried
@@ -165,7 +169,7 @@ func (f *Feature) OutcomeWaiting(conn, messageID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := f.find(conn, messageID)
-	if !textOut(m) || m.Tried {
+	if !textOut(m) || received(m) || m.Tried {
 		return false
 	}
 	m.Tried = true

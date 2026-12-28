@@ -73,20 +73,16 @@ type RelayRestart struct {
 // updateParseRefuses is rule U's parse-time refusal ("When it is refused",
 // "Precedence"): a fault in a link's form or the chain's count, in an
 // otherwise well-formed body, is refused relay_unlinked before acceptFrom
-// step 1, and no link is checked or kept. A resend with the same inner id
-// is not audited again (§8.2). It reports whether the update was refused.
+// step 1, and no link is checked or kept. It leaves no mark (§7.5: it is
+// refused before the bucket and the door, and a copy, refused again,
+// changes nothing); its audit rows are thinned (refuseRepeated). It
+// reports whether the update was refused.
 func (m *Manager) updateParseRefuses(p *Peer, in *envelope.Inner, now time.Time) bool {
 	_, err := peerwire.ParseAddressUpdate(in.Body)
 	if err == nil || !errors.Is(err, handshake.ErrRelayLink) {
 		return false
 	}
-	key := p.ID + "|" + in.ID
-	if m.seenDup(p, key, in.ID, now) {
-		m.noteKept(p, in.ID, in.Type, true, now) // §3.4.2 RK14 step 2: a copy dropped
-		return true
-	}
-	m.markSeen(p, key, in.ID, in.Type, now)
-	m.refusePeerKey(p, "relay_unlinked", now)
+	m.refuseRepeated(p, "relay_unlinked", now)
 	return true
 }
 

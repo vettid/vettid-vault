@@ -1342,15 +1342,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// the answer sent again takes from the bucket of the copy's
 			// class; with none left it is not sent (the copy was handled
 			// already: nothing is lost). A copy not answered takes nothing.
+			if !volatile {
+				m.noteKept(p, in.ID, in.Type, true, now) // §3.4.2 RK14 step 2: a copy dropped, whatever its answer
+			}
 			if cr, ok := m.st.Responses[key]; ok {
 				if p.Kind == KindConnection && !m.bucketTake(p.ID, in.Type, inboundUpkeep(in.Type, te != nil), now) {
 					m.auditRef(now, "rate_limited", p.ID, in.ID)
 					return ackAfterFlush
 				}
 				m.resendCached(p, cr.Inner)
-			}
-			if !volatile {
-				m.noteKept(p, in.ID, in.Type, true, now) // §3.4.2 RK14 step 2: a copy dropped
 			}
 			return ackAfterFlush
 		}

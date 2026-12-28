@@ -260,37 +260,42 @@ func TestKeptCopyRecordedUnderItsMsgID(t *testing.T) {
 	})
 }
 
-// Rule U's parse-time refusal records the update's id for RK14 step 2's
-// dedupe, and a copy that comes after §8.2 forgot it is not refused and
-// audited again.
-func TestKeptRuleURefusalDeduped(t *testing.T) {
+// Rule U's parse-time refusal leaves nothing (§7.5: it comes before the
+// bucket and the door): no mark, no kept id, however many copies come,
+// and their audit rows are thinned (the 1st, then the 4th, 8th ...).
+func TestKeptRuleURefusalLeavesNothing(t *testing.T) {
 	d, _, p, k := rkConnU(t)
 	k1 := rkKey(0x61)
 	var o map[string]any
 	_ = json.Unmarshal([]byte(rkMarshal(t, rkBody(t, d, k1, rkLink(t, k, k1)))), &o)
 	o["relay_links"].([]any)[0].(map[string]any)["sig_old"] = base64.StdEncoding.EncodeToString([]byte("short"))
 	body, _ := json.Marshal(o)
+	sink := sinkOf(d)
 	d.withLock(func(m *Manager) {
 		now := m.now()
-		in := &envelope.Inner{ID: ulidAt(t, now), Type: peerwire.TypeRelayAddressUpdate, TS: now, Body: body}
-		if !m.updateParseRefuses(p, in, now) {
-			t.Fatal("setup: not refused at parse time")
+		audits := func() int {
+			n := 0
+			for _, a := range sink.got {
+				if a.Kind == "drop.peer_key" && a.Ref == "relay_unlinked" {
+					n++
+				}
+			}
+			return n
 		}
-		if p.DedupeKept[in.ID] == nil {
-			t.Fatal("the refused update's id was not recorded")
+		a0, marks := audits(), len(m.st.SeenInner)
+		for i := range 20 {
+			in := &envelope.Inner{ID: ulidAt(t, now.Add(time.Duration(i)*time.Millisecond)), Type: peerwire.TypeRelayAddressUpdate, TS: now, Body: body}
+			if !m.updateParseRefuses(p, in, now) {
+				t.Fatal("setup: not refused at parse time")
+			}
 		}
-		delete(m.st.SeenInner, p.ID+"|"+in.ID) // §8.2 forgot it
-		later := now.Add(time.Hour)
-		if !m.updateParseRefuses(p, in, later) {
-			t.Fatal("the copy was not refused")
+		if len(p.DedupeKept) != 0 || len(m.st.SeenInner) != marks {
+			t.Fatalf("20 refused updates left %d kept ids, %d marks", len(p.DedupeKept), len(m.st.SeenInner)-marks)
 		}
-		if k := p.DedupeKept[in.ID]; !k.Copy.Equal(keptAt(later)) {
-			t.Fatalf("the dropped copy not recorded: %+v", k)
+		if n := audits() - a0; n != 4 { // the 1st, 4th, 8th and 16th
+			t.Fatalf("20 refused updates audited %d times, want 4", n)
 		}
 	})
-	if refs := peerKeyRefs(d); len(refs) != 1 || refs[0] != "relay_unlinked" {
-		t.Fatalf("refused %v", refs)
-	}
 }
 
 // A held entry already tried whose plaintext waits to be sealed again ends

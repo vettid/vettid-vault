@@ -592,6 +592,9 @@ type Manager struct {
 	// heldOpenDrops: per peer, the drops by "A mailbox held open" in this
 	// unlock (heldOpenDropped's thinning).
 	heldOpenDrops map[string]int
+	// refuseCounts: per peer and reason, the refusals that leave no mark in
+	// this unlock (refuseRepeated's thinning).
+	refuseCounts map[string]int
 	// loneStart is when Step began its latest collect: the start of a
 	// lone collector's collect, for a settled collect (§3.4.2 RK14 step 1).
 	loneStart time.Time

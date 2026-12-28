@@ -105,6 +105,8 @@ type Feature struct {
 	// sizes (not stored) is each conversation's stored size, as last
 	// saved (§7.5).
 	sizes map[string]int
+	// growth: per connection, the outcome bytes it can still gain (ConnGrowth).
+	growth map[string]int
 }
 
 // New returns an empty messaging feature.
@@ -248,6 +250,7 @@ func (f *Feature) Save() (json.RawMessage, error) {
 	}
 	sort.Strings(keys)
 	sizes := make(map[string]int, len(keys))
+	growth := map[string]int{} // (0.101.5 §7.5) what each sent text can still gain
 	var b bytes.Buffer
 	b.WriteByte('{')
 	for i, k := range keys {
@@ -266,22 +269,34 @@ func (f *Feature) Save() (json.RawMessage, error) {
 		b.WriteByte(':')
 		b.Write(cb)
 		sizes[k] = len(kb) + len(cb) + 1 // "key":conversation
+		for _, m := range f.convs[k] {
+			if textOut(m) {
+				growth[k] += max(0, vault.OutcomeMessageBytes-outcomeBytes(m))
+			}
+		}
 	}
 	b.WriteByte('}')
 	// (0.101.4) A connection's confirmed_through and told time are in its
 	// part too: each "id":"time" and its comma.
+	times := map[string]int{}
 	for _, m := range []map[string]time.Time{f.confirmed, f.told} {
 		for k, at := range m {
 			kb, _ := json.Marshal(k)
 			ab, _ := json.Marshal(at)
 			sizes[k] += len(kb) + len(ab) + 2
+			times[k] += len(kb) + len(ab) + 2
 		}
+	}
+	// What a connection's two outcome times can still take, for one with
+	// a sent text.
+	for k := range growth {
+		growth[k] += max(0, vault.OutcomeConnectionBytes-times[k])
 	}
 	out, err := json.Marshal(storedRaw{V: storedV, Convs: b.Bytes(), Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
 	if err != nil {
 		return nil, err
 	}
-	f.sizes = sizes
+	f.sizes, f.growth = sizes, growth
 	return out, nil
 }
 
@@ -315,6 +330,21 @@ func (f *Feature) ConnSizes() map[string]int {
 	out := make(map[string]int, len(f.sizes))
 	for k, n := range f.sizes {
 		out[k] = n
+	}
+	return out
+}
+
+// ConnGrowth implements vault.ConnGrower: per connection, the outcome bytes
+// its sent texts and its outcome times can still gain, as of the last Save
+// (§7.5: counted in the measured size, so that no write forgets them).
+func (f *Feature) ConnGrowth() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.growth))
+	for k, n := range f.growth {
+		if n > 0 {
+			out[k] = n
+		}
 	}
 	return out
 }

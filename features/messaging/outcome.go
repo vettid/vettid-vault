@@ -31,6 +31,25 @@ func (f *Feature) upgraded(s *vault.Session) {
 // outcome (a photo keeps its own state, §10.5.1).
 func textOut(m *Message) bool { return m != nil && m.Dir == DirOut && !m.hasAttachment() }
 
+// outcomeBytes is what m's outcome fields take as stored now: each with
+// its key, quotes, colon and comma (vault.OutcomeMessageBytes bounds them).
+func outcomeBytes(m *Message) int {
+	n := 0
+	if m.Tried {
+		n += len(`,"tried":true`)
+	}
+	if m.Outcome != "" {
+		n += len(`,"outcome":""`) + len(m.Outcome)
+	}
+	if !m.Deadline.IsZero() {
+		n += len(`,"deadline":""`) + len(m.Deadline.Format(time.RFC3339Nano))
+	}
+	if !m.Told.IsZero() {
+		n += len(`,"told":""`) + len(m.Told.Format(time.RFC3339Nano))
+	}
+	return n
+}
+
 // deadline is m's deadline: its sent_at, or a later 201 stored, plus
 // ConfirmWindow.
 func deadline(m *Message) time.Time {

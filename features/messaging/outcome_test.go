@@ -651,3 +651,44 @@ func TestOutcomeTimesToTheMillisecond(t *testing.T) {
 		}
 	}
 }
+
+// A conversation's stored size plus what it can still gain never rises as
+// its sent texts' outcomes and its outcome times are stored (§7.5: they
+// are counted before they are stored), and an incoming message or a photo
+// gains nothing.
+func TestConnGrowthCountsWhatTextsCanGain(t *testing.T) {
+	at := time.Date(2026, 12, 27, 10, 11, 12, 123456789, time.UTC)
+	sent := at.Truncate(time.Millisecond)
+	conn := "01JB2Z6V9K3M4N5P6Q7R8SCCC2"
+	f := New()
+	texts := []*Message{
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0G01", Dir: DirOut, Text: "x", SentAt: sent},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0G02", Dir: DirOut, Text: "y", SentAt: sent},
+	}
+	f.convs[conn] = append([]*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0G00", Dir: DirIn, Text: "in", SentAt: sent}}, texts...)
+	total := func() int {
+		if _, err := f.Save(); err != nil {
+			t.Fatal(err)
+		}
+		return f.ConnSizes()[conn] + f.ConnGrowth()[conn]
+	}
+	start := total()
+	if g := f.ConnGrowth()[conn]; g != 2*vault.OutcomeMessageBytes+vault.OutcomeConnectionBytes {
+		t.Fatalf("growth %d with two fresh texts, want %d", g, 2*vault.OutcomeMessageBytes+vault.OutcomeConnectionBytes)
+	}
+	steps := []func(){
+		func() { texts[0].Tried = true },
+		func() { texts[0].Deadline = sent.Add(3 * time.Hour).Add(vault.ConfirmWindow) },
+		func() { texts[0].Told = texts[0].Deadline },
+		func() { texts[0].Outcome = vault.OutcomeNotConfirmed },
+		func() { texts[1].Outcome = vault.OutcomeRefused },
+		func() { f.confirmed[conn] = sent.Add(time.Hour) },
+		func() { f.told[conn] = sent.Add(2 * time.Hour) },
+	}
+	for i, step := range steps {
+		step()
+		if n := total(); n > start {
+			t.Fatalf("step %d: stored plus still to gain %d, past the %d counted before", i, n, start)
+		}
+	}
+}

@@ -179,12 +179,19 @@ func (m *Manager) measureState(pt []byte) {
 	for c, n := range growth {
 		acc.contact[c] += n // §7.5: what the contact's part can still gain, as if stored
 	}
+	m.acct = acctState{measured: acc}
+	unusedStored := m.reservedUnused() // as stored, without what the kept ids can still gain
+	if acc.reserved == nil {
+		acc.reserved = map[string]int{}
+	}
 	for c, n := range keptGrown {
 		acc.reserved[c] += n // in the record's reservation
 	}
-	m.acct = acctState{measured: acc}
-	m.acct.unused = m.reservedUnused() + grows // §7.5: content counts each contact's whole reservation, and what can still grow
-	m.acct.grows = grows
+	unused := m.reservedUnused()
+	m.acct.unused = unused + grows // §7.5: content counts each contact's whole reservation, and what can still grow
+	// What the use counts beyond the stored bytes: the growth, less what of
+	// it a reservation already held unused.
+	m.acct.grows = grows - (unusedStored - unused)
 	if testAfterMeasure != nil {
 		testAfterMeasure(m, pt, err)
 	}

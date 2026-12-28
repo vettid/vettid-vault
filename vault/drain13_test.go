@@ -125,7 +125,7 @@ func TestEarlyReleaseRoundDrained(t *testing.T) {
 			if tc.second != nil {
 				parts = append(parts, &collectPart{mailbox: "second", c: tc.second, to: past})
 			}
-			mainP := &collectPart{mailbox: "cur", c: cur, main: true, to: now.Add(-collectedToWindow), short: tc.mainShort}
+			mainP := &collectPart{mailbox: "cur", c: cur, main: true, to: now.Add(-collectedToWindow), short: tc.mainShort, proof: tc.mainShort}
 			c := &multiCollector{parts: append(parts, mainP), from: map[string]*collectPart{"x": mainP},
 				now: func() time.Time { return now }, stopped: func(string) bool { return false },
 				given: func(string, []string) {}, gone: func(string) {},
@@ -163,7 +163,7 @@ func TestFirstDrainBeforeTheLongPoll(t *testing.T) {
 	}
 	ob, cb := &backlogMailbox{msgs: msgs}, &hookNext{}
 	live := &multiCollector{parts: []*collectPart{{mailbox: old, c: ob},
-		{mailbox: cur, c: cb, main: true, to: now.Add(-collectedToWindow), short: true}}, // its latest collect
+		{mailbox: cur, c: cb, main: true, to: now.Add(-collectedToWindow), short: true, proof: true}}, // its latest collect
 		from: map[string]*collectPart{}, now: fx.m.now, stopped: func(string) bool { return false },
 		given: func(string, []string) {}}
 	fx.do(func(m *Manager) { m.drainedOnce, m.collector, m.handoffs, m.openedAt = false, live, nil, now })

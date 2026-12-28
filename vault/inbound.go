@@ -581,6 +581,7 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 			return nil, err
 		}
 	}
+	m.armProof(c) // RELAY-PROTOCOL 0.14.3 §6.3: what proves its mailbox drained
 	if m.relayRotation() {
 		c = m.rotationCollector(ctx, c) // §3.4: and the old mailboxes still collected
 	}

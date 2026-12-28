@@ -187,6 +187,9 @@ type ClientRelay struct {
 	// attempt's refusal, so that the entry would not be marked as one that
 	// may have reached the relay (Tried).
 	onceClients map[string]*relayclient.Client
+	// doubt: its collect attempts that failed or were not answered
+	// (RELAY-PROTOCOL 0.14.3 §6.3), which its http transport records.
+	doubt *collectDoubt
 }
 
 // NewClientRelay returns a Relay for the vault whose relay key is key and
@@ -208,8 +211,9 @@ func newClientRelay(baseURL string, key ed25519.PrivateKey, httpClient *http.Cli
 	}
 	own := append(ed25519.PrivateKey(nil), key...)
 	g := newRelayGuard(own)
-	r := &ClientRelay{base: strings.TrimRight(baseURL, "/"), key: own, http: httpClient, now: now, g: g, fam: fam,
-		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}}
+	doubt := newCollectDoubt(now())
+	r := &ClientRelay{base: strings.TrimRight(baseURL, "/"), key: own, http: withDoubt(httpClient, doubt, now), now: now, g: g, fam: fam,
+		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}, doubt: doubt}
 	g.drop = r.dropKey // set before the family can close it
 	fam.add(g)
 	return r
@@ -759,14 +763,24 @@ type pollCollector struct {
 	// judges a held message's exp at its collect's start, §3.4.1; its own
 	// rounds retry).
 	oneAttempt bool
-	// start, short: the last collect (Next's caller reads them after it).
+	// vis, wantFrom: the visibility timeout a short batch is judged with,
+	// and from when a drain point is wanted (armProof); lastProof: the
+	// start of the latest collect that proved the mailbox drained; probe:
+	// the next collect asks with wait=0 (RELAY-PROTOCOL 0.14.3 §6.3).
+	vis                 time.Duration
+	wantFrom, lastProof time.Time
+	probe               bool
+	// start, short: the last collect (Next's caller reads them after it);
+	// short only for one that proves its mailbox drained.
 	start time.Time
 	short bool
 }
 
 // collectReporter is a collector that says when its last collect started
-// and whether it was a long-poll collect that returned fewer than max (a
-// stream's never is).
+// and whether it was a long-poll collect that proves its mailbox drained:
+// it returned fewer than max, and (a pollCollector) the relay looked
+// after every lease an uncertain attempt may have taken had ended
+// (RELAY-PROTOCOL 0.14.3 §6.3). A stream's never is.
 type collectReporter interface {
 	lastCollect() (start time.Time, short bool)
 }
@@ -777,16 +791,46 @@ func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
 	if p.oneAttempt {
 		cl = p.once
 	}
+	wait := pollWait(p.wait, p.spread)
+	if p.probe {
+		wait = 0
+	}
 	msgs, err := guarded(p.r, ctx, func(c context.Context) ([]Message, error) {
-		return cl.Collect(c, pollWait(p.wait, p.spread), MaxBatch)
+		return cl.Collect(c, wait, MaxBatch)
 	})
-	// A failed collect is no drain point (0.100.6 §12.2).
-	p.start, p.short = start, err == nil && len(msgs) < MaxBatch
+	now := p.r.now()
+	if err != nil {
+		p.r.doubt.note(now, wait) // a body never read, or cut off (the transport saw the rest)
+	}
+	// A failed collect is no drain point (0.100.6 §12.2), nor a short one
+	// that may be short without what an uncertain attempt leased, nor an
+	// empty answer to a waiting collect, which may rest on an earlier look
+	// (RELAY-PROTOCOL 0.14.3 §6.3).
+	from := p.r.doubt.proofFrom(max(p.vis, RuleTVisibility))
+	short := err == nil && len(msgs) < MaxBatch
+	proof := short && !start.Before(from) && (len(msgs) > 0 || wait == 0)
+	p.start, p.short, p.probe = start, proof, false
+	if proof {
+		p.lastProof = start
+	} else if short && len(msgs) == 0 && wait > 0 && !now.Before(from) && p.wantProof(now) {
+		p.probe = true // the next collect looks now
+	}
 	return msgs, err
 }
 
+// wantProof: whether a collect with wait=0 is due after an empty answer
+// at now: none has proved the mailbox drained since the unlock's drain
+// wants one (from wantFrom), or the latest did proofEvery ago.
+func (p *pollCollector) wantProof(now time.Time) bool {
+	if p.lastProof.IsZero() || p.lastProof.Before(p.wantFrom) {
+		return !now.Before(p.wantFrom)
+	}
+	return now.Sub(p.lastProof) >= proofEvery
+}
+
 // lastCollect: when the last long-poll collect started, and whether it
-// returned fewer than max (0.100.6 §12.2 "A mailbox's drain point").
+// proved its mailbox drained (0.100.6 §12.2 "A mailbox's drain point";
+// RELAY-PROTOCOL 0.14.3 §6.3).
 func (p *pollCollector) lastCollect() (time.Time, bool) { return p.start, p.short }
 
 // pollWait is one poll's wait: whole seconds, evenly from wait - spread

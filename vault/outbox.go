@@ -969,14 +969,18 @@ func (m *Manager) drainOutbox(ctx context.Context) {
 			suite.Wipe(e.Payload) // §3.4: nothing is sent to a suspended contact, from memory either
 			continue
 		}
-		if e.afterSeq > m.writtenSeq || callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) || m.pendingReconnectHold(e.PeerID) {
+		forWrite := e.afterSeq > m.writtenSeq
+		if forWrite {
+			e.waitFrom = now // (0.101.5 §8.3) its age runs from the write that releases it
+		}
+		if forWrite || callWaiting[e.RelayURL+"|"+e.Mailbox] || m.s1Waits(e.PeerID, nil) || m.pendingReconnectHold(e.PeerID) {
 			// Behind a held call message, the write that stores its message
 			// or a pending reconnect (§6.3.1): kept within the bounds, else lost;
 			// never deposited ahead of it, whatever holds the marker (a
 			// marker waiting for a fresh token does not block the mailbox).
 			// So too while S1 holds the recipient's deposits (§3.4.1: they
 			// wait until its token for the current key arrives).
-			if ctx.Err() == nil && now.Sub(e.Created) < keptMaxAge && len(kept) < keptMax {
+			if ctx.Err() == nil && now.Sub(laterOfTimes(e.Created, e.waitFrom)) < keptMaxAge && len(kept) < keptMax {
 				kept = append(kept, e)
 			} else {
 				suite.Wipe(e.Payload)
@@ -1720,4 +1724,12 @@ func (m *Manager) dropRemovalNotices(p *Peer, now time.Time) {
 func receiptKindOf(body []byte) string {
 	_, kind := receiptIDKind(body)
 	return kind
+}
+
+// laterOfTimes is the later of a and b.
+func laterOfTimes(a, b time.Time) time.Time {
+	if b.After(a) {
+		return b
+	}
+	return a
 }

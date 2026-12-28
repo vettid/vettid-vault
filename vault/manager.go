@@ -1446,8 +1446,10 @@ func (m *Manager) signsWith(ik ed25519.PrivateKey) bool {
 // for the next write that stores them (queue), these are never written.
 func (m *Manager) dropVolatile() {
 	var kept []*OutboxEntry
+	now := m.now()
 	for _, e := range m.volatile {
-		if e.afterSeq > 0 {
+		if e.afterSeq > 0 && len(kept) < keptMax {
+			e.waitFrom = now       // its age runs from the write that releases it
 			kept = append(kept, e) // (0.101.4 §8.3) it waits for the write that stores its message
 			continue
 		}

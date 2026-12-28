@@ -1277,6 +1277,10 @@ type OutboxEntry struct {
 	// afterSeq (memory only, AfterWrite): the state seq a write must have
 	// stored before this volatile entry goes; 0 for none.
 	afterSeq uint64
+	// waitFrom (memory only): the last drain in which it still waited for
+	// that write; its age as a kept entry runs from then, not from
+	// Created, so that a write's backoff does not age it out.
+	waitFrom time.Time
 	// Acct and For are the account this record is in and the contact it is
 	// for (§7.5), stamped when it is made and never changed.
 	Acct     Account `json:"acct,omitempty"`

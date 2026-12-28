@@ -787,6 +787,11 @@ func floodAtTheLimit(t *testing.T, own, each int) {
 	lim := d.m.size.used
 	d.m.opt.StateLimit = lim
 	d.m.mu.Unlock()
+	// The manager's own loops (the attachments' among them) run while the
+	// requests come in, as in a vault that was started.
+	if err := d.m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	const margin = stateConnReserve + 64<<10 // the agent's session and token requests use its reserve
 	ss.max = ss.last() + margin
 	sbFlood(t, d, d.self(), "vault.status", own)

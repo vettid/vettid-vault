@@ -1390,7 +1390,9 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
 	}
 	if m.stateWritten {
-		m.writtenSeq = m.st.StateSeq
+		if m.st != nil { // not zeroized during the write
+			m.writtenSeq = m.st.StateSeq
+		}
 		m.stateBehind = false
 		m.unsavedFails = 0
 		m.wipeOldIdentity()

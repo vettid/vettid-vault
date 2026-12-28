@@ -5,5 +5,5 @@
 # citation). To bump, in
 # a vettid.org checkout at the new commit C:
 #   echo "commit=$(git rev-parse C)"; git show C:docs/VAULT-MESSAGING.md | sha256sum
-commit=11f83b0d78354152a498ee6b78f36b89436fb434
-sha256=b66055ca98fcf9d18be22f291d4159059421f45832e359335f0acecc5fc4fc7a
+commit=6f44d206c9ba93b04ed1a048301d20bff274fcbf
+sha256=bd8333cbaa3d77a2eaf2bab7d392b5a5de219f9f2bdf76eced32fbde89aff1cf

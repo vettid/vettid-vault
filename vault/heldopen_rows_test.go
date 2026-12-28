@@ -454,7 +454,7 @@ func TestOpenReasonsAreTheTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := string(b)
-	i := strings.Index(spec, "**Why a message is left open**")
+	i := strings.Index(spec, "**Why a message is left open.**")
 	if i < 0 {
 		t.Fatal("§8.2 has no table \"Why a message is left open\"")
 	}

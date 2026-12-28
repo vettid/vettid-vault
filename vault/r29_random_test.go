@@ -176,6 +176,10 @@ var rpTotals struct {
 	windowRuns, windowNotes                               int            // told by undelivered_window, or unconfirmed_late (toldRef)
 	excusedBy                                             map[string]int // excused by a long lock, by cause, lock and what the app shows
 	excusedRuns, excusedNotes, excusedTold, excusedUntold int
+	// heldOpen: drop.held_open entries (§3.4.2 RK14 step 1, "A mailbox
+	// held open"), and the seeds of the runs with any.
+	heldOpen      int
+	heldOpenSeeds []uint64
 }
 var rpJumps = [...]time.Duration{61 * time.Second, 10 * time.Minute, time.Hour + time.Second, 24*time.Hour + time.Second,
 	7*24*time.Hour + time.Second, 14*24*time.Hour + time.Second, 30*24*time.Hour + time.Second}
@@ -1779,6 +1783,20 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	if w.f.audited(0, "quota_refresh_refused") || w.f.audited(1, "quota_refresh_refused") {
 		rpTotals.refusedRuns++
 	}
+	held := 0
+	for s := 0; s < 2; s++ {
+		if st := w.f.m(s).st; st != nil {
+			for _, a := range st.Audit {
+				if a.Event == "drop.held_open" {
+					held++
+				}
+			}
+		}
+	}
+	if held > 0 {
+		rpTotals.heldOpen += held
+		rpTotals.heldOpenSeeds = append(rpTotals.heldOpenSeeds, rs)
+	}
 	spec, exc, excTold, win := w.noteTally()
 	if win > 0 {
 		rpTotals.windowRuns++
@@ -1931,6 +1949,7 @@ func TestR29RandomPair(t *testing.T) {
 	}
 	t.Logf("notes told as specified (not handled, the member told as the spec states), whatever the run's label: %d in %d runs", rpTotals.specNotes, rpTotals.specRuns)
 	t.Logf("notes told by a window end (undelivered_window, or unconfirmed_late with the peer's stale_or_future), with the member's notice, whatever the run's label: %d in %d runs", rpTotals.windowNotes, rpTotals.windowRuns)
+	t.Logf("drop.held_open (a mailbox held open): %d in %d runs %v", rpTotals.heldOpen, len(rpTotals.heldOpenSeeds), rpTotals.heldOpenSeeds)
 	t.Logf("notes excused by a long lock (not handled), whatever the run's label: %d in %d runs; the sender's member told %d, nobody told %d",
 		rpTotals.excusedNotes, rpTotals.excusedRuns, rpTotals.excusedTold, rpTotals.excusedUntold)
 	var keys []string

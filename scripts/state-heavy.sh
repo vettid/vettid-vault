@@ -5,12 +5,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mapfile -t names < <(awk 'FNR == 1 { name = "" }
+# The list first, so that awk's own failure stops the script.
+list=$(awk 'FNR == 1 { name = "" }
 	/^func / { name = ""; if ($0 ~ /^func Test[A-Za-z0-9_]*\(/) { name = $2; sub(/\(.*/, "", name) } }
 	/heavyState\(/ && !/^func heavyState/ {
 		if (name == "") { print "state-heavy: heavyState called outside a Test function in " FILENAME > "/dev/stderr"; exit 2 }
 		print name
 	}' vault/*_test.go | sort -u)
+mapfile -t names <<<"$list"
+[ -n "$list" ] || names=()
 if [ "${#names[@]}" -eq 0 ]; then
 	echo "state-heavy: no test calls heavyState" >&2
 	exit 1

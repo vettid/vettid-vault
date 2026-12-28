@@ -328,6 +328,9 @@ type MailboxCollect struct {
 	Settled   time.Time `json:"settled,omitzero"`
 	SettleAt  time.Time `json:"settle_at,omitzero"`
 	SettleTop string    `json:"settle_top,omitempty"`
+	// Top is the highest msg_id processed from the mailbox: a collect is
+	// not settled while LastMsgID is below it (Done may have let it go).
+	Top string `json:"top,omitempty"`
 }
 
 // PendingRelay is a relay key stored before the relay's rotate (§3.4 step

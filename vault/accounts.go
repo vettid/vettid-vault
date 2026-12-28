@@ -136,7 +136,7 @@ var fieldAccount = map[string]Account{
 	"recovery_attempts": AcctOwn, "recovery_used": AcctOwn, "recovered_generation": AcctOwn,
 	"recovered_attempt": AcctOwn, "recovery_counter_notice": AcctOwn, "pending_unlink": AcctOwn,
 	"held_key_rotation": AcctOwn, "recovered_signer": AcctOwn, "kept_signer": AcctOwn,
-	"pending_succeed": AcctOwn, "present_pending": AcctOwn,
+	"pending_succeed": AcctOwn, "present_pending": AcctOwn, "kept_begun": AcctOwn,
 }
 
 // splitFields are split entry by entry (accountsSplit).

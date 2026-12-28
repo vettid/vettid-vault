@@ -1915,6 +1915,10 @@ func (m *Manager) auditPeer(now time.Time, event, peer, ref string, conn bool) {
 // prune drops expired dedupe, response-cache and ephemeral entries.
 func (m *Manager) prune() {
 	now := m.now()
+	// §3.4.2 RK14 step 2: the record begins with what §8.2 holds, before
+	// §8.2's first prune can forget any of it (the first write after an
+	// upgrade, at the unlock).
+	m.keptStart(now)
 	for k, t := range m.st.SeenMsgIDs {
 		if now.Sub(t) > DedupeRetention {
 			delete(m.st.SeenMsgIDs, k)

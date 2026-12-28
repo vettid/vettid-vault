@@ -229,6 +229,9 @@ func (m *Manager) noteDrained(mailbox string, got, held map[string]bool, now tim
 func (r *MailboxCollect) processed(id string) {
 	r.Unprocessed = removeID(r.Unprocessed, id)
 	delete(r.GivenAt, id)
+	if r.Top == "" || msgIDBefore(r.Top, id) {
+		r.Top = id
+	}
 	if r.LastMsgID == "" || msgIDBefore(r.LastMsgID, id) {
 		r.Done, _ = insertID(r.Done, id)
 	}

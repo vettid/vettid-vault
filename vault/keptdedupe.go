@@ -136,11 +136,21 @@ func aboveLast(last, msgID string) bool {
 	return last == "" || msgIDBefore(strings.ToUpper(last), strings.ToUpper(msgID))
 }
 
+// addIn records that k came under msgID from mailbox: one msg_id per
+// mailbox, the highest (a mailbox keeps k while any of its msg_ids there is
+// above last_msg_id, so while the highest is), so that copies do not grow
+// the record.
 func (k *KeptID) addIn(mailbox, msgID string) {
-	in := KeptIn{Mailbox: mailbox, MsgID: strings.ToUpper(msgID)}
-	if !slices.Contains(k.In, in) {
-		k.In = append(k.In, in)
+	msgID = strings.ToUpper(msgID)
+	for i := range k.In {
+		if k.In[i].Mailbox == mailbox {
+			if msgIDBefore(k.In[i].MsgID, msgID) {
+				k.In[i].MsgID = msgID
+			}
+			return
+		}
 	}
+	k.In = append(k.In, KeptIn{Mailbox: mailbox, MsgID: msgID})
 }
 
 // keptDup reports whether inner id id from p is a copy by RK14 step 2's
@@ -235,6 +245,19 @@ func (m *Manager) keptTick(p *Peer, now time.Time) {
 	}
 	bs := m.keptMailboxes(p)
 	for id, k := range p.DedupeKept {
+		// The msg_ids no mailbox needs go first, within §8.2's window too.
+		in := k.In[:0]
+		for _, x := range k.In {
+			if slices.ContainsFunc(bs, func(b keptMailbox) bool { return b.mailbox == x.Mailbox && aboveLast(b.last, x.MsgID) }) {
+				in = append(in, x)
+			}
+		}
+		if len(in) != len(k.In) {
+			k.In, m.dirty = in, true
+		}
+		if len(k.In) == 0 {
+			k.In = nil
+		}
 		if now.Sub(k.At) <= SeenInnerRetention {
 			continue // within §8.2's own window
 		}
@@ -248,19 +271,6 @@ func (m *Manager) keptTick(p *Peer, now time.Time) {
 		if !kept {
 			delete(p.DedupeKept, id)
 			m.dirty = true
-			continue
-		}
-		in := k.In[:0]
-		for _, x := range k.In {
-			if slices.ContainsFunc(bs, func(b keptMailbox) bool { return b.mailbox == x.Mailbox && aboveLast(b.last, x.MsgID) }) {
-				in = append(in, x)
-			}
-		}
-		if len(in) != len(k.In) {
-			k.In, m.dirty = in, true
-		}
-		if len(k.In) == 0 {
-			k.In = nil
 		}
 	}
 	m.keptCap(p, now)
@@ -373,14 +383,22 @@ func (m *Manager) keptBegin() {
 	m.st.KeptBegun, m.dirty = true, true
 }
 
-// keptTicks runs keptTick for every connection, after beginning the record
-// and reading any earlier release's records.
-func (m *Manager) keptTicks(now time.Time) {
+// keptStart begins the record and reads any earlier release's records,
+// once.
+func (m *Manager) keptStart(now time.Time) {
+	if !keptRecord {
+		return // (a test: a release without the record)
+	}
 	m.keptBegin()
 	m.keptFromAbove(&m.st.Relay.Collect, m.st.Relay.Mailbox, now)
 	for i := range m.st.Relay.Old {
 		m.keptFromAbove(&m.st.Relay.Old[i].Collect, m.st.Relay.Old[i].Mailbox, now)
 	}
+}
+
+// keptTicks runs keptTick for every connection, after keptStart.
+func (m *Manager) keptTicks(now time.Time) {
+	m.keptStart(now)
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		if p := m.st.Connections[id]; p != nil {
 			m.keptTick(p, now)
@@ -409,13 +427,15 @@ func (r *MailboxCollect) settleCandidate(start time.Time, got []string) {
 // trySettle records the candidate collect as the last settled one if it
 // now is: nothing from the mailbox open (nothing given unprocessed, no
 // ceiling), last_msg_id the highest msg_id processed (nothing processed
-// above it), and at or past the highest msg_id the collect gave. Not after
+// above it: neither in Done nor Top, which Done may have let go past its
+// bound), and at or past the highest msg_id the collect gave. Not after
 // the mailbox's stop.
 func (r *MailboxCollect) trySettle() {
 	if r.SettleAt.IsZero() || !r.Stopped.IsZero() {
 		return
 	}
-	if len(r.Unprocessed) > 0 || r.Ceiling != "" || len(r.Done) > 0 || r.LastMsgID == "" || aboveLast(r.LastMsgID, r.SettleTop) {
+	if len(r.Unprocessed) > 0 || r.Ceiling != "" || len(r.Done) > 0 || r.LastMsgID == "" || aboveLast(r.LastMsgID, r.SettleTop) ||
+		r.Top != "" && aboveLast(r.LastMsgID, r.Top) {
 		return
 	}
 	if r.SettleAt.After(r.Settled) {

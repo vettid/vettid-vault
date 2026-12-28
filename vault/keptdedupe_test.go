@@ -692,3 +692,41 @@ func TestKeptWithinTheKeepMarks(t *testing.T) {
 		t.Fatal("the oldest mark's id stayed")
 	}
 }
+
+// §3.4.2 RK14 step 2 (0.101.8): a kept id is counted with room for two of
+// P's mailboxes, so the rotation that adds the second changes no
+// contact's measure; only a third live mailbox (a second rotation while
+// the old one is still collected, the member's own doing) grows each id
+// by one msg_id.
+func TestKeptMailboxAddedChangesNoMeasure(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	id := firstConn0(b.m)
+	p := b.m.st.Connections[id]
+	at := keptAt(b.m.now())
+	p.DedupeKept = map[string]*KeptID{}
+	const ids = 300
+	for i := range ids {
+		p.DedupeKept[fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8S%04d", i)] = &KeptID{At: at}
+	}
+	measure := func() (conn, contact int) {
+		b.m.dirty = true
+		if err := b.m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		return b.m.size.conn[id], b.m.acctContact(id)
+	}
+	c1, k1 := measure()
+	mb := b.m.st.Relay.Mailbox
+	b.m.st.Relay.Old = append(b.m.st.Relay.Old, OldRelayKey{Mailbox: strings.Repeat("o", len(mb))})
+	c2, k2 := measure()
+	if c2 != c1 || k2 != k1 {
+		t.Fatalf("a second mailbox moved the contact's measure: quarter %+d, share %+d", c2-c1, k2-k1)
+	}
+	b.m.st.Relay.Old = append(b.m.st.Relay.Old, OldRelayKey{Mailbox: strings.Repeat("q", len(mb))})
+	c3, _ := measure()
+	if want := ids * (keptInGrowth + len(mb) + keptMsgIDLength); c3-c2 != want {
+		t.Fatalf("a third mailbox grew the measure by %d, want %d (one msg_id an id)", c3-c2, want)
+	}
+}

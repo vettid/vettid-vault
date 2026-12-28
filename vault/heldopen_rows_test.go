@@ -508,3 +508,30 @@ func TestHeldOpenLeftBeforeDroppedAndFiled(t *testing.T) {
 		t.Fatalf("History kinds %v, want one drop.held_open", kinds)
 	}
 }
+
+// §8.2, row 5: an ephemeral message that finds no room in this write is
+// acked and dropped, never left open; a durable one in the same state is
+// held back for room (left open to the next write).
+func TestEphemeralNeverHeldBackForRoom(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x96)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections[td.peer.ID]
+	now := d.m.now()
+	d.m.opt.StateLimit = 1 << 20
+	for _, eph := range []bool{true, false} {
+		d.m.size.grown = d.m.stateLimit() // all of it taken since the last write: only the estimate says no
+		delete(d.m.heldBack, p.ID)
+		in := &envelope.Inner{ID: ulidAt(t, now), Type: "x.budget", TS: now, Body: []byte(`{}`)}
+		disp, done := d.m.gateIn(p, in, nil, make([]byte, 400), eph, now)
+		switch {
+		case !done:
+			t.Fatalf("ephemeral %v: admitted with no room", eph)
+		case eph && disp.leftOpen():
+			t.Fatalf("an ephemeral message left open (%s) for room", openReasons[disp])
+		case !eph && disp != openForRoom:
+			t.Fatalf("a durable message %v, want held back for room", disp)
+		}
+	}
+}

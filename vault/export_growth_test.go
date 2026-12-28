@@ -126,23 +126,3 @@ func (o *OutcomePair) OwnRoom(s int) bool {
 	ok, _, _ := m.stateRoomLater("", m.stateInCostN(400)+OutcomeMessageBytes)
 	return ok
 }
-
-// OwnQuarterCountsGrowth reports, for side s's connection, whether the
-// quarter check counts what its part can still gain: with the limit set
-// so that the quarter sits one byte below the measured part, it is past
-// the quarter; and the growth it reports.
-func (o *OutcomePair) OwnQuarterCountsGrowth(s int) (past bool, growth int) {
-	m := o.f.m(s)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	id := o.f.id[s]
-	for _, f := range m.features {
-		if cg, ok := f.(ConnGrower); ok {
-			growth += cg.ConnGrowth()[id]
-		}
-	}
-	m.opt.StateLimit = 4 * (m.size.conn[id] - growth/2)
-	past = m.connPastQuarter(id)
-	m.opt.StateLimit = 0
-	return past, growth
-}

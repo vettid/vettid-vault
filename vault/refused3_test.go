@@ -211,3 +211,37 @@ func TestReceiptPastTheQuarterWaitsForTheWrite(t *testing.T) {
 		t.Fatalf("after the write: %v, want one delivered", k)
 	}
 }
+
+// growthFake reports a fixed growth for one connection (ConnGrower).
+type growthFake struct {
+	outOnly
+	conn string
+	n    int
+}
+
+func (g *growthFake) ConnGrowth() map[string]int { return map[string]int{g.conn: g.n} }
+
+// What a feature reports its connection's part can still gain is counted
+// in the measure as if stored: in the quarter's check, the contact's share
+// of content and the vault's use, each by exactly that much.
+func TestMeasureCountsReportedGrowth(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	id := firstConn0(b.m)
+	g := &growthFake{outOnly: outOnly{newOutFake()}, conn: id}
+	b.m.addFeature(g)
+	measure := func(n int) (conn, contact, used int) {
+		g.n = n
+		b.m.dirty = true
+		if err := b.m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		return b.m.size.conn[id], b.m.acctContact(id), b.m.stateUsed()
+	}
+	c0, k0, u0 := measure(0)
+	c1, k1, u1 := measure(5000)
+	if c1-c0 != 5000 || k1-k0 != 5000 || u1-u0 != 5000 {
+		t.Fatalf("growth 5000 counted: quarter's measure %+d, contact's share %+d, use %+d", c1-c0, k1-k0, u1-u0)
+	}
+}

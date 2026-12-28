@@ -1,0 +1,405 @@
+package vault
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/strictjson"
+)
+
+// §8.2 "Why a message is left open", rows 4 and 6, driven through
+// ProcessBatch to the limit: a contact keeps one of its messages held back
+// for room at every round (the member frees the room each time, and each
+// batch brings the one held before and two new ones), so the mailbox never
+// goes without one open. "A mailbox held open"'s clock reaches OpenLimit
+// from those rounds alone. Past it nothing is held back: a message with no
+// room in the write is refused at once and its sender told; one with room
+// is stored and delivered as always.
+func TestHeldOpenRoomRowsDrivenToTheLimit(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	sink := &msgSink{}
+	b.m.mu.Lock()
+	b.m.addFeature(sink)
+	b.m.addFeature(outOnly{newOutFake()})
+	id := firstConn0(b.m)
+	// Rounds 3 h apart: with a long-poll wait of an hour, the clock's gap
+	// (four of them) and the relay's giving again (its lease and one)
+	// span them, so 16 days take some 130 rounds.
+	b.m.opt.PollWait = time.Hour
+	t0 := b.m.now()
+	clk := t0
+	b.m.now = func() time.Time { return clk }
+	b.m.mu.Unlock()
+	a.m.mu.Lock()
+	a.m.now = func() time.Time { return clk }
+	a.m.mu.Unlock()
+	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
+
+	n := 0
+	send := func() string {
+		a.m.mu.Lock()
+		defer a.m.mu.Unlock()
+		n++
+		mid := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R%06d", n)
+		body := strictjson.NewBuilder().String("message_id", mid).String("text", strings.Repeat("a", 2000)).String("sent_at", envelope.FormatTS(clk)).Bytes()
+		for _, p := range a.m.st.Connections {
+			a.m.sendTo(p, "message.deliver", body, clk)
+		}
+		return mid
+	}
+	// Room for one such message after the member's deletions, not two.
+	var pending []srDep
+	b.m.mu.Lock()
+	b.m.opt.StateLimit = 1 << 30
+	b.m.mu.Unlock()
+	one := func() int { // what one message.deliver takes at the gate
+		send()
+		deps := srTake(t, a, b)
+		b.m.mu.Lock()
+		defer b.m.mu.Unlock()
+		return b.m.stateInCost(deps[0].payload) + b.m.keptCost(strings.Repeat("0", 26))
+	}()
+	b.m.mu.Lock()
+	b.m.opt.StateLimit = 4 * (b.m.size.conn[id] + one + one/2)
+	b.m.mu.Unlock()
+
+	receipts := map[string][]string{}
+	try, heldPast, refusedPast, deliveredPast := 0, 0, 0, 0
+	sawWhy := map[disposition]bool{}
+	past := false
+	for {
+		try++
+		if try > 400 {
+			t.Fatal("the clock never reached OpenLimit")
+		}
+		clk = clk.Add(3 * time.Hour)
+		b.m.mu.Lock()
+		sink.sizes, sink.ids = nil, nil // the member deletes what was stored: room again
+		b.m.dirty = true
+		if err := b.m.persist(context.Background(), false); err != nil {
+			b.m.mu.Unlock()
+			t.Fatal(err)
+		}
+		// The contact's marks and kept ids grow every round: room for one
+		// message past them, not two (the limit follows them).
+		b.m.opt.StateLimit = 4 * (b.m.size.conn[id] + one + one/2)
+		past = b.m.openTooLong(b.m.st.Relay.Mailbox)
+		b.m.mu.Unlock()
+		send()
+		send()
+		pending = append(pending, srTake(t, a, b)...)
+		var msgs []Message
+		for i, d := range pending {
+			msgs = append(msgs, Message{MsgID: fmt.Sprintf("t%06d-%d", try, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
+		}
+		c := &fakeCollector{}
+		if err := b.m.ProcessBatch(context.Background(), c, msgs); err != nil {
+			t.Fatal(err)
+		}
+		acked := map[string]bool{}
+		for _, x := range c.acked {
+			acked[x] = true
+		}
+		var left []srDep
+		for i, d := range pending {
+			if !acked[msgs[i].MsgID] {
+				left = append(left, d)
+			}
+		}
+		b.m.mu.Lock()
+		for _, o := range b.m.obls {
+			sawWhy[o.why] = true
+		}
+		pastNow := b.m.openTooLong(b.m.st.Relay.Mailbox) // the batch's housekeeping may have reached it
+		b.m.mu.Unlock()
+		pending = left
+		for _, in := range openAt(t, a, srTake(t, b, a)) {
+			if in.Type == "message.receipt" {
+				rid, kind := receiptIDKind(in.Body)
+				receipts[rid] = append(receipts[rid], kind)
+				if past {
+					switch kind {
+					case "refused":
+						refusedPast++
+					case "delivered":
+						deliveredPast++
+					}
+				}
+			}
+		}
+		if past {
+			heldPast += len(left)
+			if try%8 == 0 { // some rounds past the limit
+				break
+			}
+		} else if len(left) == 0 && !pastNow {
+			t.Fatalf("round %d: nothing held back before the limit", try)
+		}
+	}
+	if !sawWhy[openForRoom] || !sawWhy[openBehindHeld] {
+		t.Fatalf("rows 4 and 6 not both seen: %v", sawWhy)
+	}
+	if heldPast != 0 || refusedPast == 0 || deliveredPast == 0 {
+		t.Fatalf("past the limit: %d held back, %d refused, %d delivered; want 0, some, some", heldPast, refusedPast, deliveredPast)
+	}
+	for rid, ks := range receipts {
+		if len(ks) != 1 {
+			t.Fatalf("%s: receipts %v, want exactly one", rid, ks)
+		}
+	}
+	t.Logf("%d rounds (%v of the clock) to the limit", try, clk.Sub(t0))
+}
+
+// §8.2 "Why a message is left open", row 7, driven through ProcessBatch to
+// the limit: a desktop's requests to be held, two a round, with room for
+// one hold (the member decides the held ones each round), so the second
+// finds no room in that write and is left open, every round. They are
+// block.add, which the gate always admits (keep): otherwise the gate,
+// which takes more than the hold, holds a request back first (row 4). The clock
+// reaches OpenLimit; past it a request with no room to be held is
+// answered limit at once (holdFull), never left open.
+func TestHeldOpenHoldRoomDrivenToTheLimit(t *testing.T) {
+	d := newDevFixture(t)
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x94)
+	clk := d.m.now()
+	t0 := clk
+	d.m.mu.Lock()
+	d.m.now = func() time.Time { return clk }
+	d.m.opt.PollWait = time.Hour // rounds 3 h apart (as TestHeldOpenRoomRowsDrivenToTheLimit)
+	desk.peer.Access = &AccessSession{ID: "s", Expires: clk.Add(60 * 24 * time.Hour)}
+	d.m.mu.Unlock()
+	body := []byte(`{"connection_id":"c9","note":"` + strings.Repeat("a", 3000) + `"}`)
+	seq := 0
+	seal := func() Message {
+		seq++
+		id, _ := envelope.NewULID(clk)
+		raw, err := desk.ep.Seal(&envelope.Inner{ID: id, Type: "block.add", TS: clk, Body: body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return Message{MsgID: fmt.Sprintf("h%06d", seq), Sender: relayauth.EncodeKey(desk.peer.Relay.PK), Payload: raw}
+	}
+	var pending []Message
+	limited, sawHold := 0, false
+	for try := 1; ; try++ {
+		if try > 400 {
+			t.Fatal("the clock never reached OpenLimit")
+		}
+		clk = clk.Add(3 * time.Hour)
+		d.m.mu.Lock()
+		for id := range d.m.st.Held {
+			delete(d.m.st.Held, id) // the member decided the held ones: room again
+		}
+		d.m.dirty = true
+		if err := d.m.persist(context.Background(), false); err != nil {
+			d.m.mu.Unlock()
+			t.Fatal(err)
+		}
+		held := d.m.stateInCostN(len(body)+200) + stateMarkCost
+		d.m.opt.StateLimit = 1 << 20
+		d.m.size.used = d.m.opt.StateLimit + stateAllReserve - held - held/2 // the reserve with room for one hold, not two
+		past := d.m.openTooLong(d.m.st.Relay.Mailbox)
+		d.m.mu.Unlock()
+		pending = append(pending, seal(), seal())
+		c := &fakeCollector{}
+		if err := d.m.ProcessBatch(context.Background(), c, pending); err != nil {
+			t.Fatal(err)
+		}
+		acked := map[string]bool{}
+		for _, x := range c.acked {
+			acked[x] = true
+		}
+		var left []Message
+		for _, m := range pending {
+			if !acked[m.MsgID] {
+				left = append(left, m)
+			}
+		}
+		d.m.mu.Lock()
+		for _, o := range d.m.obls {
+			sawHold = sawHold || o.why == openHoldRoom
+		}
+		pastNow := d.m.openTooLong(d.m.st.Relay.Mailbox)
+		d.m.mu.Unlock()
+		pending = left
+		if past {
+			if len(left) != 0 {
+				t.Fatalf("round %d, past the limit: %d left open", try, len(left))
+			}
+			for _, r := range d.responsesOf(desk) {
+				if r.Error != nil && r.Error.Code == "limit" {
+					limited++
+				}
+			}
+			if try%4 == 0 {
+				break
+			}
+			continue
+		}
+		if len(left) == 0 && !pastNow {
+			t.Fatalf("round %d: nothing left open for its hold's room before the limit", try)
+		}
+	}
+	if !sawHold || limited == 0 {
+		t.Fatalf("row 7 seen %v; past the limit %d answered limit", sawHold, limited)
+	}
+	t.Logf("%v of the clock to the limit", clk.Sub(t0))
+}
+
+// responsesOf is responses for device td: the deposits its epoch opens.
+func (d *devFixture) responsesOf(td *tdev) []*envelope.Inner {
+	var out []*envelope.Inner
+	d.relay.mu.Lock()
+	defer d.relay.mu.Unlock()
+	for _, dep := range d.relay.deposits {
+		env, err := envelope.Parse(dep.payload)
+		if err != nil || env.Mode() != envelope.ModeSession {
+			continue
+		}
+		var kr handshake.Keyring
+		kr.Activate(td.ep, time.Now())
+		if in, _, err := kr.Open(env, time.Now()); err == nil {
+			out = append(out, in)
+		}
+	}
+	d.relay.deposits = nil
+	return out
+}
+
+// §8.2 "Why a message is left open", row 1, driven through ProcessBatch to
+// the limit: a contact that keeps a rekey going whose hs.fin it holds back
+// (another when the last one's answer ends), sending a new message under
+// the new epoch every round; each is left open and given
+// again by the relay until it is processed. The clock reaches OpenLimit
+// from those rounds alone; past it every such message is dropped
+// (drop.held_open), those left open before included when they come again
+// (point 5: before a restart and after it alike); the hs.fin then
+// finishes the rekey, and the next message is handled.
+func TestHeldOpenEpochRowDrivenToTheLimit(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	f.do(1, func(m *Manager, _ *Peer) { m.opt.PollWait = time.Hour }) // rounds 3 h apart
+	d0 := f.d[0]
+	var fin []stubDeposit
+	// rekey starts one and holds its hs.fin back; its answer at side 1
+	// lasts about 16 days, so a contact that keeps the mailbox held open
+	// starts another when it ends.
+	rekey := func() {
+		// Side 0 plays the contact: it lets its last rekey go (as a vault
+		// whose answer ended does, crossing) and starts another.
+		f.do(0, func(m *Manager, p *Peer) {
+			for id, og := range m.st.Outgoing {
+				if og.PeerID == p.ID {
+					m.abandonOutgoing(id, f.clk)
+				}
+			}
+			m.abandonPending(p, "test", false, f.clk)
+		})
+		f.rekey(0)
+		f.deliver(0, 1, kHSInit)
+		f.deliver(1, 0, kHSResp)
+		d0.relay.mu.Lock()
+		kept := d0.relay.deposits[:0]
+		fin = nil
+		for _, dep := range d0.relay.deposits {
+			if dep.mailbox == f.m(1).st.Relay.Mailbox {
+				fin = append(fin, dep)
+				continue
+			}
+			kept = append(kept, dep)
+		}
+		d0.relay.deposits = kept
+		d0.relay.mu.Unlock()
+		if len(fin) != 1 {
+			t.Fatalf("setup: %d deposits after the hs.resp, want the hs.fin", len(fin))
+		}
+	}
+	rekey()
+	pk0 := relayauth.EncodeKey(f.m(0).keys.relay.Public().(ed25519.PublicKey))
+	jti := ""
+	if c, err := relayauth.ParseToken(fin[0].token, f.m(1).keys.relay.Public().(ed25519.PublicKey)); err == nil {
+		jti = c.Jti
+	}
+	var open []Message // given and not yet acked: the relay gives them again
+	t0 := f.clk
+	restarted := false
+	for round := 1; ; round++ {
+		if round > 400 {
+			t.Fatal("the clock never reached OpenLimit")
+		}
+		f.clk = f.clk.Add(3 * time.Hour)
+		answered := false
+		f.do(1, func(m *Manager, _ *Peer) { answered = len(m.st.Awaiting) > 0 })
+		if !answered {
+			rekey() // the last one's answer ended: another
+		}
+		f.do(0, func(m *Manager, p *Peer) {
+			ep := m.sessions[p.ID].Pending()
+			if ep == nil {
+				t.Fatal("setup: no pending epoch")
+			}
+			id, _ := envelope.NewULID(f.clk)
+			raw, err := ep.Seal(&envelope.Inner{ID: id, Type: "test.note", TS: f.clk, Body: []byte(fmt.Sprintf(`{"n":"early-%d"}`, round))})
+			if err != nil {
+				t.Fatal(err)
+			}
+			open = append(open, Message{MsgID: fmt.Sprintf("early%04d", round), Sender: pk0, JTI: jti, Payload: raw})
+		})
+		if err := f.d[1].batch(open); err != nil {
+			t.Fatal(err)
+		}
+		var still []Message
+		past := false
+		f.do(1, func(m *Manager, _ *Peer) {
+			for _, msg := range open {
+				if _, ok := m.leftFor[msg.MsgID]; ok {
+					still = append(still, msg)
+				}
+			}
+			past = m.openTooLong(m.st.Relay.Mailbox)
+		})
+		if !past && len(still) == 0 {
+			answered := false
+			f.do(1, func(m *Manager, _ *Peer) { answered = len(m.st.Awaiting) > 0 })
+			if answered {
+				t.Fatalf("round %d: nothing left open before the limit", round)
+			}
+			rekey() // its answer ended in this round's housekeeping: another
+			continue
+		}
+		open = still
+		if past {
+			if !restarted {
+				f.restart(1) // what was left open before comes again after a restart: the same answer
+				f.do(1, func(m *Manager, _ *Peer) { m.opt.PollWait = time.Hour })
+				restarted = true
+				continue
+			}
+			if len(open) != 0 {
+				t.Fatalf("round %d, past the limit: %d still left open", round, len(open))
+			}
+			break
+		}
+	}
+	if heldOpenDrops(f.m(1)) == 0 {
+		t.Fatal("nothing dropped past the limit")
+	}
+	t.Logf("%v of the clock to the limit", f.clk.Sub(t0))
+	d0.relay.mu.Lock()
+	d0.relay.deposits = append(d0.relay.deposits, fin...)
+	d0.relay.mu.Unlock()
+	f.deliver(0, 1, kAny)
+	f.deliver(1, 0, kAny)
+	if !f.sameEpoch() || f.p(0).Pending != nil {
+		f.dump()
+		t.Fatal("the rekey did not finish after the drops")
+	}
+	f.talks()
+}

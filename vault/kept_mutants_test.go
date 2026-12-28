@@ -325,3 +325,38 @@ func TestKeptHeldPlaintextEndsByItsTS(t *testing.T) {
 		}
 	})
 }
+
+// A copy dropped is recorded whatever happens to its answer: one whose
+// kept answer the copy's bucket cannot pay for (rate_limited) still has
+// its copy time and msg_id written.
+func TestKeptCopyRecordedWhenItsAnswerIsRateLimited(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		reg := m.registry["message.receipt"]
+		defer func() { m.registry["message.receipt"] = reg }()
+		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { return nil, nil })}
+		p := m.peer(c)
+		mb := m.st.Relay.Mailbox
+		r := &m.st.Relay.Collect
+		*r = MailboxCollect{}
+		body := []byte(`{"message_id":"m-2","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
+		at := m.now()
+		in := &envelope.Inner{ID: ulidAt(t, at), Type: "message.receipt", TS: at, Body: body}
+		m1, m2 := ulidAt(t, at.Add(-2*time.Hour)), ulidAt(t, at.Add(-time.Hour))
+		m.msgID, m.msgMailbox = m1, mb
+		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at)
+		r.LastMsgID = m1
+		m.st.Responses[c+"|"+in.ID] = CachedResponse{Inner: []byte("x"), Expires: at.Add(time.Hour)} // an answer kept for it
+		b := m.rateBucket(c, at)
+		b.msg, b.rcpt, b.upk = 0, 0, 0 // nothing left to pay for the answer again
+		at2 := at.Add(1500 * time.Millisecond)
+		m.msgID = m2
+		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at2)
+		m.msgID, m.msgMailbox = "", ""
+		k := p.DedupeKept[in.ID]
+		if k == nil || !k.Copy.Equal(keptAt(at2)) || len(k.In) != 1 || k.In[0] != (KeptIn{Mailbox: mb, MsgID: m2}) {
+			t.Fatalf("a copy whose answer was rate-limited was not recorded: %+v", k)
+		}
+	})
+}

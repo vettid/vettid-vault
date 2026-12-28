@@ -749,3 +749,26 @@ func TestSendRefusedForRoomIsALimit(t *testing.T) {
 		}
 	}
 }
+
+// §3.4.2 RK14 step 2 (0.101.8): a receipt's id is not kept past §8.2's 16
+// days, because a copy of a refused receipt that comes again after them
+// (sealed again, the same inner id, a fresh ts) changes nothing: the real
+// feature, asked again for the same message 17 days on, stores, tells and
+// sends nothing.
+func TestOutcomeRefusedReplayedPastTheWindow(t *testing.T) {
+	now := time.Now().UTC()
+	f, h := New(), &keptHost{}
+	f.convs["c1"] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R11", Dir: DirOut, SentAt: now}}
+	m := f.convs["c1"][0]
+	if !f.OutcomeRefused(vault.NewSession(context.Background(), h, vault.PeerInfo{}, now, nil), "c1", m.ID, false) {
+		t.Fatal("setup: refused not stored")
+	}
+	h.Reset()
+	later := now.Add(17 * 24 * time.Hour)
+	if f.OutcomeRefused(vault.NewSession(context.Background(), h, vault.PeerInfo{}, later, nil), "c1", m.ID, true) {
+		t.Fatal("the replay stored refused again")
+	}
+	if m.Outcome != vault.OutcomeRefused || len(h.Sent) != 0 || len(h.Activities) != 0 {
+		t.Fatalf("the replay changed something: outcome %q, %d sent, %d activities", m.Outcome, len(h.Sent), len(h.Activities))
+	}
+}

@@ -479,3 +479,32 @@ func TestOpenReasonsAreTheTable(t *testing.T) {
 		t.Errorf("§8.2's table has a row %q the code does not", n)
 	}
 }
+
+// Past the limit, a new_epoch message left open before is dropped when it
+// comes again (point 5, without a restart), and History files it as
+// drop.held_open (the activity's kind, not only the audit event).
+func TestHeldOpenLeftBeforeDroppedAndFiled(t *testing.T) {
+	d := newDevFixture(t)
+	sink := sinkOf(d)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	leftOpenEpoch(d.m, "g1", now)
+	if _, ok := d.m.leftFor["g1"]; !ok {
+		t.Fatal("setup: not left open")
+	}
+	d.m.st.Relay.Collect.OpenFor = OpenLimit
+	d.m.msgID = "g1"
+	again := d.m.leaveForRedelivery(leftRule{answer: "aw-g1", epoch: true}, "c1", true, now)
+	d.m.msgID = ""
+	if again {
+		t.Fatal("past the limit, a message left open before was left open again")
+	}
+	kinds := map[string]int{}
+	for _, a := range sink.got {
+		kinds[a.Kind]++
+	}
+	if kinds["drop.held_open"] != 1 || kinds["drop.drop.held_open"] != 0 {
+		t.Fatalf("History kinds %v, want one drop.held_open", kinds)
+	}
+}

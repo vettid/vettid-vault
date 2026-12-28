@@ -762,6 +762,19 @@ func sbFlood(t *testing.T, d *devFixture, td *tdev, typ string, n int) {
 // limit and a small margin; then a lock and an unlock still commit.
 func TestStateFloodAtTheLimit(t *testing.T) {
 	heavyState(t)
+	floodAtTheLimit(t, 10000, 2500)
+}
+
+// The flood at the limit, short, under -race too: the manager's own loop
+// runs beside the requests.
+func TestStateFloodAtTheLimitShort(t *testing.T) {
+	floodAtTheLimit(t, 400, 60)
+}
+
+// floodAtTheLimit sends own reads from the member's device and each of
+// several kinds n from an agent to a vault at its limit.
+func floodAtTheLimit(t *testing.T, own, each int) {
+	t.Helper()
 	d := newDevFixture(t)
 	ag := d.addDevice(t, "agent1", KindAgent, 0x70)
 	ss := &sizeStore{Store: d.store}
@@ -776,9 +789,9 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 	d.m.mu.Unlock()
 	const margin = stateConnReserve + 64<<10 // the agent's session and token requests use its reserve
 	ss.max = ss.last() + margin
-	sbFlood(t, d, d.self(), "vault.status", 10000)
+	sbFlood(t, d, d.self(), "vault.status", own)
 	for _, typ := range []string{"vault.status", "settings.set", "item.put", "x.unknown", "device.session.request", "device.session.end", "relay.token.refresh"} {
-		sbFlood(t, d, ag, typ, 2500)
+		sbFlood(t, d, ag, typ, each)
 	}
 	if len(ss.refused) != 0 {
 		t.Fatalf("%d writes refused: the state passed the limit by more than %d", len(ss.refused), margin)

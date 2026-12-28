@@ -644,7 +644,7 @@ func TestOutcomeTimesToTheMillisecond(t *testing.T) {
 	h.Conns = map[string]vault.PeerInfo{"c1": {ID: "c1"}}
 	f.convs["c1"] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0M01", Dir: DirOut, Text: "x", SentAt: at.Add(-40 * 24 * time.Hour).Truncate(time.Millisecond)}}
 	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil)
-	f.OutcomeConfirm(s, at, nil)
+	f.OutcomeConfirm(s, at.Add(-time.Second), nil) // a through before now, with nanoseconds
 	for name, m := range map[string]map[string]time.Time{"confirmed_through": f.confirmed, "told": f.told} {
 		if v, ok := m["c1"]; !ok || v.Nanosecond()%int(time.Millisecond) != 0 {
 			t.Fatalf("%s %v (set %v): not to the millisecond", name, v, ok)

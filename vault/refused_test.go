@@ -910,7 +910,7 @@ func TestRefusedPhotoUploadReturnsNotSent(t *testing.T) {
 			CW: true, Key: make([]byte, 32), Thumb: []byte("thumbnail")}
 		m.attStart(t.Context())
 	})
-	d.m.deliver(t.Context(), d.m.att, id, []byte("the photo"), false, true)
+	d.m.deliver(t.Context(), d.m.att, id, []byte("the photo"), false, false)
 	d.withLock(func(m *Manager) {
 		for _, e := range m.st.Outbox {
 			if e.Type == TypeAttDeliver && !e.Done {
@@ -972,5 +972,26 @@ func TestMemoryReceiptAcrossAFailedWrite(t *testing.T) {
 func TestRefusedInHistory(t *testing.T) {
 	if k := auditKind("message_refused_for_room"); k != "message.refused" {
 		t.Fatalf("auditKind %q", k)
+	}
+}
+
+// The refused receipt sendRefused makes waits for the write that stores
+// the drop, as a delivered one does: it does not go before one.
+func TestRefusedReceiptWaitsForTheWrite(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	b.m.addFeature(newOutFake())
+	p, now := b.m.peer(firstConn0(b.m)), b.m.now()
+	in := &envelope.Inner{ID: "01JB2Z6V9K3M4N5P6Q7V000301", Type: "message.deliver", TS: now,
+		Body: []byte(`{"message_id":"01JB2Z6V9K3M4N5P6Q7W000301","text":"x","sent_at":"` + envelope.FormatTS(now) + `"}`)}
+	b.m.sendRefused(p, in, now)
+	if b.m.refusedSent[p.ID] != 1 {
+		b.m.mu.Unlock()
+		t.Fatal("setup: not refused")
+	}
+	b.m.dirty = false // no write since
+	b.m.mu.Unlock()
+	if n := len(openAt(t, a, srTake(t, b, a))); n != 0 {
+		t.Fatalf("%d deposits before the write that stores the drop", n)
 	}
 }

@@ -112,12 +112,14 @@ func TestEarlyReleaseRoundDrained(t *testing.T) {
 		second    Collector // a second old mailbox, already collected past x (nil: none)
 		first     Collector // collected-to behind x: its poll lets x go
 		mainShort bool
+		mainProof bool // (RELAY-PROTOCOL 0.14.3 §6.3) its latest short collect proved the mailbox drained
 		want      bool
 	}{
-		{"old short, current short", nil, &hookNext{}, true, true},
-		{"current not short", nil, &hookNext{}, false, false},
-		{"an old full batch", &backlogMailbox{msgs: full}, &hookNext{}, true, false},
-		{"no collect returned", nil, &unknownNext{}, true, false}, // gone at its poll: x waits for no one
+		{"old short, current short", nil, &hookNext{}, true, true, true},
+		{"current not short", nil, &hookNext{}, false, false, false},
+		{"current short, no proof", nil, &hookNext{}, true, false, false},
+		{"an old full batch", &backlogMailbox{msgs: full}, &hookNext{}, true, true, false},
+		{"no collect returned", nil, &unknownNext{}, true, true, false}, // gone at its poll: x waits for no one
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cur := &hookNext{}
@@ -125,7 +127,7 @@ func TestEarlyReleaseRoundDrained(t *testing.T) {
 			if tc.second != nil {
 				parts = append(parts, &collectPart{mailbox: "second", c: tc.second, to: past})
 			}
-			mainP := &collectPart{mailbox: "cur", c: cur, main: true, to: now.Add(-collectedToWindow), short: tc.mainShort, proof: tc.mainShort}
+			mainP := &collectPart{mailbox: "cur", c: cur, main: true, to: now.Add(-collectedToWindow), short: tc.mainShort, proof: tc.mainProof}
 			c := &multiCollector{parts: append(parts, mainP), from: map[string]*collectPart{"x": mainP},
 				now: func() time.Time { return now }, stopped: func(string) bool { return false },
 				given: func(string, []string) {}, gone: func(string) {},

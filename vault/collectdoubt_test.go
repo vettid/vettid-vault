@@ -328,3 +328,34 @@ func TestCollectorsArmedForProof(t *testing.T) {
 		}
 	})
 }
+
+// The collectors the vault makes are armed: the current mailbox's and
+// each old one's (getCollector, rotationCollector).
+func TestTheVaultsCollectorsAreArmed(t *testing.T) {
+	fx, _, _ := rotated(t)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	r := NewClientRelay(d.srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{23}, 32)), d.srv.Client(), fx.m.now)
+	t.Cleanup(func() { r.Close() })
+	fx.do(func(m *Manager) {
+		m.relay, m.rk.old, m.collector = r, nil, nil
+		m.opt.PollWait = 20 * time.Second
+		m.limits.VisibilityTimeoutSeconds = 300
+	})
+	c, err := fx.m.getCollector(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mc, ok := c.(*multiCollector)
+	if !ok || len(mc.parts) != 2 {
+		t.Fatalf("setup: collector %T, want the current and the old mailbox", c)
+	}
+	for _, p := range mc.parts {
+		pc, ok := p.c.(*pollCollector)
+		if !ok {
+			t.Fatalf("setup: part %s collects with %T", p.mailbox, p.c)
+		}
+		if pc.vis != 5*time.Minute {
+			t.Fatalf("part %s (current %v) not armed: vis %v", p.mailbox, p.main, pc.vis)
+		}
+	}
+}

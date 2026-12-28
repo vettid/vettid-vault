@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -442,4 +443,66 @@ func TestKeptQuarterFullOfIDsLeavesTheReserve(t *testing.T) {
 	if got := len(b.m.peer(id).DedupeKept); got != before+3 {
 		t.Fatalf("%d ids kept, want the 3,000 and the three upkeep messages'", got)
 	}
+}
+
+// Refused, never twice: one peer keeps the mailbox from settling (an open
+// message), while a connection sends until its quarter refuses it. Past
+// §8.2's 16 days, Q deposits every one of them again: each message ran
+// once, or was refused and runs at most once now; none runs twice.
+func TestKeptRefusedNeverTwice(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		ran := map[string]int{}
+		reg := m.registry["message.deliver"]
+		defer func() { m.registry["message.deliver"] = reg }()
+		m.registry["message.deliver"] = &typeEntry{spec: TypeSpec{Type: "message.deliver", From: []string{KindConnection}},
+			handler: HandlerFunc(func(_ context.Context, _ *Session, in *envelope.Inner) (json.RawMessage, error) {
+				ran[in.ID]++
+				return nil, nil
+			})}
+		p := m.peer(c)
+		mb := m.st.Relay.Mailbox
+		base := m.now().Add(-time.Hour)
+		m.noteGiven(mb, []string{ulidAt(t, base)}) // another peer's message, left open: no settled collect
+		m.dirty = true
+		if err := m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		m.opt.StateLimit = 4 * (m.size.conn[c] + 150000) // room for some of them only
+		const n = 120
+		body := []byte(`{"text":"` + strings.Repeat("t", 1500) + `"}`)
+		var inners []*envelope.Inner
+		for i := range n {
+			at := m.now().Add(time.Duration(i) * 1100 * time.Millisecond)
+			in := &envelope.Inner{ID: ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond)), Type: "message.deliver", TS: at, Body: body}
+			m.msgID, m.msgMailbox = ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond)), mb
+			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), make([]byte, 2200), nil, at)
+			inners = append(inners, in)
+			if i%10 == 9 {
+				m.dirty = true
+				if err := m.persist(context.Background(), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		m.msgID, m.msgMailbox = "", ""
+		first := len(ran)
+		if first == 0 || first == n {
+			t.Fatalf("setup: %d of %d ran: the quarter refused none or all", first, n)
+		}
+		later := m.now().Add(SeenInnerRetention + 24*time.Hour)
+		m.st.SeenInner = map[string]time.Time{} // §8.2 forgot them all
+		m.keptTicks(later)
+		for i, in := range inners {
+			at := later.Add(time.Duration(i) * 1100 * time.Millisecond)
+			in.TS = at // a re-deposit's fresh ts
+			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), make([]byte, 2200), nil, at)
+		}
+		for id, k := range ran {
+			if k > 1 {
+				t.Fatalf("%s ran %d times", id, k)
+			}
+		}
+		t.Logf("%d of %d ran at first, %d after the copies", first, n, len(ran))
+	})
 }

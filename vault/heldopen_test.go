@@ -2,12 +2,14 @@ package vault
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-relay/relayclient"
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
@@ -156,4 +158,67 @@ func TestHeldOpenNotAcrossALock(t *testing.T) {
 		t.Fatal("an honest message left open at the unlock was dropped")
 	}
 	d.m.msgID = ""
+}
+
+// Only what would be left open is dropped: past OpenLimit, with the
+// mailbox still held open, an established contact's ordinary messages are
+// processed at once as always; none is dropped or left open.
+func TestHeldOpenOrdinaryMessagesGoThrough(t *testing.T) {
+	d := newDevFixture(t)
+	c := &counterFeature{}
+	d.m.addFeature(c)
+	inv := d.invite(t, KindConnection, time.Hour)
+	n := newNewcomer(t, 0x63)
+	n.hsInit(t, d.m, "connection", inv.ID, "c1")
+	n.finish(t, d)
+	var pid string
+	for id := range d.m.st.Requests {
+		pid = id
+	}
+	d.sendAs(d.self(), "connection.approve", `{"pending_id":"`+pid+`"}`)
+	got := n.received(d)
+	if len(got) != 1 || got[0].Type != "connection.approved" {
+		t.Fatalf("connection.approved: %+v", got)
+	}
+	vaultPK := d.m.keys.relay.Public().(ed25519.PublicKey)
+	mint := func(q int64) string {
+		tok, err := relayclient.New(n.addr.URL, n.relay).MintToken(relayauth.EncodeKey(vaultPK), n.addr.URL,
+			relayclient.TokenOptions{TTL: 24 * time.Hour, Quota: &relayauth.Quota{Msgs: &q}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	n.send(t, d, "connection.approved", []byte(`{"token":"`+mint(PeerQuotaMsgs)+`","reconnect_token":"`+mint(4)+`"}`))
+	if len(d.m.st.Connections) != 1 {
+		t.Fatal("not active after both approvals")
+	}
+	n.tok = bodyStr(t, got[0], "token") // the vault's standing token from here on
+	d.m.mu.Lock()
+	r := &d.m.st.Relay.Collect
+	r.Unprocessed = []string{"someone-else"} // still held open by another
+	r.OpenFor = OpenLimit
+	held := d.m.openTooLong(d.m.collectedFrom())
+	d.m.mu.Unlock()
+	if !held {
+		t.Fatal("the mailbox is not past OpenLimit")
+	}
+	for range 3 {
+		n.send(t, d, "test.ring", []byte(`{}`))
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	left := 0
+	for _, ids := range d.m.leftIDs {
+		left += len(ids)
+	}
+	drops := 0
+	for _, a := range d.m.st.Audit {
+		if a.Event == "drop.held_open" {
+			drops++
+		}
+	}
+	if c.n != 3 || left != 0 || drops != 0 {
+		t.Fatalf("processed %d of 3, left open %d, dropped %d", c.n, left, drops)
+	}
 }

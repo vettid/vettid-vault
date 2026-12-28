@@ -319,3 +319,41 @@ func TestMeasureSkipsGrowthOfARemovedConnection(t *testing.T) {
 		t.Fatalf("a removed connection's growth counted: use %+d", u1-u0)
 	}
 }
+
+// The door's own path (§7.5, §8.3): the whole limit is full while the
+// contact is below its quarter. The delivered receipt the door does not
+// take waits for the write that stores its message, and goes after it.
+func TestReceiptAtTheFullLimitWaitsForTheWrite(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	p, now := b.m.peer(firstConn0(b.m)), b.m.now()
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	b.m.opt.StateLimit = b.m.stateUsed()
+	if b.m.connPastQuarter(p.ID) {
+		b.m.mu.Unlock()
+		t.Fatal("setup: the contact past its quarter")
+	}
+	if b.m.sendTo(p, "message.receipt", receiptBody("01JB2Z6V9K3M4N5P6Q7T000042", now), now) == "" {
+		b.m.mu.Unlock()
+		t.Fatal("setup: not sent")
+	}
+	b.m.mu.Unlock()
+	if k := receiptsAt(t, a, b); len(k) != 0 {
+		t.Fatalf("before the write: %v", k)
+	}
+	b.m.mu.Lock()
+	b.m.opt.StateLimit = 0
+	b.m.dirty = true
+	err := b.m.persist(context.Background(), false)
+	b.m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := receiptsAt(t, a, b); k["delivered"] != 1 {
+		t.Fatalf("after the write: %v, want one delivered", k)
+	}
+}

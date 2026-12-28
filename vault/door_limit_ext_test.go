@@ -5,6 +5,20 @@ import (
 	"testing"
 )
 
+// fill sends side 0's texts until the contact's share of content is far
+// larger than the rest of the vault, so that the whole limit keeps room
+// when the quarter is set close.
+func (x *extPair) fill(t *testing.T) {
+	t.Helper()
+	for i := range 160 {
+		x.send(t, strings.Repeat("f", 3900))
+		if i%40 == 39 {
+			x.Tick(0)
+		}
+	}
+	x.Tick(0)
+}
+
 // listed counts side 0's messages in the conversation, as message.list
 // gives them.
 func (x *extPair) listed(t *testing.T) int {
@@ -22,6 +36,7 @@ func (x *extPair) listed(t *testing.T) int {
 // does, and leaves nothing queued or stored.
 func TestDoorRefusalAnswersLimit(t *testing.T) {
 	x := newExt(t)
+	x.fill(t)
 	x.OwnDoorRoom(0, 2000)
 	n0 := x.listed(t)
 	q0, _ := x.OwnState(0)
@@ -39,6 +54,7 @@ func TestDoorRefusalAnswersLimit(t *testing.T) {
 // storage and nothing is queued or stored.
 func TestDoorRefusalAnswersLimitForAnApprovedSend(t *testing.T) {
 	x := newExt(t)
+	x.fill(t)
 	aid, req := x.HeldDesktopSend(t, 0, strings.Repeat("y", 4096))
 	x.OwnDoorRoom(0, 2000)
 	n0 := x.listed(t)

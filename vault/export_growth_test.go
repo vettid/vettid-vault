@@ -149,6 +149,9 @@ func (o *OutcomePair) OwnDoorRoom(s, room int) {
 	if m.connPastQuarter(c) || m.acctContact(c)+room > m.stateLimit()/4 {
 		o.f.t.Fatal("own setup: the door's room")
 	}
+	if m.stateUsed()+64<<10 > m.stateLimit() {
+		o.f.t.Fatalf("own setup: the whole limit has no room (used %d, limit %d): fill the contact's share first", m.stateUsed(), m.stateLimit())
+	}
 }
 
 // OwnState is side s's open outbox entries and audit rows, to see that a

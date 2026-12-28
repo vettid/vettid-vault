@@ -483,3 +483,27 @@ func TestHeldOpenClockCountsOnlyItsKind(t *testing.T) {
 	}
 	d.m.msgID = ""
 }
+
+// What another mailbox leaves open, and a message whose retention has run
+// out (the relay keeps it no more), count nothing toward a mailbox's clock.
+func TestHeldOpenClockOnlyItsMailboxAndLive(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	at := d.m.now()
+	leftOpenEpoch(d.m, "other-mb", at)
+	o := d.m.obls["other-mb"]
+	o.mailbox = "another-mailbox"
+	d.m.obls["other-mb"] = o
+	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at) {
+		t.Fatal("another mailbox's message counted for this one")
+	}
+	leftOpenEpoch(d.m, "old", at.Add(-30*24*time.Hour))
+	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at) {
+		t.Fatal("a message past its retention counted")
+	}
+	leftOpenEpoch(d.m, "live", at)
+	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at) {
+		t.Fatal("a live message of this mailbox not counted")
+	}
+}

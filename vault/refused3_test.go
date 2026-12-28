@@ -265,6 +265,7 @@ func TestReceiptMinuteFromTheReleasingWrite(t *testing.T) {
 		b.m.mu.Unlock()
 		t.Fatal(err)
 	}
+	b.m.drainOutbox(context.Background()) // still behind the reconnect, just after the write
 	n := len(b.m.volatile)
 	p.Pending = nil
 	b.m.mu.Unlock()

@@ -765,7 +765,7 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 	floodAtTheLimit(t, 10000, 2500)
 }
 
-// The flood at the limit, short, under -race too: the manager's own loop
+// The flood at the limit, short, under -race too: the attachments' loop
 // runs beside the requests.
 func TestStateFloodAtTheLimitShort(t *testing.T) {
 	floodAtTheLimit(t, 400, 60)
@@ -787,13 +787,13 @@ func floodAtTheLimit(t *testing.T, own, each int) {
 	lim := d.m.size.used
 	d.m.opt.StateLimit = lim
 	d.m.mu.Unlock()
-	// The manager's own loops (the attachments' among them) run while the
-	// requests come in, as in a vault that was started.
+	// The attachments' loop runs while the requests come in, as in a vault
+	// that was started.
 	if err := d.m.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	const margin = stateConnReserve + 64<<10 // the agent's session and token requests use its reserve
-	ss.max = ss.last() + margin
+	ss.max = lim + margin
 	sbFlood(t, d, d.self(), "vault.status", own)
 	for _, typ := range []string{"vault.status", "settings.set", "item.put", "x.unknown", "device.session.request", "device.session.end", "relay.token.refresh"} {
 		sbFlood(t, d, ag, typ, each)

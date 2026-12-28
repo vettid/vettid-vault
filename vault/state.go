@@ -331,6 +331,12 @@ type MailboxCollect struct {
 	// Top is the highest msg_id processed from the mailbox: a collect is
 	// not settled while LastMsgID is below it (Done may have let it go).
 	Top string `json:"top,omitempty"`
+	// OpenFor is how long, while the vault ran and collected, the mailbox
+	// has had messages open since it last settled (OpenSeen: when that was
+	// last counted). Past OpenLimit nothing more is left open (§3.4.2
+	// RK14 step 1, "A mailbox held open"). Zeroed at a settled collect.
+	OpenFor  time.Duration `json:"open_for,omitempty"`
+	OpenSeen time.Time     `json:"open_seen,omitzero"`
 }
 
 // PendingRelay is a relay key stored before the relay's rotate (§3.4 step

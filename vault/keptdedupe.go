@@ -350,6 +350,13 @@ func (m *Manager) keptStart(now time.Time) {
 // keptTicks runs keptTick for every connection, after keptStart.
 func (m *Manager) keptTicks(now time.Time) {
 	m.keptStart(now)
+	// Each mailbox's open time, counted while the vault runs: rounds come
+	// at least every housekeepEvery, so a longer gap is a lock or a jump.
+	gap := 4 * m.housekeepEvery()
+	m.st.Relay.Collect.openTick(now, gap)
+	for i := range m.st.Relay.Old {
+		m.st.Relay.Old[i].Collect.openTick(now, gap)
+	}
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		if p := m.st.Connections[id]; p != nil {
 			m.keptTick(p, now)
@@ -393,4 +400,39 @@ func (r *MailboxCollect) trySettle() {
 		r.Settled = r.SettleAt
 	}
 	r.SettleAt, r.SettleTop = time.Time{}, ""
+	r.OpenFor, r.OpenSeen = 0, time.Time{} // settled: the clock starts again
+}
+
+// OpenLimit is how long, counted while the vault runs and collects, a
+// mailbox may go with messages open and without a settled collect: past
+// it, nothing more of it is left open (openTooLong). Real time; not scaled.
+const OpenLimit = SeenInnerRetention
+
+// open reports whether something from the mailbox is open: given and not
+// processed, a ceiling, or processed above last_msg_id.
+func (r *MailboxCollect) open() bool {
+	return len(r.Unprocessed) > 0 || r.Ceiling != "" || len(r.Done) > 0
+}
+
+// openTick counts the time since the last tick in r's OpenFor while
+// something of it is open. A gap longer than gap (a lock, a restart, a
+// clock that jumped ahead) or a clock that went back counts nothing, so
+// that the time is the vault's own running time.
+func (r *MailboxCollect) openTick(now time.Time, gap time.Duration) {
+	if !r.open() {
+		r.OpenSeen = time.Time{}
+		return
+	}
+	if d := now.Sub(r.OpenSeen); !r.OpenSeen.IsZero() && d > 0 && d <= gap {
+		r.OpenFor += d
+	}
+	r.OpenSeen = now.UTC()
+}
+
+// openTooLong reports whether mailbox mb has been held open past OpenLimit
+// without settling: then a message that would be left open is acked and
+// dropped instead, whoever sent it, until the mailbox settles once.
+func (m *Manager) openTooLong(mb string) bool {
+	r := m.collectRec(mb)
+	return r != nil && r.OpenFor >= OpenLimit
 }

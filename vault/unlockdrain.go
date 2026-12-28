@@ -206,6 +206,12 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 		return true
 	}
 	ids := m.leftIDs[r]
+	if !ids[id] && m.openTooLong(m.collectedFrom()) {
+		// §3.4.2 RK14 step 1, "A mailbox held open": past OpenLimit
+		// without settling, nothing more is left open; acked and dropped.
+		m.auditPeer(now, "drop.held_open", peer, "", conn)
+		return false
+	}
 	if !ids[id] && len(ids) >= LeftUnackedCap {
 		at := m.now() // the cap is full: expiry judged at this admission, not at the batch's start
 		for other := range ids {

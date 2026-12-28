@@ -872,6 +872,14 @@ func attSoftReason(reason string) bool {
 	return reason == ReasonUnconfirmed || reason == ReasonUndelivered
 }
 
+// attUploadWanted reports whether an outgoing photo's finished upload is
+// still to be delivered: it is sending, or failed unconfirmed; not once the
+// contact refused it for room (0.101.4 §8.3), though a later missing may
+// make it sending again.
+func attUploadWanted(e *AttEntry) bool {
+	return e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed
+}
+
 // attSoftFailed reports whether e failed with a reason attSoftReason allows.
 func attSoftFailed(e *AttEntry) bool { return e.State == AttFailed && attSoftReason(e.Reason) }
 

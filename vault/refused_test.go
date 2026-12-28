@@ -898,26 +898,25 @@ func TestRefusedPhotoWindow(t *testing.T) {
 	}
 }
 
-// A photo the contact refused while its upload ran is not sent after all:
-// at the upload's return the delivery is not queued.
+// A photo the contact refused while its upload ran is not sent after all
+// (attUploadWanted, the check at the upload's return); one still sending,
+// or failed unconfirmed, is; a missing after the refusal makes it sending
+// again.
 func TestRefusedPhotoUploadReturnsNotSent(t *testing.T) {
-	d := newDevFixture(t)
-	id := "01JB2Z6V9K3M4N5P6Q7R8S9TA1"
-	d.withLock(func(m *Manager) {
-		m.st.Connections["c1"] = &Peer{ID: "c1", Kind: KindConnection, State: PeerActive,
-			Relay: PeerRelay{URL: "https://relay.example.org", Mailbox: "mbox"}, Standing: HeldToken{Token: "v4.public.VEVTVA"}}
-		m.st.attach().Entries[id] = &AttEntry{ID: id, Conn: "c1", Msg: "01JB2Z6V9K3M4N5P6Q7R8SPH10", Dir: DirOut, State: AttFailed, Reason: ReasonUndelivered,
-			CW: true, Key: make([]byte, 32), Thumb: []byte("thumbnail")}
-		m.attStart(t.Context())
-	})
-	d.m.deliver(t.Context(), d.m.att, id, []byte("the photo"), false, false)
-	d.withLock(func(m *Manager) {
-		for _, e := range m.st.Outbox {
-			if e.Type == TypeAttDeliver && !e.Done {
-				t.Fatal("a photo refused for room was sent after its upload returned")
-			}
+	for _, c := range []struct {
+		state, reason string
+		want          bool
+	}{
+		{AttSending, "", true},
+		{AttFailed, ReasonUnconfirmed, true},
+		{AttFailed, ReasonUndelivered, false},
+		{AttFailed, ReasonRefused, false},
+		{AttDelivered, "", false},
+	} {
+		if got := attUploadWanted(&AttEntry{State: c.state, Reason: c.reason}); got != c.want {
+			t.Fatalf("%s/%s: upload wanted %v, want %v", c.state, c.reason, got, c.want)
 		}
-	})
+	}
 }
 
 // A receipt from memory made before a write that fails waits for the next

@@ -166,6 +166,7 @@ func (m *Manager) sendTo(p *Peer, typ string, body json.RawMessage, now time.Tim
 // delivery (sealed now, deposited after the flush behind p's queued
 // deposits, never written to state). It returns the inner id, or "".
 func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOptions, now time.Time) string {
+	m.sendNoRoom = false
 	if p.suspended() {
 		return "" // suspended by a rotation conflict (release R, §3.4) or by fork evidence (§6.6, 0.72.0)
 	}
@@ -226,6 +227,7 @@ func (m *Manager) sendWith(p *Peer, typ string, body json.RawMessage, o SendOpti
 			return ""
 		default:
 			m.audit(now, "state_send_refused", p.ID)
+			m.sendNoRoom = true
 			return ""
 		}
 	}

@@ -1,7 +1,14 @@
 package vault
 
 import (
+	"context"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
@@ -125,4 +132,98 @@ func (o *OutcomePair) OwnRoom(s int) bool {
 	defer m.mu.Unlock()
 	ok, _, _ := m.stateRoomLater("", m.stateInCostN(400)+OutcomeMessageBytes)
 	return ok
+}
+
+// OwnDoorRoom leaves side s's connection room bytes below its quarter in
+// its share of content (the door's measure), with its part one byte below
+// the quarter (so that ConnectionRoom lets a send through to the door).
+func (o *OutcomePair) OwnDoorRoom(s, room int) {
+	o.f.do(s, func(m *Manager, p *Peer) { m.dirty = true })
+	m := o.f.m(s)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c := o.f.id[s]
+	q := m.acctContact(c) + room
+	m.opt.StateLimit = 4 * q
+	m.size.conn[c] = q - 1 - m.size.connGrown[c]
+	if m.connPastQuarter(c) || m.acctContact(c)+room > m.stateLimit()/4 {
+		o.f.t.Fatal("own setup: the door's room")
+	}
+}
+
+// OwnState is side s's open outbox entries and audit rows, to see that a
+// refused send left nothing.
+func (o *OutcomePair) OwnState(s int) (queued, audits int) {
+	m := o.f.m(s)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.st.Outbox {
+		if !e.Done {
+			queued++
+		}
+	}
+	return queued, len(m.st.Audit)
+}
+
+// RequestCode is a request from side s's app: its error code ("" when it
+// succeeded) and body.
+func (o *OutcomePair) RequestCode(t *testing.T, s int, typ, body string) (string, []byte) {
+	t.Helper()
+	d := o.f.d[s]
+	td := d.self()
+	d.seq++
+	id, _ := envelope.NewULID(o.f.clk)
+	raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: o.f.clk, Body: []byte(body), Features: []string{handshake.CapConfirm}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := Message{MsgID: fmt.Sprintf("x%d", d.seq), Sender: relayauth.EncodeKey(td.peer.Relay.PK), Payload: raw}
+	_ = d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{msg})
+	for _, x := range d.appInbox() {
+		if x.Re == id {
+			if x.Status == envelope.StatusError {
+				return errCode(x), x.Body
+			}
+			return "", x.Body
+		}
+	}
+	t.Fatalf("%s: no response", typ)
+	return "", nil
+}
+
+// DesktopAnswer is the code of side s's desktop's answer to request id
+// ("" when it succeeded; "none" when there is none yet).
+func (o *OutcomePair) DesktopAnswer(s int, id string) string {
+	d := o.f.d[s]
+	for _, x := range d.inbox(o.desk)["desk1"] {
+		if x.Re == id {
+			if x.Status == envelope.StatusError {
+				return errCode(x)
+			}
+			return ""
+		}
+	}
+	return "none"
+}
+
+// HeldDesktopSend holds a message.send from a desktop of side s for the
+// app's approval (as a desktop's step-up is held): its approval id and
+// the request's id.
+func (o *OutcomePair) HeldDesktopSend(t *testing.T, s int, text string) (string, string) {
+	t.Helper()
+	d := o.f.d[s]
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x71)
+	o.desk = desk
+	id, _ := envelope.NewULID(o.f.clk)
+	in := &envelope.Inner{ID: id, Type: "message.send", TS: o.f.clk, Body: []byte(`{"connection_id":"` + o.f.id[s] + `","text":"` + text + `"}`)}
+	var aid, code string
+	o.f.do(s, func(m *Manager, _ *Peer) {
+		p := m.peer(desk.peer.ID)
+		p.Access = &AccessSession{Expires: o.f.clk.Add(time.Hour)} // a desktop session (§6.5)
+		aid, code = m.hold(p, in, p.ID+"|"+in.ID, false, Approval{}, o.f.clk)
+	})
+	if aid == "" {
+		t.Fatalf("not held: %s", code)
+	}
+	return aid, id
 }

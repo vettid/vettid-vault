@@ -743,6 +743,9 @@ type Manager struct {
 	unclassed      int
 	unclassedTypes []string // what had no class (tests)
 	notTaken       bool     // the door's last answer was "not taken"
+	// sendNoRoom: the last sendWith was refused by the door for room
+	// (§7.5), not for another reason.
+	sendNoRoom bool
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool

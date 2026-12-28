@@ -563,6 +563,9 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 	body := strictjson.NewBuilder().String("message_id", m.ID).String("text", text).
 		String("sent_at", envelope.FormatTS(m.SentAt)).Bytes()
 	if err := s.SendToConnection(conn, "message.deliver", body); err != nil {
+		if vault.IsLimit(err) {
+			return nil, err // §7.5: refused at the door for room, as at the quarter
+		}
 		return nil, vault.NewError("connection_unavailable", "")
 	}
 	f.convs[conn] = append(f.convs[conn], m)

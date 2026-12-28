@@ -68,6 +68,11 @@ func (h managerHost) SendToConnection(id, typ string, body json.RawMessage, now 
 		return ErrNoSession
 	}
 	if h.m.sendTo(p, typ, body, now) == "" {
+		if h.m.sendNoRoom {
+			// §7.5: the door refused it for room, as ConnectionRoom refuses
+			// a contact at its quarter: the same limit, nothing queued.
+			return LimitError("storage", h.m.stateLimit())
+		}
 		return ErrNoSession
 	}
 	return nil

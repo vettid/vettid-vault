@@ -132,6 +132,12 @@ func LimitSizeError(name string, max, size int) error {
 	return &HandlerError{Code: "limit", Body: limitBody(name, max, size)}
 }
 
+// IsLimit reports whether err is a `limit` error response.
+func IsLimit(err error) bool {
+	var he *HandlerError
+	return errors.As(err, &he) && he.Code == "limit"
+}
+
 func limitBody(name string, max, size int) json.RawMessage {
 	b := strictjson.NewBuilder().String("limit", name).Uint("max", uint64(max))
 	if size >= 0 {

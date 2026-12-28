@@ -25,6 +25,14 @@ import (
 // room in the write is refused at once and its sender told; one with room
 // is stored and delivered as always.
 func TestHeldOpenRoomRowsDrivenToTheLimit(t *testing.T) {
+	// One new message a round: row 4 alone holds it open (the one held
+	// before is decided as the new one is held); two: rows 4 and 6.
+	for _, per := range []int{1, 2} {
+		t.Run(fmt.Sprintf("%d a round", per), func(t *testing.T) { heldOpenRoomRows(t, per) })
+	}
+}
+
+func heldOpenRoomRows(t *testing.T, per int) {
 	a, b, _ := sbPair(t, 0)
 	sink := &msgSink{}
 	b.m.mu.Lock()
@@ -94,8 +102,13 @@ func TestHeldOpenRoomRowsDrivenToTheLimit(t *testing.T) {
 		b.m.opt.StateLimit = 4 * (b.m.size.conn[id] + one + one/2)
 		past = b.m.openTooLong(b.m.st.Relay.Mailbox)
 		b.m.mu.Unlock()
-		send()
-		send()
+		n := per
+		if try == 1 {
+			n = 2 // the first round starts the chain: one in, one held
+		}
+		for range n {
+			send()
+		}
 		pending = append(pending, srTake(t, a, b)...)
 		var msgs []Message
 		for i, d := range pending {
@@ -126,7 +139,7 @@ func TestHeldOpenRoomRowsDrivenToTheLimit(t *testing.T) {
 			if in.Type == "message.receipt" {
 				rid, kind := receiptIDKind(in.Body)
 				receipts[rid] = append(receipts[rid], kind)
-				if past {
+				if past || pastNow {
 					switch kind {
 					case "refused":
 						refusedPast++
@@ -145,8 +158,8 @@ func TestHeldOpenRoomRowsDrivenToTheLimit(t *testing.T) {
 			t.Fatalf("round %d: nothing held back before the limit", try)
 		}
 	}
-	if !sawWhy[openForRoom] || !sawWhy[openBehindHeld] {
-		t.Fatalf("rows 4 and 6 not both seen: %v", sawWhy)
+	if !sawWhy[openForRoom] || sawWhy[openBehindHeld] != (per > 1) {
+		t.Fatalf("%d a round: rows seen %v", per, sawWhy)
 	}
 	if heldPast != 0 || refusedPast == 0 || deliveredPast == 0 {
 		t.Fatalf("past the limit: %d held back, %d refused, %d delivered; want 0, some, some", heldPast, refusedPast, deliveredPast)
@@ -293,7 +306,18 @@ func TestHeldOpenEpochRowDrivenToTheLimit(t *testing.T) {
 	// rekey starts one and holds its hs.fin back; its answer at side 1
 	// lasts about 16 days, so a contact that keeps the mailbox held open
 	// starts another when it ends.
+	first := true
 	rekey := func() {
+		if !first {
+			// Side 1, whose answer ended, starts a handshake of its own
+			// (an abandoned pending epoch restarts): let it finish, so
+			// that side 0's next rekey does not cross it.
+			for range 3 {
+				f.deliver(1, 0, kAny)
+				f.deliver(0, 1, kAny)
+			}
+		}
+		first = false
 		// Side 0 plays the contact: it lets its last rekey go (as a vault
 		// whose answer ended does, crossing) and starts another.
 		f.do(0, func(m *Manager, p *Peer) {
@@ -373,6 +397,7 @@ func TestHeldOpenEpochRowDrivenToTheLimit(t *testing.T) {
 			if answered {
 				t.Fatalf("round %d: nothing left open before the limit", round)
 			}
+			f.clk = f.clk.Add(time.Minute)
 			rekey() // its answer ended in this round's housekeeping: another
 			continue
 		}
@@ -500,12 +525,17 @@ func TestHeldOpenLeftBeforeDroppedAndFiled(t *testing.T) {
 	if again {
 		t.Fatal("past the limit, a message left open before was left open again")
 	}
+	for i := 2; i <= 4; i++ { // three more drops: History at the 1st, 2nd and 4th
+		d.m.msgID = fmt.Sprintf("g%d", i)
+		d.m.leaveForRedelivery(leftRule{answer: "aw-g1", epoch: true}, "c1", true, now)
+	}
+	d.m.msgID = ""
 	kinds := map[string]int{}
 	for _, a := range sink.got {
 		kinds[a.Kind]++
 	}
-	if kinds["drop.held_open"] != 1 || kinds["drop.drop.held_open"] != 0 {
-		t.Fatalf("History kinds %v, want one drop.held_open", kinds)
+	if kinds["drop.held_open"] != 3 || kinds["drop.drop.held_open"] != 0 || heldOpenDrops(d.m) != 4 {
+		t.Fatalf("History kinds %v for %d drops, want drop.held_open at the 1st, 2nd and 4th", kinds, heldOpenDrops(d.m))
 	}
 }
 
@@ -533,5 +563,46 @@ func TestEphemeralNeverHeldBackForRoom(t *testing.T) {
 		case !eph && disp != openForRoom:
 			t.Fatalf("a durable message %v, want held back for room", disp)
 		}
+	}
+}
+
+// holdsOpen is §8.2's four reasons and no other: a message left open for
+// one of them holds its mailbox open for the clock, for any other not.
+func TestHeldOpenClockReasons(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	want := map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true}
+	for r := openNewEpoch; r <= openRuleT; r++ {
+		d.m.obls = map[string]obligation{"x": {dep: now, seen: now, mailbox: d.m.st.Relay.Mailbox, why: r}}
+		if got := d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, now, time.Minute); got != want[r] {
+			t.Errorf("%s: holds the mailbox open %v, want %v", openReasons[r], got, want[r])
+		}
+	}
+}
+
+// §3.4.2 RK14 step 2 (0.101.8): the door takes a contact's content
+// message with its kept id at its largest: with room for the message but
+// not for its id too, it is not admitted.
+func TestKeptIDTakenAtTheDoor(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x97)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections[td.peer.ID]
+	now := d.m.now()
+	in := &envelope.Inner{ID: ulidAt(t, now), Type: "message.deliver", TS: now, Body: []byte(`{}`)}
+	raw := make([]byte, 400)
+	n, kept := d.m.stateInCost(raw), d.m.keptCost(in.ID)
+	d.m.size.grown, d.m.size.connGrown = 0, nil
+	d.m.opt.StateLimit = 4 * (d.m.size.conn[p.ID] + n + kept/2) // the quarter: the message fits, its id with it not
+	if v, _, _ := d.m.stateGate(p, in, raw, false, false); v == gateAdmit {
+		t.Fatalf("admitted without room for its kept id (message %d, id %d)", n, kept)
+	}
+	d.m.size.grown, d.m.size.connGrown = 0, nil
+	d.m.opt.StateLimit = 4 * (d.m.size.conn[p.ID] + n + kept + 64)
+	if v, _, _ := d.m.stateGate(p, in, raw, false, false); v != gateAdmit {
+		t.Fatalf("refused with room for both: %v", v)
 	}
 }

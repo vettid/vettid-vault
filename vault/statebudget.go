@@ -88,6 +88,9 @@ func (m *Manager) measureState(pt []byte) {
 		}
 		if cg, ok := f.(ConnGrower); ok {
 			for c, n := range cg.ConnGrowth() {
+				if _, ok := m.st.Connections[c]; !ok {
+					continue // a removed connection's part gains nothing more
+				}
 				conn[c] += n
 				growth[c] += n
 				grows += n
@@ -165,6 +168,7 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	m.acct = acctState{measured: acc}
 	m.acct.unused = m.reservedUnused() + grows // §7.5: content counts each contact's whole reservation, and what can still grow
+	m.acct.grows = grows
 	if testAfterMeasure != nil {
 		testAfterMeasure(m, pt, err)
 	}
@@ -440,11 +444,14 @@ func (m *Manager) stateTrimAtUnlock() {
 	m.measureState(pt)
 	suite.Wipe(pt) // the state's plaintext: wiped as persistState wipes its copy
 	// §7.5: content against L (the other accounts have their own terms).
+	// Only stored bytes: what can still grow is not stored, and nothing
+	// dropped here makes it smaller.
 	lim := m.stateLimit()
-	if m.stateUsed() <= lim {
+	stored := m.stateUsed() - m.acct.grows
+	if stored <= lim {
 		return
 	}
-	over := m.stateUsed() - lim
+	over := stored - lim
 	for k, r := range m.st.Responses {
 		over -= responseEntrySize(k, r)
 		suite.Wipe(r.Inner)

@@ -5,8 +5,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-mapfile -t names < <(awk '/^func Test[A-Za-z0-9_]*\(t \*testing\.T\)/ { name = $2; sub(/\(.*/, "", name) }
-	/^[[:space:]]*heavyState\(t\)$/ { print name }' vault/*_test.go | sort -u)
+mapfile -t names < <(awk 'FNR == 1 { name = "" }
+	/^func / { name = ""; if ($0 ~ /^func Test[A-Za-z0-9_]*\(/) { name = $2; sub(/\(.*/, "", name) } }
+	/heavyState\(/ && !/^func heavyState/ {
+		if (name == "") { print "state-heavy: heavyState called outside a Test function in " FILENAME > "/dev/stderr"; exit 2 }
+		print name
+	}' vault/*_test.go | sort -u)
 if [ "${#names[@]}" -eq 0 ]; then
 	echo "state-heavy: no test calls heavyState" >&2
 	exit 1

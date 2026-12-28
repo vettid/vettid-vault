@@ -270,7 +270,8 @@ func (f *Feature) Save() (json.RawMessage, error) {
 		b.Write(cb)
 		sizes[k] = len(kb) + len(cb) + 1 // "key":conversation
 		for _, m := range f.convs[k] {
-			if textOut(m) {
+			if textOut(m) && !m.Delivered && !m.Read {
+				// Still open: a delivered or read text gains no outcome.
 				growth[k] += max(0, vault.OutcomeMessageBytes-outcomeBytes(m))
 			}
 		}

@@ -245,3 +245,76 @@ func TestMeasureCountsReportedGrowth(t *testing.T) {
 		t.Fatalf("growth 5000 counted: quarter's measure %+d, contact's share %+d, use %+d", c1-c0, k1-k0, u1-u0)
 	}
 }
+
+// A receipt released by a write after a long backoff with no drain in
+// between still gets its minute from that write: held behind a pending
+// reconnect at the write, it goes when the reconnect ends.
+func TestReceiptMinuteFromTheReleasingWrite(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	p, now := b.m.peer(firstConn0(b.m)), b.m.now()
+	if b.m.sendWith(p, "message.receipt", receiptBody("01JB2Z6V9K3M4N5P6Q7T000051", now), SendOptions{MemoryOnly: true, AfterWrite: true}, now) == "" {
+		b.m.mu.Unlock()
+		t.Fatal("setup: not sent")
+	}
+	later := now.Add(10 * time.Minute) // the backoff, no drain
+	b.m.now = func() time.Time { return later }
+	p.Pending = &PendingEpoch{Purpose: handshake.PurposeReconnect}
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	n := len(b.m.volatile)
+	p.Pending = nil
+	b.m.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d waiting behind the reconnect after the write, want 1", n)
+	}
+	if k := receiptsAt(t, a, b); k["delivered"] != 1 {
+		t.Fatalf("after the reconnect: %v, want one delivered", k)
+	}
+}
+
+// The unlock's trim compares stored bytes with the limit: what features
+// report can still grow is not stored, and no mark is dropped for it.
+func TestUnlockTrimIgnoresGrowth(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	id := firstConn0(b.m)
+	b.m.addFeature(&growthFake{outOnly: outOnly{newOutFake()}, conn: id, n: 200 << 10})
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	marks := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs)
+	if marks == 0 {
+		t.Fatal("setup: no marks")
+	}
+	b.m.opt.StateLimit = b.m.stateUsed() - b.m.acct.grows + 1000
+	b.m.stateTrimAtUnlock()
+	if n := len(b.m.st.SeenInner) + len(b.m.st.SeenMsgIDs); n != marks {
+		t.Fatalf("%d of %d marks dropped for growth that is not stored", marks-n, marks)
+	}
+}
+
+// Growth reported for a connection the vault no longer has is not counted.
+func TestMeasureSkipsGrowthOfARemovedConnection(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	g := &growthFake{outOnly: outOnly{newOutFake()}, conn: "01JB2Z6V9K3M4N5P6Q7R8SGONE"}
+	b.m.addFeature(g)
+	measure := func(n int) int {
+		g.n = n
+		b.m.dirty = true
+		if err := b.m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		return b.m.stateUsed()
+	}
+	if u0, u1 := measure(0), measure(5000); u1 != u0 {
+		t.Fatalf("a removed connection's growth counted: use %+d", u1-u0)
+	}
+}

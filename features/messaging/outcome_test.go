@@ -692,3 +692,20 @@ func TestConnGrowthCountsWhatTextsCanGain(t *testing.T) {
 		}
 	}
 }
+
+// A delivered or read sent text gains no outcome: it reports no growth.
+func TestConnGrowthNoneForADeliveredText(t *testing.T) {
+	sent := time.Date(2026, 12, 27, 10, 11, 12, 0, time.UTC)
+	conn := "01JB2Z6V9K3M4N5P6Q7R8SCCC3"
+	f := New()
+	f.convs[conn] = []*Message{
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0H01", Dir: DirOut, Text: "x", SentAt: sent, Delivered: true},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0H02", Dir: DirOut, Text: "y", SentAt: sent, Read: true},
+	}
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if g := f.ConnGrowth()[conn]; g != 0 {
+		t.Fatalf("growth %d for texts delivered and read", g)
+	}
+}

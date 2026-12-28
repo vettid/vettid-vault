@@ -1391,7 +1391,14 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 	}
 	if m.stateWritten {
 		if m.st != nil { // not zeroized during the write
+			was := m.writtenSeq
 			m.writtenSeq = m.st.StateSeq
+			now := m.now()
+			for _, e := range m.volatile {
+				if e.afterSeq > was && e.afterSeq <= m.writtenSeq {
+					e.waitFrom = now // (0.101.5 §8.3) released by this write: its minute starts now
+				}
+			}
 		}
 		m.stateBehind = false
 		m.unsavedFails = 0

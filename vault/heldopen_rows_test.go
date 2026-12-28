@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -402,4 +404,78 @@ func TestHeldOpenEpochRowDrivenToTheLimit(t *testing.T) {
 		t.Fatal("the rekey did not finish after the drops")
 	}
 	f.talks()
+}
+
+// §8.2: a withdrawal is processed past "A mailbox held open"'s limit too,
+// with no room at all: it frees room (gateKeep), and nothing makes it
+// wait (no message of its sender is held back past the limit).
+func TestHeldOpenWithdrawalPastTheLimit(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x95)
+	rs := &revokeSink{held: map[string]bool{"g-old": true}}
+	d.m.mu.Lock()
+	d.m.addFeature(rs)
+	d.m.opt.StateLimit = 1 // no room at all
+	d.m.st.Relay.Collect.OpenFor = OpenLimit
+	d.m.mu.Unlock()
+	c := &fakeCollector{}
+	msg := d.connMsg(t, td, "data.revoked", `{"grant_id":"g-old"}`)
+	if err := d.m.ProcessBatch(context.Background(), c, []Message{msg}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.acked) != 1 || rs.ran != 1 {
+		t.Fatalf("past the limit with no room: the withdrawal acked %v, run %d times; want acked, run once", c.acked, rs.ran)
+	}
+}
+
+// §8.2 "Why a message is left open": every reason a return can leave a
+// message open with is a disposition of its own (the compiler makes each
+// such return name one), each named in openReasons; with the pinned spec
+// (VAULT_MESSAGING_SPEC), each name is a row of §8.2's table, and the
+// table has no row the code does not.
+func TestOpenReasonsAreTheTable(t *testing.T) {
+	var names []string
+	for d := openNewEpoch; d <= openRuleT; d++ {
+		n, ok := openReasons[d]
+		if !ok || !d.leftOpen() {
+			t.Fatalf("reason %d: named %q, left open %v", d, n, d.leftOpen())
+		}
+		names = append(names, n)
+	}
+	if len(openReasons) != len(names) || ackAfterFlush.leftOpen() || ackNow.leftOpen() {
+		t.Fatalf("%d names for %d reasons, or an ack left open", len(openReasons), len(names))
+	}
+	path := os.Getenv("VAULT_MESSAGING_SPEC")
+	if path == "" {
+		t.Skip("VAULT_MESSAGING_SPEC not set: the table is checked with the spec")
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := string(b)
+	i := strings.Index(spec, "**Why a message is left open**")
+	if i < 0 {
+		t.Fatal("§8.2 has no table \"Why a message is left open\"")
+	}
+	table := spec[i:]
+	if j := strings.Index(table, "\n\n"); j > 0 {
+		if k := strings.Index(table[j+2:], "\n\n"); k > 0 { // the paragraph, then the table
+			table = table[:j+2+k]
+		}
+	}
+	rows := regexp.MustCompile("(?m)^\\| `([a-z_]+)` \\|").FindAllStringSubmatch(table, -1)
+	got := map[string]bool{}
+	for _, r := range rows {
+		got[r[1]] = true
+	}
+	for _, n := range names {
+		if !got[n] {
+			t.Errorf("reason %q is not a row of §8.2's table", n)
+		}
+		delete(got, n)
+	}
+	for n := range got {
+		t.Errorf("§8.2's table has a row %q the code does not", n)
+	}
 }

@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -349,6 +350,9 @@ func (m *Manager) gateKeepMark(peer, key string) {
 	ks := append(m.st.KeepMarks[peer], key)
 	for len(ks) > gateKeepMarks {
 		delete(m.st.SeenInner, ks[0])
+		if c, id, ok := strings.Cut(ks[0], "|"); ok && m.st.Connections[c] != nil {
+			delete(m.st.Connections[c].DedupeKept, id) // §3.4.2 RK14 step 2: within the same bound (safe to run twice)
+		}
 		if cr, ok := m.st.Responses[ks[0]]; ok {
 			wipeKept(cr)
 			delete(m.st.Responses, ks[0])

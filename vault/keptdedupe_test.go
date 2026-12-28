@@ -637,3 +637,58 @@ func TestKeptReceiptReplayedPastTheWindowChangesNothing(t *testing.T) {
 		t.Fatalf("the replay changed something: audited %d, told %d, outbox %d of %d", a, n, len(f.m(0).st.Outbox), outbox)
 	}
 }
+
+// A clock that jumped ahead and came back: the settled collect it left in
+// the future drops nothing, and the next settled collect, earlier by the
+// clock, replaces it.
+func TestKeptSettledInTheFuture(t *testing.T) {
+	r := &MailboxCollect{}
+	t0 := time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC)
+	r.LastMsgID = "g1"
+	r.settleCandidate(t0.Add(40*24*time.Hour), []string{"g1"}) // the clock 40 days ahead
+	k := &KeptID{At: t0.Add(time.Hour)}                        // processed after it came back
+	b := keptMailbox{mailbox: "m", settled: r.Settled, last: r.LastMsgID}
+	if !b.keeps(k, t0.Add(17*24*time.Hour)) {
+		t.Fatal("a settled collect in the future dropped an id 17 days on")
+	}
+	d := newDevFixture(t)
+	d.withLock(func(m *Manager) {
+		m.st.Relay.Collect = *r
+		m.keptTicks(t0.Add(time.Hour)) // the clock back: the future one is none
+		*r = m.st.Relay.Collect
+	})
+	if !r.Settled.IsZero() {
+		t.Fatalf("a settled time in the future kept: %v", r.Settled)
+	}
+	r.settleCandidate(t0.Add(2*time.Hour), []string{"g1"})
+	if !r.Settled.Equal(t0.Add(2 * time.Hour)) {
+		t.Fatalf("settled %v, want the later collect's start", r.Settled)
+	}
+	b.settled = r.Settled
+	if !b.keeps(k, t0.Add(17*24*time.Hour)) {
+		t.Fatal("an id processed after the settled collect was dropped")
+	}
+}
+
+// The keep marks a connection holds past its quarter (gateKeepMarks)
+// bound its kept ids too: the oldest mark's id goes with it.
+func TestKeptWithinTheKeepMarks(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	p := b.m.st.Connections[firstConn0(b.m)]
+	now := b.m.now()
+	for i := range gateKeepMarks + 8 {
+		id := fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8S%04d", i)
+		key := p.ID + "|" + id
+		b.m.st.SeenInner[key] = now
+		b.m.noteKept(p, id, "data.revoked", false, now)
+		b.m.gateKeepMark(p.ID, key)
+	}
+	if n := len(p.DedupeKept); n != gateKeepMarks {
+		t.Fatalf("%d kept ids past %d keep marks", n, gateKeepMarks)
+	}
+	if p.DedupeKept["01JB2Z6V9K3M4N5P6Q7R8S0000"] != nil {
+		t.Fatal("the oldest mark's id stayed")
+	}
+}

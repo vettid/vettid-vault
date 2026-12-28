@@ -204,8 +204,8 @@ func (b keptMailbox) keeps(k *KeptID, now time.Time) bool {
 	if b.noAnchor && !now.Before(laterOf(k.At, k.Copy).Add(KeptNoAnchor)) {
 		return false
 	}
-	if b.settled.IsZero() || !b.settled.After(k.At.Add(SeenInnerRetention)) {
-		return true // held by §8.2 at the last settled collect, or processed since
+	if b.settled.IsZero() || b.settled.After(now) || !b.settled.After(k.At.Add(SeenInnerRetention)) {
+		return true // held by §8.2 at the last settled collect, or processed since; a settled time in the future (a clock that came back) is none
 	}
 	for _, in := range k.In {
 		if in.Mailbox == b.mailbox && aboveLast(b.last, in.MsgID) {
@@ -372,10 +372,18 @@ func (m *Manager) keptTicks(now time.Time) {
 		again = vis + m.housekeepEvery()
 	}
 	tick := func(r *MailboxCollect, mb string) {
+		if r.Settled.After(now) {
+			// A clock that jumped ahead and came back left it in the future:
+			// none (keeps judges it so), so that the next one replaces it.
+			r.Settled, m.dirty = time.Time{}, true
+		}
 		before := r.OpenFor
 		r.openTick(now, gap, m.mailboxHeldOpen(mb, now, again))
-		if r.OpenFor != before {
-			m.dirty = true // kept across a lock or a restart
+		// Kept across a lock or a restart, but written only every
+		// openWriteStep of it (and at the limit): a few minutes of the count
+		// lost at a restart change nothing, a write every round would.
+		if r.OpenFor/openWriteStep != before/openWriteStep || (r.OpenFor >= OpenLimit) != (before >= OpenLimit) {
+			m.dirty = true
 		}
 	}
 	tick(&m.st.Relay.Collect, m.st.Relay.Mailbox)
@@ -427,6 +435,10 @@ func (r *MailboxCollect) trySettle() {
 	r.SettleAt, r.SettleTop = time.Time{}, ""
 	r.OpenFor, r.OpenSeen = 0, time.Time{} // settled: the clock starts again
 }
+
+// openWriteStep: how much of a mailbox's open time a write waits for
+// (keptTicks).
+const openWriteStep = 10 * time.Minute
 
 // OpenLimit is how long, counted while the vault runs and collects, a
 // mailbox may go with messages open and without a settled collect: past

@@ -161,8 +161,18 @@ func TestHeldOpenNotAcrossALock(t *testing.T) {
 	if r.OpenFor != 25*time.Second {
 		t.Fatalf("a round counted %v, want 25s", r.OpenFor)
 	}
-	if !d.m.dirty {
-		t.Fatal("the count is not written (lost at a lock or a restart)")
+	if d.m.dirty {
+		t.Fatal("a round's 25 s of the count written: every round would write")
+	}
+	for i := 2; i <= 24; i++ { // 25 s rounds to 10 minutes, the relay giving it again
+		at := now.Add(time.Duration(i) * 25 * time.Second)
+		o := d.m.obls["g1"]
+		o.last = at
+		d.m.obls["g1"] = o
+		d.m.keptTicks(at)
+	}
+	if r.OpenFor != openWriteStep || !d.m.dirty {
+		t.Fatalf("10 minutes of the count (%v) not written (lost at a lock or a restart)", r.OpenFor)
 	}
 	r.OpenFor = 0
 	d.m.keptTicks(now.Add(20 * 24 * time.Hour)) // the first round after a 20-day lock

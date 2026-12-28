@@ -373,6 +373,7 @@ func TestStateMeasureMatchesEncoder(t *testing.T) {
 		}
 		rec, _ := json.Marshal(b.m.st.Connections[id])
 		real += len(rec)
+		real += keptGrowth(b.m.st.Connections[id], b.m.keptMailboxNames()) // counted as if stored
 		if got := b.m.size.conn[id]; got < real || got > real+real/50+64 {
 			t.Fatalf("round %d: connection measured %d, encoded %d", round, got, real)
 		}

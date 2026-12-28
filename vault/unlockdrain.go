@@ -139,7 +139,7 @@ func (m *Manager) drainNote(msg Message, mb string, processed bool) {
 		m.oblDone(msg.MsgID)
 		return
 	}
-	m.noteObl(msg, mb)
+	m.noteObl(msg, mb, true)
 	m.s9Note(msg, false)
 	if m.unlockDrain || depositedAfter(msg, m.drainT()) {
 		return
@@ -178,10 +178,12 @@ type leftRule struct {
 const LeftUnackedCap = 32
 
 // noteObl records an outstanding collected message. With m.mu held.
-func (m *Manager) noteObl(msg Message, mb string) {
+func (m *Manager) noteObl(msg Message, mb string, given bool) {
 	if o, ok := m.obls[msg.MsgID]; ok {
-		o.last = m.now()
-		m.obls[msg.MsgID] = o
+		if given {
+			o.last = m.now() // the relay gave it again
+			m.obls[msg.MsgID] = o
+		}
 		return
 	}
 	if m.obls == nil {
@@ -570,7 +572,7 @@ func (m *Manager) drainKeep(c Collector) {
 	}
 	if m.unlockDrain {
 		for _, k := range mc.heldMsgs() {
-			m.noteObl(k.msg, k.mailbox)
+			m.noteObl(k.msg, k.mailbox, false) // held since its collect: not given again
 			m.s9Note(k.msg, false)
 		}
 		for mb, at := range mc.shortStarts() {
@@ -591,8 +593,8 @@ func (m *Manager) drainKeep(c Collector) {
 		m.noteShort(mb, at)
 	}
 	for _, k := range mc.heldMsgs() {
-		m.noteObl(k.msg, k.mailbox)
-		m.s9Note(k.msg, false) // S9's boundary owes them too
+		m.noteObl(k.msg, k.mailbox, false) // held since its collect: not given again
+		m.s9Note(k.msg, false)             // S9's boundary owes them too
 	}
 	for _, id := range mc.heldBy(m.drainT()) {
 		if m.drainOwed == nil {

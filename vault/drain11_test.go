@@ -156,7 +156,7 @@ func TestDroppedCollectorsBatchRetiresNoObligationByMailbox(t *testing.T) {
 	fx, old, cur := rotated(t)
 	fx.do(func(m *Manager) {
 		now := m.now()
-		m.noteObl(Message{MsgID: "01O", DepositedAt: now.Format(time.RFC3339Nano)}, old)
+		m.noteObl(Message{MsgID: "01O", DepositedAt: now.Format(time.RFC3339Nano)}, old, true)
 		m.collector = &fakeCollector{}
 	})
 	dropped := &multiCollector{parts: []*collectPart{{mailbox: cur, c: &fakeCollector{}, main: true, shortAt: fx.m.now()}},

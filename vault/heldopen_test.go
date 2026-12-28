@@ -521,8 +521,39 @@ func TestHeldOpenClockOnlyItsMailboxAndLive(t *testing.T) {
 	}
 	later := at.Add(24 * time.Hour)
 	d.m.now = func() time.Time { return later }
-	d.m.noteObl(Message{MsgID: "live"}, d.m.st.Relay.Mailbox) // given again, a day on
+	d.m.noteObl(Message{MsgID: "live"}, d.m.st.Relay.Mailbox, true) // given again, a day on
 	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, later, 100*time.Second) {
 		t.Fatal("given again, not counted")
+	}
+}
+
+// A message left open comes again only once its lease ends: with a long
+// visibility timeout the clock still counts it, from one redelivery to
+// the next; one a dropped collector held, not given again, does not
+// count as given.
+func TestHeldOpenClockFollowsTheLease(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.limits.VisibilityTimeoutSeconds = 300
+	at := d.m.now()
+	leftOpenEpoch(d.m, "slow", at)
+	r := &d.m.st.Relay.Collect
+	for i := range 3600 / 25 { // an hour of rounds, the message given again each 300 s
+		now := at.Add(time.Duration(i) * 25 * time.Second)
+		d.m.now = func() time.Time { return now }
+		if i%12 == 0 {
+			d.m.noteObl(Message{MsgID: "slow"}, d.m.st.Relay.Mailbox, true)
+		}
+		d.m.keptTicks(now)
+	}
+	if r.OpenFor < 55*time.Minute {
+		t.Fatalf("an hour of a 300 s lease counted %v", r.OpenFor)
+	}
+	o := d.m.obls["slow"]
+	d.m.now = func() time.Time { return at.Add(2 * time.Hour) }
+	d.m.noteObl(Message{MsgID: "slow"}, d.m.st.Relay.Mailbox, false) // a dropped collector held it
+	if !d.m.obls["slow"].last.Equal(o.last) {
+		t.Fatal("a held message counted as given again")
 	}
 }

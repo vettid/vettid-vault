@@ -1424,8 +1424,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		m.respondError(p, in, rkey, "forbidden", "", now)
 		return disp(eph)
 	}
-	if !allowedWithoutCredential[in.Type] && !m.credentialReady() &&
-		!(p.Recovering && recoveryAllowed[in.Type] && m.credentialExists()) {
+	if !m.credentialAllows(p, in.Type) {
 		// §3.5.7: a vault without a credential is restricted; so is one
 		// with a credential but no holder (§3.5.9, 0.52.0), which says so
 		// in the body. Never during enrollment: no credential, no body.
@@ -2001,4 +2000,10 @@ func carriedLinks(in *envelope.Inner) []*handshake.Rotation {
 		}
 	}
 	return nil
+}
+
+// credentialAllows reports whether dispatch's credential gate (§3.5.7) lets
+// a message of type typ from p through.
+func (m *Manager) credentialAllows(p *Peer, typ string) bool {
+	return allowedWithoutCredential[typ] || m.credentialReady() || p.Recovering && recoveryAllowed[typ] && m.credentialExists()
 }

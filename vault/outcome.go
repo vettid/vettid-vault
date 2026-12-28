@@ -677,9 +677,3 @@ func (m *Manager) batchOutcomes(c Collector, end time.Time) {
 	m.outcomeTick(end)
 	m.outcomeCollected(c, end)
 }
-
-// credentialAllows reports whether dispatch's credential gate (§3.5.7) lets
-// a message of type typ from p through.
-func (m *Manager) credentialAllows(p *Peer, typ string) bool {
-	return allowedWithoutCredential[typ] || m.credentialReady() || p.Recovering && recoveryAllowed[typ] && m.credentialExists()
-}

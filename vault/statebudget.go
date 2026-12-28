@@ -43,6 +43,15 @@ type ConnSizer interface {
 	ConnSizes() map[string]int
 }
 
+// ConnGrower is a feature whose stored part can still grow per connection
+// with no door to pass (§7.5): an outcome a sent text can still gain. It
+// reports, as of its last Save, what each connection's part can still
+// take; the measure counts it, in the contact's quarter and the limit, as
+// if it were stored.
+type ConnGrower interface {
+	ConnGrowth() map[string]int
+}
+
 // stateSize is the state's measure: exact at the last write's encoding,
 // plus an upper bound of what was taken in since.
 type stateSize struct {
@@ -70,10 +79,21 @@ func (m *Manager) stateLimit() int {
 // record.
 func (m *Manager) measureState(pt []byte) {
 	conn := map[string]int{}
+	growth, grows := map[string]int{}, 0
 	for _, f := range m.features {
 		if cs, ok := f.(ConnSizer); ok {
 			for c, n := range cs.ConnSizes() {
 				conn[c] += n
+			}
+		}
+		if cg, ok := f.(ConnGrower); ok {
+			for c, n := range cg.ConnGrowth() {
+				if _, ok := m.st.Connections[c]; !ok {
+					continue // a removed connection's part gains nothing more
+				}
+				conn[c] += n
+				growth[c] += n
+				grows += n
 			}
 		}
 	}
@@ -143,8 +163,12 @@ func (m *Manager) measureState(pt []byte) {
 		// so nothing goes uncounted.
 		acc = &accountsOf{total: map[Account]int{AcctContent: len(pt)}, contact: map[string]int{}}
 	}
+	for c, n := range growth {
+		acc.contact[c] += n // §7.5: what the contact's part can still gain, as if stored
+	}
 	m.acct = acctState{measured: acc}
-	m.acct.unused = m.reservedUnused() // §7.5: content counts each contact's whole reservation
+	m.acct.unused = m.reservedUnused() + grows // §7.5: content counts each contact's whole reservation, and what can still grow
+	m.acct.grows = grows
 	if testAfterMeasure != nil {
 		testAfterMeasure(m, pt, err)
 	}
@@ -420,11 +444,14 @@ func (m *Manager) stateTrimAtUnlock() {
 	m.measureState(pt)
 	suite.Wipe(pt) // the state's plaintext: wiped as persistState wipes its copy
 	// §7.5: content against L (the other accounts have their own terms).
+	// Only stored bytes: what can still grow is not stored, and nothing
+	// dropped here makes it smaller.
 	lim := m.stateLimit()
-	if m.stateUsed() <= lim {
+	stored := m.stateUsed() - m.acct.grows
+	if stored <= lim {
 		return
 	}
-	over := m.stateUsed() - lim
+	over := stored - lim
 	for k, r := range m.st.Responses {
 		over -= responseEntrySize(k, r)
 		suite.Wipe(r.Inner)

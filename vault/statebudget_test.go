@@ -761,6 +761,20 @@ func sbFlood(t *testing.T, d *devFixture, td *tdev, typ string, n int) {
 // requests of every kind from an agent leave the stored state under the
 // limit and a small margin; then a lock and an unlock still commit.
 func TestStateFloodAtTheLimit(t *testing.T) {
+	heavyState(t)
+	floodAtTheLimit(t, 10000, 2500)
+}
+
+// The flood at the limit, short, under -race too: the attachments' loop
+// runs beside the requests.
+func TestStateFloodAtTheLimitShort(t *testing.T) {
+	floodAtTheLimit(t, 400, 60)
+}
+
+// floodAtTheLimit sends own reads from the member's device and each of
+// several kinds n from an agent to a vault at its limit.
+func floodAtTheLimit(t *testing.T, own, each int) {
+	t.Helper()
 	d := newDevFixture(t)
 	ag := d.addDevice(t, "agent1", KindAgent, 0x70)
 	ss := &sizeStore{Store: d.store}
@@ -773,11 +787,16 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 	lim := d.m.size.used
 	d.m.opt.StateLimit = lim
 	d.m.mu.Unlock()
+	// The attachments' loop runs while the requests come in, as in a vault
+	// that was started.
+	if err := d.m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	const margin = stateConnReserve + 64<<10 // the agent's session and token requests use its reserve
-	ss.max = ss.last() + margin
-	sbFlood(t, d, d.self(), "vault.status", 10000)
+	ss.max = lim + margin
+	sbFlood(t, d, d.self(), "vault.status", own)
 	for _, typ := range []string{"vault.status", "settings.set", "item.put", "x.unknown", "device.session.request", "device.session.end", "relay.token.refresh"} {
-		sbFlood(t, d, ag, typ, 2500)
+		sbFlood(t, d, ag, typ, each)
 	}
 	if len(ss.refused) != 0 {
 		t.Fatalf("%d writes refused: the state passed the limit by more than %d", len(ss.refused), margin)
@@ -803,6 +822,7 @@ func TestStateFloodAtTheLimit(t *testing.T) {
 // one connection to a nearly empty vault: none is dropped; those the
 // estimate holds back come again after the batch's write (left unacked).
 func TestStateNeverDropsOnTheEstimate(t *testing.T) {
+	heavyState(t)
 	for _, size := range []int{1000, 16000, 60000, 150000, 230000} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			a, b, _ := sbPair(t, 0)

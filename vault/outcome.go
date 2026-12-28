@@ -5,6 +5,9 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
+	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // Each message's outcome (VAULT-MESSAGING 0.101.4 §8.3, card GC #33615).
@@ -65,6 +68,21 @@ type MessageOutcomes interface {
 	// OutcomeEnded stores outcome for messageID, unless it has a receipt
 	// or a stored outcome.
 	OutcomeEnded(s *Session, conn, messageID, outcome string) bool
+	// OutcomeRefused takes a contact's refused receipt for messageID
+	// (0.101.4 §8.3 "A message refused for room"): the member's own text
+	// message without a receipt, while a copy is open (copyOpen) or its
+	// deadline is not more than RefusedLate past, stores refused. It
+	// reports whether it stored it (a repeat stores nothing).
+	OutcomeRefused(s *Session, conn, messageID string, copyOpen bool) bool
+	// OutcomeWouldTake reports whether the handler would take a
+	// message.deliver or message.attachment.deliver body, by its own checks.
+	OutcomeWouldTake(s *Session, typ string, body []byte) bool
+	// OutcomeHasReceipt reports whether the member's own message messageID
+	// to conn, text or photo, has a delivered or read receipt.
+	OutcomeHasReceipt(conn, messageID string) bool
+	// OutcomeHasIn reports whether the member already has messageID from
+	// conn: a refused receipt is not sent for a repeat (0.101.4 §8.3).
+	OutcomeHasIn(conn, messageID string) bool
 	// OutcomeReceipt is a message.receipt's early path: it takes effect
 	// only when it changes something.
 	OutcomeReceipt(s *Session, conn string, body []byte) bool
@@ -346,6 +364,10 @@ func (m *Manager) outcomeReceipt(p *Peer, typ string, body []byte, now time.Time
 	}
 	switch typ {
 	case "message.receipt":
+		if id, kind := receiptIDKind(body); kind == "refused" {
+			m.refusedReceipt(p, id, now)
+			return
+		}
 		if o := m.outcomes(); o != nil && o.OutcomeReceipt(m.session(now), p.ID, body) {
 			m.dirty = true
 		}
@@ -475,4 +497,183 @@ func (m *Manager) outcomeUncertain() {
 			m.dirty = true
 		}
 	}
+}
+
+// OutcomeMessageBytes bounds what a sent text message gains after it was
+// admitted (0.101.4 §8.3 "Byte cost"): its fact, a stored deadline, the
+// told mark and an outcome. It is counted when the message is admitted
+// (§7.5), so that the limit holds however many messages gain it later.
+const OutcomeMessageBytes = 112
+
+// OutcomeConnectionBytes bounds a connection's confirmed_through and told
+// time as stored (to the millisecond): bounded by the connections, inside
+// the room the object keeps to spare.
+const OutcomeConnectionBytes = 112
+
+// RefusedLate is how long past its deadline a message still takes a
+// contact's refused receipt when no copy of it is open (0.101.4 §8.3).
+const RefusedLate = 14 * 24 * time.Hour
+
+// receiptIDKind reads a message.receipt body's message_id and receipt
+// ("" for anything that does not read).
+func receiptIDKind(body []byte) (id, kind string) {
+	o, err := strictjson.ParseObject(body)
+	if err != nil {
+		return "", ""
+	}
+	id, err1 := o.String("message_id")
+	kind, err2 := o.String("receipt")
+	at, err3 := o.String("at")
+	if err1 != nil || err2 != nil || err3 != nil || !envelope.ValidULID(id) {
+		return "", ""
+	}
+	if _, err := envelope.ParseTS(at); err != nil {
+		return "", "" // a receipt the handler would refuse: not taken
+	}
+	return id, kind
+}
+
+// refusedReceipt is a contact's refused receipt for the member's own
+// message msg (0.101.4 §8.3 "A message refused for room"): the contact's
+// vault dropped it for room. Only while the message is still open (a copy
+// waits or is kept, or its deadline is not more than RefusedLate past)
+// and without a receipt: a text message stores refused, told once as
+// message.not_delivered; a photo becomes failed(undelivered). Its copies
+// end first (queued, kept, resend, an owed upload), also when the member
+// has deleted the message since, so that nothing of it reaches the
+// contact again and no re-deposit waits for an upload; an end of it noted
+// for the settle goes too, refused being its outcome. A repeat changes
+// nothing. With m.mu held.
+func (m *Manager) refusedReceipt(p *Peer, msg string, now time.Time) {
+	if msg == "" {
+		return
+	}
+	open := m.copyOpen(p.ID, msg)
+	o := m.outcomes()
+	told := false
+	if o != nil {
+		_, told, _ = o.OutcomeFact(p.ID, msg) // before refused is stored, which counts as told
+	}
+	text := o != nil && o.OutcomeRefused(m.session(now), p.ID, msg, open)
+	e := m.attByMsg(p.ID, msg, DirOut)
+	if e != nil && !e.RefusedAt.IsZero() {
+		return // a repeat of a photo's refusal: nothing, also after a missing made it sending again
+	}
+	photo := e != nil && !e.Erasing && (e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) &&
+		(open || now.Sub(attDeadline(e)) <= RefusedLate) && (o == nil || !o.OutcomeHasReceipt(p.ID, msg))
+	if !text && !photo && !m.anyCopy(p, msg) {
+		return
+	}
+	m.dirty = true
+	m.auditRef(now, "message_refused_for_room", p.ID, msg)
+	m.outcomeProcessed(p.ID, msg)
+	for _, q := range m.st.Outbox {
+		if !q.Done && q.PeerID == p.ID && q.MessageID == msg && keptDeliver(q.Type) && !redepositEntry(q) {
+			wipeBytes(q.Payload)
+			suite.Wipe(q.Held)
+			q.Done, q.Payload, q.Held = true, nil, nil // queued, not yet at the relay: it does not go
+		}
+	}
+	m.endKeptCopies(p, msg, "refused_ended", now)
+	if photo {
+		e.RefusedAt = now
+		if e.State == AttSending {
+			m.attFail(e, ReasonUndelivered, now)
+		} else {
+			m.attSet(e, AttFailed, ReasonUndelivered, now) // told already, as unconfirmed: not again
+		}
+	}
+	if text && !told {
+		// Told once, in the write that stores refused.
+		m.record(Activity{Kind: NoticeNotDelivered, ConnectionID: p.ID, Name: noticeName(p), Ref: msg, Feed: true, Batch: NoticeWindow}, now)
+		o.OutcomeMarkTold(p.ID, msg)
+	}
+}
+
+// anyCopy reports whether the vault still holds a copy of its message msg
+// to p: queued, or kept, also one the member has deleted since. With
+// m.mu held.
+func (m *Manager) anyCopy(p *Peer, msg string) bool {
+	for _, q := range m.st.Outbox {
+		if !q.Done && q.PeerID == p.ID && q.MessageID == msg && keptDeliver(q.Type) {
+			return true
+		}
+	}
+	if p.Keep != nil {
+		for _, k := range p.Keep.Entries {
+			if keptDeliver(k.Type) && k.MessageID == msg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// attDeadline is a photo's deadline, as a text message's: its sent_at plus
+// ConfirmWindow.
+func attDeadline(e *AttEntry) time.Time {
+	if e.SentAt.IsZero() {
+		return e.DeliverAt.Add(ConfirmWindow)
+	}
+	return e.SentAt.Add(ConfirmWindow)
+}
+
+// RefusedPerBatch bounds the refused receipts sent to one connection in a
+// batch (0.101.4 §8.3): a batch holds at most MaxBatch messages.
+const RefusedPerBatch = 32
+
+// sendRefused answers a connection's message.deliver or
+// message.attachment.deliver that the state's gate drops for good, for
+// room (0.101.4 §8.3 "A message refused for room"), with a refused
+// receipt from memory: not for a service connection, a message without a
+// message_id that reads, or one the member already has, and at most
+// RefusedPerBatch a batch and connection. A receipt is never answered, so
+// two full vaults do not keep each other busy. With m.mu held.
+func (m *Manager) sendRefused(p *Peer, in *envelope.Inner, now time.Time) {
+	if p.Kind != KindConnection || p.isService() || in.Type != "message.deliver" && in.Type != TypeAttDeliver {
+		return
+	}
+	if m.registry[in.Type] == nil || in.Re != "" || !m.credentialAllows(p, in.Type) {
+		return // not a type the vault takes, an answer, or refused for its credential first: not refused for room
+	}
+	out := m.outcomes()
+	if out == nil || !out.OutcomeWouldTake(m.session(now), in.Type, in.Body) {
+		return // the handler would not take it: a malformed one is never answered refused
+	}
+	o, err := strictjson.ParseObject(in.Body)
+	if err != nil {
+		return
+	}
+	id, err := o.String("message_id")
+	if err != nil || !envelope.ValidULID(id) {
+		return
+	}
+	if out.OutcomeHasIn(p.ID, id) {
+		return // a copy of one the member has: nothing was refused
+	}
+	if m.refusedSent[p.ID] >= RefusedPerBatch {
+		return
+	}
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(now)).Bytes()
+	if m.sendWith(p, "message.receipt", body, SendOptions{MemoryOnly: true, AfterWrite: true}, now) == "" {
+		return
+	}
+	if m.refusedSent == nil {
+		m.refusedSent = map[string]int{}
+	}
+	m.refusedSent[p.ID]++
+}
+
+// batchOutcomes is a batch end's outcome steps (0.101.4 §8.3). The seen
+// door (§7.5) is asked first, as at the write: a pause it makes ends its
+// contact's waiting messages, whose definite outcome then comes before
+// the computed case tells anything, so that the feed and the chat say the
+// same. Then the batch's definite ends, so the computed case skips what
+// they decide; the end without a complete collect, after the batch's
+// receipts; and a complete collect moving confirmed_through.
+func (m *Manager) batchOutcomes(c Collector, end time.Time) {
+	m.settleSeen(m.now())
+	m.outcomeSettle(m.now())
+	m.outcomeTick(end)
+	m.outcomeCollected(c, end)
 }

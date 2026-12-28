@@ -19,7 +19,7 @@ func (f *Feature) upgraded(s *vault.Session) {
 		return
 	}
 	f.upgrade = false
-	now := s.Now().UTC()
+	now := s.Now().UTC().Truncate(time.Millisecond) // stored to the millisecond (§7.5's bound)
 	for conn := range f.convs {
 		if _, ok := f.confirmed[conn]; !ok {
 			f.confirmed[conn] = now
@@ -30,6 +30,25 @@ func (f *Feature) upgraded(s *vault.Session) {
 // textOut reports whether m is a sent text message: the only kind with an
 // outcome (a photo keeps its own state, §10.5.1).
 func textOut(m *Message) bool { return m != nil && m.Dir == DirOut && !m.hasAttachment() }
+
+// outcomeBytes is what m's outcome fields take as stored now: each with
+// its key, quotes, colon and comma (vault.OutcomeMessageBytes bounds them).
+func outcomeBytes(m *Message) int {
+	n := 0
+	if m.Tried {
+		n += len(`,"tried":true`)
+	}
+	if m.Outcome != "" {
+		n += len(`,"outcome":""`) + len(m.Outcome)
+	}
+	if !m.Deadline.IsZero() {
+		n += len(`,"deadline":""`) + len(m.Deadline.Format(time.RFC3339Nano))
+	}
+	if !m.Told.IsZero() {
+		n += len(`,"told":""`) + len(m.Told.Format(time.RFC3339Nano))
+	}
+	return n
+}
 
 // deadline is m's deadline: its sent_at, or a later 201 stored, plus
 // ConfirmWindow.
@@ -45,6 +64,10 @@ var farFuture = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // open reports whether m has neither a receipt nor a stored outcome.
 func open(m *Message) bool { return !m.Delivered && !m.Read && m.Outcome == "" }
+
+// received reports whether m has its delivered or read receipt: a copy
+// accepted after it adds no outcome fields (they would count nowhere).
+func received(m *Message) bool { return m.Delivered || m.Read }
 
 // confirmedThrough is conn's confirmed_through as it counts at now: one
 // later than now counts as now.
@@ -91,7 +114,7 @@ func (f *Feature) OutcomeTried(s *vault.Session, conn, messageID string, accepte
 	defer f.mu.Unlock()
 	f.upgraded(s)
 	m := f.find(conn, messageID)
-	if !textOut(m) {
+	if !textOut(m) || received(m) {
 		return false
 	}
 	ch := !m.Tried
@@ -146,7 +169,7 @@ func (f *Feature) OutcomeWaiting(conn, messageID string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := f.find(conn, messageID)
-	if !textOut(m) || m.Tried {
+	if !textOut(m) || received(m) || m.Tried {
 		return false
 	}
 	m.Tried = true
@@ -168,6 +191,72 @@ func (f *Feature) OutcomeEnded(s *vault.Session, conn, messageID, outcome string
 		changed(s, conn)
 	}
 	return true
+}
+
+// OutcomeRefused implements vault.MessageOutcomes: a contact's refused
+// receipt (§8.3 "A message refused for room") stores refused for the
+// member's own text message without a receipt, while a copy of it is
+// open or its deadline is not more than vault.RefusedLate past. A repeat
+// changes nothing; a later delivered or read receipt still wins.
+func (f *Feature) OutcomeRefused(s *vault.Session, conn, messageID string, copyOpen bool) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.upgraded(s)
+	m := f.find(conn, messageID)
+	if !textOut(m) || m.Delivered || m.Read || m.Outcome != "" && m.Outcome != vault.OutcomeNotConfirmed {
+		return false // refused replaces only a stored not_confirmed
+	}
+	if !copyOpen && s.Now().Sub(deadline(m)) > vault.RefusedLate {
+		return false
+	}
+	before := f.outcomeOf(s, conn, m)
+	m.Outcome = vault.OutcomeRefused
+	if before != vault.OutcomeRefused {
+		changed(s, conn)
+	}
+	return true
+}
+
+// OutcomeWouldTake implements vault.MessageOutcomes: whether the handler
+// would take this message.deliver or message.attachment.deliver, by the
+// handler's own checks (a refused receipt is sent only for such a one).
+func (f *Feature) OutcomeWouldTake(s *vault.Session, typ string, body []byte) bool {
+	switch typ {
+	case "message.deliver":
+		_, err := ParseDeliver(body)
+		return err == nil
+	case vault.TypeAttDeliver:
+		ah := s.Attachments()
+		if ah == nil {
+			return false
+		}
+		o, err := strictjson.ParseObject(body)
+		if err != nil {
+			return false
+		}
+		_, _, _, _, ok := attDeliverReads(ah, o)
+		return ok
+	}
+	return false
+}
+
+// OutcomeHasReceipt implements vault.MessageOutcomes: whether the
+// member's own message messageID to conn, text or photo, has a delivered or
+// read receipt.
+func (f *Feature) OutcomeHasReceipt(conn, messageID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.find(conn, messageID)
+	return m != nil && m.Dir == DirOut && (m.Delivered || m.Read)
+}
+
+// OutcomeHasIn implements vault.MessageOutcomes: whether messageID from
+// conn is stored already.
+func (f *Feature) OutcomeHasIn(conn, messageID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.find(conn, messageID)
+	return m != nil && m.Dir == DirIn
 }
 
 // OutcomeReceipt implements vault.MessageOutcomes: a receipt's early path.
@@ -220,11 +309,11 @@ func (f *Feature) OutcomeConfirm(s *vault.Session, through time.Time, skip map[s
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.upgraded(s)
-	now := s.Now().UTC()
+	now := s.Now().UTC().Truncate(time.Millisecond) // stored to the millisecond (§7.5's bound)
 	if through.After(now) {
 		through = now
 	}
-	through = through.UTC()
+	through = through.UTC().Truncate(time.Millisecond)
 	any := false
 	for conn, ms := range f.convs {
 		if _, ok := s.Connection(conn); !ok || skip[conn] {

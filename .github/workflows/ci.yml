@@ -40,6 +40,11 @@ jobs:
           go test -race -count=1 -timeout 30m -tags vmsvectors ./...
       - name: go test -race, the release-28 stand-in (VAULT-MESSAGING 0.86 mixed scenarios)
         run: go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/
+      # The state's long single-vault simulations (§7.5) are skipped under
+      # -race (heavyState): they run here, without it. The script finds them
+      # in the source and fails unless each one ran and passed.
+      - name: go test, the state's long simulations (without -race)
+        run: scripts/state-heavy.sh
       - name: release channels (embedded constants, both channel builds)
         run: make channels
       - name: fuzz (short, execution-count budgets)

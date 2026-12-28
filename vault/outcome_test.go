@@ -22,15 +22,21 @@ import (
 // outFake records what the core tells a MessageOutcomes feature. facts
 // holds the messages it keeps (conn/id), with their fact.
 type outFake struct {
-	facts    map[string]bool
-	told     map[string]bool
-	tried    []string // conn/id:accepted
-	ended    []string // conn/id:outcome
-	waiting  []string
-	receipts int
-	calls    []string // receipt and confirm, in order
-	confirms []time.Time
-	skips    []map[string]bool // each confirm's
+	facts     map[string]bool
+	told      map[string]bool
+	tried     []string // conn/id:accepted
+	ended     []string // conn/id:outcome
+	waiting   []string
+	receipts  int
+	calls     []string // receipt and confirm, in order
+	confirms  []time.Time
+	skips     []map[string]bool // each confirm's
+	refused   []string          // conn/id:copyOpen, each refused receipt asked
+	refuse    bool              // what OutcomeRefused answers
+	hasIn     map[string]bool   // conn/id the member has
+	stored    map[string]bool   // conn/id with a stored outcome (OutcomeRefused, OutcomeEnded)
+	receipted map[string]bool   // conn/id with a delivered or read receipt
+	badView   bool              // an attachment view the handler would not take
 }
 
 func newOutFake() *outFake { return &outFake{facts: map[string]bool{}, told: map[string]bool{}} }
@@ -61,12 +67,40 @@ func (o *outFake) OutcomeTried(_ *Session, conn, id string, accepted bool) bool 
 }
 func (o *outFake) OutcomeFact(conn, id string) (bool, bool, bool) {
 	t, ok := o.facts[conn+"/"+id]
-	return t, o.told[conn+"/"+id], ok
+	// As the feature: a stored outcome counts as told.
+	return t, o.told[conn+"/"+id] || o.stored[conn+"/"+id], ok
 }
 func (o *outFake) OutcomeEnded(_ *Session, conn, id, out string) bool {
 	o.ended = append(o.ended, conn+"/"+id+":"+out)
 	o.calls = append(o.calls, "ended")
 	return true
+}
+func (o *outFake) OutcomeRefused(_ *Session, conn, id string, copyOpen bool) bool {
+	o.refused = append(o.refused, fmt.Sprintf("%s/%s:%v", conn, id, copyOpen))
+	if o.refuse {
+		if o.stored == nil {
+			o.stored = map[string]bool{}
+		}
+		o.stored[conn+"/"+id] = true
+	}
+	return o.refuse
+}
+func (o *outFake) OutcomeHasIn(conn, id string) bool      { return o.hasIn[conn+"/"+id] }
+func (o *outFake) OutcomeHasReceipt(conn, id string) bool { return o.receipted[conn+"/"+id] }
+func (o *outFake) OutcomeWouldTake(_ *Session, typ string, body []byte) bool {
+	ob, err := strictjson.ParseObject(body)
+	if err != nil {
+		return false
+	}
+	if _, err := ob.String("sent_at"); err != nil {
+		return false
+	}
+	if typ == TypeAttDeliver {
+		_, err := ob.Object("attachment")
+		return err == nil && !o.badView
+	}
+	text, err := ob.String("text")
+	return err == nil && text != "" && len(text) <= 16*1024
 }
 func (o *outFake) OutcomeReceipt(*Session, string, []byte) bool {
 	o.receipts++
@@ -749,4 +783,38 @@ func TestOutcomeShortCollectHeldAtItsStart(t *testing.T) {
 			t.Fatalf("judged through %v without holding back the contact (skip %v)", o.confirms[i], o.skips[i])
 		}
 	}
+}
+
+// A contact's refused receipt (0.101.4 §8.3 "A message refused for room")
+// takes its early path: the feature is asked with whether a copy is open,
+// and the queued copy does not go. A repeat ends nothing more and is not
+// audited again.
+func TestRefusedReceiptEndsTheCopies(t *testing.T) {
+	f, o := outFx(t)
+	e, id := textMsg(f, o, false)
+	body := strictjson.NewBuilder().String("message_id", id).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
+	f.do(0, func(m *Manager, p *Peer) {
+		if e.Done {
+			t.Fatal("setup: the copy is not waiting")
+		}
+		o.refuse = true
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		if len(o.refused) != 1 || o.refused[0] != p.ID+"/"+id+":true" {
+			t.Fatalf("asked %v, want once with a copy open", o.refused)
+		}
+		if !e.Done || e.Payload != nil || !auditedIn(m, "message_refused_for_room") {
+			t.Fatal("the refused message's queued copy still goes, or keeps its payload")
+		}
+		if o.receipts != 0 {
+			t.Fatal("a refused receipt went the delivered/read path too")
+		}
+		n := len(m.st.Audit)
+		o.refuse = false
+		m.outcomeReceipt(p, "message.receipt", body, f.clk)
+		for _, a := range m.st.Audit[n:] {
+			if a.Event == "message_refused_for_room" {
+				t.Fatal("a repeat was audited again")
+			}
+		}
+	})
 }

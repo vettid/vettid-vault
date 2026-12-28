@@ -13,6 +13,7 @@ import (
 // over never grows content without end: its answer is
 // refused once neither the reservation nor its quarter holds it.
 func TestStateRekeyMarksBounded(t *testing.T) {
+	heavyState(t)
 	f := newR29Fx(t)
 	f.longTokens()
 	checkEveryWrite(t)

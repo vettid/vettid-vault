@@ -68,6 +68,11 @@ func (h managerHost) SendToConnection(id, typ string, body json.RawMessage, now 
 		return ErrNoSession
 	}
 	if h.m.sendTo(p, typ, body, now) == "" {
+		if h.m.sendNoRoom {
+			// §7.5: the door refused it for room, as ConnectionRoom refuses
+			// a contact at its quarter: the same limit, nothing queued.
+			return LimitError("storage", h.m.stateLimit())
+		}
 		return ErrNoSession
 	}
 	return nil
@@ -370,6 +375,8 @@ func auditKind(event string) string {
 		return "" // not dropped: it still goes; recorded as message.delivery_unconfirmed (#7901)
 	case EventSaltsRefused:
 		return EventSaltsRefused // not a drop: a relay whose codes never work (0.94.0 §6.7.2)
+	case "message_refused_for_room":
+		return "message.refused" // not a drop here: the contact's vault refused the member's message (0.101.4 §8.3)
 	}
 	return "drop." + event
 }

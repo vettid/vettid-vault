@@ -628,7 +628,7 @@ func (m *Manager) uploadFirst(p *Peer, e *KeptEntry, now time.Time) bool {
 		if a.Redeposit == e.InnerID {
 			return true // already owed
 		}
-		sending := a.State == AttSending || a.State == AttFailed && a.Reason == ReasonUnconfirmed
+		sending := a.State == AttSending || attSoftFailed(a)
 		if !sending || !a.CW || now.Sub(a.SentAt) > attwire.MissingWindow || a.Reoffers >= m.attLim().Reoffers ||
 			!m.redepositBudget(a, now) || a.Redeposit != "" {
 			return false

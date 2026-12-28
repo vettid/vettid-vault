@@ -54,6 +54,7 @@ func linksAtOnce(t *testing.T, k int, termFull bool) *r29Fx {
 // out is the refused link: kept as seen, those after it not kept, and the
 // contact paused on the last key followed.
 func TestStateLinksAtOnceByRotation(t *testing.T) {
+	heavyState(t)
 	for _, termFull := range []bool{false, true} {
 		for k := 2; k <= 11; k++ {
 			t.Run(fmt.Sprintf("term full %v, %d links", termFull, k), func(t *testing.T) {
@@ -316,6 +317,7 @@ func reconnectLinks(t *testing.T, k int, termFull bool) *r29Fx {
 // contact paused, and then the reconnect establishes nothing: no epoch,
 // its tokens denied.
 func TestStateLinksAtOnceByReconnect(t *testing.T) {
+	heavyState(t)
 	for _, termFull := range []bool{false, true} {
 		for k := 2; k <= 11; k++ {
 			t.Run(fmt.Sprintf("term full %v, %d links", termFull, k), func(t *testing.T) {

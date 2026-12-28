@@ -46,6 +46,9 @@ const (
 	ReasonRefused     = "refused"
 	ReasonMissing     = "missing"
 	ReasonUnconfirmed = "unconfirmed"
+	// ReasonUndelivered (0.101.4): the contact's vault refused the photo
+	// for room (a refused receipt, §8.3); treated as unconfirmed.
+	ReasonUndelivered = "undelivered"
 	ReasonRemoved     = "removed"
 	ReasonFull        = "full"
 	ReasonRate        = "rate"
@@ -148,8 +151,12 @@ type AttEntry struct {
 	Name     string `json:"name,omitempty"`
 	HasName  bool   `json:"has_name,omitempty"`
 	Key      []byte `json:"k"`
-	State    string `json:"state"`
-	Reason   string `json:"reason,omitempty"`
+	// RefusedAt (0.101.4 §8.3) is when the contact refused the photo for
+	// room: a repeat of that refusal changes nothing, also after a missing
+	// made it sending again.
+	RefusedAt time.Time `json:"refused_at,omitzero"`
+	State     string    `json:"state"`
+	Reason    string    `json:"reason,omitempty"`
 
 	// The objects: written flags and their store versions.
 	CW   bool          `json:"cw,omitempty"`
@@ -477,7 +484,7 @@ func (m *Manager) attFail(e *AttEntry, reason string, now time.Time) {
 	m.record(Activity{Kind: "message.attachment_failed", ConnectionID: e.Conn, Ref: e.Msg + ":" + reason, Direction: e.Dir, Audit: true}, rt)
 	if e.Dir == DirOut {
 		switch reasonBase(reason) {
-		case ReasonUnsupported, ReasonRefused, ReasonMissing, ReasonUnconfirmed:
+		case ReasonUnsupported, ReasonRefused, ReasonMissing, ReasonUnconfirmed, ReasonUndelivered:
 			m.record(Activity{Kind: "message.attachment_failed", ConnectionID: e.Conn, Ref: e.Msg, Direction: e.Dir, Feed: true}, rt)
 		}
 	}
@@ -811,7 +818,7 @@ func (h managerHost) AttachStatus(s *Session, body []byte) error {
 			}
 			return nil
 		}
-		if e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed {
+		if e.State == AttSending || attSoftFailed(e) {
 			r := ReasonRefused
 			if reason == ReasonRate || reason == ReasonType {
 				r += ":" + reason
@@ -857,8 +864,27 @@ func parseAttStatus(body []byte) (msgID, st, reason string, ok bool) {
 
 // attStoredApplies reports whether a stored status makes e delivered:
 // one still sending, or failed(unconfirmed) (§10.5.1).
-func attStoredApplies(e *AttEntry) bool {
+// attSoftReason reports whether a failed outgoing photo with reason may
+// still be delivered: unconfirmed, or (0.101.4) undelivered, which is
+// treated as unconfirmed (§10.5.1): stored makes it delivered, missing
+// within its window sends it again.
+func attSoftReason(reason string) bool {
+	return reason == ReasonUnconfirmed || reason == ReasonUndelivered
+}
+
+// attUploadWanted reports whether an outgoing photo's finished upload is
+// still to be delivered: it is sending, or failed unconfirmed; not once the
+// contact refused it for room (0.101.4 §8.3), though a later missing may
+// make it sending again.
+func attUploadWanted(e *AttEntry) bool {
 	return e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed
+}
+
+// attSoftFailed reports whether e failed with a reason attSoftReason allows.
+func attSoftFailed(e *AttEntry) bool { return e.State == AttFailed && attSoftReason(e.Reason) }
+
+func attStoredApplies(e *AttEntry) bool {
+	return e.State == AttSending || attSoftFailed(e)
 }
 
 func (m *Manager) attMalformed(conn string, _ time.Time) error {
@@ -890,7 +916,7 @@ func (m *Manager) attMissing(conn, msgID string, e *AttEntry, now time.Time) {
 	case e.State == AttFailed && e.Reason == ReasonMissing:
 		withdraw("limit")
 		return
-	case e.State != AttSending && !(e.State == AttFailed && e.Reason == ReasonUnconfirmed):
+	case e.State != AttSending && !(attSoftFailed(e)):
 		return // never sent (preparing, bad, unsupported, removed)
 	}
 	if !e.CW {
@@ -927,7 +953,7 @@ func (m *Manager) attUnsupported(p *Peer, in *envelope.Inner, now time.Time) boo
 	}
 	for _, e := range m.st.Attach.Entries {
 		if e.Dir == DirOut && e.Conn == p.ID && e.DeliverID == in.Re && !e.Erasing &&
-			(e.State == AttSending || e.State == AttFailed && e.Reason == ReasonUnconfirmed) && now.Sub(e.DeliverAt) < 14*24*time.Hour {
+			(e.State == AttSending || attSoftFailed(e)) && now.Sub(e.DeliverAt) < 14*24*time.Hour {
 			m.attFail(e, ReasonUnsupported, now)
 			return true
 		}
@@ -1018,7 +1044,7 @@ func (h managerHost) AttachErase(_ *Session, attID string) {
 	e.Erasing = true
 	e.Owed, e.OwedMissing = false, false
 	m.dropBlob(e)
-	if e.Dir == DirOut && e.State != AttDelivered && !(e.State == AttFailed && e.Reason != ReasonUnconfirmed) {
+	if e.Dir == DirOut && e.State != AttDelivered && !(e.State == AttFailed && !attSoftReason(e.Reason)) {
 		a := m.st.attach()
 		a.Gone = append(a.Gone, AttGone{Conn: e.Conn, Msg: e.Msg, Until: e.SentAt.Add(attwire.MissingWindow)})
 		if n := len(a.Gone); n > GoneMax {

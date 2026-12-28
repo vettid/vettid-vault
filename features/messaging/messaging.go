@@ -105,6 +105,8 @@ type Feature struct {
 	// sizes (not stored) is each conversation's stored size, as last
 	// saved (§7.5).
 	sizes map[string]int
+	// growth: per connection, the outcome bytes it can still gain (ConnGrowth).
+	growth map[string]int
 }
 
 // New returns an empty messaging feature.
@@ -248,6 +250,7 @@ func (f *Feature) Save() (json.RawMessage, error) {
 	}
 	sort.Strings(keys)
 	sizes := make(map[string]int, len(keys))
+	growth := map[string]int{} // (0.101.5 §7.5) what each sent text can still gain
 	var b bytes.Buffer
 	b.WriteByte('{')
 	for i, k := range keys {
@@ -266,13 +269,35 @@ func (f *Feature) Save() (json.RawMessage, error) {
 		b.WriteByte(':')
 		b.Write(cb)
 		sizes[k] = len(kb) + len(cb) + 1 // "key":conversation
+		for _, m := range f.convs[k] {
+			if textOut(m) && !m.Delivered && !m.Read {
+				// Still open: a delivered or read text gains no outcome.
+				growth[k] += max(0, vault.OutcomeMessageBytes-outcomeBytes(m))
+			}
+		}
 	}
 	b.WriteByte('}')
+	// (0.101.4) A connection's confirmed_through and told time are in its
+	// part too: each "id":"time" and its comma.
+	times := map[string]int{}
+	for _, m := range []map[string]time.Time{f.confirmed, f.told} {
+		for k, at := range m {
+			kb, _ := json.Marshal(k)
+			ab, _ := json.Marshal(at)
+			sizes[k] += len(kb) + len(ab) + 2
+			times[k] += len(kb) + len(ab) + 2
+		}
+	}
+	// What a connection's two outcome times can still take, for one with
+	// a sent text.
+	for k := range growth {
+		growth[k] += max(0, vault.OutcomeConnectionBytes-times[k])
+	}
 	out, err := json.Marshal(storedRaw{V: storedV, Convs: b.Bytes(), Confirmed: f.confirmed, Told: f.told, Upgrade: f.upgrade})
 	if err != nil {
 		return nil, err
 	}
-	f.sizes = sizes
+	f.sizes, f.growth = sizes, growth
 	return out, nil
 }
 
@@ -285,14 +310,42 @@ type storedRaw struct {
 	Upgrade   bool                 `json:"upgrade,omitempty"`
 }
 
+// ConnectionRemoved implements vault.ConnectionRemovedObserver: a removed
+// connection's confirmed_through and told time go (0.101.4 §8.3); its
+// conversation stays until the member deletes it, every open message of
+// it showing not_confirmed.
+func (f *Feature) ConnectionRemoved(_ *vault.Session, conn string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.confirmed, conn)
+	delete(f.told, conn)
+	delete(f.next, conn)
+}
+
 // ConnSizes implements vault.ConnSizer: each conversation's stored size,
-// as last saved (§7.5).
+// with its connection's confirmed_through and told time, as last saved
+// (§7.5).
 func (f *Feature) ConnSizes() map[string]int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make(map[string]int, len(f.sizes))
 	for k, n := range f.sizes {
 		out[k] = n
+	}
+	return out
+}
+
+// ConnGrowth implements vault.ConnGrower: per connection, the outcome bytes
+// its sent texts and its outcome times can still gain, as of the last Save
+// (§7.5: counted in the measured size, so that no write forgets them).
+func (f *Feature) ConnGrowth() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.growth))
+	for k, n := range f.growth {
+		if n > 0 {
+			out[k] = n
+		}
 	}
 	return out
 }
@@ -510,6 +563,9 @@ func (f *Feature) send(s *vault.Session, o strictjson.Object) (json.RawMessage, 
 	body := strictjson.NewBuilder().String("message_id", m.ID).String("text", text).
 		String("sent_at", envelope.FormatTS(m.SentAt)).Bytes()
 	if err := s.SendToConnection(conn, "message.deliver", body); err != nil {
+		if vault.IsLimit(err) {
+			return nil, err // §7.5: refused at the door for room, as at the quarter
+		}
 		return nil, vault.NewError("connection_unavailable", "")
 	}
 	f.convs[conn] = append(f.convs[conn], m)
@@ -601,32 +657,8 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 		s.Record(vault.Activity{Kind: "drop.attachment_malformed", ConnectionID: conn, Audit: true})
 		return nil
 	}
-	id, err := o.String("message_id")
-	if err != nil || !envelope.ValidULID(id) {
-		return drop()
-	}
-	text, _, err := o.OptString("text")
-	if err != nil || len(text) > MaxText {
-		return drop()
-	}
-	sa, err := o.String("sent_at")
-	if err != nil {
-		return drop()
-	}
-	sentAt, err := envelope.ParseTS(sa)
-	if err != nil {
-		return drop()
-	}
-	a, err := o.Object("attachment")
-	if err != nil {
-		return drop()
-	}
-	max := ah.AttachMaxContent()
-	if max == 0 {
-		max = attwire.ReferenceMaxContent // checked for shape; refused below
-	}
-	v, err := attwire.ParsePeerView(a, max)
-	if err != nil {
+	id, text, sentAt, v, ok := attDeliverReads(ah, o)
+	if !ok {
 		return drop()
 	}
 	if m := f.find(conn, id); m != nil {
@@ -651,6 +683,39 @@ func (f *Feature) attDeliver(s *vault.Session, o strictjson.Object) error {
 	f.notifyNew(s, conn, m, thumb, false)
 	s.Record(vault.Activity{Kind: "message.received", ConnectionID: conn, Ref: m.ID, Direction: DirIn, Audit: true, Feed: true})
 	return s.SendToConnection(conn, "message.receipt", receiptJSON(id, "delivered", s.Now()))
+}
+
+// attDeliverReads is a message.attachment.deliver's checks (§10.5.1): a
+// message_id, a text of at most MaxText, a sent_at, and an attachment view
+// that reads within the content limit. attDeliver and OutcomeWouldTake
+// share them.
+func attDeliverReads(ah vault.AttachmentHost, o strictjson.Object) (id, text string, sentAt time.Time, v *attwire.PeerView, ok bool) {
+	id, err := o.String("message_id")
+	if err != nil || !envelope.ValidULID(id) {
+		return
+	}
+	if text, _, err = o.OptString("text"); err != nil || len(text) > MaxText {
+		return
+	}
+	sa, err := o.String("sent_at")
+	if err != nil {
+		return
+	}
+	if sentAt, err = envelope.ParseTS(sa); err != nil {
+		return
+	}
+	a, err := o.Object("attachment")
+	if err != nil {
+		return
+	}
+	max := ah.AttachMaxContent()
+	if max == 0 {
+		max = attwire.ReferenceMaxContent // checked for shape; refused below
+	}
+	if v, err = attwire.ParsePeerView(a, max); err != nil {
+		return
+	}
+	return id, text, sentAt, v, true
 }
 
 // attGet: message.attachment.get (§10.5.1 "Fetching").
@@ -740,7 +805,7 @@ func receiptJSON(id, kind string, at time.Time) []byte {
 // Receipt is a parsed message.receipt body.
 type Receipt struct {
 	MessageID string
-	Kind      string // "delivered" or "read"
+	Kind      string // "delivered", "read" or (0.101.4) "refused"
 	At        time.Time
 }
 
@@ -754,7 +819,7 @@ func ParseReceipt(body []byte) (*Receipt, error) {
 	if r.MessageID, err = o.String("message_id"); err != nil || !envelope.ValidULID(r.MessageID) {
 		return nil, errBad
 	}
-	if r.Kind, err = o.String("receipt"); err != nil || (r.Kind != "delivered" && r.Kind != "read") {
+	if r.Kind, err = o.String("receipt"); err != nil || (r.Kind != "delivered" && r.Kind != "read" && r.Kind != "refused") {
 		return nil, errBad
 	}
 	at, err := o.String("at")

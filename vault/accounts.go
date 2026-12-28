@@ -368,7 +368,8 @@ func (m *Manager) accountBound(a Account) int {
 // the door took since, per account and per contact.
 type acctState struct {
 	measured *accountsOf
-	unused   int // the contacts' reservations not yet used, at the write (reservedUnused)
+	unused   int // the contacts' reservations not yet used, at the write (reservedUnused), and grows
+	grows    int // what the features' parts can still gain, never stored (ConnGrower), in unused
 	// reservedGrown: what the door took into each contact's reservation since
 	// the write (it does not grow content: unused reservation became used).
 	reservedGrown map[string]int

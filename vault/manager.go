@@ -393,6 +393,12 @@ type Manager struct {
 	// noLinkRestart: followLinks runs inside handleResp, whose own
 	// handshake is about to make the new epoch: it restarts nothing.
 	noLinkRestart bool
+	// refusedSent counts the refused receipts sent to each connection in
+	// this batch (0.101.4 §8.3, at most RefusedPerBatch).
+	refusedSent map[string]int
+	// writtenSeq is the state seq the last successful write stored: an
+	// AfterWrite volatile entry waits for it (0.101.4 §8.3).
+	writtenSeq uint64
 	// seenPrunes counts the full prunes of seen links (pruneSeen), for
 	// the tests that check a message's links cost one, not one each.
 	seenPrunes int
@@ -737,6 +743,9 @@ type Manager struct {
 	unclassed      int
 	unclassedTypes []string // what had no class (tests)
 	notTaken       bool     // the door's last answer was "not taken"
+	// sendNoRoom: the last sendWith was refused by the door for room
+	// (§7.5), not for another reason.
+	sendNoRoom bool
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool
@@ -1384,6 +1393,16 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
 	}
 	if m.stateWritten {
+		if m.st != nil { // not zeroized during the write
+			was := m.writtenSeq
+			m.writtenSeq = m.st.StateSeq
+			now := m.now()
+			for _, e := range m.volatile {
+				if e.afterSeq > was && e.afterSeq <= m.writtenSeq {
+					e.waitFrom = now // (0.101.5 §8.3) released by this write: its minute starts now
+				}
+			}
+		}
 		m.stateBehind = false
 		m.unsavedFails = 0
 		m.wipeOldIdentity()
@@ -1436,10 +1455,15 @@ func (m *Manager) signsWith(ik ed25519.PrivateKey) bool {
 // failed they would tell what was not stored: the outbox's entries wait
 // for the next write that stores them (queue), these are never written.
 func (m *Manager) dropVolatile() {
+	var kept []*OutboxEntry
 	for _, e := range m.volatile {
+		if e.afterSeq > 0 && len(kept) < keptMax {
+			kept = append(kept, e) // (0.101.4 §8.3) it waits for the write that stores its message
+			continue
+		}
 		suite.Wipe(e.Payload)
 	}
-	m.volatile = nil
+	m.volatile = kept
 }
 
 func (m *Manager) persistState(ctx context.Context, create bool) error {

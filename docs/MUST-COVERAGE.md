@@ -1438,3 +1438,43 @@ The member vault's side. The service vault's side is vettid/service-vault. `svcF
 | 6.8 | The withdrawal forms depend on the vault's state, so a sender without an access session gets the same answer for an outgoing request and an unknown id (a desktop's `session_required`); the block of a pending request is `forbidden` either way; an unknown id is not app-only (a desktop's remove is held, as any step-up request) | `vault.TestWithdrawalWithoutSessionIsSessionRequired`, `vault.TestUnknownIDIsNotAppOnly` |
 | 6.8 | A request of these forms held before the release is never run, even when an app approves it (a desktop's withdrawal; an agent's block of a pending request its policy referred) | `vault.TestHeldWithdrawalNotRun`, `vault.TestHeldBlockOfPendingRequestNotRun` |
 | 6.4, 6.8, 10.4 | On a connection, `connection.remove` and (0.96.0) a desktop's `block.add{connection_id}` are step-up types, held by type (a `stale` connection and an unknown id included) and answered by the handler on approval (`not_found`, `bad_request`); a body with a `pending_id` is `forbidden` at once; an agent's block is `forbidden`; the app's runs at once | `vault.TestActiveConnectionRemoveUnchanged`, `vault.TestDesktopBlockOfAConnectionIsHeld`, `vault.TestDesktopBlockUnknownHeldPendingRefused` |
+
+## The state's limit (§7.5; VAULT-MESSAGING 0.101.3)
+
+| § | Requirement | Test(s) |
+|---|---|---|
+| 7.5 | One connection holds at most a quarter of `state_limit`; past it its messages are dropped (`drop.full`, no dedupe mark), the member is told for that connection, and every write is stored | `vault.TestStateLimitConnectionQuarter` |
+| 7.5 | Past the whole limit a connection's messages are dropped and the member is told the vault is full; the writes are stored | `vault.TestStateLimitWhole` |
+| 7.5 | The estimate between two writes bounds the state's real growth | `vault.TestStateEstimateBoundsGrowth` |
+| 7.5 | One admission point for everything that comes in; every registered type has a gate entry for every kind of sender | `vault.TestStateGateCoversTheRegistry`, `all.TestStateGateCoversFeatures` |
+| 7.5 | Every accepted withdrawal reaches its end through content full, a relay's outage and a crash | `vault.TestStateWithdrawalsArrive` |
+| 7.5 | A stranger's pending request is bounded at any fill | `vault.TestStateRequestCost` |
+| 7.5, 7.3 | A message the gate holds back to come again gives its bucket's token back, and gets in once with one token | `vault.TestStateGateRefundsTheBucket` |
+| 7.5 | A refused write backs off and alarms the host | `vault.TestStateUnsavedWaitAndAlarm` |
+| 7.5 | The limit and every term fit the parent's object | `parent.TestStateLimitFitsMaxObject`, `all.TestStateCappedPartsAtTheirCaps` |
+| 7.5 | The feed's whole part stays within its term, the least needed dropped first, the newest kept | `feed.TestFeedFitsItsTermWithLargestGuides`, `feed.TestFeedRandomStaysInTerm`, `feed.TestFeedDropOrder` |
+| 7.5 | The links of one message are checked first and followed one at a time; the first without room is kept as seen and the contact paused | `vault.TestStateLinksAtOnceCheckedFirst`, `vault.TestStateLinksAtOnceByRotation`, `vault.TestStateSeenLinkNoRoomPauses` |
+| 7.5 | A handshake's links wait in its answer and are kept as seen when it ends without its `hs.fin` | `vault.TestStateAnswerLinksLapse` |
+| 7.5 | Fork evidence keeps its precedence over the storage pause | `vault.TestStateConflictNotPausedForStorage` |
+| 7.5 | The storage pause ends by the contact's removal | `vault.TestStateStoragePauseEndsByRemoval` |
+
+## Each message's outcome (§8.3; VAULT-MESSAGING 0.101.4)
+
+| § | Requirement | Test(s) |
+|---|---|---|
+| 8.3 | One fact per sent text message, set from every deposit's answer, never cleared | `vault.TestOutcomeFactFromAnswers`, `vault.TestExtProxy4xxCode`, `vault.TestExtCrashSetsTheFact` |
+| 8.3 | A stored outcome at a real end: `not_delivered` without the fact, `not_confirmed` with it; only once no copy is open | `vault.TestOutcomeEndByFact`, `vault.TestOutcomeOtherCopyOpen`, `vault.TestOutcomeKeptCopyOpen`, `messaging.TestOutcomeStoredFinal` |
+| 8.3 | `not_confirmed` computed only when `confirmed_through` passes the deadline; a complete collect moves it | `messaging.TestOutcomeComputedOnlyWhenCovered`, `vault.TestOutcomeCompleteCollectConfirms`, `vault.TestExtCompleteCollectAfterUnlock` |
+| 8.3 | A receipt always wins, takes effect before the time, rate, dedupe and storage checks, and only when it changes something | `vault.TestOutcomeReceiptsBeforeTheTick`, `messaging.TestOutcomeReceiptOnlyOnChange`, `vault.TestOutcomeEarlyPathLiveOnly` |
+| 8.3 | The definite ends of a batch, and the seen door's pause, come before the computed case | `vault.TestOutcomeEndsSettledBeforeTheComputedCase`, `vault.TestBatchOutcomesAfterTheSeenDoor`, `vault.TestStatePauseEndOutcomeSameWrite` |
+| 8.3 | One counted feed item per connection a day; a message told at most once per deadline | `messaging.TestOutcomeFeedOncePerDay`, `vault.TestOutcomeToldNotToldAgain` |
+| 8.3 | A message dropped for room is answered `refused`, from memory, at most one a message of the batch (at most 32 a batch), not for a service or a repeat | `vault.TestRefusedAndDeliveredPastTheQuarter`, `vault.TestRefusedBounds` |
+| 8.3 | Only what the handlers would take is answered `refused` (their own checks and the credential check; not an answer, a malformed delivery or a type not taken) | `vault.TestRefusedNotForMalformed`, `vault.TestRefusedHandlersChecks`, `vault.TestRefusedNotPastTheCredentialCheck` |
+| 8.3 | A message held back to come again is never answered `refused` | `vault.TestRefusedNeverForAHeldBackMessage` |
+| 8.3 | The sender stores `refused` while the message is open, ends its copies (also a deleted message's), and a later receipt still wins | `messaging.TestOutcomeRefused`, `vault.TestRefusedReceiptEndsTheCopies`, `vault.TestRefusedEndsADeletedMessagesCopies` |
+| 8.3 | A refused text message is told once, as `message.not_delivered`, in the write that stores `refused` | `e2e.TestRefusedToldEndToEnd`, `vault.TestRefusedToldOnce` |
+| 8.3, 10.5.1 | A refused photo becomes `failed(undelivered)` within its window, not with a receipt, not told twice, not sent again by a late upload; a repeat after `missing` changes nothing | `vault.TestRefusedPhoto`, `vault.TestRefusedPhotoWindow`, `vault.TestRefusedPhotoReceiptAndRepeat`, `vault.TestRefusedUnconfirmedPhotoNotToldAgain`, `vault.TestRefusedPhotoRedepositNotSentAgain`, `vault.TestRefusedDuringTheUploadNotSent` |
+| 8.3, 7.5 | Past a connection's quarter, or when the door does not take it, a `delivered` receipt goes from memory, only after the write that stores its message, kept through the write's backoff, at most 256 | `vault.TestDeliveredReceiptPastTheQuarter`, `vault.TestDeliveredWhenTheVaultIsFull`, `vault.TestDeliveredFromMemoryWaitsForTheWrite`, `vault.TestReceiptPastTheQuarterWaitsForTheWrite`, `vault.TestReceiptWaitsThroughTheWritesBackoff`, `vault.TestReceiptsKeptAtAFailedWriteAreBounded` |
+| 8.3 | A receipt from memory is checked again at the deposit (a suspended contact, a pending reconnect) | `vault.TestMemoryReceiptCheckedAtDeposit`, `vault.TestReceiptWaitsForAPendingReconnect` |
+| 8.3, 7.5 | A sent message's outcome bytes are counted at its admission and, what they can still gain, in every write's measure (the contact's part and the limit); `confirmed_through` and the told time count in the connection's part, to the millisecond, are stored, and go at its removal | `vault.TestOutcomeBytesCountedAtAdmission`, `messaging.TestOutcomeBytesBound`, `messaging.TestOutcomeBytesInTheConnectionsPart`, `messaging.TestOutcomeToldSaved`, `vault.TestOutcomeBytesStayCountedAcrossWrites`, `messaging.TestConnGrowthCountsWhatTextsCanGain` |
+| 8.3, 10.9 | A refusal the sender acts on is History's `message.refused`, not a drop | `vault.TestRefusedInHistory` |

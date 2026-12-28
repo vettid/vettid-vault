@@ -497,3 +497,255 @@ func TestOutcomeToldTimeBroughtBack(t *testing.T) {
 		t.Fatal("a message covered after the clock came back was not told")
 	}
 }
+
+// §8.3 "A message refused for room": the sender stores refused for its own
+// text message without a receipt, while a copy is open or within
+// vault.RefusedLate of its deadline; a repeat stores nothing; a later
+// delivered receipt wins; a photo and a received message are left alone.
+func TestOutcomeRefused(t *testing.T) {
+	now := time.Now().UTC()
+	f, h := New(), &keptHost{}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, now, nil)
+	old := now.Add(-vault.ConfirmWindow - vault.RefusedLate - time.Hour)
+	f.convs["c1"] = []*Message{
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R01", Dir: DirOut, SentAt: now},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R02", Dir: DirOut, SentAt: now, Delivered: true},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R03", Dir: DirOut, SentAt: old},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R04", Dir: DirOut, SentAt: now, AttID: "a1"},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0R05", Dir: DirIn, SentAt: now},
+	}
+	ms := f.convs["c1"]
+	if !f.OutcomeRefused(s, "c1", ms[0].ID, false) || ms[0].Outcome != vault.OutcomeRefused {
+		t.Fatal("an open text message did not store refused")
+	}
+	if f.OutcomeRefused(s, "c1", ms[0].ID, true) {
+		t.Fatal("a repeat stored again")
+	}
+	if f.OutcomeRefused(s, "c1", ms[1].ID, true) || ms[1].Outcome != "" {
+		t.Fatal("a delivered message took refused")
+	}
+	if f.OutcomeRefused(s, "c1", ms[2].ID, false) {
+		t.Fatal("a message long past its deadline, with no copy open, took refused")
+	}
+	if !f.OutcomeRefused(s, "c1", ms[2].ID, true) {
+		t.Fatal("a late message with a copy still open did not take refused")
+	}
+	if f.OutcomeRefused(s, "c1", ms[3].ID, true) || f.OutcomeRefused(s, "c1", ms[4].ID, true) {
+		t.Fatal("a photo or a received message took refused")
+	}
+	ms[1].Delivered, ms[1].Outcome = false, vault.OutcomeNotDelivered
+	if f.OutcomeRefused(s, "c1", ms[1].ID, true) || ms[1].Outcome != vault.OutcomeNotDelivered {
+		t.Fatal("refused replaced a stored not_delivered")
+	}
+	ms[1].Outcome = vault.OutcomeNotConfirmed
+	if !f.OutcomeRefused(s, "c1", ms[1].ID, true) || ms[1].Outcome != vault.OutcomeRefused {
+		t.Fatal("refused did not replace a stored not_confirmed")
+	}
+	f.applyReceipt(s, "c1", &Receipt{MessageID: ms[0].ID, Kind: "delivered", At: now})
+	if !ms[0].Delivered || ms[0].Outcome != "" {
+		t.Fatal("a later delivered receipt does not win over refused")
+	}
+	if r, err := ParseReceipt(receiptJSON(ms[0].ID, "refused", now)); err != nil || r.Kind != "refused" {
+		t.Fatal("a refused receipt does not parse")
+	}
+}
+
+// A connection's confirmed_through and told time count in its part (§7.5,
+// 0.101.4), also with no conversation, and go when it is removed.
+func TestOutcomeBytesInTheConnectionsPart(t *testing.T) {
+	f := New()
+	at := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	f.convs["c1"] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0D01", Dir: DirOut, SentAt: at}}
+	f.confirmed["c1"], f.told["c1"] = at, at
+	f.confirmed["c2"] = at
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	conv, _ := json.Marshal(f.convs["c1"])
+	entry := len(`"c1"`) + len(`"2026-12-27T10:00:00Z"`) + 2
+	sizes := f.ConnSizes()
+	if want := len(`"c1"`) + len(conv) + 1 + 2*entry; sizes["c1"] != want {
+		t.Fatalf("c1's part %d, want %d (its conversation, confirmed_through and told)", sizes["c1"], want)
+	}
+	if sizes["c2"] != entry {
+		t.Fatalf("c2's part %d, want %d (confirmed_through alone)", sizes["c2"], entry)
+	}
+	f.ConnectionRemoved(nil, "c1")
+	if _, ok := f.confirmed["c1"]; ok {
+		t.Fatal("a removed connection's confirmed_through stays")
+	}
+	if _, ok := f.told["c1"]; ok {
+		t.Fatal("a removed connection's told time stays")
+	}
+	if len(f.convs["c1"]) != 1 {
+		t.Fatal("removal deleted the conversation")
+	}
+}
+
+// The told time is stored: it survives Save and Load (0.101.4 §8.3).
+func TestOutcomeToldSaved(t *testing.T) {
+	f := New()
+	at := time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC)
+	f.told["c1"], f.confirmed["c1"] = at, at
+	raw, err := f.Save()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := New()
+	if err := g.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	if !g.told["c1"].Equal(at) || !g.confirmed["c1"].Equal(at) {
+		t.Fatalf("after a reload: told %v, confirmed %v", g.told["c1"], g.confirmed["c1"])
+	}
+}
+
+// What a sent text message gains after its admission stays within
+// vault.OutcomeMessageBytes, which the gate counts at admission; a
+// connection's confirmed_through and told time, stored to the millisecond,
+// within vault.OutcomeConnectionBytes (§7.5, 0.101.4 §8.3).
+func TestOutcomeBytesBound(t *testing.T) {
+	at := time.Date(2026, 12, 27, 10, 11, 12, 123456789, time.UTC)
+	sent := at.Truncate(time.Millisecond)
+	m := &Message{ID: "01JB2Z6V9K3M4N5P6Q7R8S0D01", Dir: DirOut, Text: "x", SentAt: sent}
+	before, _ := json.Marshal(m)
+	m.Tried = true
+	m.Deadline = sent.Add(3 * time.Hour).Add(vault.ConfirmWindow)
+	m.Told = m.Deadline
+	m.Outcome = vault.OutcomeNotConfirmed // the longest outcome
+	after, _ := json.Marshal(m)
+	if grow := len(after) - len(before); grow > vault.OutcomeMessageBytes {
+		t.Fatalf("a sent text gains %d bytes, past OutcomeMessageBytes %d", grow, vault.OutcomeMessageBytes)
+	}
+	f, h := New(), &keptHost{}
+	conn := "01JB2Z6V9K3M4N5P6Q7R8SCCC1"
+	f.convs[conn] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0D02", Dir: DirOut, Text: "x", SentAt: sent}}
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	base := f.ConnSizes()[conn]
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil)
+	f.confirmed[conn] = s.Now().UTC().Truncate(time.Millisecond)
+	f.told[conn] = s.Now().UTC().Truncate(time.Millisecond)
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if grow := f.ConnSizes()[conn] - base; grow > vault.OutcomeConnectionBytes {
+		t.Fatalf("a connection's outcome times take %d bytes, past OutcomeConnectionBytes %d", grow, vault.OutcomeConnectionBytes)
+	}
+}
+
+// OutcomeConfirm stores confirmed_through and the told time to the
+// millisecond (§7.5's bound on a connection's outcome bytes).
+func TestOutcomeTimesToTheMillisecond(t *testing.T) {
+	f := New()
+	at := time.Date(2026, 12, 27, 10, 11, 12, 123456789, time.UTC)
+	h := &keptHost{}
+	h.Conns = map[string]vault.PeerInfo{"c1": {ID: "c1"}}
+	f.convs["c1"] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0M01", Dir: DirOut, Text: "x", SentAt: at.Add(-40 * 24 * time.Hour).Truncate(time.Millisecond)}}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil)
+	f.OutcomeConfirm(s, at.Add(-time.Second), nil) // a through before now, with nanoseconds
+	for name, m := range map[string]map[string]time.Time{"confirmed_through": f.confirmed, "told": f.told} {
+		if v, ok := m["c1"]; !ok || v.Nanosecond()%int(time.Millisecond) != 0 {
+			t.Fatalf("%s %v (set %v): not to the millisecond", name, v, ok)
+		}
+	}
+}
+
+// A conversation's stored size plus what it can still gain never rises as
+// its sent texts' outcomes and its outcome times are stored (§7.5: they
+// are counted before they are stored), and an incoming message or a photo
+// gains nothing.
+func TestConnGrowthCountsWhatTextsCanGain(t *testing.T) {
+	at := time.Date(2026, 12, 27, 10, 11, 12, 123456789, time.UTC)
+	sent := at.Truncate(time.Millisecond)
+	conn := "01JB2Z6V9K3M4N5P6Q7R8SCCC2"
+	f := New()
+	texts := []*Message{
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0G01", Dir: DirOut, Text: "x", SentAt: sent},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0G02", Dir: DirOut, Text: "y", SentAt: sent},
+	}
+	f.convs[conn] = append([]*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0G00", Dir: DirIn, Text: "in", SentAt: sent}}, texts...)
+	total := func() int {
+		if _, err := f.Save(); err != nil {
+			t.Fatal(err)
+		}
+		return f.ConnSizes()[conn] + f.ConnGrowth()[conn]
+	}
+	start := total()
+	if g := f.ConnGrowth()[conn]; g != 2*vault.OutcomeMessageBytes+vault.OutcomeConnectionBytes {
+		t.Fatalf("growth %d with two fresh texts, want %d", g, 2*vault.OutcomeMessageBytes+vault.OutcomeConnectionBytes)
+	}
+	steps := []func(){
+		func() { texts[0].Tried = true },
+		func() { texts[0].Deadline = sent.Add(3 * time.Hour).Add(vault.ConfirmWindow) },
+		func() { texts[0].Told = texts[0].Deadline },
+		func() { texts[0].Outcome = vault.OutcomeNotConfirmed },
+		func() { texts[1].Outcome = vault.OutcomeRefused },
+		func() { f.confirmed[conn] = sent.Add(time.Hour) },
+		func() { f.told[conn] = sent.Add(2 * time.Hour) },
+	}
+	for i, step := range steps {
+		step()
+		if n := total(); n > start {
+			t.Fatalf("step %d: stored plus still to gain %d, past the %d counted before", i, n, start)
+		}
+	}
+}
+
+// A delivered or read sent text gains no outcome: it reports no growth.
+func TestConnGrowthNoneForADeliveredText(t *testing.T) {
+	sent := time.Date(2026, 12, 27, 10, 11, 12, 0, time.UTC)
+	conn := "01JB2Z6V9K3M4N5P6Q7R8SCCC3"
+	f := New()
+	f.convs[conn] = []*Message{
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0H01", Dir: DirOut, Text: "x", SentAt: sent, Delivered: true},
+		{ID: "01JB2Z6V9K3M4N5P6Q7R8S0H02", Dir: DirOut, Text: "y", SentAt: sent, Read: true},
+	}
+	if _, err := f.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if g := f.ConnGrowth()[conn]; g != 0 {
+		t.Fatalf("growth %d for texts delivered and read", g)
+	}
+}
+
+// A copy accepted after the message's receipt adds no outcome fields:
+// neither tried nor a deadline, so a received text gains no bytes.
+func TestOutcomeNothingAfterTheReceipt(t *testing.T) {
+	for _, rcpt := range []string{"delivered", "read"} {
+		f, h := outFixture(t)
+		m := addOut(f, "m1", t0)
+		m.Delivered, m.Read = rcpt == "delivered", rcpt == "read"
+		before := outcomeBytes(m)
+		now := t0.Add(2 * day)
+		if f.OutcomeWaiting("c1", "m1") || f.OutcomeTried(sessAt(h, now), "c1", "m1", true) {
+			t.Fatalf("%s: a late copy changed the message", rcpt)
+		}
+		if m.Tried || !m.Deadline.IsZero() || outcomeBytes(m) != before {
+			t.Fatalf("%s: tried %v, deadline %v, bytes %d (was %d)", rcpt, m.Tried, m.Deadline, outcomeBytes(m), before)
+		}
+	}
+}
+
+// §7.5: a send the vault's door refuses for room is answered limit, as at
+// the quarter, for the app and a desktop alike (an agent sends no
+// message.send), and nothing of it is stored; another refusal stays
+// connection_unavailable.
+func TestSendRefusedForRoomIsALimit(t *testing.T) {
+	for _, kind := range []string{vault.KindApp, vault.KindDesktop} {
+		f, h := outFixture(t)
+		h.FullConns["c1"] = true
+		r := featuretest.Call(f, h, t0, kind, "message.send", `{"connection_id":"c1","text":"hi"}`)
+		if r.Code != "limit" || !strings.Contains(string(r.Body), `"storage"`) {
+			t.Fatalf("%s: answered %q %s, want limit storage", kind, r.Code, r.Body)
+		}
+		if len(f.convs["c1"]) != 0 || len(h.Sent) != 0 {
+			t.Fatalf("%s: stored %d, sent %d", kind, len(f.convs["c1"]), len(h.Sent))
+		}
+		h.FullConns["c1"], h.DownConns["c1"] = false, true
+		if r := featuretest.Call(f, h, t0, kind, "message.send", `{"connection_id":"c1","text":"hi"}`); r.Code != "connection_unavailable" {
+			t.Fatalf("%s: another refusal answered %q", kind, r.Code)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -220,5 +221,167 @@ func TestHeldOpenOrdinaryMessagesGoThrough(t *testing.T) {
 	}
 	if c.n != 3 || left != 0 || drops != 0 {
 		t.Fatalf("processed %d of 3, left open %d, dropped %d", c.n, left, drops)
+	}
+}
+
+// A message held back for room is not one the rule drops: past OpenLimit
+// it waits for the next write as always, and then ends as any member
+// message does at a full quarter, stored and delivered, or refused and
+// its sender told (never dropped silently, never both).
+func TestHeldOpenRoomHoldBackEndsRefused(t *testing.T) {
+	sent, hist, stored, b, heldBack := refusedPairEach(t, 12, func(b *devFixture) {
+		b.m.st.Relay.Collect.OpenFor = OpenLimit // held open throughout
+	})
+	if heldBack == 0 {
+		t.Fatal("setup: nothing was held back for room")
+	}
+	refused := 0
+	for _, id := range sent {
+		want := "delivered"
+		if !stored[id] {
+			want = "refused"
+			refused++
+		}
+		if len(hist[id]) != 1 || hist[id][0] != want {
+			t.Errorf("%s (stored %v): receipts %v, want [%s]", id, stored[id], hist[id], want)
+		}
+	}
+	if refused == 0 {
+		t.Fatal("setup: the quarter was not reached")
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	for _, a := range b.m.st.Audit {
+		if a.Event == "drop.held_open" {
+			t.Fatal("a message held back for room was dropped by the held-open rule")
+		}
+	}
+}
+
+// A rekey or a reconnect between two vaults that is under way when the
+// rule starts leaves nothing open at the peer: a rekey's messages travel
+// under the current epoch until the hs.confirm, and a reconnect's wait at
+// their sender until it. So past OpenLimit both finish, every message sent
+// during them is handled once, and nothing is dropped for the rule. (Only
+// a peer that sends under the new epoch before its hs.fin arrives loses
+// those: TestHeldOpenDropsWhatWouldBeLeft.)
+func TestHeldOpenRekeyAndReconnectComplete(t *testing.T) {
+	for _, reconnect := range []bool{false, true} {
+		f := newR29Fx(t)
+		f.longTokens()
+		hold := func() { f.do(1, func(m *Manager, _ *Peer) { m.st.Relay.Collect.OpenFor = OpenLimit }) }
+		to1 := func(k int) {
+			hold()
+			f.deliver(0, 1, k)
+		}
+		e0 := append([]byte(nil), f.cur(0)...)
+		if reconnect {
+			f.do(0, func(m *Manager, p *Peer) { m.startReconnect(p, f.clk) })
+		} else {
+			f.rekey(0)
+		}
+		f.note(0, "during-1")
+		to1(kAny)
+		f.deliver(1, 0, kAny)
+		f.note(0, "during-2")
+		to1(kAny)
+		f.deliver(1, 0, kAny)
+		f.note(0, "during-3")
+		for range 6 {
+			to1(kAny)
+			f.deliver(1, 0, kAny)
+		}
+		if bytes.Equal(f.cur(0), e0) || !f.sameEpoch() {
+			f.dump()
+			t.Fatalf("reconnect %v: no new epoch on both sides", reconnect)
+		}
+		f.note(0, "after")
+		to1(kAny)
+		for id, n := range f.handledIDs(1) {
+			if n != 1 {
+				t.Errorf("reconnect %v: note %s handled %d times", reconnect, id, n)
+			}
+		}
+		if got := len(f.handledIDs(1)); got != 4 {
+			t.Errorf("reconnect %v: %d notes handled, want 4 (%v)", reconnect, got, f.got[1])
+		}
+		if f.audited(1, "drop.held_open") {
+			t.Errorf("reconnect %v: the rule dropped a message of a rekey between vaults", reconnect)
+		}
+	}
+}
+
+// A new contact that sends early, with the mailbox past OpenLimit: what
+// it sends under the new epoch before its hs.fin, and while its approved
+// request awaits its connection.approved, is acked and dropped
+// (drop.held_open), never processed; the handshake and the activation
+// still complete, and the next message is processed. (A dropped
+// message.deliver had its 201 and gets no receipt, so its sender shows it
+// "Not confirmed", never delivered.)
+func TestHeldOpenNewcomerLosesOnlyTheEarlyOnes(t *testing.T) {
+	d := newDevFixture(t)
+	c := &counterFeature{}
+	d.m.addFeature(c)
+	hold := func() {
+		d.m.mu.Lock()
+		d.m.st.Relay.Collect.OpenFor = OpenLimit
+		d.m.mu.Unlock()
+	}
+	drops := func() int {
+		d.m.mu.Lock()
+		defer d.m.mu.Unlock()
+		n := 0
+		for _, a := range d.m.st.Audit {
+			if a.Event == "drop.held_open" {
+				n++
+			}
+		}
+		return n
+	}
+	inv := d.invite(t, KindConnection, time.Hour)
+	n := newNewcomer(t, 0x64)
+	n.hsInit(t, d.m, "connection", inv.ID, "c1")
+	fin := n.finishPayload(t, d)
+	hold()
+	n.send(t, d, "test.ring", []byte(`{}`)) // before its hs.fin
+	n.send(t, d, "test.ring", []byte(`{}`))
+	n.deliver(t, d, fin)
+	var pid string
+	d.m.mu.Lock()
+	for id := range d.m.st.Requests {
+		pid = id
+	}
+	d.m.mu.Unlock()
+	if pid == "" {
+		t.Fatal("the handshake did not finish after the drops")
+	}
+	d.sendAs(d.self(), "connection.approve", `{"pending_id":"`+pid+`"}`)
+	got := n.received(d)
+	if len(got) != 1 || got[0].Type != "connection.approved" {
+		t.Fatalf("connection.approved: %+v", got)
+	}
+	hold()
+	n.send(t, d, "test.ring", []byte(`{}`)) // the approved request awaits its connection.approved
+	vaultPK := d.m.keys.relay.Public().(ed25519.PublicKey)
+	mint := func(q int64) string {
+		tok, err := relayclient.New(n.addr.URL, n.relay).MintToken(relayauth.EncodeKey(vaultPK), n.addr.URL,
+			relayclient.TokenOptions{TTL: 24 * time.Hour, Quota: &relayauth.Quota{Msgs: &q}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	n.send(t, d, "connection.approved", []byte(`{"token":"`+mint(PeerQuotaMsgs)+`","reconnect_token":"`+mint(4)+`"}`))
+	if len(d.m.st.Connections) != 1 {
+		t.Fatal("not active after both approvals")
+	}
+	if c.n != 0 || drops() != 3 {
+		t.Fatalf("before activation: processed %d, dropped %d; want 0, 3", c.n, drops())
+	}
+	n.tok = bodyStr(t, got[0], "token")
+	hold()
+	n.send(t, d, "test.ring", []byte(`{}`))
+	if c.n != 1 || drops() != 3 {
+		t.Fatalf("after activation: processed %d, dropped %d; want 1, 3", c.n, drops())
 	}
 }

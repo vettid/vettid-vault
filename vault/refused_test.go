@@ -79,6 +79,19 @@ func openAt(t *testing.T, to *devFixture, deps []srDep) []*envelope.Inner {
 // stored.
 func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string, stored map[string]bool, b *devFixture) {
 	t.Helper()
+	sent, hist, stored, b, _ := refusedPairEach(t, rounds, nil)
+	got = map[string]string{}
+	for id, kinds := range hist {
+		got[id] = kinds[len(kinds)-1]
+	}
+	return sent, got, stored, b
+}
+
+// refusedPairEach is refusedPair with every receipt of each message, in
+// order, and how many deposits b held back (left unacked) on the way;
+// before each batch, each(b) runs under b's lock.
+func refusedPairEach(t *testing.T, rounds int, each func(b *devFixture)) (sent []string, hist map[string][]string, stored map[string]bool, b *devFixture, heldBack int) {
+	t.Helper()
 	a, b, ss := sbPair(t, 0)
 	sink := &msgSink{}
 	b.m.mu.Lock()
@@ -91,7 +104,7 @@ func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string
 	}
 	b.m.mu.Unlock()
 	ss.max = ss.last() + b.m.opt.StateLimit
-	got = map[string]string{}
+	hist = map[string][]string{}
 	pk := a.m.keys.relay.Public().(ed25519.PublicKey)
 	n := 0
 	for round := range rounds {
@@ -116,6 +129,11 @@ func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string
 			for i, d := range pending {
 				msgs = append(msgs, Message{MsgID: fmt.Sprintf("r%d-%d-%d", round, try, i), Sender: relayauth.EncodeKey(pk), JTI: d.jti, Payload: d.payload})
 			}
+			if each != nil {
+				b.m.mu.Lock()
+				each(b)
+				b.m.mu.Unlock()
+			}
 			c := &fakeCollector{}
 			if err := b.m.ProcessBatch(context.Background(), c, msgs); err != nil {
 				t.Fatal(err)
@@ -130,13 +148,14 @@ func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string
 					left = append(left, d)
 				}
 			}
+			heldBack += len(left)
 			pending = left
 			for _, in := range openAt(t, a, srTake(t, b, a)) {
 				if in.Type != "message.receipt" {
 					continue
 				}
 				id, kind := receiptIDKind(in.Body)
-				got[id] = kind
+				hist[id] = append(hist[id], kind)
 			}
 		}
 	}
@@ -146,7 +165,7 @@ func refusedPair(t *testing.T, rounds int) (sent []string, got map[string]string
 		stored[id] = true
 	}
 	b.m.mu.Unlock()
-	return sent, got, stored, b
+	return sent, hist, stored, b, heldBack
 }
 
 // 0.101.4 §8.3 "A message refused for room": each message.deliver the

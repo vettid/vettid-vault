@@ -162,7 +162,7 @@ type gateVerdict int
 
 const (
 	gateAdmit  gateVerdict = iota
-	gateLater              // only what was taken in since the last write refuses: noAck, it comes again
+	gateLater              // only what was taken in since the last write refuses: left open, it comes again
 	gateRefuse             // past the limit or the quarter: refused, nothing left
 )
 
@@ -372,7 +372,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 			if p.Kind == KindConnection {
 				m.bucketRefund(p.ID, in.Type, inboundUpkeep(in.Type, te != nil))
 			}
-			return noAck, true
+			return openBehindHeld, true
 		}
 		if !m.withdrawMatches(p, in, now) {
 			// §7.5: a withdrawal of nothing stored is dropped and leaves
@@ -390,9 +390,17 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if p.Kind == KindConnection && !eph {
 			m.bucketRefund(p.ID, in.Type, inboundUpkeep(in.Type, te != nil))
 		}
-		return noAck, true
+		return openBehindHeld, true
 	}
 	v, _, conv := m.stateGate(p, in, raw, req, answer)
+	if v == gateLater && (eph || m.openTooLong(m.collectedFrom())) {
+		// §8.2 "Why a message is left open": an ephemeral message is never
+		// held back for room (it has no outcome to tell, and its sender
+		// sends again if it still matters); nor, past "A mailbox held
+		// open"'s limit, any other (§3.4.2 RK14 step 1): refused for room
+		// now, its sender told.
+		v = gateRefuse
+	}
 	if e, ok := m.heldBack[p.ID]; ok && e.id == in.ID && v != gateLater {
 		delete(m.heldBack, p.ID) // the one held back is decided: in, or refused
 	}
@@ -406,7 +414,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if !eph {
 			m.heldBackMark(p, in, now) // a durable one: the later ones wait behind it
 		}
-		return noAck, true
+		return openForRoom, true
 	}
 	if m.stateBehind {
 		// While writes fail, a drop is acked only after a write has

@@ -215,7 +215,7 @@ func responseEntrySize(k string, r CachedResponse) int {
 // quarter of it (convFull: that quarter is what refused). Taken, they
 // count until the next write measures the state. later: only what was
 // taken in since the last write refuses, not the measured size; the
-// caller then leaves the message for after the batch's write (noAck)
+// caller then leaves the message for after the batch's write (left open)
 // instead of dropping it (§7.5: never drop on the estimate).
 func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 	ok, convFull, _ = m.stateRoomLater(peer, n)

@@ -17,7 +17,7 @@ import (
 // still not be run a second time.
 //
 // M1 is a relay.token.issued from Q whose token names a mailbox P does not
-// know: rule T defers it (deferAck), so it is held, and given again by the
+// know: rule T defers it (openRuleT), so it is held, and given again by the
 // relay every visibility timeout (60 s in the relay model).
 // Rule T defers it for at most two visibility timeouts, so P must lock
 // within that time, before a redelivery processes M1.

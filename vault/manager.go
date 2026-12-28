@@ -589,6 +589,9 @@ type Manager struct {
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector
+	// heldOpenDrops: per peer, the drops by "A mailbox held open" in this
+	// unlock (heldOpenDropped's thinning).
+	heldOpenDrops map[string]int
 	// loneStart is when Step began its latest collect: the start of a
 	// lone collector's collect, for a settled collect (§3.4.2 RK14 step 1).
 	loneStart time.Time

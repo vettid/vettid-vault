@@ -1247,7 +1247,10 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		if !m.leaveForRedelivery(leftRule{answer: id, epoch: conn && aw.New == nil}, aw.PeerID, conn, now) {
 			return ackAfterFlush
 		}
-		return noAck
+		if conn && aw.New == nil {
+			return openNewEpoch
+		}
+		return openFirstContact
 	case errors.Is(err, handshake.ErrSASCommit):
 		// Signed by the initiator, yet n_I does not open its commitment:
 		// abort and drop the request it belonged to (§6.3, §6.4, §6.7).

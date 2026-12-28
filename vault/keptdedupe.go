@@ -361,7 +361,7 @@ func (m *Manager) keptTicks(now time.Time) {
 	}
 	tick := func(r *MailboxCollect, mb string) {
 		before := r.OpenFor
-		r.openTick(now, gap, m.epochLeftOpen(mb, now, again))
+		r.openTick(now, gap, m.mailboxHeldOpen(mb, now, again))
 		if r.OpenFor != before {
 			m.dirty = true // kept across a lock or a restart
 		}
@@ -421,16 +421,19 @@ func (r *MailboxCollect) trySettle() {
 // it, nothing more of it is left open (openTooLong). Real time; not scaled.
 const OpenLimit = SeenInnerRetention
 
-// epochLeftOpen reports whether a message from mailbox mb is left open
-// by the kind "A mailbox held open" bounds: an existing connection's,
-// under a new epoch before its hs.fin (leftRule.epoch), its retention not
-// run out, and given by the relay within again (its lease and a
-// long-poll): the vault collects it again and again (a relay that refuses
-// the collects counts nothing).
-func (m *Manager) epochLeftOpen(mb string, now time.Time, again time.Duration) bool {
-	for id, r := range m.leftFor {
-		o, ok := m.obls[id]
-		if !r.epoch || !ok || o.mailbox != mb || m.oblExpired(o, now) {
+// holdsOpen: the reasons a sender can make a mailbox's messages open again
+// and again with no bound of their own (§8.2 "Why a message is left
+// open"), which "A mailbox held open" bounds. An approved request, a first
+// contact and rule T are bounded on their own.
+var holdsOpen = map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true}
+
+// mailboxHeldOpen reports whether a message from mailbox mb is left open
+// for one of holdsOpen's reasons, its retention not run out, and given by
+// the relay within again (its lease and a long-poll): the vault collects
+// it again and again (a relay that refuses the collects counts nothing).
+func (m *Manager) mailboxHeldOpen(mb string, now time.Time, again time.Duration) bool {
+	for _, o := range m.obls {
+		if !holdsOpen[o.why] || o.mailbox != mb || m.oblExpired(o, now) {
 			continue
 		}
 		if d := now.Sub(laterOf(o.seen, o.last)); d >= 0 && d <= again {
@@ -441,9 +444,9 @@ func (m *Manager) epochLeftOpen(mb string, now time.Time, again time.Duration) b
 }
 
 // openTick counts the time since the last tick in r's OpenFor while open
-// (epochLeftOpen): only the time such messages are left open counts, not
+// (mailboxHeldOpen): only the time such messages are left open counts, not
 // what else holds the mailbox open (an approved request, a first
-// contact). A gap longer than gap (a lock, a restart, a clock that jumped
+// contact, rule T). A gap longer than gap (a lock, a restart, a clock that jumped
 // ahead) or a clock that went back counts nothing, so that the time is
 // the vault's own running time.
 func (r *MailboxCollect) openTick(now time.Time, gap time.Duration, open bool) {

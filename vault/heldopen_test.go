@@ -103,12 +103,7 @@ func TestHeldOpenDropsWhatWouldBeLeft(t *testing.T) {
 		}
 	})
 	f.deliver(0, 1, kAny)
-	drops := 0
-	for _, a := range f.m(1).st.Audit {
-		if a.Event == "drop.held_open" {
-			drops++
-		}
-	}
+	drops := heldOpenDrops(f.m(1))
 	left := 0
 	for _, ids := range f.m(1).leftIDs {
 		left += len(ids)
@@ -235,7 +230,7 @@ func TestHeldOpenOrdinaryMessagesGoThrough(t *testing.T) {
 	}
 	drops := 0
 	for _, a := range d.m.st.Audit {
-		if a.Event == "drop.held_open" {
+		if a.Event == "held_open" {
 			drops++
 		}
 	}
@@ -244,16 +239,16 @@ func TestHeldOpenOrdinaryMessagesGoThrough(t *testing.T) {
 	}
 }
 
-// A message held back for room is not one the rule drops: past OpenLimit
-// it waits for the next write as always, and then ends as any member
-// message does at a full quarter, stored and delivered, or refused and
-// its sender told (never dropped silently, never both).
-func TestHeldOpenRoomHoldBackEndsRefused(t *testing.T) {
+// Past OpenLimit no message is held back for room (§8.2 "Why a message
+// is left open", rows 4 and 6): one with no room in this write is refused
+// at once and its sender told, as at a full quarter; each still ends once,
+// stored and delivered, or refused (never dropped silently, never both).
+func TestHeldOpenRoomPastTheLimitRefusedAtOnce(t *testing.T) {
 	sent, hist, stored, b, heldBack := refusedPairEach(t, 12, func(b *devFixture) {
 		b.m.st.Relay.Collect.OpenFor = OpenLimit // held open throughout
 	})
-	if heldBack == 0 {
-		t.Fatal("setup: nothing was held back for room")
+	if heldBack != 0 {
+		t.Fatalf("past the limit %d held back for room, want 0", heldBack)
 	}
 	refused := 0
 	for _, id := range sent {
@@ -272,7 +267,7 @@ func TestHeldOpenRoomHoldBackEndsRefused(t *testing.T) {
 	b.m.mu.Lock()
 	defer b.m.mu.Unlock()
 	for _, a := range b.m.st.Audit {
-		if a.Event == "drop.held_open" {
+		if a.Event == "held_open" {
 			t.Fatal("a message held back for room was dropped by the held-open rule")
 		}
 	}
@@ -325,7 +320,7 @@ func TestHeldOpenRekeyAndReconnectComplete(t *testing.T) {
 		if got := len(f.handledIDs(1)); got != 4 {
 			t.Errorf("reconnect %v: %d notes handled, want 4 (%v)", reconnect, got, f.got[1])
 		}
-		if f.audited(1, "drop.held_open") {
+		if f.audited(1, "held_open") {
 			t.Errorf("reconnect %v: the rule dropped a message of a rekey between vaults", reconnect)
 		}
 	}
@@ -351,7 +346,7 @@ func TestHeldOpenNewContactAsBefore(t *testing.T) {
 		defer d.m.mu.Unlock()
 		n := 0
 		for _, a := range d.m.st.Audit {
-			if a.Event == "drop.held_open" {
+			if a.Event == "held_open" {
 				n++
 			}
 		}
@@ -431,8 +426,19 @@ func leftOpenEpoch(m *Manager, id string, now time.Time) {
 	}
 	m.obls[id] = obligation{dep: now, seen: now, mailbox: m.st.Relay.Mailbox}
 	m.msgID = id
-	m.leaveForRedelivery(leftRule{answer: "aw-" + id, epoch: true}, "c1", true, now)
+	if m.leaveForRedelivery(leftRule{answer: "aw-" + id, epoch: true}, "c1", true, now) {
+		m.noteWhy(id, openNewEpoch) // as ProcessBatch records it
+	}
 	m.msgID = ""
+}
+
+// heldOpenDrops is m's drops by "A mailbox held open" in this unlock.
+func heldOpenDrops(m *Manager) int {
+	n := 0
+	for _, c := range m.heldOpenDrops {
+		n += c
+	}
+	return n
 }
 
 // The clock counts only the time an existing connection's messages under
@@ -463,6 +469,7 @@ func TestHeldOpenClockCountsOnlyItsKind(t *testing.T) {
 	if !d.m.leaveForRedelivery(leftRule{request: "r1"}, "c2", true, at) {
 		t.Fatal("setup: the request's message not left open")
 	}
+	d.m.noteWhy("req-1", openApproved)
 	d.m.msgID = ""
 	r.Unprocessed = []string{"req-1"}
 	tick(15)
@@ -499,15 +506,15 @@ func TestHeldOpenClockOnlyItsMailboxAndLive(t *testing.T) {
 	o := d.m.obls["other-mb"]
 	o.mailbox = "another-mailbox"
 	d.m.obls["other-mb"] = o
-	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
+	if d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
 		t.Fatal("another mailbox's message counted for this one")
 	}
 	leftOpenEpoch(d.m, "old", at.Add(-30*24*time.Hour))
-	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
+	if d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
 		t.Fatal("a message past its retention counted")
 	}
 	leftOpenEpoch(d.m, "live", at)
-	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
+	if !d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
 		t.Fatal("a live message of this mailbox not counted")
 	}
 	// The relay refuses the collects for a day: rounds go on, the message
@@ -522,7 +529,7 @@ func TestHeldOpenClockOnlyItsMailboxAndLive(t *testing.T) {
 	later := at.Add(24 * time.Hour)
 	d.m.now = func() time.Time { return later }
 	d.m.noteObl(Message{MsgID: "live"}, d.m.st.Relay.Mailbox, true) // given again, a day on
-	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, later, 100*time.Second) {
+	if !d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, later, 100*time.Second) {
 		t.Fatal("given again, not counted")
 	}
 }

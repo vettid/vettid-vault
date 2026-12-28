@@ -157,8 +157,10 @@ func (m *Manager) drainNote(msg Message, mb string, processed bool) {
 type obligation struct {
 	dep, seen time.Time
 	mailbox   string
-	// last: when the relay last gave it again (epochLeftOpen).
+	// last: when the relay last gave it again (mailboxHeldOpen).
 	last time.Time
+	// why: the reason it was last left open (openReasons), or 0.
+	why disposition
 }
 
 // leftRule is the rule of this specification that leaves a message
@@ -217,13 +219,14 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 		return true
 	}
 	ids := m.leftIDs[r]
-	if r.epoch && !ids[id] && m.openTooLong(m.collectedFrom()) {
+	if r.epoch && m.openTooLong(m.collectedFrom()) {
 		// §3.4.2 RK14 step 1, "A mailbox held open": past OpenLimit of
-		// such messages left open without a settled collect, no more of
-		// an existing connection's are left open under a new epoch before
-		// its hs.fin; acked and dropped. (An approved request and a first
-		// contact are bounded on their own, §6.4.)
-		m.auditPeer(now, "drop.held_open", peer, "", conn)
+		// messages left open without a settled collect, none of an existing
+		// connection's under a new epoch before its hs.fin is left open, one
+		// left open before included when it comes again; acked and dropped.
+		// (An approved request and a first contact are bounded on their
+		// own, §6.4.)
+		m.heldOpenDropped(peer, conn, now)
 		return false
 	}
 	if !ids[id] && len(ids) >= LeftUnackedCap {
@@ -257,6 +260,26 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 // and again each time this unlock's count of its drops reaches a power of
 // two, the entry's ref that count: the log is appended to, never changed,
 // and still shows how many. With m.mu held.
+// heldOpenDropped audits a drop by "A mailbox held open", thinned as
+// capDropped's: at the 1st, 2nd, 4th, 8th ... of a peer's in this unlock.
+func (m *Manager) heldOpenDropped(peer string, conn bool, now time.Time) {
+	if m.heldOpenDrops == nil {
+		m.heldOpenDrops = map[string]int{}
+	}
+	m.heldOpenDrops[peer]++
+	if n := m.heldOpenDrops[peer]; n&(n-1) == 0 {
+		m.auditPeer(now, "held_open", peer, strconv.Itoa(n), conn)
+	}
+}
+
+// noteWhy records why message id, just left open, was (mailboxHeldOpen).
+func (m *Manager) noteWhy(id string, d disposition) {
+	if o, ok := m.obls[id]; ok {
+		o.why = d
+		m.obls[id] = o
+	}
+}
+
 func (m *Manager) capDropped(peer string, conn bool, now time.Time) {
 	if m.capDrops == nil {
 		m.capDrops = map[string]int{}

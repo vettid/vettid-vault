@@ -1787,7 +1787,7 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	for s := 0; s < 2; s++ {
 		if st := w.f.m(s).st; st != nil {
 			for _, a := range st.Audit {
-				if a.Event == "drop.held_open" {
+				if a.Event == "held_open" {
 					held++
 				}
 			}

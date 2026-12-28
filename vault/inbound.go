@@ -63,9 +63,27 @@ type disposition int
 const (
 	ackAfterFlush disposition = iota // durable: ack once the batch is flushed
 	ackNow                           // ephemeral: ack after handling
-	noAck                            // leave for redelivery (inactive epoch)
-	deferAck                         // as noAck, but processed for the unlock's drain (a rule-T deferral)
+	// The reasons a message is left open, unacked for redelivery (§8.2
+	// "Why a message is left open"): each its own disposition, so that every
+	// return that leaves one names its reason (openReasons).
+	openNewEpoch     // an existing connection's message in a new epoch before its hs.fin
+	openFirstContact // a first contact's (or device's) message before its hs.fin
+	openApproved     // an approved request's message before the peer's connection.approved
+	openForRoom      // a durable message held back for room, until the next write
+	openBehindHeld   // behind a message of its sender held back for room, in order
+	openHoldRoom     // a device's or agent's request with no room to be held, until the next write
+	openRuleT        // §3.4.1 rule T: a relay.token.issued deferred (processed for the unlock's drain)
 )
+
+// leftOpen reports whether d leaves the message unacked for redelivery.
+func (d disposition) leftOpen() bool { return d >= openNewEpoch }
+
+// openReasons names each reason a message is left open, as §8.2's table
+// does (TestOpenReasonsAreTheTable).
+var openReasons = map[disposition]string{
+	openNewEpoch: "new_epoch", openFirstContact: "first_contact", openApproved: "approved_request",
+	openForRoom: "held_for_room", openBehindHeld: "behind_held", openHoldRoom: "hold_room", openRuleT: "rule_t",
+}
 
 // The unlock's drain (0.100.6 §12.2): t is the unlock plus DrainSkew (the
 // skew RELAY-PROTOCOL §4.1 allows); a mailbox's drain point is its first
@@ -778,12 +796,15 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		case ackNow:
 			ephemeral = append(ephemeral, msg.MsgID)
 			processed[i] = true
-		case noAck, deferAck:
+		default: // left open (leftOpen)
 			if m.st != nil {
 				delete(m.st.SeenMsgIDs, msg.MsgID) // process it again on redelivery
 			}
 		}
-		m.drainNote(msg, mb, processed[i] || d == deferAck)
+		m.drainNote(msg, mb, processed[i] || d == openRuleT)
+		if d.leftOpen() {
+			m.noteWhy(msg.MsgID, d)
+		}
 		if m.locked {
 			m.msgMailbox, m.msgPolled = "", ""
 			return ErrSplitBrain
@@ -1156,7 +1177,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush // §3.4.1 acceptFrom step 4, Table A: an earlier key after its cut-off
 	}
 	if m.ruleTDefers(p, in, now) {
-		return deferAck // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
+		return openRuleT // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
 	}
 	if m.beforeAccept(p, ep, in, now) {
 		return ackAfterFlush
@@ -1541,6 +1562,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// held size, whatever its type's class; no room, or 8 held:
 			// limit, and nothing is left.
 			v := m.holdRoom(p, in)
+			if v == holdLater && m.openTooLong(m.collectedFrom()) {
+				v = holdFull // past "A mailbox held open"'s limit: refused for room now (§8.2)
+			}
 			if v != holdOK && p.Kind == KindAgent {
 				for _, f := range m.features {
 					if r, ok := f.(ReferralReturner); ok {
@@ -1551,7 +1575,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			switch v {
 			case holdLater:
 				m.heldBackMark(p, in, now)
-				return noAck
+				return openHoldRoom
 			case holdFull:
 				m.stateNoCache = true
 				m.respondErrorBody(p, in, rkey, "limit", "", limitBody("storage", m.stateLimit(), -1), now)

@@ -634,3 +634,20 @@ func TestOutcomeBytesBound(t *testing.T) {
 		t.Fatalf("a connection's outcome times take %d bytes, past OutcomeConnectionBytes %d", grow, vault.OutcomeConnectionBytes)
 	}
 }
+
+// OutcomeConfirm stores confirmed_through and the told time to the
+// millisecond (§7.5's bound on a connection's outcome bytes).
+func TestOutcomeTimesToTheMillisecond(t *testing.T) {
+	f := New()
+	at := time.Date(2026, 12, 27, 10, 11, 12, 123456789, time.UTC)
+	h := &keptHost{}
+	h.Conns = map[string]vault.PeerInfo{"c1": {ID: "c1"}}
+	f.convs["c1"] = []*Message{{ID: "01JB2Z6V9K3M4N5P6Q7R8S0M01", Dir: DirOut, Text: "x", SentAt: at.Add(-40 * 24 * time.Hour).Truncate(time.Millisecond)}}
+	s := vault.NewSession(context.Background(), h, vault.PeerInfo{}, at, nil)
+	f.OutcomeConfirm(s, at, nil)
+	for name, m := range map[string]map[string]time.Time{"confirmed_through": f.confirmed, "told": f.told} {
+		if v, ok := m["c1"]; !ok || v.Nanosecond()%int(time.Millisecond) != 0 {
+			t.Fatalf("%s %v (set %v): not to the millisecond", name, v, ok)
+		}
+	}
+}

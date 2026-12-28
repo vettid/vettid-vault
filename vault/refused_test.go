@@ -897,3 +897,80 @@ func TestRefusedPhotoWindow(t *testing.T) {
 		t.Fatalf("a photo within its window: %s/%s", recent.State, recent.Reason)
 	}
 }
+
+// A photo the contact refused while its upload ran is not sent after all:
+// at the upload's return the delivery is not queued.
+func TestRefusedPhotoUploadReturnsNotSent(t *testing.T) {
+	d := newDevFixture(t)
+	id := "01JB2Z6V9K3M4N5P6Q7R8S9TA1"
+	d.withLock(func(m *Manager) {
+		m.st.Connections["c1"] = &Peer{ID: "c1", Kind: KindConnection, State: PeerActive,
+			Relay: PeerRelay{URL: "https://relay.example.org", Mailbox: "mbox"}, Standing: HeldToken{Token: "v4.public.VEVTVA"}}
+		m.st.attach().Entries[id] = &AttEntry{ID: id, Conn: "c1", Msg: "01JB2Z6V9K3M4N5P6Q7R8SPH10", Dir: DirOut, State: AttFailed, Reason: ReasonUndelivered,
+			CW: true, Key: make([]byte, 32), Thumb: []byte("thumbnail")}
+		m.attStart(t.Context())
+	})
+	d.m.deliver(t.Context(), d.m.att, id, []byte("the photo"), false, true)
+	d.withLock(func(m *Manager) {
+		for _, e := range m.st.Outbox {
+			if e.Type == TypeAttDeliver && !e.Done {
+				t.Fatal("a photo refused for room was sent after its upload returned")
+			}
+		}
+	})
+}
+
+// A receipt from memory made before a write that fails waits for the next
+// write that succeeds, and goes then; a refused receipt waits for the write
+// as a delivered one does.
+func TestMemoryReceiptAcrossAFailedWrite(t *testing.T) {
+	a, b, ss := sbPair(t, 0)
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	p, now := b.m.peer(id), b.m.now()
+	rc := func(msg, kind string) []byte {
+		return strictjson.NewBuilder().String("message_id", msg).String("receipt", kind).String("at", envelope.FormatTS(now)).Bytes()
+	}
+	if b.m.sendWith(p, "message.receipt", rc("01JB2Z6V9K3M4N5P6Q7T000021", "delivered"), SendOptions{MemoryOnly: true, AfterWrite: true}, now) == "" ||
+		b.m.sendWith(p, "message.receipt", rc("01JB2Z6V9K3M4N5P6Q7T000022", "refused"), SendOptions{MemoryOnly: true, AfterWrite: true}, now) == "" {
+		b.m.mu.Unlock()
+		t.Fatal("setup: not sent")
+	}
+	ss.mu.Lock()
+	ss.max = 1 // every write refused
+	ss.mu.Unlock()
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err == nil {
+		b.m.mu.Unlock()
+		t.Fatal("setup: the write went")
+	}
+	b.m.mu.Unlock()
+	if n := len(openAt(t, a, srTake(t, b, a))); n != 0 {
+		t.Fatalf("%d receipts went before any write stored what they acknowledge", n)
+	}
+	ss.mu.Lock()
+	ss.max = 0
+	ss.mu.Unlock()
+	b.m.mu.Lock()
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	b.m.mu.Unlock()
+	kinds := map[string]int{}
+	for _, in := range openAt(t, a, srTake(t, b, a)) {
+		_, k := receiptIDKind(in.Body)
+		kinds[k]++
+	}
+	if kinds["delivered"] != 1 || kinds["refused"] != 1 {
+		t.Fatalf("after the write that succeeded: %v, want one delivered and one refused", kinds)
+	}
+}
+
+// A refusal is History's message.refused, not a drop.
+func TestRefusedInHistory(t *testing.T) {
+	if k := auditKind("message_refused_for_room"); k != "message.refused" {
+		t.Fatalf("auditKind %q", k)
+	}
+}

@@ -258,7 +258,7 @@ func TestStateTrimAtUnlock(t *testing.T) {
 	if len(b.m.st.Responses) != answers {
 		t.Fatal("answers dropped under the limit")
 	}
-	b.m.opt.StateLimit = b.m.stateUsed() - 1 // content just past it: dropping the answers is enough
+	b.m.opt.StateLimit = b.m.stateUsed() - b.m.acct.grows - 1 // stored content just past it (the trim judges stored bytes, not growth): dropping the answers is enough
 	b.m.stateTrimAtUnlock()
 	if len(b.m.st.Responses) != 0 || len(b.m.st.SeenInner) != marks {
 		t.Fatalf("past the limit: %d answers kept, marks %d of %d", len(b.m.st.Responses), len(b.m.st.SeenInner), marks)

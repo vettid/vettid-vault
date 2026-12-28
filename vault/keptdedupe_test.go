@@ -552,8 +552,8 @@ func keptCountedAtItsLargest(t *testing.T, ids int) {
 	measure()
 	c0, k0, u0 := measure()
 	s0, g0 := b.m.stateUsed()-b.m.acct.grows, keptGrowth(p, b.m.keptMailboxNames())
-	if past := b.m.acct.measured.reserved[id] > stateFlatUpkeep; past != (ids > 1000) {
-		t.Fatalf("setup: %d ids, the record past its flat reservation: %v", ids, past)
+	if b.m.acct.measured.reserved[id] > stateFlatUpkeep {
+		t.Fatalf("setup: %d ids of content in the record's reservation", ids)
 	}
 	for _, k := range p.DedupeKept {
 		k.Copy = at
@@ -568,12 +568,9 @@ func keptCountedAtItsLargest(t *testing.T, ids int) {
 	if c1 != c0 || k1 != k0 || u1 != u0 {
 		t.Fatalf("%d ids grown to their largest: quarter's measure %+d, contact's share %+d, use %+d", ids, c1-c0, k1-k0, u1-u0)
 	}
-	// The stored use (the unlock's eviction judges it) gains by the growth
-	// only past the record's flat reservation, which content counts whole.
-	want := 0
-	if ids > 1000 {
-		want = g0
-	}
+	// The stored use (the unlock's eviction judges it) gains by the growth:
+	// kept ids are content in the contact's part, not in its reservation.
+	want := g0
 	if s1 := b.m.stateUsed() - b.m.acct.grows; s1-s0 != want {
 		t.Fatalf("%d ids: the stored use moved %+d when they grew, want %+d", ids, s1-s0, want)
 	}

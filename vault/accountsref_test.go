@@ -214,6 +214,7 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 			History json.RawMessage   `json:"epoch_history"`
 			Chain   []json.RawMessage `json:"chain"`
 			Seen    []json.RawMessage `json:"seen_links"`
+			Kept    json.RawMessage   `json:"dedupe_kept"`
 		}
 		if json.Unmarshal(e, &rec) != nil {
 			return 0
@@ -230,7 +231,21 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 				}
 			}
 		}
-		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History) - links
+		// Its kept ids of content are in its quarter; those of its upkeep
+		// (a class) stay in the reservation, each with key, colon and comma.
+		kept := len(rec.Kept)
+		var ids map[string]json.RawMessage
+		if len(rec.Kept) > 0 && json.Unmarshal(rec.Kept, &ids) == nil {
+			for id, v := range ids {
+				var k struct {
+					Class int `json:"class"`
+				}
+				if json.Unmarshal(v, &k) == nil && k.Class != 0 {
+					kept -= len(id) + 2 + 1 + len(v) + 1
+				}
+			}
+		}
+		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History) - links - kept
 	}
 	return 0
 }
@@ -258,12 +273,14 @@ func compareRaw(t *testing.T, m *Manager, pt []byte, err error, w int64) {
 	}
 	if err == nil {
 		// §3.4.2 RK14 step 2: a connection's kept ids count at their
-		// largest, as if stored, in its part and its reservation.
+		// largest, as if stored: in its part, and those of its upkeep in
+		// its reservation too.
 		mbs := m.keptMailboxNames()
 		for c, p := range m.st.Connections {
-			if n := keptGrowth(p, mbs); n > 0 {
-				ref.contact[c] += n
-				ref.reserved[c] += n
+			cg, ug := keptGrowths(p, mbs)
+			ref.contact[c] += cg + ug
+			if ug > 0 {
+				ref.reserved[c] += ug
 			}
 		}
 	}

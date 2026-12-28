@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -47,9 +48,17 @@ const (
 
 // Kept classes.
 const (
-	keptRest    = 0 // kept as the mailboxes keep it
+	keptRest    = 0 // kept as the mailboxes keep it: content, in the contact's quarter
 	keptReceipt = 1 // a message.receipt: not kept past §8.2's own window
+	// keptUpkeep: a type of the connection's upkeep (gateReserve, gateKeep):
+	// kept as keptRest is, and counted where the message counts, in the
+	// contact's reservation.
+	keptUpkeep = 2
 )
+
+// upkeep reports whether k counts in its contact's reservation (a
+// receipt's or another upkeep type's), not in its quarter.
+func (k *KeptID) upkeep() bool { return k.Class != keptRest }
 
 // KeptID is one inner id of DedupeKept: when it was processed, when a
 // copy of it was last dropped, the class of its type, and the msg_ids it
@@ -76,6 +85,9 @@ var keptRecord = true
 func keptClass(typ string) int {
 	if typ == "message.receipt" {
 		return keptReceipt
+	}
+	if c := gateConn[typ]; c == gateReserve || c == gateKeep {
+		return keptUpkeep
 	}
 	return keptRest
 }
@@ -482,14 +494,47 @@ const (
 	keptMsgIDLength = 26                                    // a ULID (RELAY-PROTOCOL)
 )
 
+// keptCost is the most a kept id of inner id id can take in its
+// connection's record: its key, its time and a copy's, its class, and a
+// msg_id under each of the vault's mailboxes, keptMailboxesCounted at
+// least (the door takes it with the message, §7.5).
+func (m *Manager) keptCost(id string) int {
+	mbs := m.keptMailboxNames()
+	k := KeptID{At: keptAt(m.now()), Copy: keptAt(m.now()), Class: 9}
+	for range max(len(mbs), keptMailboxesCounted) {
+		k.In = append(k.In, KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)})
+	}
+	b, _ := json.Marshal(k)
+	return len(b) + len(id) + len(`"":,`)
+}
+
+// keptMailboxesCounted is how many of the vault's mailboxes each kept id
+// is counted with at least (keptGrowth): the current one and one old one,
+// as during a relay-key rotation, so that a rotation does not make ids
+// grow that a contact sent before it. Only a second rotation while an old
+// mailbox is still live can (the member's own doing; §3.4.2 RK14 step 2).
+const keptMailboxesCounted = 2
+
 // keptGrowth is what p's kept ids can still gain, with mailboxes the
-// vault's mailboxes they may still come under.
+// vault's mailboxes they may still come under, and room for
+// keptMailboxesCounted of them at least.
 func keptGrowth(p *Peer, mailboxes []string) int {
-	n := 0
+	c, u := keptGrowths(p, mailboxes)
+	return c + u
+}
+
+// keptGrowths is keptGrowth split: the content ids' (the quarter) and the
+// upkeep ids' (the reservation).
+func keptGrowths(p *Peer, mailboxes []string) (content, upkeep int) {
+	spare := 0 // mailboxes not live yet, counted as one more each
+	if len(mailboxes) > 0 {
+		spare = max(keptMailboxesCounted-len(mailboxes), 0)
+	}
 	for _, k := range p.DedupeKept {
 		if k == nil {
 			continue
 		}
+		n := 0
 		if k.Copy.IsZero() {
 			n += keptCopyGrowth
 		}
@@ -504,6 +549,30 @@ func keptGrowth(p *Peer, mailboxes []string) int {
 			case len(k.In[i].MsgID) < keptMsgIDLength:
 				n += keptMsgIDLength - len(k.In[i].MsgID)
 			}
+		}
+		n += spare * (keptInGrowth + len(mailboxes[0]) + keptMsgIDLength) // a mailbox id has one length
+		if k.upkeep() {
+			upkeep += n
+		} else {
+			content += n
+		}
+	}
+	return content, upkeep
+}
+
+// keptUpkeepBytes is how much of a connection record's dedupe_kept (raw)
+// its upkeep ids take, each with its key, colon and comma: in the
+// contact's reservation (accounts).
+func keptUpkeepBytes(raw []byte) int {
+	kvs, err := rawObject(raw)
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, kv := range kvs {
+		f, err := rawFields(kv.val, "class")
+		if err == nil && len(f[0]) > 0 && string(f[0]) != "0" {
+			n += len(kv.key) + 1 + len(kv.val) + 1
 		}
 	}
 	return n

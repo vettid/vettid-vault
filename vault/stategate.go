@@ -174,6 +174,9 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}
 	n := m.stateInCost(raw)
+	if te := m.registry[in.Type]; p.Kind == KindConnection && keptRecord && keptClass(in.Type) == keptRest && (te == nil || !te.spec.Ephemeral) {
+		n += m.keptCost(in.ID) // §3.4.2 RK14 step 2: its kept id, at its largest, content in the quarter
+	}
 	if in.Type == "message.send" {
 		n += OutcomeMessageBytes // (0.101.4 §8.3) what its outcome adds later is counted now
 	}

@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -355,5 +356,50 @@ func TestReceiptAtTheFullLimitWaitsForTheWrite(t *testing.T) {
 	}
 	if k := receiptsAt(t, a, b); k["delivered"] != 1 {
 		t.Fatalf("after the write: %v, want one delivered", k)
+	}
+}
+
+// §7.5: a member's send the door refuses for room answers limit storage,
+// as ConnectionRoom does, and queues nothing; a send refused for another
+// reason (here a relay conflict) keeps its own error. The contact's share
+// of content is set 2,000 bytes below its quarter while its part is below
+// it: no realistic vault gets there, since the part holds the share.
+func TestDoorRefusalForRoomIsALimit(t *testing.T) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	c := firstConn0(b.m)
+	p := b.m.peer(c)
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	q := b.m.stateLimit() / 4
+	b.m.acct.measured.contact[c] = q - 2000
+	if b.m.connPastQuarter(c) {
+		t.Fatal("setup: the part at its quarter")
+	}
+	open := func() int {
+		n := 0
+		for _, e := range b.m.st.Outbox {
+			if !e.Done {
+				n++
+			}
+		}
+		return n
+	}
+	q0, a0 := open(), len(b.m.st.Audit)
+	body := []byte(`{"message_id":"01JB2Z6V9K3M4N5P6Q7T000043","text":"` + strings.Repeat("x", 4096) + `","sent_at":"2026-12-28T05:00:00.000Z"}`)
+	err := managerHost{b.m}.SendToConnection(c, "message.deliver", body, b.m.now())
+	if !IsLimit(err) || !strings.Contains(string(err.(*HandlerError).Body), `"storage"`) {
+		t.Fatalf("answered %v, want limit storage", err)
+	}
+	if open() != q0 || len(b.m.st.Audit) != a0+1 {
+		t.Fatalf("queued %d (was %d), audits %d (was %d)", open(), q0, len(b.m.st.Audit), a0)
+	}
+	b.m.acct.measured.contact[c] = 0
+	p.RelayConflict = &RelayConflict{}
+	if err := (managerHost{b.m}).SendToConnection(c, "message.deliver", body, b.m.now()); err != ErrNoSession {
+		t.Fatalf("a relay conflict answered %v, want its own error", err)
 	}
 }

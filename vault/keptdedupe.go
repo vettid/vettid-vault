@@ -2,7 +2,6 @@ package vault
 
 import (
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -29,7 +28,11 @@ import (
 //   - from the anchor, for no age until the connection's telling for the
 //     mailbox is queued, then as its TellHold ends (tellTick);
 //   - with the connection (removal, a block: the Peer goes);
-//   - past DedupeKeptMax, counting only those past §8.2's own window.
+//   - for a message.receipt, past §8.2's own window: a copy of one changes
+//     nothing (a receipt acts only on a change), so none is kept.
+//
+// The record has no cap of its own: what it holds counts in the
+// connection's part, which its quarter bounds (§7.5).
 //
 // An id held for two mailboxes counts once, and goes only when no mailbox
 // keeps it.
@@ -40,16 +43,12 @@ const (
 	// entry 60 days after its 201, which can come up to 16 days after the
 	// processing, and 2 days for the clocks). Real time; not scaled.
 	KeptNoAnchor = 78 * 24 * time.Hour
-	// DedupeKeptMax is §7.3's dedupe_kept: the ids kept past §8.2's own
-	// window, per connection over all of the vault's mailboxes. Not scaled.
-	DedupeKeptMax = 4000
 )
 
-// Kept classes, in the order the cap drops them (step 2 "past the cap").
+// Kept classes.
 const (
-	keptRest    = 0 // anything else: dropped last
-	keptCheap   = 1 // message.receipt, message.attachment.status, message.deliver
-	keptNotKept = 2 // a type step 3 does not keep: dropped first
+	keptRest    = 0 // kept as the mailboxes keep it
+	keptReceipt = 1 // a message.receipt: not kept past §8.2's own window
 )
 
 // KeptID is one inner id of DedupeKept: when it was processed, when a
@@ -75,11 +74,8 @@ var keptRecord = true
 
 // keptClass is the class of inner type typ.
 func keptClass(typ string) int {
-	switch {
-	case notKeptTypes[typ]:
-		return keptNotKept
-	case keepReceiptType(typ) || typ == "message.deliver":
-		return keptCheap
+	if typ == "message.receipt" {
+		return keptReceipt
 	}
 	return keptRest
 }
@@ -236,8 +232,8 @@ func (m *Manager) keptMailboxes(p *Peer) []keptMailbox {
 	return bs
 }
 
-// keptTick (housekeeping) drops p's kept ids no mailbox keeps, then those
-// past DedupeKeptMax, and the msg_ids no mailbox needs.
+// keptTick (housekeeping) drops p's kept ids no mailbox keeps, its
+// receipts' ids past §8.2's window, and the msg_ids no mailbox needs.
 func (m *Manager) keptTick(p *Peer, now time.Time) {
 	if len(p.DedupeKept) == 0 {
 		p.DedupeKept = nil
@@ -261,6 +257,11 @@ func (m *Manager) keptTick(p *Peer, now time.Time) {
 		if now.Sub(k.At) <= SeenInnerRetention {
 			continue // within §8.2's own window
 		}
+		if k.Class == keptReceipt {
+			delete(p.DedupeKept, id) // a receipt's copy changes nothing
+			m.dirty = true
+			continue
+		}
 		kept := false
 		for _, b := range bs {
 			if b.keeps(k, now) {
@@ -273,59 +274,9 @@ func (m *Manager) keptTick(p *Peer, now time.Time) {
 			m.dirty = true
 		}
 	}
-	m.keptCap(p, now)
 	if len(p.DedupeKept) == 0 {
 		p.DedupeKept = nil
 	}
-}
-
-// keptCap drops p's kept ids past DedupeKeptMax, counting only those past
-// §8.2's own window: first the class step 3 does not keep, then the cheap
-// one, then the rest; within each the earliest processed first, then the
-// lower msg_id. Each drop is audited dedupe_cap_dropped with its id.
-func (m *Manager) keptCap(p *Peer, now time.Time) {
-	type past struct {
-		id  string
-		k   *KeptID
-		low string
-	}
-	if len(p.DedupeKept) <= DedupeKeptMax {
-		return // under the cap however many of them are past §8.2's window
-	}
-	var ps []past
-	for id, k := range p.DedupeKept {
-		if now.Sub(k.At) > SeenInnerRetention {
-			low := ""
-			for _, in := range k.In {
-				if low == "" || msgIDBefore(in.MsgID, low) {
-					low = in.MsgID
-				}
-			}
-			ps = append(ps, past{id, k, low})
-		}
-	}
-	over := len(ps) - DedupeKeptMax
-	if over <= 0 {
-		return
-	}
-	sort.Slice(ps, func(i, j int) bool {
-		a, b := ps[i], ps[j]
-		if a.k.Class != b.k.Class {
-			return a.k.Class > b.k.Class
-		}
-		if !a.k.At.Equal(b.k.At) {
-			return a.k.At.Before(b.k.At)
-		}
-		if a.low != b.low {
-			return a.low == "" || b.low != "" && msgIDBefore(a.low, b.low) // with no msg_id, first
-		}
-		return a.id < b.id
-	})
-	for _, x := range ps[:over] {
-		delete(p.DedupeKept, x.id)
-		m.auditRef(now, "dedupe_cap_dropped", p.ID, x.id)
-	}
-	m.dirty = true
 }
 
 // keptFromAbove reads an earlier release's MailboxCollect.Above into the

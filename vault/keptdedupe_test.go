@@ -85,45 +85,33 @@ func TestKeptPerMailbox(t *testing.T) {
 	})
 }
 
-// Past dedupe_kept (only those past §8.2's own window count): those whose
-// type step 3 does not keep go first, then receipts, statuses and
-// message.deliver, then the rest; within each the earliest processed
-// first, then the lower msg_id; each audited dedupe_cap_dropped.
-func TestKeptCapOrder(t *testing.T) {
+// No cap: past §8.2's own window, a message.receipt's id goes at the next
+// tick (a copy of a receipt changes nothing), while every other id stays
+// as long as a mailbox keeps it, however many there are.
+func TestKeptReceiptsGoPastTheWindowNoCap(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		now := m.now()
 		old := now.Add(-20 * 24 * time.Hour)
 		p.DedupeKept = map[string]*KeptID{}
-		for i := range DedupeKeptMax - 3 {
-			p.DedupeKept[fmt.Sprintf("rest-%d", i)] = keptPast(old.Add(time.Duration(i)*time.Second), keptRest)
+		for i := range 5000 {
+			p.DedupeKept[fmt.Sprintf("rest-%d", i)] = keptPast(old.Add(time.Duration(i)*time.Second), keptRest, KeptIn{m.st.Relay.Mailbox, "ZZZZ"})
 		}
-		p.DedupeKept["recent"] = keptPast(now, keptNotKept)                      // within §8.2's window: not counted
-		p.DedupeKept["notkept"] = keptPast(old.Add(time.Hour), keptNotKept)      // dropped first, though later
-		p.DedupeKept["cheap-late"] = keptPast(old.Add(2*time.Hour), keptCheap)   // then the earliest cheap ones
-		p.DedupeKept["cheap-b"] = keptPast(old, keptCheap, KeptIn{"m", "01J0B"}) // same time: the lower msg_id first
-		p.DedupeKept["cheap-a"] = keptPast(old, keptCheap, KeptIn{"m", "01J0A"}) //
-		p.DedupeKept["rest-early"] = keptPast(old.Add(-time.Hour), keptRest)     // the rest only after them
-		m.keptCap(p, now)
-		for _, id := range []string{"notkept", "cheap-a"} {
-			if _, ok := p.DedupeKept[id]; ok {
-				t.Fatalf("%s not dropped", id)
-			}
+		p.DedupeKept["receipt-old"] = keptPast(old, keptReceipt, KeptIn{m.st.Relay.Mailbox, "ZZZZ"})
+		p.DedupeKept["receipt-new"] = keptPast(now, keptReceipt)
+		m.keptTick(p, now)
+		if _, ok := p.DedupeKept["receipt-old"]; ok {
+			t.Fatal("a receipt's id kept past §8.2's window")
 		}
-		for _, id := range []string{"recent", "cheap-b", "cheap-late", "rest-early"} {
-			if _, ok := p.DedupeKept[id]; !ok {
-				t.Fatalf("%s dropped", id)
-			}
+		if _, ok := p.DedupeKept["receipt-new"]; !ok {
+			t.Fatal("a receipt's id dropped within §8.2's window")
 		}
-		n := 0
-		for _, a := range m.st.Audit {
-			if a.Event == "dedupe_cap_dropped" {
-				n++
-			}
+		if n := len(p.DedupeKept); n != 5001 {
+			t.Fatalf("%d ids kept, want the 5,000 others and the new receipt", n)
 		}
-		if n != 2 {
-			t.Fatalf("%d drops audited", n)
+		if keptClass("message.receipt") != keptReceipt || keptClass(TypeAttStatus) != keptRest || keptClass("message.deliver") != keptRest {
+			t.Fatal("classes")
 		}
 	})
 }
@@ -229,9 +217,9 @@ func TestKeptPastTheTrackedIDs(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
 		calls := 0
-		reg := m.registry["message.receipt"]
-		defer func() { m.registry["message.receipt"] = reg }()
-		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+		reg := m.registry["message.deliver"]
+		defer func() { m.registry["message.deliver"] = reg }()
+		m.registry["message.deliver"] = &typeEntry{spec: TypeSpec{Type: "message.deliver", From: []string{KindConnection}},
 			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { calls++; return nil, nil })}
 		p := m.peer(c)
 		mb := m.st.Relay.Mailbox
@@ -246,7 +234,7 @@ func TestKeptPastTheTrackedIDs(t *testing.T) {
 		for i := range n {
 			at := m.now().Add(time.Duration(i) * 1100 * time.Millisecond) // within the rate limit
 			msgID := ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond))
-			in := &envelope.Inner{ID: ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond)), Type: "message.receipt", TS: at,
+			in := &envelope.Inner{ID: ulidAt(t, base.Add(time.Duration(i+1)*time.Millisecond)), Type: "message.deliver", TS: at,
 				Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
 			m.msgID, m.msgMailbox = msgID, mb
 			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at)
@@ -275,7 +263,7 @@ func TestKeptPastTheTrackedIDs(t *testing.T) {
 			t.Fatalf("%d of the %d copies run again", calls-n, n)
 		}
 		at := later.Add(time.Duration(n) * 1100 * time.Millisecond)
-		fresh := &envelope.Inner{ID: ulidAt(t, at), Type: "message.receipt", TS: at, Body: inners[0].Body}
+		fresh := &envelope.Inner{ID: ulidAt(t, at), Type: "message.deliver", TS: at, Body: inners[0].Body}
 		m.dispatch(context.Background(), p, fresh, m.sessions[c].Current(), nil, nil, at)
 		if calls != n+1 {
 			t.Fatal("a new id was not run: the copies were refused for another reason")

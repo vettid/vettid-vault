@@ -1206,7 +1206,7 @@ func TestTellAboveFromDispatch(t *testing.T) {
 	d.withLock(func(m *Manager) {
 		for _, p := range m.st.Connections {
 			for _, kid := range p.DedupeKept {
-				if len(kid.In) == 1 && kid.In[0] == (KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.ToUpper(msgID)}) && kid.Class == keptCheap {
+				if len(kid.In) == 1 && kid.In[0] == (KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.ToUpper(msgID)}) && kid.Class == keptReceipt {
 					return
 				}
 			}

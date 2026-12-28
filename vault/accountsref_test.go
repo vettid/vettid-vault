@@ -256,6 +256,17 @@ func compareRaw(t *testing.T, m *Manager, pt []byte, err error, w int64) {
 		t.Errorf("write %d: raw error %v, reference error %v", w, err, rerr)
 		return
 	}
+	if err == nil {
+		// §3.4.2 RK14 step 2: a connection's kept ids count at their
+		// largest, as if stored, in its part and its reservation.
+		mbs := m.keptMailboxNames()
+		for c, p := range m.st.Connections {
+			if n := keptGrowth(p, mbs); n > 0 {
+				ref.contact[c] += n
+				ref.reserved[c] += n
+			}
+		}
+	}
 	if err == nil && !reflect.DeepEqual(m.acct.measured, ref) {
 		t.Errorf("write %d: raw %+v\nreference %+v", w, m.acct.measured, ref)
 	}

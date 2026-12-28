@@ -14,7 +14,6 @@ func (o *OutcomePair) OwnContactUsed(s int) int {
 	return m.acctContact(o.f.id[s])
 }
 
-
 // OwnQuarterFull puts side s's connection at its quarter.
 func (o *OutcomePair) OwnQuarterFull(s int) {
 	o.f.do(s, func(m *Manager, p *Peer) {

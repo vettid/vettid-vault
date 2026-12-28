@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
 // keptPast is a kept id of class class processed at at, as RK14 step 2
@@ -505,4 +506,127 @@ func TestKeptRefusedNeverTwice(t *testing.T) {
 		}
 		t.Logf("%d of %d ran at first, %d after the copies", first, n, len(ran))
 	})
+}
+
+// A kept id is counted at its largest from its first write on: once it has
+// a copy's time and a msg_id from each of the vault's mailboxes, the
+// connection's part, the contact's share and the vault's use are what
+// they were, so ids that grow once stored cannot pass the quarter.
+func TestKeptCountedAtItsLargest(t *testing.T) {
+	for _, ids := range []int{40, 4000} { // within the record's flat reservation, and past it
+		keptCountedAtItsLargest(t, ids)
+	}
+}
+
+func keptCountedAtItsLargest(t *testing.T, ids int) {
+	_, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	id := firstConn0(b.m)
+	p := b.m.st.Connections[id]
+	b.m.st.Relay.Old = append(b.m.st.Relay.Old, OldRelayKey{Mailbox: "mb-old-" + strings.Repeat("x", 20)})
+	at := keptAt(b.m.now())
+	p.DedupeKept = map[string]*KeptID{}
+	for i := range ids {
+		k := &KeptID{At: at}
+		switch i % 4 {
+		case 1:
+			k.Copy = at
+		case 2:
+			k.In = []KeptIn{{Mailbox: b.m.st.Relay.Mailbox, MsgID: "01JB2Z6V9K3M4N5P6Q7R8S9T0V"}}
+		case 3:
+			k.In = []KeptIn{{Mailbox: b.m.st.Relay.Mailbox, MsgID: "01JB2Z"}} // a shorter one
+		}
+		p.DedupeKept[fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8S%04d", i)] = k
+	}
+	if keptGrowth(p, b.m.keptMailboxNames()) == 0 {
+		t.Fatal("setup: nothing left to grow")
+	}
+	measure := func() (conn, contact, used int) {
+		b.m.dirty = true
+		if err := b.m.persist(context.Background(), false); err != nil {
+			t.Fatal(err)
+		}
+		return b.m.size.conn[id], b.m.acctContact(id), b.m.stateUsed()
+	}
+	measure()
+	c0, k0, u0 := measure()
+	if past := b.m.acct.measured.reserved[id] > stateFlatUpkeep; past != (ids > 1000) {
+		t.Fatalf("setup: %d ids, the record past its flat reservation: %v", ids, past)
+	}
+	for _, k := range p.DedupeKept {
+		k.Copy = at
+		for _, mb := range b.m.keptMailboxNames() {
+			k.addIn(mb, "01JB2Z6V9K3M4N5P6Q7R8S9T0W")
+		}
+	}
+	if n := keptGrowth(p, b.m.keptMailboxNames()); n != 0 {
+		t.Fatalf("at their largest, %d still to grow", n)
+	}
+	c1, k1, u1 := measure()
+	if c1 != c0 || k1 != k0 || u1 != u0 {
+		t.Fatalf("%d ids grown to their largest: quarter's measure %+d, contact's share %+d, use %+d", ids, c1-c0, k1-k0, u1-u0)
+	}
+}
+
+// Why no receipt's id is kept past §8.2's window: a copy of a refused
+// receipt that comes again after it (sealed again, with the same inner id
+// and a fresh ts) is handled again and changes nothing. The member's
+// message took refused at the first and its copies ended then; the
+// repeat stores no outcome (the feature: a repeat stores nothing), ends
+// nothing, audits nothing and tells the member nothing again.
+func TestKeptReceiptReplayedPastTheWindowChangesNothing(t *testing.T) {
+	f, o := outFx(t)
+	_, msg := textMsg(f, o, true)
+	deposit(f, nil)
+	f.settle()
+	rid, _ := envelope.NewULID(f.clk)
+	receipt := func() {
+		f.do(1, func(m *Manager, p *Peer) {
+			body := strictjson.NewBuilder().String("message_id", msg).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
+			m.sealAndQueue(p, &envelope.Inner{ID: rid, Type: "message.receipt", TS: f.clk, Body: body})
+		})
+		f.deliver(1, 0, kAny)
+	}
+	count := func() (audits, notices int) {
+		for _, a := range f.m(0).st.Audit {
+			if a.Event == "message_refused_for_room" && a.Ref == msg {
+				audits++
+			}
+		}
+		for _, a := range f.sink[0].got {
+			if a.Kind == NoticeNotDelivered && a.Ref == msg {
+				notices++
+			}
+		}
+		return audits, notices
+	}
+	o.refuse = true
+	receipt()
+	if a, n := count(); a != 1 || n != 1 || len(o.refused) != 1 {
+		t.Fatalf("setup: the refused receipt: audited %d, told %d, asked %d", a, n, len(o.refused))
+	}
+	o.refuse = false // the feature: a repeat stores nothing
+	for range 17 {
+		f.advance(24 * time.Hour)
+		f.tick(0)
+		f.tick(1)
+		f.settle()
+	}
+	f.do(0, func(m *Manager, p *Peer) {
+		if _, ok := m.st.SeenInner[p.ID+"|"+rid]; ok {
+			t.Fatal("setup: §8.2 still holds the receipt's id")
+		}
+		if _, ok := p.DedupeKept[rid]; ok {
+			t.Fatal("the receipt's id kept past §8.2's window")
+		}
+	})
+	outbox := len(f.m(0).st.Outbox)
+	receipt()
+	if len(o.refused) != 2 {
+		t.Fatalf("the replay did not reach the handler (asked %d)", len(o.refused))
+	}
+	if a, n := count(); a != 1 || n != 1 || len(f.m(0).st.Outbox) != outbox {
+		t.Fatalf("the replay changed something: audited %d, told %d, outbox %d of %d", a, n, len(f.m(0).st.Outbox), outbox)
+	}
 }

@@ -97,6 +97,19 @@ func (m *Manager) measureState(pt []byte) {
 			}
 		}
 	}
+	// §3.4.2 RK14 step 2: what each connection's kept ids can still gain,
+	// as if stored (keptGrowth).
+	// The record is the contact's upkeep, so it is counted in its
+	// reservation too (reservedUnused), as if stored.
+	mbs, keptGrown := m.keptMailboxNames(), map[string]int{}
+	for c, p := range m.st.Connections {
+		if n := keptGrowth(p, mbs); n > 0 {
+			conn[c] += n
+			growth[c] += n
+			grows += n
+			keptGrown[c] = n
+		}
+	}
 	// A connection's part, and (§7.5) an agent's: their marks and kept
 	// answers (and their records, below).
 	owned := func(id string) bool {
@@ -165,6 +178,9 @@ func (m *Manager) measureState(pt []byte) {
 	}
 	for c, n := range growth {
 		acc.contact[c] += n // §7.5: what the contact's part can still gain, as if stored
+	}
+	for c, n := range keptGrown {
+		acc.reserved[c] += n // in the record's reservation
 	}
 	m.acct = acctState{measured: acc}
 	m.acct.unused = m.reservedUnused() + grows // §7.5: content counts each contact's whole reservation, and what can still grow

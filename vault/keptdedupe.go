@@ -436,3 +436,59 @@ func (m *Manager) openTooLong(mb string) bool {
 	r := m.collectRec(mb)
 	return r != nil && r.OpenFor >= OpenLimit
 }
+
+// What a kept id can still gain once stored (§7.5: no door to pass): a
+// copy's time, and a msg_id from each of the vault's mailboxes it has none
+// from (a ULID, as the relay gives them; a shorter one may still be
+// replaced by one). The measure counts it in the connection's part and
+// its quarter as if stored, as the outcomes a sent text can still gain
+// (ConnGrower), so a quarter full of ids cannot pass its bound by their
+// growth.
+const (
+	keptCopyGrowth  = len(`,"copy":"2006-01-02T15:04:05Z"`) // keptAt: whole seconds, UTC
+	keptInsGrowth   = len(`,"in":[]`) - 1                   // its first entry has no comma
+	keptInGrowth    = len(`{"mailbox":"","msg_id":""}`) + 1 // and its comma
+	keptMsgIDLength = 26                                    // a ULID (RELAY-PROTOCOL)
+)
+
+// keptGrowth is what p's kept ids can still gain, with mailboxes the
+// vault's mailboxes they may still come under.
+func keptGrowth(p *Peer, mailboxes []string) int {
+	n := 0
+	for _, k := range p.DedupeKept {
+		if k == nil {
+			continue
+		}
+		if k.Copy.IsZero() {
+			n += keptCopyGrowth
+		}
+		if len(k.In) == 0 && len(mailboxes) > 0 {
+			n += keptInsGrowth
+		}
+		for _, mb := range mailboxes {
+			i := slices.IndexFunc(k.In, func(in KeptIn) bool { return in.Mailbox == mb })
+			switch {
+			case i < 0:
+				n += keptInGrowth + len(mb) + keptMsgIDLength
+			case len(k.In[i].MsgID) < keptMsgIDLength:
+				n += keptMsgIDLength - len(k.In[i].MsgID)
+			}
+		}
+	}
+	return n
+}
+
+// keptMailboxNames are the vault's mailboxes a kept id may still come
+// under: the current one and each old one.
+func (m *Manager) keptMailboxNames() []string {
+	var mbs []string
+	if m.st.Relay.Mailbox != "" {
+		mbs = append(mbs, m.st.Relay.Mailbox)
+	}
+	for i := range m.st.Relay.Old {
+		if mb := m.st.Relay.Old[i].Mailbox; mb != "" && !slices.Contains(mbs, mb) {
+			mbs = append(mbs, mb)
+		}
+	}
+	return mbs
+}

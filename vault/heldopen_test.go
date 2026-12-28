@@ -519,8 +519,10 @@ func TestHeldOpenClockOnlyItsMailboxAndLive(t *testing.T) {
 	if r.OpenFor > 100*time.Second {
 		t.Fatalf("a day without collects counted %v", r.OpenFor)
 	}
-	d.m.noteObl(Message{MsgID: "live"}, d.m.st.Relay.Mailbox) // given again
-	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, d.m.now(), 100*time.Second) {
+	later := at.Add(24 * time.Hour)
+	d.m.now = func() time.Time { return later }
+	d.m.noteObl(Message{MsgID: "live"}, d.m.st.Relay.Mailbox) // given again, a day on
+	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, later, 100*time.Second) {
 		t.Fatal("given again, not counted")
 	}
 }

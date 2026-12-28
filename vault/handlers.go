@@ -944,9 +944,12 @@ type Activity struct {
 	// (noticeName), when the activity was recorded, for a feed item that
 	// names a connection which may be gone
 	// by the time it is shown (card GC #6875). Vault-local.
-	Name      string
-	DeviceID  string
-	Ref       string
+	Name     string
+	DeviceID string
+	Ref      string
+	// Reason is the feed item's reason (§10.9): relay_moved on a
+	// connection.stale item (§3.4.2 RK14), else empty.
+	Reason    string
 	Direction string // "in", "out" or ""
 	Audit     bool   // record in the audit log
 	Feed      bool   // create a feed item

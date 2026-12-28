@@ -5,6 +5,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
 // ReconnectTries is §3.4.1 "The reconnect bound": the connection becomes
@@ -155,6 +156,12 @@ func (m *Manager) markStale(p *Peer, now time.Time) { m.markStaleFeed(p, true, n
 // markStaleFeed is markStale with or without connection.stale's feed item
 // (without: S9's item is shown instead, §3.4.2 RK9).
 func (m *Manager) markStaleFeed(p *Peer, feed bool, now time.Time) {
+	m.markStaleReason(p, feed, "", now)
+}
+
+// markStaleReason is markStaleFeed with the reason (§3.4.2 RK14
+// relay_moved, else "") its connection.event and feed item carry.
+func (m *Manager) markStaleReason(p *Peer, feed bool, reason string, now time.Time) {
 	if p.State == PeerStale {
 		return
 	}
@@ -165,7 +172,11 @@ func (m *Manager) markStaleFeed(p *Peer, feed bool, now time.Time) {
 	if p.Pending != nil {
 		m.abandonPending(p, "stale", false, now)
 	}
-	m.notifyDevices("connection.event", connEvent(p.ID, "stale"), "", now)
-	m.record(Activity{Kind: "connection.stale", ConnectionID: p.ID, Ref: p.ID, Audit: true, Feed: feed}, now)
+	ev := connEvent(p.ID, "stale")
+	if reason != "" {
+		ev = strictjson.NewBuilder().String("connection_id", p.ID).String("event", "stale").String("reason", reason).Bytes()
+	}
+	m.notifyDevices("connection.event", ev, "", now)
+	m.record(Activity{Kind: "connection.stale", ConnectionID: p.ID, Ref: p.ID, Reason: reason, Audit: true, Feed: feed}, now)
 	m.dirty = true
 }

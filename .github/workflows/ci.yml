@@ -9,14 +9,28 @@ permissions:
   contents: read
 
 jobs:
+  # The checks a PR must pass, as jobs that run side by side: the -race
+  # passes take about a quarter of an hour each. `test` is the required
+  # check: it needs every one of them and fails unless each succeeded
+  # (one that failed, was canceled or was skipped included), so the
+  # branch rule names `test` alone.
   test:
+    needs: [checks, race, race-testcost, race-vectors, race-r28]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: every check above succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'length == 5 and (to_entries | all(.value.result == "success"))' >/dev/null
+
+  checks:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # scripts/lint_test.go checks that the pinned kernel_commit is in
-          # HEAD's history (docs/KERNEL.md §6), which needs every commit.
-          fetch-depth: 0
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -30,16 +44,6 @@ jobs:
         run: make check-tcb
       - name: the App Attest verifier against a real iPhone (must run, never skip)
         run: make real-attest
-      # -race on the vault package takes about 6 minutes on a usual runner
-      # and over 9 on a slow one, too close to go test's 10-minute default:
-      # an explicit timeout, so a slow runner isn't taken for a hang.
-      - name: go test -race (incl. vector regeneration)
-        run: |
-          go test -race -count=1 -timeout 30m ./...
-          go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/... ./features/... ./enclave/...
-          go test -race -count=1 -timeout 30m -tags vmsvectors ./...
-      - name: go test -race, the release-28 stand-in (VAULT-MESSAGING 0.86 mixed scenarios)
-        run: go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/
       # The state's long single-vault simulations (§7.5) are skipped under
       # -race (heavyState): they run here, without it. The script finds them
       # in the source and fails unless each one ran and passed.
@@ -49,6 +53,57 @@ jobs:
         run: make channels
       - name: fuzz (short, execution-count budgets)
         run: make fuzz
+
+  # -race on the vault package takes about 6 minutes on a usual runner and
+  # over 9 on a slow one, too close to go test's 10-minute default: an
+  # explicit timeout, so a slow runner isn't taken for a hang.
+  race:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # scripts/lint_test.go checks that the pinned kernel_commit is in
+          # HEAD's history (docs/KERNEL.md §6), which needs every commit.
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: go test -race
+        run: go test -race -count=1 -timeout 30m ./...
+
+  race-testcost:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: go test -race, the tests that cost (vettid_testcost)
+        run: go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/... ./features/... ./enclave/...
+
+  race-vectors:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # scripts/lint_test.go checks that the pinned kernel_commit is in
+          # HEAD's history (docs/KERNEL.md §6), which needs every commit.
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: go test -race, with vector regeneration (vmsvectors)
+        run: go test -race -count=1 -timeout 30m -tags vmsvectors ./...
+
+  race-r28:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: go test -race, the release-28 stand-in (VAULT-MESSAGING 0.86 mixed scenarios)
+        run: go test -race -count=1 -timeout 30m -tags vettid_testcost ./vault/
 
   e2e:
     # V2 exit criteria against the real relay binary (go install of

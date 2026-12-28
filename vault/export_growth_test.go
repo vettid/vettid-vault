@@ -197,17 +197,3 @@ func (o *OutcomePair) AppBatch(t *testing.T, s int, typ string, bodies ...string
 	}
 	return out
 }
-
-// OwnState is side s's open outbox entries and audit rows, to see that a
-// refused send left nothing.
-func (o *OutcomePair) OwnState(s int) (queued, audits int) {
-	m := o.f.m(s)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, e := range m.st.Outbox {
-		if !e.Done {
-			queued++
-		}
-	}
-	return queued, len(m.st.Audit)
-}

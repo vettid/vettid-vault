@@ -53,17 +53,18 @@ func TestTheBatchThatReachesTheQuarterIsTaken(t *testing.T) {
 }
 
 // §7.5: many of the member's sends in one batch near the whole limit:
-// what the batch has taken so far counts, so most are held back (they come
-// again after the write) or refused, and what is stored after the write is
-// not past the limit. (Here the app's own part, which the gate charges for
-// each send, reaches its quarter before the whole limit does.)
+// one is taken, the rest are held back (they come again after the write),
+// and what is stored after the write is not past the limit. In a vault
+// this small the app's own part, which the gate charges for each send,
+// reaches its quarter first; the whole limit binds first within a batch
+// only in a vault more than three quarters full.
 func TestSendsOfOneBatchStayInTheWholeLimit(t *testing.T) {
 	x := newExt(t)
 	x.Tick(0)
 	u0, _, _ := x.OwnUsed(0)
-	lim := u0 + 250000 // past the contact's reservation, which the limit counts
+	lim := u0 + 20000 // past the contact's reservation, which the limit counts
 	x.OwnLimit(0, lim)
-	codes := x.AppBatch(t, 0, "message.send", x.sends(30, strings.Repeat("z", 4000))...)
+	codes := x.AppBatch(t, 0, "message.send", x.sends(30, strings.Repeat("z", 500))...)
 	taken, refused, held := 0, 0, 0
 	for _, c := range codes {
 		switch c {

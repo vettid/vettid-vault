@@ -594,8 +594,6 @@ func TestDeliveredFromMemoryWaitsForTheWrite(t *testing.T) {
 	if !errors.Is(err, errUnsavedWait) {
 		t.Fatalf("setup: %v", err)
 	}
-	b.m.mu.Lock()
-	b.m.mu.Unlock()
 	b.relay.mu.Lock()
 	deps := append([]stubDeposit(nil), b.relay.deposits...)
 	b.relay.mu.Unlock()
@@ -622,10 +620,7 @@ func TestDeliveredFromMemoryWaitsForTheWrite(t *testing.T) {
 	if _, err := run("three", nil); err != nil {
 		t.Fatalf("a write after the backoff: %v", err)
 	}
-	var after []srDep
-	for _, d := range srTake(t, b, a) {
-		after = append(after, d)
-	}
+	after := srTake(t, b, a)
 	got := false
 	for _, in := range openAt(t, a, after) {
 		if i, k := receiptIDKind(in.Body); in.Type == "message.receipt" && i == mid && k == "delivered" {

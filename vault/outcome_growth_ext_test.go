@@ -49,3 +49,20 @@ func TestOutcomeBytesStayCountedAcrossWrites(t *testing.T) {
 		t.Fatalf("the contact's share grew %d bytes past what was counted", c2-c1)
 	}
 }
+
+// The contact's quarter check counts what its sent texts can still gain:
+// with the quarter set inside that growth, the contact is past it.
+func TestQuarterCountsOutcomeGrowth(t *testing.T) {
+	x := newExt(t)
+	for range 20 {
+		x.Request(t, 0, "message.send", `{"connection_id":"`+x.Conn(0)+`","text":"x"}`)
+	}
+	x.Tick(0)
+	past, growth := x.OwnQuarterCountsGrowth(0)
+	if growth < 20*50 {
+		t.Fatalf("setup: growth %d for 20 fresh texts", growth)
+	}
+	if !past {
+		t.Fatal("the quarter check left out what the texts can still gain")
+	}
+}

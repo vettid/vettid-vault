@@ -603,7 +603,7 @@ func TestDeliveredFromMemoryWaitsForTheWrite(t *testing.T) {
 	mid, d2 := send(2)
 	b.m.mu.Lock()
 	b.m.nextWriteTry = b.m.now().Add(time.Hour)
-	cost := b.m.stateInCost(d2[0].payload)
+	cost := b.m.stateInCost(d2[0].payload) + b.m.keptCost(strings.Repeat("0", 26)) // the door takes its kept id too
 	b.m.opt.StateLimit = 4 * (b.m.size.conn[id] + b.m.size.connGrown[id] + cost)
 	b.relay.mu.Lock()
 	b.relay.deposits = nil

@@ -556,7 +556,7 @@ func keptCountedAtItsLargest(t *testing.T, ids int) {
 	}
 	for _, k := range p.DedupeKept {
 		k.Copy = at
-		for _, mb := range b.m.keptMailboxNames() {
+		for _, mb := range []string{b.m.st.Relay.Mailbox, b.m.st.Relay.Old[0].Mailbox} {
 			k.addIn(mb, "01JB2Z6V9K3M4N5P6Q7R8S9T0W")
 		}
 	}

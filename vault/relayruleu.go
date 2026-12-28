@@ -82,6 +82,7 @@ func (m *Manager) updateParseRefuses(p *Peer, in *envelope.Inner, now time.Time)
 	}
 	key := p.ID + "|" + in.ID
 	if m.seenDup(p, key, in.ID, now) {
+		m.noteKept(p, in.ID, in.Type, true, now) // §3.4.2 RK14 step 2: a copy dropped
 		return true
 	}
 	m.markSeen(p, key, in.ID, in.Type, now)

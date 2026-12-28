@@ -280,8 +280,12 @@ func TestKeptRuleURefusalDeduped(t *testing.T) {
 			t.Fatal("the refused update's id was not recorded")
 		}
 		delete(m.st.SeenInner, p.ID+"|"+in.ID) // §8.2 forgot it
-		if !m.updateParseRefuses(p, in, now) {
+		later := now.Add(time.Hour)
+		if !m.updateParseRefuses(p, in, later) {
 			t.Fatal("the copy was not refused")
+		}
+		if k := p.DedupeKept[in.ID]; !k.Copy.Equal(keptAt(later)) {
+			t.Fatalf("the dropped copy not recorded: %+v", k)
 		}
 	})
 	if refs := peerKeyRefs(d); len(refs) != 1 || refs[0] != "relay_unlinked" {

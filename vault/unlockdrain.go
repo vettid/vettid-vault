@@ -157,6 +157,8 @@ func (m *Manager) drainNote(msg Message, mb string, processed bool) {
 type obligation struct {
 	dep, seen time.Time
 	mailbox   string
+	// last: when the relay last gave it again (epochLeftOpen).
+	last time.Time
 }
 
 // leftRule is the rule of this specification that leaves a message
@@ -177,7 +179,9 @@ const LeftUnackedCap = 32
 
 // noteObl records an outstanding collected message. With m.mu held.
 func (m *Manager) noteObl(msg Message, mb string) {
-	if _, ok := m.obls[msg.MsgID]; ok {
+	if o, ok := m.obls[msg.MsgID]; ok {
+		o.last = m.now()
+		m.obls[msg.MsgID] = o
 		return
 	}
 	if m.obls == nil {

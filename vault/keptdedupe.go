@@ -353,10 +353,16 @@ func (m *Manager) keptTicks(now time.Time) {
 	// Each mailbox's open time, counted while the vault runs: rounds come
 	// at least every housekeepEvery, so a longer gap is a lock or a jump.
 	gap := 4 * m.housekeepEvery()
-	m.st.Relay.Collect.openTick(now, gap, m.epochLeftOpen(m.st.Relay.Mailbox, now))
+	tick := func(r *MailboxCollect, mb string) {
+		before := r.OpenFor
+		r.openTick(now, gap, m.epochLeftOpen(mb, now, gap))
+		if r.OpenFor != before {
+			m.dirty = true // kept across a lock or a restart
+		}
+	}
+	tick(&m.st.Relay.Collect, m.st.Relay.Mailbox)
 	for i := range m.st.Relay.Old {
-		o := &m.st.Relay.Old[i]
-		o.Collect.openTick(now, gap, m.epochLeftOpen(o.Mailbox, now))
+		tick(&m.st.Relay.Old[i].Collect, m.st.Relay.Old[i].Mailbox)
 	}
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		if p := m.st.Connections[id]; p != nil {
@@ -412,10 +418,15 @@ const OpenLimit = SeenInnerRetention
 // epochLeftOpen reports whether a message from mailbox mb is left open
 // by the kind "A mailbox held open" bounds: an existing connection's,
 // under a new epoch before its hs.fin (leftRule.epoch), its retention not
-// run out.
-func (m *Manager) epochLeftOpen(mb string, now time.Time) bool {
+// run out, and given by the relay within gap: the vault collects it again
+// and again (a relay that refuses the collects counts nothing).
+func (m *Manager) epochLeftOpen(mb string, now time.Time, gap time.Duration) bool {
 	for id, r := range m.leftFor {
-		if o, ok := m.obls[id]; r.epoch && ok && o.mailbox == mb && !m.oblExpired(o, now) {
+		o, ok := m.obls[id]
+		if !r.epoch || !ok || o.mailbox != mb || m.oblExpired(o, now) {
+			continue
+		}
+		if d := now.Sub(laterOf(o.seen, o.last)); d >= 0 && d <= gap {
 			return true
 		}
 	}

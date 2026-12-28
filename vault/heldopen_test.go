@@ -161,9 +161,13 @@ func TestHeldOpenNotAcrossALock(t *testing.T) {
 	now := d.m.now()
 	leftOpenEpoch(d.m, "g1", now)
 	d.m.keptTicks(now)
+	d.m.dirty = false
 	d.m.keptTicks(now.Add(25 * time.Second)) // rounds while it runs count
 	if r.OpenFor != 25*time.Second {
 		t.Fatalf("a round counted %v, want 25s", r.OpenFor)
+	}
+	if !d.m.dirty {
+		t.Fatal("the count is not written (lost at a lock or a restart)")
 	}
 	r.OpenFor = 0
 	d.m.keptTicks(now.Add(20 * 24 * time.Hour)) // the first round after a 20-day lock
@@ -495,15 +499,28 @@ func TestHeldOpenClockOnlyItsMailboxAndLive(t *testing.T) {
 	o := d.m.obls["other-mb"]
 	o.mailbox = "another-mailbox"
 	d.m.obls["other-mb"] = o
-	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at) {
+	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
 		t.Fatal("another mailbox's message counted for this one")
 	}
 	leftOpenEpoch(d.m, "old", at.Add(-30*24*time.Hour))
-	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at) {
+	if d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
 		t.Fatal("a message past its retention counted")
 	}
 	leftOpenEpoch(d.m, "live", at)
-	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at) {
+	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, at, 100*time.Second) {
 		t.Fatal("a live message of this mailbox not counted")
+	}
+	// The relay refuses the collects for a day: rounds go on, the message
+	// is not given again, and the day counts nothing.
+	r := &d.m.st.Relay.Collect
+	for i := range 24 * time.Hour / (90 * time.Second) {
+		d.m.keptTicks(at.Add(time.Duration(i) * 90 * time.Second))
+	}
+	if r.OpenFor > 100*time.Second {
+		t.Fatalf("a day without collects counted %v", r.OpenFor)
+	}
+	d.m.noteObl(Message{MsgID: "live"}, d.m.st.Relay.Mailbox) // given again
+	if !d.m.epochLeftOpen(d.m.st.Relay.Mailbox, d.m.now(), 100*time.Second) {
+		t.Fatal("given again, not counted")
 	}
 }

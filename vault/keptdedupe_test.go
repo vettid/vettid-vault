@@ -395,3 +395,51 @@ func TestKeptBeginsWithWhatSeenInnerHolds(t *testing.T) {
 		}
 	})
 }
+
+// A connection whose quarter is full of kept ids keeps the same reserve as
+// one full of messages (§7.5): its upkeep still gets in, and each upkeep
+// message's own id is kept (in the reserve), while an ordinary message is
+// dropped.
+func TestKeptQuarterFullOfIDsLeavesTheReserve(t *testing.T) {
+	a, b, _ := sbPair(t, 0)
+	b.m.mu.Lock()
+	id := firstConn0(b.m)
+	p := b.m.peer(id)
+	if p.DedupeKept == nil {
+		p.DedupeKept = map[string]*KeptID{}
+	}
+	old := b.m.now().Add(-20 * 24 * time.Hour)
+	for i := range 3000 {
+		p.DedupeKept[fmt.Sprintf("01JB2Z6V9K3M4N5P6Q%08d", i)] = keptPast(old, keptRest, KeptIn{b.m.st.Relay.Mailbox, "ZZZZZZZZZZZZZZZZZZZZZZZZZZ"})
+	}
+	b.m.dirty = true
+	if err := b.m.persist(context.Background(), false); err != nil {
+		b.m.mu.Unlock()
+		t.Fatal(err)
+	}
+	q := b.m.size.conn[id]
+	b.m.opt.StateLimit = 4 * q // the quarter full, most of it ids
+	before := len(p.DedupeKept)
+	b.m.mu.Unlock()
+	if q < 3000*100 {
+		t.Fatalf("setup: the part %d is not mostly ids", q)
+	}
+	for _, typ := range []string{"call.end", "identity.rotate", "message.receipt", "x.budget"} {
+		a.m.mu.Lock()
+		for _, c := range a.m.st.Connections {
+			a.m.sendTo(c, typ, []byte(`{}`), a.m.now())
+		}
+		a.m.mu.Unlock()
+		full := sbAudits(b, "full")
+		pump(t, a, b)
+		dropped := sbAudits(b, "full") > full
+		if want := typ == "x.budget"; dropped != want {
+			t.Errorf("%s with the quarter full of ids: dropped %v, want %v", typ, dropped, want)
+		}
+	}
+	b.m.mu.Lock()
+	defer b.m.mu.Unlock()
+	if got := len(b.m.peer(id).DedupeKept); got != before+3 {
+		t.Fatalf("%d ids kept, want the 3,000 and the three upkeep messages'", got)
+	}
+}

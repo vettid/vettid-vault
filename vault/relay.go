@@ -844,12 +844,12 @@ func (p *pollCollector) wantProof(now time.Time) bool {
 		last = p.lastProbe
 	}
 	every := proofEvery
-	if p.lastProof.IsZero() || p.lastProof.Before(p.wantFrom) {
-		if now.Before(p.wantFrom) {
-			return false
-		}
-		every = proofSoon
-	} else if p.need.Load() {
+	switch drainWaits := p.lastProof.IsZero() || p.lastProof.Before(p.wantFrom); {
+	case p.need.Load():
+		every = proofSoon // something waits for a proof, the drain's 180 s or not
+	case drainWaits && now.Before(p.wantFrom):
+		return false
+	case drainWaits:
 		every = proofSoon
 	}
 	return last.IsZero() || now.Sub(last) >= every

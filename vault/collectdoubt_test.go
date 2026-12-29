@@ -784,3 +784,21 @@ func TestCollectDoubtAcrossALock(t *testing.T) {
 		t.Fatalf("after a lock: proof from %v, before %v (the cut collect's leases)", got, want)
 	}
 }
+
+// Before the unlock's drain wants a point (u + 180 s), a proof that
+// something else waits for (a message held for order) is still asked for.
+func TestProofWantedBeforeTheDrainPoint(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: t0}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	pc.wantFrom = t0.Add(time.Hour) // the drain's point is far off
+	clk.add(LongPollWait + RuleTVisibility + collectProofMargin)
+	if collectShort(t, pc) || pc.probe {
+		t.Fatal("nothing waiting, before the drain wants a point: a probe is due")
+	}
+	pc.need.Store(true)
+	if collectShort(t, pc) || !pc.probe {
+		t.Fatal("a proof waited for before the drain point: no probe is due")
+	}
+}

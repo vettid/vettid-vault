@@ -797,7 +797,9 @@ type pollCollector struct {
 // and whether it was a long-poll collect that proves its mailbox drained:
 // it returned fewer than max, and (a pollCollector) the relay looked
 // after every lease an uncertain attempt may have taken had ended
-// (RELAY-PROTOCOL 0.14.3 §6.3). A stream's never is.
+// (RELAY-PROTOCOL 0.14.3 §6.3). A stream's never is. A collector without
+// this report (there is none in the product: tests' collectors only) is
+// judged by its batch's length alone.
 type collectReporter interface {
 	lastCollect() (start time.Time, short bool)
 }

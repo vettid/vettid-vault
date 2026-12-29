@@ -871,3 +871,31 @@ func TestKeptClassIsTheGates(t *testing.T) {
 		}
 	}
 }
+
+// §7.5: a connection's keep request past its quarter, the vault not full,
+// keeps no relay msg_id mark beside its bounded inner mark, whether or not
+// its handler is reached.
+func TestKeptKeepMarkLeavesNoRelayMark(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		d := newDevFixture(t)
+		td := d.asConnection(t, "c1", 0x7e)
+		d.m.mu.Lock()
+		if !ready {
+			d.m.addFeature(&ocFeature{noCred: true})
+		}
+		d.m.opt.StateLimit = 1 << 20
+		d.m.size = stateSize{used: 1 << 10, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}} // its quarter, not the vault
+		d.m.mu.Unlock()
+		msg := d.connMsg(t, td, "connection.removed", `{}`)
+		if err := d.batch([]Message{msg}); err != nil {
+			t.Fatal(err)
+		}
+		d.m.mu.Lock()
+		_, marked := d.m.st.SeenMsgIDs[msg.MsgID]
+		n := len(d.m.st.KeepMarks["c1"])
+		d.m.mu.Unlock()
+		if marked || !ready && n != 1 { // reached, the removal takes its marks with the connection
+			t.Fatalf("handler reached %v: relay mark kept %v, keep marks %d (want none, 1)", ready, marked, n)
+		}
+	}
+}

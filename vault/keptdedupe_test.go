@@ -941,3 +941,30 @@ func TestKeptKeepPastTheReservesLeavesNothing(t *testing.T) {
 		t.Fatalf("past the reserves: %d kept ids (from %d), %d keep marks", n, kept, len(d.m.st.KeepMarks["c1"]))
 	}
 }
+
+// A keep request run without a mark leaves nothing for the next message:
+// the gate decides each message's marks afresh, so a contact's ordinary
+// message after it, in the same batch, is marked as always.
+func TestKeepNoMarkIsThatMessagesOnly(t *testing.T) {
+	d := newDevFixture(t)
+	full := d.asConnection(t, "c1", 0x71)
+	other := d.asConnection(t, "c2", 0x72)
+	d.m.mu.Lock()
+	d.m.addFeature(&ocFeature{noCred: true})
+	d.m.opt.StateLimit = 1 << 20
+	d.m.size = stateSize{used: 1 << 10, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}} // c1 past its own reserve
+	d.m.mu.Unlock()
+	keep := d.connMsg(t, full, "connection.removed", `{}`)
+	next := d.connMsg(t, other, "message.receipt", `{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
+	if err := d.batch([]Message{keep, next}); err != nil {
+		t.Fatal(err)
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if _, ok := d.m.st.SeenMsgIDs[keep.MsgID]; ok {
+		t.Fatal("setup: the keep request past the reserves kept its relay mark")
+	}
+	if _, ok := d.m.st.SeenMsgIDs[next.MsgID]; !ok {
+		t.Fatal("the next contact's message, after a keep request run without a mark, has no relay mark")
+	}
+}

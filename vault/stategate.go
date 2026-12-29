@@ -170,7 +170,8 @@ const (
 // stateGate is the one admission point (§7.5). It counts what it admits
 // in the sender's part.
 func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer bool) (v gateVerdict, class gateClass, convFull bool) {
-	class = m.gateClassFor(p, in, answer, req) // no entry: gateNormal
+	m.gateKeepPast, m.gateKeepNoMark = false, false // this message's, whatever came before
+	class = m.gateClassFor(p, in, answer, req)      // no entry: gateNormal
 	if class == gateWithdraw {
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}

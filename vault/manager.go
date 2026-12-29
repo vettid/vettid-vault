@@ -768,10 +768,6 @@ type Manager struct {
 	// gateKeepNoMark: a keep request admitted past the reserves too: it
 	// runs without any mark, its relay mark included (§7.5).
 	gateKeepNoMark bool
-	// relaysCutAt: when a lock last cut the relays in this process; a
-	// relay made after it counts a collect then in flight as unanswered
-	// (track). Kept across locks.
-	relaysCutAt time.Time
 	// gateKept, gateKeptSet: the class the gate decided for this message's
 	// kept id (§3.4.2 RK14 step 2), for this message only.
 	gateKept    int
@@ -1999,12 +1995,6 @@ func (m *Manager) track(r Relay) Relay {
 	}
 	if c, ok := r.(*ClientRelay); ok {
 		c.goFn = m.Go // its stream reader is one of the vault's goroutines
-		if !m.relaysCutAt.IsZero() && c.doubt != nil {
-			// RELAY-PROTOCOL 0.14.3 §6.3: a lock earlier in this process cut
-			// a collect the enclave's host may still send (collectSentLater):
-			// a relay made after it counts that as an attempt with no answer.
-			c.doubt.noteUnanswered(m.relaysCutAt, LongPollWait)
-		}
 	}
 	return r
 }
@@ -2015,9 +2005,6 @@ func (m *Manager) track(r Relay) Relay {
 // which zeroize runs last against one deadline for them all. m.mu is held.
 func (m *Manager) cutRelays() func() {
 	deadline := time.Now().Add(relayCloseWait)
-	if len(m.relays) > 0 {
-		m.relaysCutAt = m.now() // a collect cut here may still be sent (track)
-	}
 	var finish []func(time.Time)
 	for _, r := range m.relays {
 		switch c := r.(type) {

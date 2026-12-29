@@ -51,9 +51,10 @@ var proofSoon = time.Minute
 // it, the vault does not know its attempts (a restart). It adds no
 // collectSentLater: the enclave's host drops a vault process's requests
 // when the process ends, so none from before the restart can still go
-// out. A host that kept them would need it here too. A lock in the same
-// process is not a restart: the relay made at the next unlock adds the
-// cut collect, with collectSentLater (Manager.track).
+// out. A host that kept them would need it here too. A lock ends the
+// vault's process too, so an unlock is such a start; a host that opened a
+// vault again in the same process would have to wait collectSentLater
+// as well.
 type collectDoubt struct {
 	mu sync.Mutex
 	at time.Time // the latest end of an uncertain attempt, plus its wait

@@ -784,3 +784,38 @@ func TestKeptTwoReceiptsSameTimeBothKept(t *testing.T) {
 		}
 	})
 }
+
+// §7.5: a keep request past the quarter takes one of its sender's bounded
+// keep marks as soon as it is marked, whether or not its handler is
+// reached: 200 connection.removed with the credential not ready leave at
+// most gateKeepMarks kept ids.
+func TestKeptKeepMarkBeforeTheHandler(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x7c)
+	d.m.mu.Lock()
+	d.m.addFeature(&ocFeature{noCred: true})
+	d.m.opt.StateLimit = 1 << 20
+	before := len(d.m.st.Connections["c1"].DedupeKept)
+	d.m.mu.Unlock()
+	for range 200 {
+		d.m.mu.Lock()
+		d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
+		delete(d.m.buckets, "c1")
+		d.m.mu.Unlock()
+		if err := d.batch([]Message{d.connMsg(t, td, "connection.removed", `{}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections["c1"]
+	if p == nil {
+		t.Fatal("setup: the connection went (the credential should keep the handler from running)")
+	}
+	if n := len(p.DedupeKept) - before; n > gateKeepMarks || n == 0 {
+		t.Fatalf("%d kept ids from 200 withdrawals past the quarter, want 1..%d", n, gateKeepMarks)
+	}
+	if n := len(d.m.st.KeepMarks["c1"]); n != gateKeepMarks {
+		t.Fatalf("%d keep marks, want %d", n, gateKeepMarks)
+	}
+}

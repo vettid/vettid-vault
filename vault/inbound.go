@@ -1381,6 +1381,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		}
 		if !volatile {
 			m.markSeen(p, key, in.ID, in.Type, now) // with §3.4.2 RK14 step 2's dedupe
+			if m.gateKeepPast {
+				// §7.5: a keep request past the quarter: its mark is one of
+				// the bounded ones from here on, whether or not its handler
+				// is reached (a withdrawal with the credential not ready).
+				m.gateKeepMark(p.ID, key)
+				if m.msgID != "" {
+					delete(m.st.SeenMsgIDs, m.msgID) // its inner mark, bounded, is its dedupe; no relay mark beside it
+				}
+			}
 
 			if p.Kind != KindConnection {
 				// §7.5: a device's or an agent's request refused before
@@ -1602,12 +1611,6 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	handled = true
 	keepMark = true
-	if m.gateKeepPast && !volatile {
-		m.gateKeepMark(p.ID, key) // §7.5: a keep request past the quarter: its mark is one of the bounded ones
-		if m.msgID != "" {
-			delete(m.st.SeenMsgIDs, m.msgID) // its inner mark, bounded, is its dedupe; no relay mark beside it
-		}
-	}
 	m.replInHandler = false
 	m.heldInHandler, m.heldBefore = false, nil
 	body, herr := te.handler.Handle(ctx, s, in)

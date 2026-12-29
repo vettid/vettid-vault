@@ -176,7 +176,9 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 	}
 	n := m.stateInCost(raw)
 	if te := m.registry[in.Type]; p.Kind == KindConnection && keptRecord && (te == nil || !te.spec.Ephemeral) {
-		n += m.keptCost(in.ID, in.Type) // §3.4.2 RK14 step 2: its kept id, at its largest, through the door its message passes
+		kc := keptClassOf(in.Type, class)
+		m.gateKept, m.gateKeptSet = kc, true // its kept id gets the class decided here
+		n += m.keptCostOf(in.ID, kc)         // §3.4.2 RK14 step 2: its kept id, at its largest, through the door its message passes
 	}
 	if in.Type == "message.send" {
 		n += OutcomeMessageBytes // (0.101.4 §8.3) what its outcome adds later is counted now
@@ -436,7 +438,15 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 			m.sendRefused(p, in, now) // 0.101.4 §8.3: the sender's vault is told
 		}
 		if estimate {
-			break // not full: only what this write took says no, so no "full" notice or audit
+			// Not full: only what this write took says no. No mark, a
+			// thinned drop.full row, no "full" notice (§7.5).
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
+			if m.auditThinned(p.ID + "|full_estimate") {
+				m.auditRef(now, "full", p.ID, in.ID)
+			}
+			break
 		}
 		if m.stateFull(p, in.ID, in.TS, conv, now) {
 			return ackAfterFlush, true // a new notice: acked after the write that holds it

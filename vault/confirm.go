@@ -708,16 +708,22 @@ func (m *Manager) destroyedEpochMessage(p *Peer, meta *EpochMeta, in *envelope.I
 // 8th, 16th ... of a peer's for that reason in this unlock (one copy a
 // lost ack brings again is not audited again, a flood only thinly).
 func (m *Manager) refuseRepeated(p *Peer, reason string, now time.Time) {
-	if m.refuseCounts == nil {
-		m.refuseCounts = map[string]int{}
-	}
-	k := p.ID + "|" + reason
-	m.refuseCounts[k]++
-	if n := m.refuseCounts[k]; n != 1 && (n < 4 || n&(n-1) != 0) {
+	if !m.auditThinned(p.ID + "|" + reason) {
 		m.peerKeyRefusals++
 		return
 	}
 	m.refusePeerKey(p, reason, now)
+}
+
+// auditThinned counts one more of what k names in this unlock and reports
+// whether it is audited: the 1st, then the 4th, 8th, 16th ...
+func (m *Manager) auditThinned(k string) bool {
+	if m.refuseCounts == nil {
+		m.refuseCounts = map[string]int{}
+	}
+	m.refuseCounts[k]++
+	n := m.refuseCounts[k]
+	return n == 1 || n >= 4 && n&(n-1) == 0
 }
 
 // refusePeerKey refuses a message under §3.4.1 (acked, dropped, audited

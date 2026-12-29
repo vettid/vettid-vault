@@ -83,12 +83,19 @@ type KeptIn struct {
 // show what Q's rule alone does.
 var keptRecord = true
 
-// keptClass is the class of inner type typ.
-func keptClass(typ string) int {
+// keptClass is the class of inner type typ, as its type alone gives it
+// (an id recorded with no gate's decision: one processed before the
+// record began).
+func keptClass(typ string) int { return keptClassOf(typ, gateConn[typ]) }
+
+// keptClassOf is the class of an id of inner type typ that the gate put in
+// class g: a message's class is what the door decided for it (an answer's
+// by its re, not only its type).
+func keptClassOf(typ string, g gateClass) int {
 	if typ == "message.receipt" {
 		return keptReceipt
 	}
-	if c := gateConn[typ]; c == gateReserve || c == gateKeep || c == gateWithdraw {
+	if g == gateReserve || g == gateKeep || g == gateWithdraw {
 		return keptReserve
 	}
 	return keptRest
@@ -112,7 +119,11 @@ func (m *Manager) noteKept(p *Peer, id, typ string, asCopy bool, now time.Time) 
 			}
 			k = &KeptID{At: keptAt(at), Class: keptClass(typ)}
 		} else {
-			k = &KeptID{At: keptAt(now), Class: keptClass(typ)}
+			class := keptClass(typ)
+			if m.gateKeptSet {
+				class = m.gateKept // what the door decided for this message
+			}
+			k = &KeptID{At: keptAt(now), Class: class}
 		}
 		if p.DedupeKept == nil {
 			p.DedupeKept = map[string]*KeptID{}
@@ -518,8 +529,11 @@ const (
 // a msg_id under each of the vault's mailboxes, keptMailboxesCounted at
 // least; a receipt's, its time and class only (the door takes it with the
 // message, §7.5).
-func (m *Manager) keptCost(id, typ string) int {
-	k := KeptID{At: keptAt(m.now()), Class: keptClass(typ)}
+func (m *Manager) keptCost(id, typ string) int { return m.keptCostOf(id, keptClass(typ)) }
+
+// keptCostOf is keptCost for an id of class class.
+func (m *Manager) keptCostOf(id string, class int) int {
+	k := KeptID{At: keptAt(m.now()), Class: class}
 	if k.Class != keptReceipt {
 		k.Copy = keptAt(m.now())
 		for range max(len(m.keptMailboxNames()), keptMailboxesCounted) {

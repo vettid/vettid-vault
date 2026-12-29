@@ -685,8 +685,9 @@ func TestHeldOpenRuleTDrivenToTheLimit(t *testing.T) {
 }
 
 // A message refused on the estimate alone (past the held-open limit, or an
-// ephemeral one with no room in this write) leaves no "full" notice: the
-// measured part has room.
+// ephemeral one with no room in this write) leaves no "full" notice and no
+// feed item: the measured part has room. Its relay mark is taken back, and
+// its drop.full rows are thinned: the 1st, 4th, 8th ... (§7.5).
 func TestRefusedOnTheEstimateNoFullNotice(t *testing.T) {
 	d := newDevFixture(t)
 	td := d.asConnection(t, "c1", 0x98)
@@ -697,20 +698,35 @@ func TestRefusedOnTheEstimateNoFullNotice(t *testing.T) {
 	now := d.m.now()
 	d.m.opt.StateLimit = 1 << 20
 	d.m.st.Relay.Collect.OpenFor = OpenLimit
-	for _, eph := range []bool{true, false} {
-		d.m.size.grown = d.m.stateLimit() // only the estimate says no
-		in := &envelope.Inner{ID: ulidAt(t, now), Type: "x.budget", TS: now, Body: []byte(`{}`)}
-		if disp, done := d.m.gateIn(p, in, nil, make([]byte, 400), eph, now); !done || disp.leftOpen() {
-			t.Fatalf("ephemeral %v: %v %v, want refused", eph, disp, done)
+	audits := func() (n int) {
+		for _, a := range d.m.st.Audit {
+			if a.Event == "full" {
+				n++
+			}
 		}
+		return n
+	}
+	for i := range 9 {
+		eph := i == 0
+		d.m.size.grown = d.m.stateLimit() // only the estimate says no
+		d.m.msgID = fmt.Sprintf("M%d", i)
+		d.m.st.SeenMsgIDs[d.m.msgID] = now
+		in := &envelope.Inner{ID: ulidAt(t, now.Add(time.Duration(i)*time.Millisecond)), Type: "x.budget", TS: now, Body: []byte(`{}`)}
+		if disp, done := d.m.gateIn(p, in, nil, make([]byte, 400), eph, now); !done || disp.leftOpen() {
+			t.Fatalf("message %d (ephemeral %v): %v %v, want refused", i, eph, disp, done)
+		}
+		if _, ok := d.m.st.SeenMsgIDs[d.m.msgID]; ok {
+			t.Fatalf("message %d: its relay mark stayed", i)
+		}
+	}
+	d.m.msgID = ""
+	if n := audits(); n != 3 { // the 1st, 4th and 8th of 9
+		t.Fatalf("%d drop.full rows for 9 refusals on the estimate, want 3", n)
 	}
 	for _, a := range sink.got {
-		if a.Kind == "drop.full" || a.Feed {
-			t.Fatalf("a refusal on the estimate alone told the member the conversation is full: %+v", a)
+		if a.Feed {
+			t.Fatalf("a refusal on the estimate alone made a feed item: %+v", a)
 		}
-	}
-	if stAudited(d.m, "full") {
-		t.Fatal("audited full on the estimate alone")
 	}
 }
 

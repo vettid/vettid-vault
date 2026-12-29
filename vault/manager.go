@@ -762,6 +762,10 @@ type Manager struct {
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool
 	gateKeepPast  bool // §7.5: a keep request admitted past its sender's reserve
+	// gateKept, gateKeptSet: the class the gate decided for this message's
+	// kept id (§3.4.2 RK14 step 2), for this message only.
+	gateKept    int
+	gateKeptSet bool
 	// heldBack: the senders a message of which was held back (§7.5), in
 	// memory: their later ones wait behind it, across batches, until it
 	// gets in or its lease and a margin have passed.

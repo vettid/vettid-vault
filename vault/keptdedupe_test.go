@@ -819,3 +819,48 @@ func TestKeptKeepMarkBeforeTheHandler(t *testing.T) {
 		t.Fatalf("%d keep marks, want %d", n, gateKeepMarks)
 	}
 }
+
+// §3.4.2 RK14 step 2: a kept id takes the class the gate decided for its
+// message, which for an answer goes by its re, not only by its type, both
+// ways round: an answer to one of the vault's requests is reserve class
+// whatever its type, and a reserve type whose re names none is content.
+func TestKeptClassIsTheGates(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x7d)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections[td.peer.ID]
+	now := d.m.now()
+	if d.m.requests == nil {
+		d.m.requests = map[string]string{}
+	}
+	d.m.requests["REQ1"] = p.ID
+	for i, tc := range []struct {
+		typ, re string
+		want    int
+	}{
+		{"data.value", "REQ1", keptReserve},      // an answer the vault asked for
+		{"connection.removed", "NOPE", keptRest}, // a re that names nothing
+		{"data.value", "", keptRest},             // content
+		{"connection.removed", "", keptReserve},  // a keep request
+		{"message.receipt", "", keptReceipt},     // a receipt
+	} {
+		d.m.gateKept, d.m.gateKeptSet = 0, false
+		id := ulidAt(t, now.Add(time.Duration(i)*time.Millisecond))
+		in := &envelope.Inner{ID: id, Type: tc.typ, Re: tc.re, TS: now, Body: []byte(`{}`)}
+		before := d.m.size.grown + d.m.size.connGrown[p.ID]
+		if disp, done := d.m.gateIn(p, in, d.m.registry[tc.typ], make([]byte, 100), false, now); done {
+			t.Fatalf("%s re %q: not admitted (%v)", tc.typ, tc.re, disp)
+		}
+		if !d.m.gateKeptSet || d.m.gateKept != tc.want {
+			t.Fatalf("%s re %q: the gate decided class %d (set %v), want %d", tc.typ, tc.re, d.m.gateKept, d.m.gateKeptSet, tc.want)
+		}
+		if got := d.m.size.grown + d.m.size.connGrown[p.ID] - before; got < d.m.keptCostOf(id, tc.want) {
+			t.Fatalf("%s re %q: the door took %d, less than its id of class %d", tc.typ, tc.re, got, tc.want)
+		}
+		d.m.markSeen(p, p.ID+"|"+id, id, tc.typ, now)
+		if k := p.DedupeKept[id]; k == nil || k.Class != tc.want {
+			t.Fatalf("%s re %q: kept as %+v, want class %d", tc.typ, tc.re, k, tc.want)
+		}
+	}
+}

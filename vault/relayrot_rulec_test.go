@@ -329,6 +329,10 @@ func TestRuleCRelayOwnDeviceConflict(t *testing.T) {
 	if marked || kept {
 		t.Fatalf("rule C's refusal left a mark (%v) or a kept id (%v)", marked, kept)
 	}
+	// The copy is refused again by the conflict it made, which stays.
+	if p.RelayConflict != c || suite.EqualPublic(p.Relay.PK, rkPub(kb)) {
+		t.Fatal("the refused successor's copy changed the device's relay or its conflict")
+	}
 	// A volatile request's answer (pending.list) is not sent either.
 	deposits = d.depositsTo(p.Relay.Mailbox)
 	if err := d.send("pending.list", []byte(`{}`)); err != nil {

@@ -1113,7 +1113,7 @@ func (p *vproc) http(ctx context.Context, f [][]byte) [][]byte {
 		return deny()
 	}
 	defer endBody()
-	deadline := time.Now().Add(vaultipc.RelayRequestWithin)
+	deadline := time.Now().Add(vault.RelayRequestWithin)
 	if hdr.Get(relayauth.HeaderKey) != "" {
 		sr, err := relayauth.ParseHeaders(hdr)
 		if err != nil || sr.Verify(method, u.EscapedPath(), relayauth.BodyHash(f[3]), time.Now()) != nil {
@@ -1122,7 +1122,7 @@ func (p *vproc) http(ctx context.Context, f [][]byte) [][]byte {
 		// RELAY-PROTOCOL 0.14.3 §6.3: a signed request goes out no later than
 		// RelayRequestWithin after its signed time, however long it waited
 		// here, so the vault's bound on a request it gave up on holds.
-		if d := sr.Time.Add(vaultipc.RelayRequestWithin); d.Before(deadline) {
+		if d := sr.Time.Add(vault.RelayRequestWithin); d.Before(deadline) {
 			deadline = d
 		}
 		if !time.Now().Before(deadline) {

@@ -15,6 +15,7 @@ import (
 	"github.com/vettid/vettid-vault/enclave/egress"
 	"github.com/vettid/vettid-vault/internal/hostproto"
 	"github.com/vettid/vettid-vault/internal/vaultipc"
+	"github.com/vettid/vettid-vault/vault"
 )
 
 // RELAY-PROTOCOL 0.14.3 §6.3: a vault's signed relay request goes out no
@@ -42,7 +43,7 @@ func TestSignedRelayRequestSentWithin(t *testing.T) {
 			Fields: [][]byte{[]byte(http.MethodGet), []byte("https://relay.example/v1/mailbox"), vaultipc.EncodeHeaders(h), nil}})
 		return string(r[0])
 	}
-	if got := get(time.Now().Add(-vaultipc.RelayRequestWithin - 5*time.Second)); got != hostproto.StatusError || dials.Load() != 0 {
+	if got := get(time.Now().Add(-vault.RelayRequestWithin - 5*time.Second)); got != hostproto.StatusError || dials.Load() != 0 {
 		t.Fatalf("a request signed past the bound: %s, %d dials (want error, none)", got, dials.Load())
 	}
 	get(time.Now())

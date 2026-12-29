@@ -489,3 +489,34 @@ func TestLoneFirstDrainNeedsAProof(t *testing.T) {
 		}
 	})
 }
+
+// A lone collector's drain is judged by when its collect started (RK14
+// step 1: "a collect ... that starts more than the lease bound after the
+// message was last given"), not by when its batch is processed: a message
+// given just under the bound before the collect's start stays open, though
+// the batch comes later.
+func TestLoneDrainJudgedByTheCollectsStart(t *testing.T) {
+	fx, _, _ := rotated(t)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: fx.m.now().Add(time.Hour)}
+	pc := doubtCollector(t, d, clk, 0)
+	clk.add(time.Hour)
+	start := clk.now()
+	if _, err := pc.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, short := pc.lastCollect(); !short {
+		t.Fatal("setup: the collect proved nothing")
+	}
+	fx.do(func(m *Manager) {
+		m.limits.VisibilityTimeoutSeconds = 30
+		bound, _ := m.leaseBound()
+		m.collectorMailbox = m.st.Relay.Mailbox
+		cur := &m.st.Relay.Collect
+		cur.Unprocessed, cur.GivenAt = []string{"07"}, map[string]time.Time{"07": start.Add(-bound + time.Second)}
+		m.noteBatchDrained(pc, nil, start.Add(2*time.Minute)) // the batch, processed later
+		if len(cur.Unprocessed) != 1 {
+			t.Fatal("pruned by the batch's time, not by the collect's start")
+		}
+	})
+}

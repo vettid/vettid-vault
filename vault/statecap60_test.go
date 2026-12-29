@@ -392,13 +392,14 @@ func TestStateBothAway40Days(t *testing.T) {
 }
 
 // checkContent is the per-write check on content (§7.5), its two bounds:
-// all of it within L and the shared reserve (2 MiB), and each contact's
+// all of it within L, the shared reserve (2 MiB) and the member's app's
+// own (256 KiB), and each contact's
 // part within its quarter, its own reserve (256 KiB) and its reservation.
 // What a door admitting past L took (ids, their marks, answers) stands
 // within those, whatever it is.
 func checkContent(m *Manager, pt []byte) error {
-	if used, l := m.acctUsed(AcctContent), m.accountBound(AcctContent); used > l+stateAllReserve {
-		return fmt.Errorf("a write leaves content at %d, past L %d and the shared reserve %d", used, l, stateAllReserve)
+	if used, l := m.acctUsed(AcctContent), m.accountBound(AcctContent); used > l+stateAllReserve+stateAppReserve {
+		return fmt.Errorf("a write leaves content at %d, past L %d, the shared reserve %d and the app's %d", used, l, stateAllReserve, stateAppReserve)
 	}
 	for id, p := range m.st.Connections {
 		r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]

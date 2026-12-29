@@ -529,3 +529,23 @@ func sbFloodBody(t *testing.T, d *devFixture, td *tdev, typ, body string, n int)
 		pending = append(left, pending[len(batch):]...)
 	}
 }
+
+// §7.5: a device's keep request past its reserve that is refused before
+// its handler (the credential not ready) leaves no mark, and so no keep
+// mark either: the device's bounded keep marks are its handled ones only.
+func TestStateDeviceKeepRefusedLeavesNoKeepMark(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	d.m.opt.StateLimit = 1
+	d.m.mu.Unlock()
+	sbFlood(t, d, d.self(), "settings.set", 4500) // its reserve used up
+	d.m.mu.Lock()
+	d.m.addFeature(&ocFeature{noCred: true})
+	d.m.mu.Unlock()
+	sbFloodBody(t, d, d.self(), "item.delete", `{"id":"nothing"}`, 40)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if n := len(d.m.st.KeepMarks[d.devPeer.ID]); n != 0 {
+		t.Fatalf("%d keep marks from requests refused before their handler, want 0", n)
+	}
+}

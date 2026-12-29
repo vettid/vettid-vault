@@ -2,6 +2,7 @@ package vault
 
 import (
 	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,13 @@ import (
 // collectProofMargin is §6.3's 5 s past the visibility timeout and the
 // attempt's wait.
 const collectProofMargin = 5 * time.Second
+
+// collectSentLater: how long after the vault gave up on an attempt that got
+// no answer the attempt may still reach the relay. The enclave's host runs
+// each relay request the vault hands it for up to 75 s, whatever the vault
+// does meanwhile (its queue for a connection included), so an attempt the
+// vault gave up on counts as ending that much later.
+const collectSentLater = 75 * time.Second
 
 // proofEvery is how long a poll collector of the current mailbox goes on
 // long-polling between collects with wait=0 while its mailbox is idle: an
@@ -42,6 +50,13 @@ func newCollectDoubt(now time.Time) *collectDoubt {
 	return &collectDoubt{at: now.Add(LongPollWait)}
 }
 
+// noteUnanswered records an attempt that got no answer at all (no
+// status: a transport error, a timeout, a cancel), ending at end: it may
+// still reach the relay as late as collectSentLater after.
+func (d *collectDoubt) noteUnanswered(end time.Time, wait time.Duration) {
+	d.note(end.Add(collectSentLater), wait)
+}
+
 // note records an attempt that ended at end without an answer the vault
 // read, with wait.
 func (d *collectDoubt) note(end time.Time, wait time.Duration) {
@@ -63,7 +78,9 @@ func (d *collectDoubt) proofFrom(vis time.Duration) time.Time {
 // doubtTransport records, for doubt, every collect attempt (GET
 // /v1/mailbox) its transport made that failed or was answered other than
 // 2xx: relayclient's retries inside one call included, which its caller
-// never sees.
+// never sees, and net/http's own resend of a request on a connection the
+// server closed before answering (it writes the request again, and a trace
+// sees each write).
 type doubtTransport struct {
 	base  http.RoundTripper
 	doubt *collectDoubt
@@ -71,10 +88,25 @@ type doubtTransport struct {
 }
 
 func (t *doubtTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || !strings.HasSuffix(req.URL.Path, "/v1/mailbox") {
+		return t.base.RoundTrip(req)
+	}
+	var mu sync.Mutex
+	writes := 0
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { mu.Lock(); writes++; mu.Unlock() },
+	}))
 	resp, err := t.base.RoundTrip(req)
-	if req.Method == http.MethodGet && strings.HasSuffix(req.URL.Path, "/v1/mailbox") && (err != nil || resp.StatusCode/100 != 2) {
-		w, _ := strconv.Atoi(req.URL.Query().Get("wait"))
-		t.doubt.note(t.now(), time.Duration(max(w, 0))*time.Second)
+	w, _ := strconv.Atoi(req.URL.Query().Get("wait"))
+	wait := time.Duration(max(w, 0)) * time.Second
+	mu.Lock()
+	again := writes > 1 // an earlier write of it got no answer
+	mu.Unlock()
+	switch {
+	case err != nil || again:
+		t.doubt.noteUnanswered(t.now(), wait)
+	case resp.StatusCode/100 != 2:
+		t.doubt.note(t.now(), wait)
 	}
 	return resp, err
 }

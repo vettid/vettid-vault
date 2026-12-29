@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -179,5 +180,54 @@ func TestConfig(t *testing.T) {
 		if _, err := New(c); err == nil {
 			t.Errorf("accepted %+v", c)
 		}
+	}
+}
+
+// RELAY-PROTOCOL 0.14.3 §6.3: a collect that net/http sends again on an
+// HTTP/1.1 connection the relay closed before answering (the relay may
+// have leased messages for the first send) is failed, not handed on as a
+// clean answer; a collect sent once, and another request sent again, are
+// handed on.
+func TestCollectSentAgainIsFailed(t *testing.T) {
+	ca := newCA(t, "test root")
+	var seen, drop atomic.Int32
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if seen.Add(1) == drop.Load() { // read, then the connection dropped unanswered
+			c, _, err := w.(http.Hijacker).Hijack()
+			if err == nil {
+				c.Close()
+			}
+			return
+		}
+		_, _ = io.WriteString(w, `{"messages":[]}`)
+	}))
+	s.TLS = &tls.Config{Certificates: []tls.Certificate{ca.leaf(t, "relay.example")}}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	for _, path := range []string{"/v1/mailbox", "/v1/limits"} {
+		seen.Store(0)
+		var dials atomic.Int32
+		tr, err := New(Config{Dialer: dialer(s.Listener.Addr().String(), &dials), Hosts: []Host{{Name: "relay.example", Roots: ca.pool}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := tr.Client(10 * time.Second)
+		// Requests take the pools in turn: the one after a round of them
+		// goes on a connection already used, where net/http sends again.
+		n := int32(len(tr.hosts["relay.example"].pools))
+		drop.Store(n + 1)
+		for i := range n {
+			if _, err := get(c, "https://relay.example"+path+"?wait=0"); err != nil {
+				t.Fatalf("%s: request %d: %v", path, i, err)
+			}
+		}
+		_, err = get(c, "https://relay.example"+path+"?wait=0")
+		if seen.Load() != n+2 {
+			t.Fatalf("%s: setup: the server saw %d requests, want %d (net/http's resend); err %v", path, seen.Load(), n+2, err)
+		}
+		if collect := path == "/v1/mailbox"; collect != errors.Is(err, ErrCollectSentAgain) {
+			t.Fatalf("%s: after a send again: %v", path, err)
+		}
+		tr.CloseIdle()
 	}
 }

@@ -1,13 +1,18 @@
 package vault
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -113,10 +118,11 @@ func TestCollectAfterAnUncertainAttemptIsNoProof(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		answers []doubtAnswer
+		later   time.Duration // an attempt with no answer at all may still go out this much later
 	}{
-		{"a 500 retried inside the client", []doubtAnswer{{status: 500, body: busyMsg}, {status: 200, body: oneMsg}}},
-		{"an answer cut off, retried", []doubtAnswer{{status: 200, body: oneMsg, fail: true}, {status: 200, body: oneMsg}}},
-		{"a 200 whose body is never read", []doubtAnswer{{status: 200, body: `{"messages":[`}, {status: 200, body: oneMsg}}},
+		{"a 500 retried inside the client", []doubtAnswer{{status: 500, body: busyMsg}, {status: 200, body: oneMsg}}, 0},
+		{"an answer cut off, retried", []doubtAnswer{{status: 200, body: oneMsg, fail: true}, {status: 200, body: oneMsg}}, collectSentLater},
+		{"a 200 whose body is never read", []doubtAnswer{{status: 200, body: `{"messages":[`}, {status: 200, body: oneMsg}}, collectSentLater},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newDoubtRelay(t, doubtAnswer{status: 200, body: oneMsg})
@@ -132,7 +138,7 @@ func TestCollectAfterAnUncertainAttemptIsNoProof(t *testing.T) {
 			if collectShort(t, pc) {
 				t.Fatal("a short batch after an uncertain attempt inside its own collect proved the mailbox drained")
 			}
-			clk.add(bound - time.Second)
+			clk.add(bound + tc.later - time.Second)
 			if collectShort(t, pc) {
 				t.Fatal("a short batch within the bound proved the mailbox drained")
 			}
@@ -267,7 +273,7 @@ func TestOldMailboxNotDrainedAfterALostAnswer(t *testing.T) {
 	if len(drained) != 1 || c.drainedAll() {
 		t.Fatalf("a short batch right after a lost answer drained the old mailbox (%d drains, round drained %v)", len(drained), c.drainedAll())
 	}
-	clk.add(RuleTVisibility + collectProofMargin)
+	clk.add(RuleTVisibility + collectProofMargin + collectSentLater)
 	_, _ = c.Next(context.Background())
 	if len(drained) != 2 {
 		t.Fatalf("past the bound: %d drains, want 2", len(drained))
@@ -358,4 +364,128 @@ func TestTheVaultsCollectorsAreArmed(t *testing.T) {
 			t.Fatalf("part %s (current %v) not armed: vis %v", p.mailbox, p.main, pc.vis)
 		}
 	}
+}
+
+// net/http resends a GET by itself when the server closes a kept-alive
+// connection before answering: the relay may have leased messages for the
+// first copy. doubtTransport sees the second write (a trace) and records
+// the attempt as not answered, though its caller gets a 200.
+func TestCollectDoubtSeesNetHTTPsResend(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var seen atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				br := bufio.NewReader(c)
+				for {
+					if _, err := http.ReadRequest(br); err != nil {
+						c.Close()
+						return
+					}
+					if seen.Add(1) == 2 { // read (the relay may lease), then dropped unanswered
+						c.Close()
+						return
+					}
+					body := noMsg
+					fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nContent-Type: application/json\r\n\r\n%s", len(body), body)
+				}
+			}(c)
+		}
+	}()
+	clk := &clockAt{t: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
+	d := newCollectDoubt(clk.now().Add(-time.Hour))
+	tr := &http.Transport{}
+	defer tr.CloseIdleConnections()
+	hc := &http.Client{Transport: &doubtTransport{base: tr, doubt: d, now: clk.now}}
+	u := "http://" + ln.Addr().String() + "/v1/mailbox?wait=25&max=32"
+	for i := range 2 {
+		resp, err := hc.Get(u)
+		if err != nil {
+			t.Fatalf("collect %d: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if i == 0 && !d.proofFrom(0).Before(clk.now()) {
+			t.Fatal("setup: doubt after a clean collect")
+		}
+	}
+	if seen.Load() != 3 {
+		t.Fatalf("setup: the server saw %d requests, want 3 (net/http's resend)", seen.Load())
+	}
+	if want := clk.now().Add(collectSentLater + 25*time.Second + collectProofMargin); !d.proofFrom(0).Equal(want) {
+		t.Fatalf("after net/http's resend: proof from %v, want %v", d.proofFrom(0), want)
+	}
+}
+
+// A relay WithKey derives (an old or a pending mailbox's key) keeps its
+// own doubt: its failed collects do not delay its parent's proof, nor the
+// parent's its own.
+func TestCollectDoubtPerMailbox(t *testing.T) {
+	d := newDoubtRelay(t, doubtAnswer{status: 503, body: busyMsg})
+	clk := &clockAt{t: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
+	parent := NewClientRelay(d.srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{31}, 32)), d.srv.Client(), clk.now)
+	t.Cleanup(func() { parent.Close() })
+	child := parent.WithKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{32}, 32))).(*ClientRelay)
+	before := parent.doubt.proofFrom(0)
+	clk.add(time.Hour)
+	pc := child.NewPollCollector(0).(*pollCollector)
+	pc.oneAttempt = true
+	if _, err := pc.Next(context.Background()); err == nil {
+		t.Fatal("setup: the 503 was not returned")
+	}
+	if child.doubt == parent.doubt || !parent.doubt.proofFrom(0).Equal(before) {
+		t.Fatal("a derived relay's failed collect moved its parent's proof")
+	}
+	if !child.doubt.proofFrom(0).After(clk.now()) {
+		t.Fatal("the derived relay's own failure left no doubt")
+	}
+}
+
+// A WebSocket session's close leaves what it leased and never gave: it
+// counts as an attempt not answered, with the longest wait.
+func TestCollectDoubtAtAStreamsClose(t *testing.T) {
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
+	r := NewClientRelay(d.srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{33}, 32)), d.srv.Client(), clk.now)
+	t.Cleanup(func() { r.Close() })
+	clk.add(time.Hour)
+	w := &wsCollector{r: r}
+	_ = w.Close()
+	if want := clk.now().Add(collectSentLater + LongPollWait + collectProofMargin); !r.doubt.proofFrom(0).Equal(want) {
+		t.Fatalf("after a stream's close: proof from %v, want %v", r.doubt.proofFrom(0), want)
+	}
+}
+
+// The first drain of a lone collector (drainingCollect: the orphan blobs'
+// purge waits for it, §10.5.1) needs a short batch that proves the
+// mailbox drained, not only a short one.
+func TestLoneFirstDrainNeedsAProof(t *testing.T) {
+	fx, _, _ := rotated(t)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: oneMsg})
+	clk := &clockAt{t: fx.m.now()}
+	pc := doubtCollector(t, d, clk, 0) // just made: within its start's bound, no proof yet
+	msgs, _ := pc.Next(context.Background())
+	if _, short := pc.lastCollect(); short || len(msgs) == 0 || len(msgs) >= MaxBatch {
+		t.Fatalf("setup: %d messages, proof %v", len(msgs), short)
+	}
+	fx.do(func(m *Manager) {
+		if m.drainingCollect(pc, msgs) {
+			t.Fatal("a short batch that proves nothing drained the mailbox once")
+		}
+	})
+	clk.add(LongPollWait + RuleTVisibility + collectProofMargin)
+	msgs, _ = pc.Next(context.Background())
+	fx.do(func(m *Manager) {
+		if !m.drainingCollect(pc, msgs) {
+			t.Fatal("a short batch that proves the drain was not taken")
+		}
+	})
 }

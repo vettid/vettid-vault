@@ -188,8 +188,11 @@ type ClientRelay struct {
 	// may have reached the relay (Tried).
 	onceClients map[string]*relayclient.Client
 	// doubt: its collect attempts that failed or were not answered
-	// (RELAY-PROTOCOL 0.14.3 §6.3), which its http transport records.
+	// (RELAY-PROTOCOL 0.14.3 §6.3), which its http transport records;
+	// plain is that http client before it was wrapped (WithKey's relays
+	// wrap it for their own key, their own mailbox).
 	doubt *collectDoubt
+	plain *http.Client
 }
 
 // NewClientRelay returns a Relay for the vault whose relay key is key and
@@ -213,7 +216,7 @@ func newClientRelay(baseURL string, key ed25519.PrivateKey, httpClient *http.Cli
 	g := newRelayGuard(own)
 	doubt := newCollectDoubt(now())
 	r := &ClientRelay{base: strings.TrimRight(baseURL, "/"), key: own, http: withDoubt(httpClient, doubt, now), now: now, g: g, fam: fam,
-		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}, doubt: doubt}
+		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}, doubt: doubt, plain: httpClient}
 	g.drop = r.dropKey // set before the family can close it
 	fam.add(g)
 	return r
@@ -612,7 +615,7 @@ func (r *ClientRelay) RegisterCreated(ctx context.Context) (Limits, bool, error)
 // WithKey is a relay for another of the vault's relay keys, of r's family:
 // Close on any of them closes them all, Release only the one.
 func (r *ClientRelay) WithKey(key ed25519.PrivateKey) Relay {
-	return newClientRelay(r.base, key, r.http, r.now, r.fam)
+	return newClientRelay(r.base, key, r.plain, r.now, r.fam)
 }
 
 func (r *ClientRelay) Deposit(ctx context.Context, relayURL, mailbox, token string, payload []byte) (string, error) {
@@ -741,7 +744,7 @@ func (r *ClientRelay) Collector(ctx context.Context, websocket bool) (Collector,
 // newWSCollector is the collector on stream s: its reader runs through
 // r's goFn (the manager's Go, set by track).
 func (r *ClientRelay) newWSCollector(s *relayclient.Stream) *wsCollector {
-	return &wsCollector{s: s, goFn: r.goFn}
+	return &wsCollector{s: s, goFn: r.goFn, r: r}
 }
 
 // NewPollCollector returns a long-poll collector with a custom wait (tests
@@ -800,7 +803,13 @@ func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
 	})
 	now := p.r.now()
 	if err != nil {
-		p.r.doubt.note(now, wait) // a body never read, or cut off (the transport saw the rest)
+		// A body never read, or cut off (the transport saw the rest); with
+		// no status at all, it may still reach the relay later.
+		if RelayCode(err) == "" {
+			p.r.doubt.noteUnanswered(now, wait)
+		} else {
+			p.r.doubt.note(now, wait)
+		}
 	}
 	// A failed collect is no drain point (0.100.6 §12.2), nor a short one
 	// that may be short without what an uncertain attempt leased, nor an
@@ -849,7 +858,10 @@ func (p *pollCollector) Close() error { return nil }
 // wsCollector gathers pushed messages into batches: it blocks for the
 // first, then takes whatever else arrives within a short window.
 type wsCollector struct {
-	s    *relayclient.Stream
+	s *relayclient.Stream
+	// r: its relay, whose doubt its close adds to (the frames it leased
+	// and never gave, RELAY-PROTOCOL 0.14.3 §6.4 as §6.3).
+	r    *ClientRelay
 	goFn func(func()) // nil: a plain goroutine
 	mu   sync.Mutex
 	next chan wsItem
@@ -929,7 +941,15 @@ func (w *wsCollector) Ack(ctx context.Context, id string) error {
 	return w.s.Ack(ctx, id)
 }
 
-func (w *wsCollector) Close() error { return w.s.Close() }
+func (w *wsCollector) Close() error {
+	if w.r != nil {
+		w.r.doubt.noteUnanswered(w.r.now(), LongPollWait) // what it leased and never gave counts as an attempt not answered
+	}
+	if w.s == nil {
+		return nil
+	}
+	return w.s.Close()
+}
 
 // noLimits reports whether l holds no relay limits yet (none read at
 // registration). Limits holds raw JSON members, so it is compared deeply.

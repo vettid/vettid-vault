@@ -1364,16 +1364,21 @@ func (m *Manager) noteBatchDrained(c Collector, msgs []Message, now time.Time) {
 	}
 	// RELAY-PROTOCOL 0.14.3 §6.3: a collector that reports judges its own
 	// short batch (one that does not, by its length).
+	at := now
 	if r, ok := c.(collectReporter); ok {
-		if _, short := r.lastCollect(); !short {
+		start, short := r.lastCollect()
+		if !short {
 			return
+		}
+		if !start.IsZero() {
+			at = start // RK14 step 1: a drain is judged by when its collect started
 		}
 	}
 	got := map[string]bool{}
 	for _, msg := range msgs {
 		got[msg.MsgID] = true
 	}
-	m.noteDrained(m.polledMailbox(), got, nil, now) // the mailbox it polls, as drainNote
+	m.noteDrained(m.polledMailbox(), got, nil, at) // the mailbox it polls, as drainNote
 	if r := m.collectRec(m.polledMailbox()); r != nil && !m.loneStart.IsZero() && len(msgs) > 0 {
 		ids := make([]string, len(msgs))
 		for i, msg := range msgs {

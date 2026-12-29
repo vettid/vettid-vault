@@ -835,19 +835,27 @@ func TestKeptClassIsTheGates(t *testing.T) {
 		d.m.requests = map[string]string{}
 	}
 	d.m.requests["REQ1"] = p.ID
+	rs := &revokeSink{held: map[string]bool{"g1": true}}
+	d.m.addFeature(rs)
 	for i, tc := range []struct {
 		typ, re string
 		want    int
+		body    string
 	}{
-		{"data.value", "REQ1", keptReserve},      // an answer the vault asked for
-		{"connection.removed", "NOPE", keptRest}, // a re that names nothing
-		{"data.value", "", keptRest},             // content
-		{"connection.removed", "", keptReserve},  // a keep request
-		{"message.receipt", "", keptReceipt},     // a receipt
+		{"data.revoked", "", keptReserve, `{"grant_id":"g1"}`}, // a matched withdrawal
+		{"data.value", "REQ1", keptReserve, ""},                // an answer the vault asked for
+		{"connection.removed", "NOPE", keptRest, ""},           // a re that names nothing
+		{"data.value", "", keptRest, ""},                       // content
+		{"connection.removed", "", keptReserve, ""},            // a keep request
+		{"message.receipt", "", keptReceipt, ""},               // a receipt
 	} {
 		d.m.gateKept, d.m.gateKeptSet = 0, false
 		id := ulidAt(t, now.Add(time.Duration(i)*time.Millisecond))
-		in := &envelope.Inner{ID: id, Type: tc.typ, Re: tc.re, TS: now, Body: []byte(`{}`)}
+		body := tc.body
+		if body == "" {
+			body = `{}`
+		}
+		in := &envelope.Inner{ID: id, Type: tc.typ, Re: tc.re, TS: now, Body: []byte(body)}
 		if disp, done := d.m.gateIn(p, in, d.m.registry[tc.typ], make([]byte, 100), false, now); done {
 			t.Fatalf("%s re %q: not admitted (%v)", tc.typ, tc.re, disp)
 		}

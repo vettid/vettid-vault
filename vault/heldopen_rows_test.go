@@ -794,19 +794,24 @@ func TestKeptIDTakenAtTheReserveDoor(t *testing.T) {
 	defer d.m.mu.Unlock()
 	p := d.m.st.Connections[td.peer.ID]
 	now := d.m.now()
-	in := &envelope.Inner{ID: ulidAt(t, now), Type: "relay.token.refresh", TS: now, Body: []byte(`{}`)}
-	raw := make([]byte, 400)
-	n, kept := d.m.stateInCost(raw), d.m.keptCost(in.ID, in.Type)
 	d.m.opt.StateLimit = 4 << 20
 	q := d.m.stateLimit()/4 + stateConnReserve
-	for _, tc := range []struct {
-		room int
-		ok   bool
-	}{{n + kept/2, false}, {n + kept + 64, true}} {
-		d.m.size.grown = 0
-		d.m.size.connGrown = map[string]int{p.ID: q - d.m.size.conn[p.ID] - tc.room} // the reserve's room left
-		if v, _, _ := d.m.stateGate(p, in, raw, false, false); (v == gateAdmit) != tc.ok {
-			t.Fatalf("room %d (message %d, id %d): %v, want admitted %v", tc.room, n, kept, v, tc.ok)
+	raw := make([]byte, 400)
+	n := d.m.stateInCost(raw)
+	// A receipt's id, bare, takes less than a content id's: room for the
+	// receipt and its own id is enough.
+	for _, typ := range []string{"relay.token.refresh", "message.receipt"} {
+		in := &envelope.Inner{ID: ulidAt(t, now), Type: typ, TS: now, Body: []byte(`{}`)}
+		kept := d.m.keptCost(in.ID, typ)
+		for _, tc := range []struct {
+			room int
+			ok   bool
+		}{{n + kept/2, false}, {n + kept, true}} {
+			d.m.size.grown = 0
+			d.m.size.connGrown = map[string]int{p.ID: q - d.m.size.conn[p.ID] - tc.room} // the reserve's room left
+			if v, _, _ := d.m.stateGate(p, in, raw, false, false); (v == gateAdmit) != tc.ok {
+				t.Fatalf("%s, room %d (message %d, id %d): %v, want admitted %v", typ, tc.room, n, kept, v, tc.ok)
+			}
 		}
 	}
 }

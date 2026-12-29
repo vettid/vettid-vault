@@ -802,6 +802,9 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 			}
 		}
 		m.drainNote(msg, mb, processed[i] || d == openRuleT)
+		if d == openRuleT {
+			m.noteObl(msg, mb, true) // processed for the unlock's drain, open for "A mailbox held open"'s clock
+		}
 		if d.leftOpen() {
 			m.noteWhy(msg.MsgID, d)
 		}

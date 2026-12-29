@@ -98,18 +98,14 @@ func (m *Manager) measureState(pt []byte) {
 		}
 	}
 	// §3.4.2 RK14 step 2: what each connection's kept ids can still gain,
-	// as if stored (keptGrowths): those of content in the contact's part
-	// (its quarter), those of its upkeep in its reservation too.
-	mbs, keptUpkeep := m.keptMailboxNames(), map[string]int{}
+	// as if stored (keptGrowth), in the contact's own part, never in its
+	// reservation.
+	mbs := m.keptMailboxNames()
 	for c, p := range m.st.Connections {
-		cg, ug := keptGrowths(p, mbs)
-		if n := cg + ug; n > 0 {
+		if n := keptGrowth(p, mbs); n > 0 {
 			conn[c] += n
 			growth[c] += n
 			grows += n
-		}
-		if ug > 0 {
-			keptUpkeep[c] = ug
 		}
 	}
 	// A connection's part, and (§7.5) an agent's: their marks and kept
@@ -182,18 +178,8 @@ func (m *Manager) measureState(pt []byte) {
 		acc.contact[c] += n // §7.5: what the contact's part can still gain, as if stored
 	}
 	m.acct = acctState{measured: acc}
-	unusedStored := m.reservedUnused() // as stored, without what upkeep ids can still gain
-	if acc.reserved == nil {
-		acc.reserved = map[string]int{}
-	}
-	for c, n := range keptUpkeep {
-		acc.reserved[c] += n // in the record's reservation
-	}
-	unused := m.reservedUnused()
-	m.acct.unused = unused + grows // §7.5: content counts each contact's whole reservation, and what can still grow
-	// What the use counts beyond the stored bytes: the growth, less what of
-	// it a reservation already held unused.
-	m.acct.grows = grows - (unusedStored - unused)
+	m.acct.unused = m.reservedUnused() + grows // §7.5: content counts each contact's whole reservation, and what can still grow
+	m.acct.grows = grows
 	if testAfterMeasure != nil {
 		testAfterMeasure(m, pt, err)
 	}

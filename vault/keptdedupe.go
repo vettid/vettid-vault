@@ -48,17 +48,19 @@ const (
 
 // Kept classes.
 const (
-	keptRest    = 0 // kept as the mailboxes keep it: content, in the contact's quarter
-	keptReceipt = 1 // a message.receipt: not kept past §8.2's own window
-	// keptUpkeep: a type of the connection's upkeep (gateReserve, gateKeep):
-	// kept as keptRest is, and counted where the message counts, in the
-	// contact's reservation.
-	keptUpkeep = 2
+	keptRest = 0 // kept as the mailboxes keep it; its message passed the content door
+	// keptReceipt: a message.receipt: not kept past §8.2's own window,
+	// whatever its copies or msg_ids say, so it records neither. Its
+	// message passed the reserve door.
+	keptReceipt = 1
+	// keptReserve: kept as keptRest; its message passed a door that admits
+	// past the limit (the reserve's, a keep request's, a matched
+	// withdrawal's), so it may stand past L by as much (§7.5).
+	keptReserve = 2
 )
 
-// upkeep reports whether k counts in its contact's reservation (a
-// receipt's or another upkeep type's), not in its quarter.
-func (k *KeptID) upkeep() bool { return k.Class != keptRest }
+// pastL reports whether k's message passed a door that admits past L.
+func (k *KeptID) pastL() bool { return k.Class != keptRest }
 
 // KeptID is one inner id of DedupeKept: when it was processed, when a
 // copy of it was last dropped, the class of its type, and the msg_ids it
@@ -86,8 +88,8 @@ func keptClass(typ string) int {
 	if typ == "message.receipt" {
 		return keptReceipt
 	}
-	if c := gateConn[typ]; c == gateReserve || c == gateKeep {
-		return keptUpkeep
+	if c := gateConn[typ]; c == gateReserve || c == gateKeep || c == gateWithdraw {
+		return keptReserve
 	}
 	return keptRest
 }
@@ -116,6 +118,10 @@ func (m *Manager) noteKept(p *Peer, id, typ string, asCopy bool, now time.Time) 
 			p.DedupeKept = map[string]*KeptID{}
 		}
 		p.DedupeKept[id] = k
+	}
+	if k.Class == keptReceipt {
+		m.dirty = true
+		return // it goes at §8.2's 16 days whatever: no copy time, no msg_id
 	}
 	if asCopy {
 		k.Copy = keptAt(now)
@@ -447,9 +453,10 @@ const OpenLimit = SeenInnerRetention
 
 // holdsOpen: the reasons a sender can make a mailbox's messages open again
 // and again with no bound of their own (§8.2 "Why a message is left
-// open"), which "A mailbox held open" bounds. An approved request, a first
-// contact and rule T are bounded on their own.
-var holdsOpen = map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true}
+// open"), which "A mailbox held open" bounds. An approved request and a
+// first contact are bounded on their own. Rule T's 8 bound the deferrals
+// kept at one time, not one after another, so it is counted too.
+var holdsOpen = map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true, openRuleT: true}
 
 // mailboxHeldOpen reports whether a message from mailbox mb is left open
 // for one of holdsOpen's reasons, its retention not run out, and given by
@@ -470,7 +477,7 @@ func (m *Manager) mailboxHeldOpen(mb string, now time.Time, again time.Duration)
 // openTick counts the time since the last tick in r's OpenFor while open
 // (mailboxHeldOpen): only the time such messages are left open counts, not
 // what else holds the mailbox open (an approved request, a first
-// contact, rule T). A gap longer than gap (a lock, a restart, a clock that jumped
+// contact). A gap longer than gap (a lock, a restart, a clock that jumped
 // ahead) or a clock that went back counts nothing, so that the time is
 // the vault's own running time.
 func (r *MailboxCollect) openTick(now time.Time, gap time.Duration, open bool) {
@@ -506,15 +513,18 @@ const (
 	keptMsgIDLength = 26                                    // a ULID (RELAY-PROTOCOL)
 )
 
-// keptCost is the most a kept id of inner id id can take in its
-// connection's record: its key, its time and a copy's, its class, and a
-// msg_id under each of the vault's mailboxes, keptMailboxesCounted at
-// least (the door takes it with the message, §7.5).
-func (m *Manager) keptCost(id string) int {
-	mbs := m.keptMailboxNames()
-	k := KeptID{At: keptAt(m.now()), Copy: keptAt(m.now()), Class: 9}
-	for range max(len(mbs), keptMailboxesCounted) {
-		k.In = append(k.In, KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)})
+// keptCost is the most a kept id of inner id id and type typ can take in
+// its connection's record: its key, its time and a copy's, its class, and
+// a msg_id under each of the vault's mailboxes, keptMailboxesCounted at
+// least; a receipt's, its time and class only (the door takes it with the
+// message, §7.5).
+func (m *Manager) keptCost(id, typ string) int {
+	k := KeptID{At: keptAt(m.now()), Class: keptClass(typ)}
+	if k.Class != keptReceipt {
+		k.Copy = keptAt(m.now())
+		for range max(len(m.keptMailboxNames()), keptMailboxesCounted) {
+			k.In = append(k.In, KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)})
+		}
 	}
 	b, _ := json.Marshal(k)
 	return len(b) + len(id) + len(`"":,`)
@@ -529,24 +539,26 @@ const keptMailboxesCounted = 2
 
 // keptGrowth is what p's kept ids can still gain, with mailboxes the
 // vault's mailboxes they may still come under, and room for
-// keptMailboxesCounted of them at least.
+// keptMailboxesCounted of them at least: an id's msg_ids under a mailbox
+// no longer live (one that ended, a told one's) count toward those, so its
+// room is never counted twice. A receipt's id gains nothing.
 func keptGrowth(p *Peer, mailboxes []string) int {
-	c, u := keptGrowths(p, mailboxes)
-	return c + u
-}
-
-// keptGrowths is keptGrowth split: the content ids' (the quarter) and the
-// upkeep ids' (the reservation).
-func keptGrowths(p *Peer, mailboxes []string) (content, upkeep int) {
-	spare := 0 // mailboxes not live yet, counted as one more each
-	if len(mailboxes) > 0 {
-		spare = max(keptMailboxesCounted-len(mailboxes), 0)
-	}
+	total := 0
 	for _, k := range p.DedupeKept {
-		if k == nil {
+		if k == nil || k.Class == keptReceipt {
 			continue
 		}
 		n := 0
+		have := len(mailboxes)
+		for _, in := range k.In {
+			if !slices.Contains(mailboxes, in.Mailbox) {
+				have++ // a place it already holds, past the live mailboxes
+			}
+		}
+		spare := 0 // places not held yet, counted as one more mailbox each
+		if len(mailboxes) > 0 {
+			spare = max(keptMailboxesCounted-have, 0)
+		}
 		if k.Copy.IsZero() {
 			n += keptCopyGrowth
 		}
@@ -563,31 +575,9 @@ func keptGrowths(p *Peer, mailboxes []string) (content, upkeep int) {
 			}
 		}
 		n += spare * (keptInGrowth + len(mailboxes[0]) + keptMsgIDLength) // a mailbox id has one length
-		if k.upkeep() {
-			upkeep += n
-		} else {
-			content += n
-		}
+		total += n
 	}
-	return content, upkeep
-}
-
-// keptUpkeepBytes is how much of a connection record's dedupe_kept (raw)
-// its upkeep ids take, each with its key, colon and comma: in the
-// contact's reservation (accounts).
-func keptUpkeepBytes(raw []byte) int {
-	kvs, err := rawObject(raw)
-	if err != nil {
-		return 0
-	}
-	n := 0
-	for _, kv := range kvs {
-		f, err := rawFields(kv.val, "class")
-		if err == nil && len(f[0]) > 0 && string(f[0]) != "0" {
-			n += len(kv.key) + 1 + len(kv.val) + 1
-		}
-	}
-	return n
+	return total
 }
 
 // keptMailboxNames are the vault's mailboxes a kept id may still come

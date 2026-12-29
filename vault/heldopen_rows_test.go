@@ -13,6 +13,7 @@ import (
 	"github.com/vettid/vettid-relay/relayauth"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 	"github.com/vettid/vettid-vault/vms/strictjson"
 )
 
@@ -74,7 +75,7 @@ func heldOpenRoomRows(t *testing.T, per int) {
 		deps := srTake(t, a, b)
 		b.m.mu.Lock()
 		defer b.m.mu.Unlock()
-		return b.m.stateInCost(deps[0].payload) + b.m.keptCost(strings.Repeat("0", 26))
+		return b.m.stateInCost(deps[0].payload) + b.m.keptCost(strings.Repeat("0", 26), "message.deliver")
 	}()
 	b.m.mu.Lock()
 	b.m.opt.StateLimit = 4 * (b.m.size.conn[id] + one + one/2)
@@ -566,14 +567,14 @@ func TestEphemeralNeverHeldBackForRoom(t *testing.T) {
 	}
 }
 
-// holdsOpen is §8.2's four reasons and no other: a message left open for
+// holdsOpen is §8.2's five reasons and no other: a message left open for
 // one of them holds its mailbox open for the clock, for any other not.
 func TestHeldOpenClockReasons(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	now := d.m.now()
-	want := map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true}
+	want := map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true, openRuleT: true}
 	for r := openNewEpoch; r <= openRuleT; r++ {
 		d.m.obls = map[string]obligation{"x": {dep: now, seen: now, mailbox: d.m.st.Relay.Mailbox, why: r}}
 		if got := d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, now, time.Minute); got != want[r] {
@@ -594,7 +595,7 @@ func TestKeptIDTakenAtTheDoor(t *testing.T) {
 	now := d.m.now()
 	in := &envelope.Inner{ID: ulidAt(t, now), Type: "message.deliver", TS: now, Body: []byte(`{}`)}
 	raw := make([]byte, 400)
-	n, kept := d.m.stateInCost(raw), d.m.keptCost(in.ID)
+	n, kept := d.m.stateInCost(raw), d.m.keptCost(in.ID, in.Type)
 	d.m.size.grown, d.m.size.connGrown = 0, nil
 	d.m.opt.StateLimit = 4 * (d.m.size.conn[p.ID] + n + kept/2) // the quarter: the message fits, its id with it not
 	if v, _, _ := d.m.stateGate(p, in, raw, false, false); v == gateAdmit {
@@ -604,5 +605,80 @@ func TestKeptIDTakenAtTheDoor(t *testing.T) {
 	d.m.opt.StateLimit = 4 * (d.m.size.conn[p.ID] + n + kept + 64)
 	if v, _, _ := d.m.stateGate(p, in, raw, false, false); v != gateAdmit {
 		t.Fatalf("refused with room for both: %v", v)
+	}
+}
+
+// §8.2, rule_t, through ProcessBatch (Opus's sequence): a contact sends a
+// relay.token.issued for a mailbox the vault does not know every 100 s.
+// Each is deferred for two visibility timeouts, so one is always open; the
+// 8 bound the deferrals kept at one time, not one after another. A day of
+// such rounds from zero counts a day on the clock. Sixteen days of them
+// take too long for a test (every processed one leaves a mark, and the
+// timeouts fix the rounds' pace), so the count is then set an hour short
+// of OpenLimit: the rounds take it past, and past it such a message is
+// processed at once.
+func TestHeldOpenRuleTDrivenToTheLimit(t *testing.T) {
+	d, td, p, _ := rkConnU(t)
+	clk := testNow()
+	d.m.mu.Lock()
+	d.m.now = func() time.Time { return clk }
+	d.m.mu.Unlock()
+	k9 := rkKey(0x69)
+	var open []Message
+	n := 0
+	round := func() (still []Message, past bool) {
+		n++
+		clk = clk.Add(100 * time.Second)
+		body := string(peerwire.TokenIssuedBody(TokStanding, rkTok(t, k9, rkOwn(d), clk.Add(20*24*time.Hour), fmt.Sprintf("nx%d", n))))
+		id, _ := envelope.NewULID(clk)
+		raw, err := td.ep.Seal(&envelope.Inner{ID: id, Type: tokenIssuedType, TS: clk, Body: []byte(body)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = append(open, Message{MsgID: fmt.Sprintf("rt%06d", n), Sender: relayauth.EncodeKey(p.Relay.PK), JTI: "standing-per", Payload: raw})
+		c := &fakeCollector{}
+		if err := d.m.ProcessBatch(context.Background(), c, open); err != nil {
+			t.Fatal(err)
+		}
+		acked := map[string]bool{}
+		for _, x := range c.acked {
+			acked[x] = true
+		}
+		for _, m := range open {
+			if !acked[m.MsgID] {
+				still = append(still, m)
+			}
+		}
+		d.m.mu.Lock()
+		past = d.m.openTooLong(d.m.st.Relay.Mailbox)
+		d.m.mu.Unlock()
+		return still, past
+	}
+	for range 24 * 36 { // a day of rounds
+		still, _ := round()
+		if len(still) == 0 {
+			t.Fatalf("round %d: nothing deferred", n)
+		}
+		open = still
+	}
+	d.m.mu.Lock()
+	counted := d.m.st.Relay.Collect.OpenFor
+	d.m.st.Relay.Collect.OpenFor = OpenLimit - time.Hour // by hand: an hour short of the limit
+	d.m.mu.Unlock()
+	if counted < 23*time.Hour {
+		t.Fatalf("a day of rule-T deferrals counted %v", counted)
+	}
+	for k := 0; ; k++ {
+		if k > 72 {
+			t.Fatal("the rounds did not take the clock past OpenLimit")
+		}
+		still, past := round()
+		if past {
+			if len(still) != 0 {
+				t.Fatalf("past the limit, %d rule-T messages still deferred", len(still))
+			}
+			break
+		}
+		open = still
 	}
 }

@@ -213,16 +213,16 @@ func TestKeptOldMailboxAgeByItsOwnAnchor(t *testing.T) {
 	}
 }
 
-// A copy dropped is recorded with when it was dropped and under its
+// A copy dropped (of a type kept as the mailboxes keep it) is recorded with when it was dropped and under its
 // msg_id (the highest of its mailbox); one of an id not yet recorded is
 // kept from when §8.2 saw it.
 func TestKeptCopyRecordedUnderItsMsgID(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
 		calls := 0
-		reg := m.registry["message.receipt"]
-		defer func() { m.registry["message.receipt"] = reg }()
-		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+		reg := m.registry["message.deliver"]
+		defer func() { m.registry["message.deliver"] = reg }()
+		m.registry["message.deliver"] = &typeEntry{spec: TypeSpec{Type: "message.deliver", From: []string{KindConnection}},
 			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { calls++; return nil, nil })}
 		p := m.peer(c)
 		mb := m.st.Relay.Mailbox
@@ -230,7 +230,7 @@ func TestKeptCopyRecordedUnderItsMsgID(t *testing.T) {
 		*r = MailboxCollect{}
 		body := []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
 		at := m.now()
-		in := &envelope.Inner{ID: ulidAt(t, at), Type: "message.receipt", TS: at, Body: body}
+		in := &envelope.Inner{ID: ulidAt(t, at), Type: "message.deliver", TS: at, Body: body}
 		m1, m2 := ulidAt(t, at.Add(-2*time.Hour)), ulidAt(t, at.Add(-time.Hour))
 		m.msgID, m.msgMailbox = m1, mb
 		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at)
@@ -247,7 +247,7 @@ func TestKeptCopyRecordedUnderItsMsgID(t *testing.T) {
 		}
 		// A copy of an id §8.2 saw before the record held it.
 		seen := at.Add(-3 * 24 * time.Hour)
-		y := &envelope.Inner{ID: ulidAt(t, seen), Type: "message.receipt", TS: at2, Body: body}
+		y := &envelope.Inner{ID: ulidAt(t, seen), Type: "message.deliver", TS: at2, Body: body}
 		m.st.SeenInner[c+"|"+y.ID] = seen
 		delete(p.DedupeKept, y.ID)
 		at3 := at2.Add(1500 * time.Millisecond)
@@ -332,9 +332,9 @@ func TestKeptHeldPlaintextEndsByItsTS(t *testing.T) {
 func TestKeptCopyRecordedWhenItsAnswerIsRateLimited(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
-		reg := m.registry["message.receipt"]
-		defer func() { m.registry["message.receipt"] = reg }()
-		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+		reg := m.registry["message.deliver"]
+		defer func() { m.registry["message.deliver"] = reg }()
+		m.registry["message.deliver"] = &typeEntry{spec: TypeSpec{Type: "message.deliver", From: []string{KindConnection}},
 			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { return nil, nil })}
 		p := m.peer(c)
 		mb := m.st.Relay.Mailbox
@@ -342,7 +342,7 @@ func TestKeptCopyRecordedWhenItsAnswerIsRateLimited(t *testing.T) {
 		*r = MailboxCollect{}
 		body := []byte(`{"message_id":"m-2","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
 		at := m.now()
-		in := &envelope.Inner{ID: ulidAt(t, at), Type: "message.receipt", TS: at, Body: body}
+		in := &envelope.Inner{ID: ulidAt(t, at), Type: "message.deliver", TS: at, Body: body}
 		m1, m2 := ulidAt(t, at.Add(-2*time.Hour)), ulidAt(t, at.Add(-time.Hour))
 		m.msgID, m.msgMailbox = m1, mb
 		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at)
@@ -350,10 +350,18 @@ func TestKeptCopyRecordedWhenItsAnswerIsRateLimited(t *testing.T) {
 		m.st.Responses[c+"|"+in.ID] = CachedResponse{Inner: []byte("x"), Expires: at.Add(time.Hour)} // an answer kept for it
 		b := m.rateBucket(c, at)
 		b.msg, b.rcpt, b.upk = 0, 0, 0 // nothing left to pay for the answer again
-		at2 := at.Add(1500 * time.Millisecond)
+		at2 := at                      // in the same instant: the bucket has not refilled
 		m.msgID = m2
+		audits := len(m.st.Audit)
 		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, at2)
 		m.msgID, m.msgMailbox = "", ""
+		limited := false
+		for _, a := range m.st.Audit[audits:] {
+			limited = limited || a.Event == "rate_limited"
+		}
+		if !limited {
+			t.Fatal("setup: the copy's answer was not rate-limited")
+		}
 		k := p.DedupeKept[in.ID]
 		if k == nil || !k.Copy.Equal(keptAt(at2)) || len(k.In) != 1 || k.In[0] != (KeptIn{Mailbox: mb, MsgID: m2}) {
 			t.Fatalf("a copy whose answer was rate-limited was not recorded: %+v", k)

@@ -143,7 +143,9 @@ func (m *Manager) ruleTDefers(p *Peer, in *envelope.Inner, now time.Time) bool {
 	}
 	iss := unverifiedIss(tok)
 	d := m.st.Deferred[m.msgID]
-	if iss == "" || m.knowsMailbox(p, iss) {
+	if iss == "" || m.knowsMailbox(p, iss) || m.openTooLong(m.collectedFrom()) {
+		// Past "A mailbox held open"'s limit (§3.4.2 RK14 step 1) it is not
+		// deferred: treated at once as after its two visibility timeouts.
 		if d != nil {
 			delete(m.st.Deferred, m.msgID)
 			m.dirty = true

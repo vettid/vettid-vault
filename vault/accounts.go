@@ -452,9 +452,9 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		// reserveCompactLinks compact ones before it (they fit in the flat
 		// amount), and the links it was seen with but the newest (their
 		// doors: followLinksF1, rotationConflictRec).
-		// So are its kept ids of content (§3.4.2 RK14 step 2): each comes
-		// with one of its messages, through the door, and grows with it;
-		// those of its upkeep stay in the reservation, as their messages do.
+		// So are its kept ids (§3.4.2 RK14 step 2), whatever their class:
+		// each comes with one of its messages, through the door that
+		// message passes, at its largest.
 		f, err := rawFields(e, "name", "profile", "epoch_history", "chain", "seen_links", "dedupe_kept")
 		if err != nil {
 			return 0
@@ -475,7 +475,7 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 				}
 			}
 		}
-		return len(e) - len(f[0]) - len(f[1]) - len(f[2]) - links - (len(f[5]) - keptUpkeepBytes(f[5]))
+		return len(e) - len(f[0]) - len(f[1]) - len(f[2]) - links - len(f[5])
 	}
 	return 0
 }

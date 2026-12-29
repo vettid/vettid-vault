@@ -55,12 +55,9 @@ const (
 	keptReceipt = 1
 	// keptReserve: kept as keptRest; its message passed a door that admits
 	// past the limit (the reserve's, a keep request's, a matched
-	// withdrawal's), so it may stand past L by as much (§7.5).
+	// withdrawal's), so it may stand past L within the reserves (§7.5).
 	keptReserve = 2
 )
-
-// pastL reports whether k's message passed a door that admits past L.
-func (k *KeptID) pastL() bool { return k.Class != keptRest }
 
 // KeptID is one inner id of DedupeKept: when it was processed, when a
 // copy of it was last dropped, the class of its type, and the msg_ids it
@@ -557,14 +554,9 @@ const keptMailboxesCounted = 2
 // no longer live (one that ended, a told one's) count toward those, so its
 // room is never counted twice. A receipt's id gains nothing.
 func keptGrowth(p *Peer, mailboxes []string) int {
-	return keptGrowthWhere(p, mailboxes, nil)
-}
-
-// keptGrowthWhere is keptGrowth for the ids pick takes (nil: all).
-func keptGrowthWhere(p *Peer, mailboxes []string, pick func(*KeptID) bool) int {
 	total := 0
 	for _, k := range p.DedupeKept {
-		if k == nil || k.Class == keptReceipt || pick != nil && !pick(k) {
+		if k == nil || k.Class == keptReceipt {
 			continue
 		}
 		n := 0

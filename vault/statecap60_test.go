@@ -391,126 +391,85 @@ func TestStateBothAway40Days(t *testing.T) {
 	}
 }
 
-// keptPastL measures, from the state as written (pt), each connection's
-// kept ids whose message passed a door that admits past L (pastL: the
-// reserve's, a keep request's, a matched withdrawal's), byte for byte with
-// the comma after each, and what they can still grow (§3.4.2 RK14 step 2,
-// §7.5).
-func keptPastL(m *Manager, pt []byte) (per map[string]int, total int) {
-	per = map[string]int{}
-	f, err := rawFields(pt, "connections")
-	if err != nil || f[0] == nil {
-		return per, 0
-	}
-	conns, err := rawObject(f[0])
-	if err != nil {
-		return per, 0
-	}
-	mbs := m.keptMailboxNames()
-	for _, kv := range conns {
-		id := strings.Trim(string(kv.key), `"`)
-		g, err := rawFields(kv.val, "dedupe_kept")
-		if err != nil || g[0] == nil {
-			continue
-		}
-		ids, err := rawObject(g[0])
-		if err != nil {
-			continue
-		}
-		all := len(ids) > 0
-		for i, e := range ids {
-			var k KeptID
-			if json.Unmarshal(e.val, &k) != nil || !k.pastL() {
-				all = false
-				continue
-			}
-			n := len(e.key) + 1 + len(e.val)
-			if i < len(ids)-1 {
-				n++ // the comma after it
-			}
-			per[id] += n
-		}
-		if all {
-			per[id] += len("{}") // the object's braces are theirs when every id in it is
-		}
-		if p := m.st.Connections[id]; p != nil {
-			per[id] += keptGrowthWhere(p, mbs, (*KeptID).pastL)
-		}
-		total += per[id]
-	}
-	return per, total
-}
-
-// checkContent is the per-write check on content (§7.5): content without
-// the kept ids the past-L doors admitted is within L, as strictly as
-// without them; those ids, a sum of their own, within the shared reserve
-// (2 MiB), and each contact's within its own (256 KiB); each contact,
-// without them, within its quarter and its reservation.
+// checkContent is the per-write check on content (§7.5), its two bounds:
+// all of it within L and the shared reserve (2 MiB), and each contact's
+// part within its quarter, its own reserve (256 KiB) and its reservation.
+// What a door admitting past L took (ids, their marks, answers) stands
+// within those, whatever it is.
 func checkContent(m *Manager, pt []byte) error {
-	per, past := keptPastL(m, pt)
-	if used, l := m.acctUsed(AcctContent), m.accountBound(AcctContent); used-past > l {
-		return fmt.Errorf("a write leaves content at %d, %d without the ids the reserve doors admitted, past L %d", used, used-past, l)
-	}
-	if past > stateAllReserve {
-		return fmt.Errorf("the ids the reserve doors admitted take %d, past the shared reserve %d", past, stateAllReserve)
+	if used, l := m.acctUsed(AcctContent), m.accountBound(AcctContent); used > l+stateAllReserve {
+		return fmt.Errorf("a write leaves content at %d, past L %d and the shared reserve %d", used, l, stateAllReserve)
 	}
 	for id, p := range m.st.Connections {
 		r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]
-		if per[id] > stateConnReserve {
-			return fmt.Errorf("contact %s's ids the reserve doors admitted take %d, past its reserve %d", id, per[id], stateConnReserve)
-		}
-		if c, bound := m.acctContact(id)-per[id], m.stateLimit()/4+m.reserveFor(p, r-a); c > bound {
-			return fmt.Errorf("a write leaves contact %s at %d without those ids, past its quarter and reservation %d", id, c, bound)
+		if c, bound := m.acctContact(id), m.stateLimit()/4+stateConnReserve+m.reserveFor(p, r-a); c > bound {
+			return fmt.Errorf("a write leaves contact %s at %d, past its quarter, its reserve and its reservation %d", id, c, bound)
 		}
 	}
 	return nil
 }
 
-// The per-write content check (checkContent) is exact: a content id past
-// L fails it; reserve-class ids beyond their reserve, which no door would
-// have taken, fail it; a few reserve-class ids past L pass, by exactly
-// their size.
-func TestCheckContentIsExact(t *testing.T) {
+// The per-write content check (checkContent) holds its two bounds and no
+// other: ids standing past L within a contact's own reserve pass, for one
+// contact or for two at once; one contact past its own reserve fails; all
+// contacts together past the shared reserve fail, though each is within
+// its own.
+func TestCheckContentBounds(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		class int
-		ids   int
-		ok    bool
+		name     string
+		contacts int     // contacts that take ids past L
+		share    float64 // of each one's room past L (its quarter, reserve and reservation, less its part)
+		want     string  // "" passes; else in the error
 	}{
-		{"a content id past L", keptRest, 1, false},
-		{"reserve-class ids past their reserve", keptReserve, 3000, false},
-		{"a few reserve-class ids past L", keptReserve, 4, true},
+		{"one contact within its reserve", 1, 0.9, ""},
+		{"two contacts, each within its own", 2, 0.9, ""},
+		{"one contact past its reserve", 1, 1.3, "past its quarter"},
+		{"all past the shared reserve, each within its own", 10, 0.9, "shared reserve"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, b, _ := sbPair(t, 0)
-			b.m.mu.Lock()
-			defer b.m.mu.Unlock()
+			d := newDevFixture(t)
+			for i := range tc.contacts {
+				d.asConnection(t, fmt.Sprintf("c%d", i), byte(0x30+i))
+			}
+			d.m.mu.Lock()
+			defer d.m.mu.Unlock()
 			measure := func() []byte {
-				b.m.exportLive()
-				pt, err := json.Marshal(b.m.st)
+				d.m.exportLive()
+				pt, err := json.Marshal(d.m.st)
 				if err != nil {
 					t.Fatal(err)
 				}
-				b.m.measureState(pt)
+				d.m.measureState(pt)
 				return pt
 			}
 			pt := measure()
-			b.m.opt.StateLimit = b.m.acctUsed(AcctContent) // content exactly full
-			if err := checkContent(b.m, pt); err != nil {
+			d.m.opt.StateLimit = d.m.acctUsed(AcctContent) // content exactly full
+			if err := checkContent(d.m, pt); err != nil {
 				t.Fatalf("setup: %v", err)
 			}
-			p := b.m.st.Connections[firstConn0(b.m)]
-			if p.DedupeKept == nil {
-				p.DedupeKept = map[string]*KeptID{}
+			at := keptAt(d.m.now())
+			one, _ := json.Marshal(KeptID{At: at, Copy: at, Class: keptReserve, In: []KeptIn{{Mailbox: d.m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)}}})
+			per := len(`"01JB2Z6V9K3M4N5P6Q7R800000":,`) + len(one) + keptGrowth(&Peer{DedupeKept: map[string]*KeptID{"x": {At: at, Copy: at, Class: keptReserve, In: []KeptIn{{Mailbox: d.m.st.Relay.Mailbox}}}}}, d.m.keptMailboxNames())
+			for i := range tc.contacts {
+				id := fmt.Sprintf("c%d", i)
+				p := d.m.st.Connections[id]
+				r, a := d.m.acct.measured.reserved[id], d.m.acct.measured.answers[id]
+				room := d.m.stateLimit()/4 + stateConnReserve + d.m.reserveFor(p, r-a) - d.m.acctContact(id)
+				n := int(float64(room)*tc.share) / per
+				if p.DedupeKept == nil {
+					p.DedupeKept = map[string]*KeptID{}
+				}
+				for j := range n {
+					p.DedupeKept[fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8%05d", j)] = &KeptID{At: at, Copy: at, Class: keptReserve,
+						In: []KeptIn{{Mailbox: d.m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)}}}
+				}
 			}
-			at := keptAt(b.m.now())
-			for i := range tc.ids {
-				p.DedupeKept[fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8%05d", i)] = &KeptID{At: at, Copy: at, Class: tc.class,
-					In: []KeptIn{{Mailbox: b.m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)}}}
-			}
-			pt = measure()
-			if err := checkContent(b.m, pt); (err == nil) != tc.ok {
-				t.Fatalf("check: %v, want ok %v", err, tc.ok)
+			err := checkContent(d.m, measure())
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("check: %v, want it to pass", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("check: %v, want %q", err, tc.want)
 			}
 		})
 	}

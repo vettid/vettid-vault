@@ -400,13 +400,15 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		return openBehindHeld, true
 	}
 	v, _, conv := m.stateGate(p, in, raw, req, answer)
+	estimate := false // refused on the estimate alone: the measured part has room
 	if v == gateLater && (eph || m.openTooLong(m.collectedFrom())) {
 		// §8.2 "Why a message is left open": an ephemeral message is never
 		// held back for room (it has no outcome to tell, and its sender
 		// sends again if it still matters); nor, past "A mailbox held
 		// open"'s limit, any other (§3.4.2 RK14 step 1): refused for room
-		// now, its sender told.
-		v = gateRefuse
+		// now, its sender told. The measured part has room: no "full"
+		// notice, and none at all for an ephemeral one.
+		v, estimate = gateRefuse, true
 	}
 	if e, ok := m.heldBack[p.ID]; ok && e.id == in.ID && v != gateLater {
 		delete(m.heldBack, p.ID) // the one held back is decided: in, or refused
@@ -432,6 +434,9 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	case p.Kind == KindConnection:
 		if !eph {
 			m.sendRefused(p, in, now) // 0.101.4 §8.3: the sender's vault is told
+		}
+		if estimate {
+			break // not full: only what this write took says no, so no "full" notice or audit
 		}
 		if m.stateFull(p, in.ID, in.TS, conv, now) {
 			return ackAfterFlush, true // a new notice: acked after the write that holds it

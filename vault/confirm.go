@@ -703,8 +703,6 @@ func (m *Manager) destroyedEpochMessage(p *Peer, meta *EpochMeta, in *envelope.I
 	m.suspendForkRef(p, "epoch", now)
 }
 
-// refusePeerKey refuses a message under §3.4.1 (acked, dropped, audited
-// drop.peer_key with the reason).
 // refuseRepeated is refusePeerKey for a refusal that leaves no mark, so
 // that its copies are refused again: audited at the 1st, then the 4th,
 // 8th, 16th ... of a peer's for that reason in this unlock (one copy a
@@ -722,6 +720,8 @@ func (m *Manager) refuseRepeated(p *Peer, reason string, now time.Time) {
 	m.refusePeerKey(p, reason, now)
 }
 
+// refusePeerKey refuses a message under §3.4.1 (acked, dropped, audited
+// drop.peer_key with the reason).
 func (m *Manager) refusePeerKey(p *Peer, reason string, now time.Time) {
 	m.peerKeyRefusals++
 	m.record(Activity{Kind: "drop.peer_key", ConnectionID: connID(p), DeviceID: devID(p), Ref: reason, Audit: true}, now)

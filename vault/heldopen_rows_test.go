@@ -461,14 +461,14 @@ func TestHeldOpenWithdrawalPastTheLimit(t *testing.T) {
 // table has no row the code does not.
 func TestOpenReasonsAreTheTable(t *testing.T) {
 	var names []string
-	for d := openNewEpoch; d <= openRuleT; d++ {
+	for d := openNewEpoch; d < openEnd; d++ {
 		n, ok := openReasons[d]
 		if !ok || !d.leftOpen() {
 			t.Fatalf("reason %d: named %q, left open %v", d, n, d.leftOpen())
 		}
 		names = append(names, n)
 	}
-	if len(openReasons) != len(names) || ackAfterFlush.leftOpen() || ackNow.leftOpen() {
+	if len(openReasons) != len(names) || ackAfterFlush.leftOpen() || ackNow.leftOpen() || openEnd.leftOpen() {
 		t.Fatalf("%d names for %d reasons, or an ack left open", len(openReasons), len(names))
 	}
 	path := os.Getenv("VAULT_MESSAGING_SPEC")
@@ -575,7 +575,7 @@ func TestHeldOpenClockReasons(t *testing.T) {
 	defer d.m.mu.Unlock()
 	now := d.m.now()
 	want := map[disposition]bool{openNewEpoch: true, openForRoom: true, openBehindHeld: true, openHoldRoom: true, openRuleT: true}
-	for r := openNewEpoch; r <= openRuleT; r++ {
+	for r := openNewEpoch; r < openEnd; r++ {
 		d.m.obls = map[string]obligation{"x": {dep: now, seen: now, mailbox: d.m.st.Relay.Mailbox, why: r}}
 		if got := d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, now, time.Minute); got != want[r] {
 			t.Errorf("%s: holds the mailbox open %v, want %v", openReasons[r], got, want[r])
@@ -680,5 +680,54 @@ func TestHeldOpenRuleTDrivenToTheLimit(t *testing.T) {
 			break
 		}
 		open = still
+	}
+}
+
+// A message refused on the estimate alone (past the held-open limit, or an
+// ephemeral one with no room in this write) leaves no "full" notice: the
+// measured part has room.
+func TestRefusedOnTheEstimateNoFullNotice(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x98)
+	sink := sinkOf(d)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections[td.peer.ID]
+	now := d.m.now()
+	d.m.opt.StateLimit = 1 << 20
+	d.m.st.Relay.Collect.OpenFor = OpenLimit
+	for _, eph := range []bool{true, false} {
+		d.m.size.grown = d.m.stateLimit() // only the estimate says no
+		in := &envelope.Inner{ID: ulidAt(t, now), Type: "x.budget", TS: now, Body: []byte(`{}`)}
+		if disp, done := d.m.gateIn(p, in, nil, make([]byte, 400), eph, now); !done || disp.leftOpen() {
+			t.Fatalf("ephemeral %v: %v %v, want refused", eph, disp, done)
+		}
+	}
+	for _, a := range sink.got {
+		if a.Kind == "drop.full" || a.Feed {
+			t.Fatalf("a refusal on the estimate alone told the member the conversation is full: %+v", a)
+		}
+	}
+	if stAudited(d.m, "full") {
+		t.Fatal("audited full on the estimate alone")
+	}
+}
+
+func init() { strictOpenReasons = true } // tests: a message left open with no named reason panics
+
+// A message whose relay retention has run out counts no more on the clock,
+// whatever its reason.
+func TestHeldOpenClockNotAnExpiredMessage(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	old := now.Add(-DedupeRetention - 2*DrainSkew - time.Hour) // deposited past the relay's retention
+	d.m.obls = map[string]obligation{"x": {dep: old, seen: now, last: now, mailbox: d.m.st.Relay.Mailbox, why: openNewEpoch}}
+	if !d.m.oblExpired(d.m.obls["x"], now) {
+		t.Fatal("setup: not expired")
+	}
+	if d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, now, time.Minute) {
+		t.Fatal("an expired message holds the mailbox open")
 	}
 }

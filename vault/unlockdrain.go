@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 )
@@ -255,11 +256,6 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 	return true
 }
 
-// capDropped audits a message dropped past the cap: drop.unacked_cap for
-// the peer (a connection, or a device) at its first drop in this unlock
-// and again each time this unlock's count of its drops reaches a power of
-// two, the entry's ref that count: the log is appended to, never changed,
-// and still shows how many. With m.mu held.
 // heldOpenDropped audits a drop by "A mailbox held open", thinned as
 // capDropped's: at the 1st, 2nd, 4th, 8th ... of a peer's in this unlock.
 func (m *Manager) heldOpenDropped(peer string, conn bool, now time.Time) {
@@ -274,12 +270,20 @@ func (m *Manager) heldOpenDropped(peer string, conn bool, now time.Time) {
 
 // noteWhy records why message id, just left open, was (mailboxHeldOpen).
 func (m *Manager) noteWhy(id string, d disposition) {
+	if _, named := openReasons[d]; !named && strictOpenReasons {
+		panic(fmt.Sprintf("vault: message %s left open with no named reason (%d)", id, d))
+	}
 	if o, ok := m.obls[id]; ok {
 		o.why = d
 		m.obls[id] = o
 	}
 }
 
+// capDropped audits a message dropped past the cap: drop.unacked_cap for
+// the peer (a connection, or a device) at its first drop in this unlock
+// and again each time this unlock's count of its drops reaches a power of
+// two, the entry's ref that count: the log is appended to, never changed,
+// and still shows how many. With m.mu held.
 func (m *Manager) capDropped(peer string, conn bool, now time.Time) {
 	if m.capDrops == nil {
 		m.capDrops = map[string]int{}

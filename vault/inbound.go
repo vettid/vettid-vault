@@ -73,10 +73,15 @@ const (
 	openBehindHeld   // behind a message of its sender held back for room, in order
 	openHoldRoom     // a device's or agent's request with no room to be held, until the next write
 	openRuleT        // §3.4.1 rule T: a relay.token.issued deferred (processed for the unlock's drain)
+	openEnd          // not a disposition: the end of the reasons (a new one goes above it)
 )
 
 // leftOpen reports whether d leaves the message unacked for redelivery.
-func (d disposition) leftOpen() bool { return d >= openNewEpoch }
+func (d disposition) leftOpen() bool { return d >= openNewEpoch && d < openEnd }
+
+// strictOpenReasons: a message left open with no named reason panics
+// (tests set it).
+var strictOpenReasons bool
 
 // openReasons names each reason a message is left open, as §8.2's table
 // does (TestOpenReasonsAreTheTable).

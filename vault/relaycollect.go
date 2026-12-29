@@ -741,7 +741,7 @@ func (c *multiCollector) holds() bool {
 // mailboxes has been given to a batch, by the vault's clock: the earliest
 // start of a collect that brought a message still held here (from any
 // mailbox, an adopted one included), and of each mailbox still collected
-// its latest collect that returned fewer than max (collected-to plus the
+// its latest batch that proved it drained (collected-to plus the
 // freshness window; zero collected-to: none yet). A mailbox whose relay
 // asked to wait, or whose collects fail, holds it back until it is
 // collected again (a keep-alive deposited there by a device that has not

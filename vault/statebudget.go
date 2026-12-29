@@ -537,7 +537,7 @@ const (
 //   - the upkeep band U (3 MiB), which with the above makes the ceiling C;
 //   - the margin M (3 MiB) above C for what must not be lost.
 //
-// The parent's object holds StateLimit and this, with 1,493,294 bytes to
+// The parent's object holds StateLimit and this, with 321,838 bytes to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {

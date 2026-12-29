@@ -848,15 +848,14 @@ func TestKeptClassIsTheGates(t *testing.T) {
 		d.m.gateKept, d.m.gateKeptSet = 0, false
 		id := ulidAt(t, now.Add(time.Duration(i)*time.Millisecond))
 		in := &envelope.Inner{ID: id, Type: tc.typ, Re: tc.re, TS: now, Body: []byte(`{}`)}
-		before := d.m.size.grown + d.m.size.connGrown[p.ID]
 		if disp, done := d.m.gateIn(p, in, d.m.registry[tc.typ], make([]byte, 100), false, now); done {
 			t.Fatalf("%s re %q: not admitted (%v)", tc.typ, tc.re, disp)
 		}
 		if !d.m.gateKeptSet || d.m.gateKept != tc.want {
 			t.Fatalf("%s re %q: the gate decided class %d (set %v), want %d", tc.typ, tc.re, d.m.gateKept, d.m.gateKeptSet, tc.want)
 		}
-		if got := d.m.size.grown + d.m.size.connGrown[p.ID] - before; got < d.m.keptCostOf(id, tc.want) {
-			t.Fatalf("%s re %q: the door took %d, less than its id of class %d", tc.typ, tc.re, got, tc.want)
+		if got, want := d.m.gateCharge, d.m.stateInCost(make([]byte, 100))+d.m.keptCostOf(id, tc.want); got != want {
+			t.Fatalf("%s re %q: the door took %d, want the message and its id of class %d, %d", tc.typ, tc.re, got, tc.want, want)
 		}
 		d.m.markSeen(p, p.ID+"|"+id, id, tc.typ, now)
 		if k := p.DedupeKept[id]; k == nil || k.Class != tc.want {

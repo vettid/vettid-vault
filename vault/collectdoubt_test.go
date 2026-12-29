@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -519,4 +520,235 @@ func TestLoneDrainJudgedByTheCollectsStart(t *testing.T) {
 			t.Fatal("pruned by the batch's time, not by the collect's start")
 		}
 	})
+}
+
+// While something waits for a proof (need), the collect with wait=0 goes
+// out a proofSoon after the latest, not a proofEvery; one that fails
+// counts as one, so a bad relay gets no more; with nothing waiting it is
+// back to proofEvery.
+func TestProofAskedSoonWhileWanted(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: t0.Add(time.Hour)}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	pc.lastProof = clk.now() // a proof just now, after the unlock's drain
+	pc.need.Store(true)
+	clk.add(30 * time.Second)
+	if collectShort(t, pc) || pc.probe {
+		t.Fatal("within proofSoon of the latest proof: a collect with wait=0 is due")
+	}
+	clk.add(proofSoon)
+	if collectShort(t, pc) || !pc.probe {
+		t.Fatal("wanted, a proofSoon after the latest proof: no collect with wait=0 is due")
+	}
+	d.mu.Lock()
+	d.answers = []doubtAnswer{{status: 500, body: busyMsg}, {status: 200, body: noMsg}}
+	d.mu.Unlock()
+	pc.c = pc.once // one attempt: the probe fails, as seen
+	if collectShort(t, pc) || d.lastWait() != "0" {
+		t.Fatalf("the probe (wait=%s) proved something, or was not asked with wait=0", d.lastWait())
+	}
+	clk.add(30 * time.Second)
+	if collectShort(t, pc) || pc.probe {
+		t.Fatal("30 s after a failed probe: another is due")
+	}
+	clk.add(proofSoon)
+	if collectShort(t, pc) || !pc.probe {
+		t.Fatal("a proofSoon after the failed probe, and past its doubt: no collect with wait=0 is due")
+	}
+	if !collectShort(t, pc) || d.lastWait() != "0" {
+		t.Fatal("the probe did not prove the mailbox drained")
+	}
+	pc.need.Store(false) // nothing waits any more
+	clk.add(2 * proofSoon)
+	if collectShort(t, pc) || pc.probe {
+		t.Fatal("nothing waiting: a collect with wait=0 before proofEvery")
+	}
+	clk.add(proofEvery)
+	if collectShort(t, pc) || !pc.probe {
+		t.Fatal("nothing waiting: none a proofEvery after the latest proof")
+	}
+}
+
+// A contact sending steadily cannot drive the probe: with traffic, a
+// waiting collect's short batch with messages in it proves the mailbox
+// drained as it is, so no collect with wait=0 is asked, however long.
+func TestSteadyTrafficNeedsNoProbe(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: oneMsg})
+	clk := &clockAt{t: t0.Add(time.Hour)}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	pc.need.Store(true)                                          // what it sends is processed: confirmed_through waits for a proof
+	clk.add(LongPollWait + RuleTVisibility + collectProofMargin) // past the start's doubt
+	for i := range 3 * 24 * 60 {                                 // three days, a message a minute
+		clk.add(time.Minute)
+		if !collectShort(t, pc) {
+			t.Fatalf("round %d: a short batch with a message proved nothing", i)
+		}
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, w := range d.waits {
+		if w == "0" {
+			t.Fatal("steady traffic drove a collect with wait=0")
+		}
+	}
+}
+
+// §3.4.1 "Order of processing": a part's collected-to moves only on a
+// batch that proves its mailbox drained (RELAY-PROTOCOL 0.14.3 §6.3), not
+// on a short one right after a lost answer.
+func TestCollectedToOnlyOnProof(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: t0}
+	pc := doubtCollector(t, d, clk, 0)
+	clk.add(time.Hour)
+	c := &multiCollector{parts: []*collectPart{{mailbox: "old", c: pc}},
+		from: map[string]*collectPart{}, now: clk.now, stopped: func(string) bool { return false },
+		given: func(string, []string) {}, gone: func(string) {},
+		drained: func(string, map[string]bool, map[string]bool, time.Time) {}}
+	collectOnce(c.parts)
+	if _, err := c.Next(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	to := c.parts[0].to
+	if to.IsZero() {
+		t.Fatal("setup: a proof did not move collected-to")
+	}
+	d.mu.Lock()
+	d.answers = []doubtAnswer{{status: 200, body: oneMsg, fail: true}, {status: 200, body: noMsg}}
+	d.mu.Unlock()
+	clk.add(time.Second)
+	_, _ = c.Next(context.Background()) // the answer cut off
+	clk.add(time.Second)
+	_, _ = c.Next(context.Background()) // short without what it leased
+	if !c.parts[0].to.Equal(to) {
+		t.Fatalf("collected-to moved on a short batch right after a lost answer: %v -> %v", to, c.parts[0].to)
+	}
+	clk.add(RuleTVisibility + collectProofMargin + collectSentLater)
+	_, _ = c.Next(context.Background())
+	if !c.parts[0].to.After(to) {
+		t.Fatal("past the bound: collected-to did not move")
+	}
+}
+
+// noteProofWanted: the current mailbox's collector is told a proof is
+// wanted while a batch processed messages that no proof covers yet (with
+// message outcomes kept: confirmed_through could move), and not once a
+// proof covers them.
+func TestProofWantedAfterUnprovenWork(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: t0}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	fx, _, _ := rotated(t)
+	fx.do(func(m *Manager) {
+		pc.short = false // the batch's collect proved nothing
+		m.noteProofWanted(pc, 3)
+		if pc.need.Load() {
+			t.Fatal("no message outcomes kept: confirmed_through cannot move, yet a proof is wanted")
+		}
+		m.addFeature(newOutFake())
+		m.noteProofWanted(pc, 3)
+		if !pc.need.Load() {
+			t.Fatal("processed messages no proof covers: no proof wanted")
+		}
+		m.noteProofWanted(pc, 0) // an empty answer after it, still unproven
+		if !pc.need.Load() {
+			t.Fatal("an empty unproven answer ended the want")
+		}
+		pc.short = true // a proof
+		m.noteProofWanted(pc, 2)
+		if pc.need.Load() {
+			t.Fatal("a proof covers what its batch took: a proof is still wanted")
+		}
+	})
+}
+
+// noteProofWanted: a message of an old mailbox held for order (§3.4.1)
+// and an S9 boundary waiting to start (after the unlock's drain) each
+// want a proof of the current mailbox; neither, nothing.
+func TestProofWantedHeldAndS9(t *testing.T) {
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	pc.short = true // its latest collect proved its mailbox drained
+	mc := &multiCollector{parts: []*collectPart{{mailbox: "cur", c: pc, main: true}}}
+	fx, _ := s9Fx(t, time.Minute)
+	fx.do(func(m *Manager) {
+		m.noteProofWanted(mc, 0)
+		if pc.need.Load() {
+			t.Fatal("an S9 wait before the unlock's drain wants a proof")
+		}
+		m.unlockDrain = true // the drain is complete: S9's boundary waits for a short collect
+		m.noteProofWanted(mc, 0)
+		if !pc.need.Load() {
+			t.Fatal("an S9 boundary waiting to start wants no proof")
+		}
+		for _, rec := range m.st.Relay.Recipients {
+			rec.S9At = time.Time{}
+		}
+		m.noteProofWanted(mc, 0)
+		if pc.need.Load() {
+			t.Fatal("nothing waiting: a proof is wanted")
+		}
+		mc.held = []heldMsg{{}} // a message held for order
+		m.noteProofWanted(mc, 0)
+		if !pc.need.Load() {
+			t.Fatal("a message held for order wants no proof")
+		}
+	})
+}
+
+// A probe that proves nothing without failing (a full batch: no doubt is
+// added) counts as one: the next is due only a proofSoon after it.
+func TestProbeThatProvesNothingCounts(t *testing.T) {
+	var full strings.Builder
+	full.WriteString(`{"messages":[`)
+	for i := range MaxBatch {
+		if i > 0 {
+			full.WriteString(",")
+		}
+		fmt.Fprintf(&full, `{"msg_id":"%02d","deposited_at":"2026-12-28T00:00:00Z","payload":"eA=="}`, i)
+	}
+	full.WriteString(`]}`)
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: t0.Add(time.Hour)}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	pc.lastProof = clk.now().Add(-time.Hour)
+	pc.need.Store(true)
+	clk.add(2 * time.Minute) // past the start's doubt
+	if collectShort(t, pc) || !pc.probe {
+		t.Fatal("setup: no probe due")
+	}
+	d.mu.Lock()
+	d.answers = []doubtAnswer{{status: 200, body: full.String()}, {status: 200, body: noMsg}}
+	d.mu.Unlock()
+	if collectShort(t, pc) || d.lastWait() != "0" {
+		t.Fatal("setup: the probe was not a full batch asked with wait=0")
+	}
+	clk.add(10 * time.Second)
+	if collectShort(t, pc) || pc.probe {
+		t.Fatal("10 s after a probe that proved nothing: another is due")
+	}
+	clk.add(proofSoon)
+	if collectShort(t, pc) || !pc.probe {
+		t.Fatal("a proofSoon after it: no probe due")
+	}
+}
+
+// At a batch's end the vault tells the current mailbox's collector
+// whether a proof is wanted (here: an S9 boundary waiting to start).
+func TestProofWantedAtTheBatchEnd(t *testing.T) {
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	clk := &clockAt{t: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
+	pc := doubtCollector(t, d, clk, 20*time.Second)
+	fx, c := s9Fx(t, time.Minute)
+	fx.do(func(m *Manager) { m.unlockDrain = true })
+	fx.s9Batch(c, pc)
+	if !pc.need.Load() {
+		t.Fatal("an S9 boundary waits, yet the batch's end wants no proof")
+	}
 }

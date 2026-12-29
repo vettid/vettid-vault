@@ -3,6 +3,7 @@ package vault
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -729,5 +730,53 @@ func TestHeldOpenClockNotAnExpiredMessage(t *testing.T) {
 	}
 	if d.m.mailboxHeldOpen(d.m.st.Relay.Mailbox, now, time.Minute) {
 		t.Fatal("an expired message holds the mailbox open")
+	}
+}
+
+// (0.101.8) A receipt's kept id is its time and class only: it gains
+// nothing, and the door takes that much for it, less than for a content id.
+func TestKeptReceiptIDIsBare(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	at := keptAt(d.m.now())
+	p := &Peer{ID: "c1", Kind: KindConnection, DedupeKept: map[string]*KeptID{"01JB2Z6V9K3M4N5P6Q7R8S9T0V": {At: at, Class: keptReceipt}}}
+	if g := keptGrowth(p, []string{d.m.st.Relay.Mailbox}); g != 0 {
+		t.Fatalf("a receipt's id can still grow by %d", g)
+	}
+	id := "01JB2Z6V9K3M4N5P6Q7R8S9T0V"
+	b, _ := json.Marshal(KeptID{At: at, Class: keptReceipt})
+	if got, want := d.m.keptCost(id, "message.receipt"), len(b)+len(id)+len(`"":,`); got != want {
+		t.Fatalf("the door takes %d for a receipt's id, want %d", got, want)
+	}
+	if d.m.keptCost(id, "message.receipt") >= d.m.keptCost(id, "message.deliver") {
+		t.Fatal("a receipt's id costs as much as a content id")
+	}
+}
+
+// The door takes a reserve-class message's kept id too (§3.4.2 RK14 step
+// 2): with room in the reserve for the message but not for its id as
+// well, it is not admitted.
+func TestKeptIDTakenAtTheReserveDoor(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x99)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections[td.peer.ID]
+	now := d.m.now()
+	in := &envelope.Inner{ID: ulidAt(t, now), Type: "relay.token.refresh", TS: now, Body: []byte(`{}`)}
+	raw := make([]byte, 400)
+	n, kept := d.m.stateInCost(raw), d.m.keptCost(in.ID, in.Type)
+	d.m.opt.StateLimit = 4 << 20
+	q := d.m.stateLimit()/4 + stateConnReserve
+	for _, tc := range []struct {
+		room int
+		ok   bool
+	}{{n + kept/2, false}, {n + kept + 64, true}} {
+		d.m.size.grown = 0
+		d.m.size.connGrown = map[string]int{p.ID: q - d.m.size.conn[p.ID] - tc.room} // the reserve's room left
+		if v, _, _ := d.m.stateGate(p, in, raw, false, false); (v == gateAdmit) != tc.ok {
+			t.Fatalf("room %d (message %d, id %d): %v, want admitted %v", tc.room, n, kept, v, tc.ok)
+		}
 	}
 }

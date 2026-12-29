@@ -1201,17 +1201,30 @@ func TestTellAboveFromDispatch(t *testing.T) {
 		// A gap the relay gave just now (so no drain can show it gone): last_msg_id cannot pass it.
 		m.st.Relay.Collect.Unprocessed = []string{"g000"}
 		m.st.Relay.Collect.GivenAt = map[string]time.Time{"g000": m.now()}
+		m.registry["message.deliver"] = &typeEntry{spec: TypeSpec{Type: "message.deliver", From: []string{KindConnection}},
+			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { return nil, nil })}
 	})
-	msgID, _ := sendCFrom(d, td, rkPub(k), "message.receipt", `{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
+	msgID, _ := sendCFrom(d, td, rkPub(k), "message.deliver", `{"message_id":"m-1","text":"x","sent_at":"2026-11-30T00:00:00Z"}`)
+	sendCFrom(d, td, rkPub(k), "message.receipt", `{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
 	d.withLock(func(m *Manager) {
+		above, receipt := false, false
 		for _, p := range m.st.Connections {
 			for _, kid := range p.DedupeKept {
-				if len(kid.In) == 1 && kid.In[0] == (KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.ToUpper(msgID)}) && kid.Class == keptReceipt {
-					return
+				switch kid.Class {
+				case keptRest:
+					above = above || len(kid.In) == 1 && kid.In[0] == (KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.ToUpper(msgID)})
+				case keptReceipt:
+					// (0.101.8) a receipt's id: its time and class only
+					receipt = len(kid.In) == 0 && kid.Copy.IsZero()
 				}
 			}
 		}
-		t.Fatal("not recorded from dispatch above last_msg_id")
+		if !above {
+			t.Fatal("not recorded from dispatch above last_msg_id")
+		}
+		if !receipt {
+			t.Fatal("a receipt's id not recorded bare (no copy time, no msg_id)")
+		}
 	})
 }
 

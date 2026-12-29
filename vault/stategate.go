@@ -200,12 +200,12 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		// that what stands past L stays within the two bounds.
 		if ok, _, _ := m.stateRoomLater(p.ID, n); !ok {
 			if ok, _, _ := m.stateRoomReserve(p.ID, n); ok {
-				m.gateKeepPast = true // its mark is one of the bounded keep marks
+				m.gateKeepPast = true // its mark is one of the bounded keep marks; charged in its part, as the reserve's
 			} else {
 				m.stateCharge(n)
 				m.gateKeepNoMark = true
+				m.gateChargeGrownOnly = true // charged in the whole only
 			}
-			m.gateChargeGrownOnly = true
 			m.stateNoCache = true
 		}
 		m.tryWriteFor(p) // a delete, a lock, the owner check, PIN, recovery: the write is tried at once

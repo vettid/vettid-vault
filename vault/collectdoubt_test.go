@@ -752,3 +752,35 @@ func TestProofWantedAtTheBatchEnd(t *testing.T) {
 		t.Fatal("an S9 boundary waits, yet the batch's end wants no proof")
 	}
 }
+
+// A lock cuts the collect in flight, which the enclave's host may still
+// send for collectSentLater: a relay made after it in the same process (the
+// next unlock) counts it as an attempt with no answer, so no short batch
+// proves the mailbox drained until its leases can have ended. The first
+// unlock (no lock before it) counts only its own start.
+func TestCollectDoubtAcrossALock(t *testing.T) {
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: noMsg})
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	clk := &clockAt{t: t0}
+	m := &Manager{now: clk.now}
+	mk := func() *ClientRelay {
+		r := NewClientRelay(d.srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{22}, 32)), &http.Client{}, clk.now)
+		t.Cleanup(func() { r.Close() })
+		m.track(r)
+		return r
+	}
+	first := mk()
+	if got, want := first.doubt.proofFrom(RuleTVisibility), t0.Add(LongPollWait+RuleTVisibility+collectProofMargin); !got.Equal(want) {
+		t.Fatalf("the first relay: proof from %v, want %v (its start only)", got, want)
+	}
+	clk.add(time.Minute)
+	m.cutRelays()() // a lock
+	if m.relaysCutAt.IsZero() {
+		t.Fatal("a lock that cut the relays did not note when")
+	}
+	clk.add(10 * time.Second) // the unlock, 10 s later
+	next := mk()
+	if got, want := next.doubt.proofFrom(RuleTVisibility), m.relaysCutAt.Add(collectSentLater+LongPollWait+RuleTVisibility+collectProofMargin); got.Before(want) {
+		t.Fatalf("after a lock: proof from %v, before %v (the cut collect's leases)", got, want)
+	}
+}

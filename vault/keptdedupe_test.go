@@ -912,9 +912,13 @@ func TestKeptKeepPastTheReservesLeavesNothing(t *testing.T) {
 	before := countsOf(d.m)
 	kept := len(d.m.st.Connections["c1"].DedupeKept)
 	d.m.mu.Unlock()
-	for range 50 {
+	for i := range 50 {
 		d.m.mu.Lock()
-		d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
+		used := 1<<20 + stateAllReserve + 1 // past L and the shared reserve: no relay mark is made at all
+		if i%2 == 1 {
+			used = 1 << 10 // the vault not full, the contact past its own reserve: the relay mark is taken back
+		}
+		d.m.size = stateSize{used: used, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
 		delete(d.m.buckets, "c1")
 		d.m.mu.Unlock()
 		msg := d.connMsg(t, td, "connection.removed", `{}`)

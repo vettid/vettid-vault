@@ -469,8 +469,22 @@ func TestOpenReasonsAreTheTable(t *testing.T) {
 		}
 		names = append(names, n)
 	}
-	if len(openReasons) != len(names) || ackAfterFlush.leftOpen() || ackNow.leftOpen() || openEnd.leftOpen() {
+	if len(openReasons) != len(names) || ackAfterFlush.leftOpen() || ackNow.leftOpen() {
 		t.Fatalf("%d names for %d reasons, or an ack left open", len(openReasons), len(names))
+	}
+	// One declared past openEnd is left open too, unnamed: it panics.
+	for _, d := range []disposition{openEnd, openEnd + 1} {
+		if !d.leftOpen() {
+			t.Fatalf("disposition %d past the reasons is not left open", d)
+		}
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("disposition %d past the reasons left open without a panic", d)
+				}
+			}()
+			(&Manager{}).noteWhy("x", d)
+		}()
 	}
 	path := os.Getenv("VAULT_MESSAGING_SPEC")
 	if path == "" {

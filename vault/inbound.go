@@ -76,8 +76,10 @@ const (
 	openEnd          // not a disposition: the end of the reasons (a new one goes above it)
 )
 
-// leftOpen reports whether d leaves the message unacked for redelivery.
-func (d disposition) leftOpen() bool { return d >= openNewEpoch && d < openEnd }
+// leftOpen reports whether d leaves the message unacked for redelivery:
+// any disposition but the two acks, so that one declared past openEnd is
+// left open too, and unnamed (noteWhy).
+func (d disposition) leftOpen() bool { return d != ackAfterFlush && d != ackNow }
 
 // strictOpenReasons: a message left open with no named reason panics
 // (tests set it).

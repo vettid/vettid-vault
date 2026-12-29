@@ -543,9 +543,14 @@ const keptMailboxesCounted = 2
 // no longer live (one that ended, a told one's) count toward those, so its
 // room is never counted twice. A receipt's id gains nothing.
 func keptGrowth(p *Peer, mailboxes []string) int {
+	return keptGrowthWhere(p, mailboxes, nil)
+}
+
+// keptGrowthWhere is keptGrowth for the ids pick takes (nil: all).
+func keptGrowthWhere(p *Peer, mailboxes []string, pick func(*KeptID) bool) int {
 	total := 0
 	for _, k := range p.DedupeKept {
-		if k == nil || k.Class == keptReceipt {
+		if k == nil || k.Class == keptReceipt || pick != nil && !pick(k) {
 			continue
 		}
 		n := 0

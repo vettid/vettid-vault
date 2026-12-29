@@ -97,6 +97,17 @@ func (m *Manager) measureState(pt []byte) {
 			}
 		}
 	}
+	// §3.4.2 RK14 step 2: what each connection's kept ids can still gain,
+	// as if stored (keptGrowth), in the contact's own part, never in its
+	// reservation.
+	mbs := m.keptMailboxNames()
+	for c, p := range m.st.Connections {
+		if n := keptGrowth(p, mbs); n > 0 {
+			conn[c] += n
+			growth[c] += n
+			grows += n
+		}
+	}
 	// A connection's part, and (§7.5) an agent's: their marks and kept
 	// answers (and their records, below).
 	owned := func(id string) bool {
@@ -192,7 +203,7 @@ func responseEntrySize(k string, r CachedResponse) int {
 // quarter of it (convFull: that quarter is what refused). Taken, they
 // count until the next write measures the state. later: only what was
 // taken in since the last write refuses, not the measured size; the
-// caller then leaves the message for after the batch's write (noAck)
+// caller then leaves the message for after the batch's write (left open)
 // instead of dropping it (§7.5: never drop on the estimate).
 func (m *Manager) stateRoom(peer string, n int) (ok, convFull bool) {
 	ok, convFull, _ = m.stateRoomLater(peer, n)
@@ -526,7 +537,7 @@ const (
 //   - the upkeep band U (3 MiB), which with the above makes the ceiling C;
 //   - the margin M (3 MiB) above C for what must not be lost.
 //
-// The parent's object holds StateLimit and this, with 1,493,294 bytes to
+// The parent's object holds StateLimit and this, with 321,838 bytes to
 // spare (parent.TestStateLimitFitsMaxObject fails if the parts no longer
 // fit).
 func StateHeadroom() int {

@@ -16,26 +16,29 @@ import (
 
 // RK14 steps 2 and 4 to 6: the telling, both sides (VAULT-MESSAGING
 // §3.4.2 RK14 "The telling"). P, the vault whose old mailbox ended, sends
-// each connection relay.mailbox.closed{mailbox, last_msg_id} and keeps the
-// dedupe of what it processed from that mailbox above last_msg_id for 76
-// days. Q, the vault that followed P away from that mailbox, deposits
+// each connection relay.mailbox.closed{mailbox, last_msg_id} and keeps,
+// for 76 days after it, the dedupe of the ids that can still reach it again
+// from that mailbox (keptdedupe.go). Q, the vault that followed P away from that mailbox, deposits
 // again what P never got and tells the member of what it could not.
 
-// TellDedupeWindow is how long P keeps the dedupe of a mailbox's ids above
-// its last_msg_id after the relay's 201 to a connection's telling (step 2:
+// TellDedupeWindow is how long P keeps the dedupe of what a mailbox keeps
+// after the relay's 201 to a connection's telling (step 2:
 // 76 days, real time, on P's own clock; not scaled).
 const TellDedupeWindow = 76 * 24 * time.Hour
 
 // TellHold is one connection's telling for one of P's ended mailboxes and
 // the dedupe after it (step 2 "Dedupe after the telling"): the mailbox,
-// the last_msg_id it told (frozen when the telling is queued), the inner
-// ids P processed from that mailbox above it, the telling's inner id
+// the last_msg_id it told and the start of the mailbox's last settled
+// collect (both frozen when the telling is queued; they judge which of
+// the connection's DedupeKept the mailbox keeps), the telling's inner id
 // (empty: owed, not yet queued, since Owed), Until (when the dedupe ends;
 // zero: the telling has had no 201 yet) and TriedAt (the last attempt that
-// may have reached the relay, the base of Until if none is accepted).
+// may have reached the relay, the base of Until if none is accepted). IDs
+// are an earlier release's record of the ids it kept, still honoured.
 type TellHold struct {
 	Mailbox   string    `json:"mailbox"`
 	LastMsgID string    `json:"last_msg_id,omitempty"`
+	Settled   time.Time `json:"settled,omitzero"`
 	Telling   string    `json:"telling,omitempty"`
 	Owed      time.Time `json:"owed,omitzero"`
 	IDs       []string  `json:"ids,omitempty"`
@@ -43,75 +46,12 @@ type TellHold struct {
 	TriedAt   time.Time `json:"tried_at,omitzero"`
 }
 
-// noteAbove records, for the dedupe after the telling, the dedupe key of
-// the durable message being handled under the msg_id it was collected as,
-// while that msg_id is above the mailbox's last_msg_id (only those can be
-// deposited again, step 2):
-//   - before the telling is queued, in the mailbox's record (pruned as
-//     last_msg_id passes it, advance, and when §8.2 forgets the key,
-//     pruneAbove);
-//   - after it (a batch already collected when the collects stopped, or
-//     held back by the order of processing, is processed as usual, step 1),
-//     straight into the sending connection's hold for that mailbox, against
-//     the last_msg_id that was told.
-func (m *Manager) noteAbove(key string) {
-	if !m.relayRotation() || m.st == nil || m.msgID == "" {
-		return
-	}
-	mb := m.collectedFrom()
-	r := m.collectRec(mb)
-	if r == nil {
-		return
-	}
-	if r.Told {
-		peerID, inner, ok := strings.Cut(key, "|")
-		p := m.st.Connections[peerID]
-		if !ok || p == nil {
-			return
-		}
-		for i := range p.TellDedupe {
-			h := &p.TellDedupe[i]
-			if h.Mailbox == mb && (h.LastMsgID == "" || msgIDBefore(h.LastMsgID, m.msgID)) && !slices.Contains(h.IDs, inner) {
-				h.IDs = append(h.IDs, inner)
-				slices.Sort(h.IDs)
-				m.dirty = true
-			}
-		}
-		return
-	}
-	if r.LastMsgID != "" && !msgIDBefore(r.LastMsgID, m.msgID) {
-		return // at or below last_msg_id: never deposited again
-	}
-	if r.Above == nil {
-		r.Above = map[string]string{}
-	}
-	r.Above[m.msgID] = key
-	m.dirty = true
-}
-
-// pruneAbove drops from every mailbox record the keys §8.2 has forgotten:
-// "It needs no id §8.2 has already forgotten" (step 2).
-func (m *Manager) pruneAbove() {
-	prune := func(r *MailboxCollect) {
-		for id, key := range r.Above {
-			if _, ok := m.st.SeenInner[key]; !ok {
-				delete(r.Above, id)
-				m.dirty = true
-			}
-		}
-	}
-	prune(&m.st.Relay.Collect)
-	for i := range m.st.Relay.Old {
-		prune(&m.st.Relay.Old[i].Collect)
-	}
-}
-
 // queueTellings is step 2 for every old mailbox whose telling is due: one
 // durable relay.mailbox.closed{mailbox, last_msg_id} to each connection,
 // under its then-current epoch (held like any durable message while there
 // is none; not on S1's list, so it waits for S2), service connections
 // included, and each connection's hold with its dedupe of the ids
-// processed from that mailbox above last_msg_id. A telling that cannot be
+// processed from that mailbox (DedupeKept, judged with the hold). A telling that cannot be
 // queued now (suspended, no session yet) is owed and queued by a later
 // tick (tellTick). The telling is then no longer due, so the old key can
 // go (§3.4 "When the old key is deleted"). It is called in the run that
@@ -140,33 +80,16 @@ func (m *Manager) queueTellings(now time.Time) {
 			if p == nil || p.Kind != KindConnection || err != nil {
 				continue
 			}
-			h := TellHold{Mailbox: o.Mailbox, LastMsgID: last, IDs: aboveFor(&o.Collect, p.ID, m.st.SeenInner)}
+			h := TellHold{Mailbox: o.Mailbox, LastMsgID: last, Settled: o.Collect.Settled}
 			if h.Telling = m.sendTo(p, peerwire.TypeRelayMailboxClosed, json.RawMessage(body), now); h.Telling == "" {
 				h.Owed = now.UTC()
 				m.note(now, "telling_owed", p.ID)
 			}
 			p.TellDedupe = append(p.TellDedupe, h)
 		}
-		o.Collect.TellingDue, o.Collect.Told, o.Collect.Above = false, err == nil, nil
+		o.Collect.TellingDue, o.Collect.Told = false, err == nil
 		m.dirty = true
 	}
-}
-
-// aboveFor is the inner ids of r's record above last_msg_id that peer
-// sent and §8.2 still remembers, sorted.
-func aboveFor(r *MailboxCollect, peerID string, seen map[string]time.Time) []string {
-	var ids []string
-	for _, key := range r.Above {
-		inner, ok := strings.CutPrefix(key, peerID+"|")
-		if !ok {
-			continue
-		}
-		if _, still := seen[key]; still {
-			ids = append(ids, inner)
-		}
-	}
-	slices.Sort(ids)
-	return slices.Compact(ids)
 }
 
 // tellingAttempt is a deposit attempt of a relay.mailbox.closed outbox
@@ -244,9 +167,8 @@ func (m *Manager) tellTick(p *Peer, now time.Time) {
 	}
 }
 
-// tellDeduped reports whether inner id id from p is held by a dedupe
-// after a telling of P's (step 2): a copy Q deposited again of a message
-// P had processed.
+// tellDeduped reports whether inner id id from p is held by an earlier
+// release's record of a dedupe after a telling of P's (TellHold.IDs).
 func (m *Manager) tellDeduped(p *Peer, id string, now time.Time) bool {
 	for _, h := range p.TellDedupe {
 		if (h.Until.IsZero() || now.Before(h.Until)) && slices.Contains(h.IDs, id) {
@@ -256,17 +178,15 @@ func (m *Manager) tellDeduped(p *Peer, id string, now time.Time) bool {
 	return false
 }
 
-// tellTicks runs tellTick for every connection, and prunes the records of
-// ids above last_msg_id that §8.2 has forgotten.
+// tellTicks runs tellTick for every connection, then drops the kept ids no
+// mailbox keeps any more (keptTicks).
 func (m *Manager) tellTicks(now time.Time) {
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		if p := m.st.Connections[id]; p != nil {
 			m.tellTick(p, now)
 		}
 	}
-	if m.relayRotation() {
-		m.pruneAbove()
-	}
+	m.keptTicks(now)
 }
 
 // --- Q: steps 4 to 6 ---

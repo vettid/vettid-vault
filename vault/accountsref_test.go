@@ -214,6 +214,7 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 			History json.RawMessage   `json:"epoch_history"`
 			Chain   []json.RawMessage `json:"chain"`
 			Seen    []json.RawMessage `json:"seen_links"`
+			Kept    json.RawMessage   `json:"dedupe_kept"`
 		}
 		if json.Unmarshal(e, &rec) != nil {
 			return 0
@@ -230,7 +231,9 @@ func reservedPartRef(field string, acct Account, peer string, e json.RawMessage)
 				}
 			}
 		}
-		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History) - links
+		// Its kept ids, whatever their class, are in its own part, never in
+		// its reservation.
+		return len(e) - len(rec.Name) - len(rec.Profile) - len(rec.History) - links - len(rec.Kept)
 	}
 	return 0
 }
@@ -255,6 +258,14 @@ func compareRaw(t *testing.T, m *Manager, pt []byte, err error, w int64) {
 	if (err == nil) != (rerr == nil) {
 		t.Errorf("write %d: raw error %v, reference error %v", w, err, rerr)
 		return
+	}
+	if err == nil {
+		// §3.4.2 RK14 step 2: a connection's kept ids count at their
+		// largest, as if stored, in its own part.
+		mbs := m.keptMailboxNames()
+		for c, p := range m.st.Connections {
+			ref.contact[c] += keptGrowth(p, mbs)
+		}
 	}
 	if err == nil && !reflect.DeepEqual(m.acct.measured, ref) {
 		t.Errorf("write %d: raw %+v\nreference %+v", w, m.acct.measured, ref)

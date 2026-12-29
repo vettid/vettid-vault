@@ -458,7 +458,7 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 		if !m.leaveForRedelivery(leftRule{request: id}, r.Peer.ID, true, now) {
 			return ackAfterFlush
 		}
-		return noAck
+		return openApproved
 	}
 	m.audit(now, "unapproved_peer", "")
 	return ackAfterFlush

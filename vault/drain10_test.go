@@ -190,8 +190,8 @@ func TestAdoptedMessageKeepsItsObligation(t *testing.T) {
 		live := &multiCollector{parts: []*collectPart{gone, main}, from: map[string]*collectPart{"01G": gone}, now: m.now,
 			held: []heldMsg{{msg: Message{MsgID: "01G"}, part: gone, at: now}}}
 		m.collector = live
-		m.noteObl(Message{MsgID: "01G", DepositedAt: now.Format(time.RFC3339Nano)}, "left-mb")
-		m.noteObl(Message{MsgID: "01R", DepositedAt: now.Format(time.RFC3339Nano)}, "left-mb")
+		m.noteObl(Message{MsgID: "01G", DepositedAt: now.Format(time.RFC3339Nano)}, "left-mb", true)
+		m.noteObl(Message{MsgID: "01R", DepositedAt: now.Format(time.RFC3339Nano)}, "left-mb", true)
 		m.sweepObligations(live, now)
 		if _, ok := m.obls["01G"]; !ok {
 			t.Fatal("the adopted message's obligation was retired while its bytes are held")

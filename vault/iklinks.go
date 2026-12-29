@@ -867,9 +867,11 @@ func (m *Manager) notDelivered(e *OutboxEntry, reason string, now time.Time) {
 	// it, as it may have arrived (lead, #7906).
 	quiet := reason == "undelivered_removed" && m.removingOwn && !NoticeOwnRemoval || e.Unconfirmed
 	kind := NoticeNotDelivered
-	if reason == "undelivered_window" || e.Resend {
+	if reason == "undelivered_window" || e.Resend || e.RelayHeld && e.Tried {
 		// (0.100.4 §8.3) An entry sent back by the peer's notice is told
-		// only that it may not have been delivered, whatever ends it.
+		// only that it may not have been delivered, whatever ends it;
+		// (0.100.32, RK14 "Deposits sent again") so is a held entry
+		// already tried, which an earlier attempt may have delivered.
 		kind = NoticeUnconfirmed
 	}
 	var tell *outcomeNotice

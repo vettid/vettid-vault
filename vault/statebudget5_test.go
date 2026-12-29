@@ -71,11 +71,11 @@ func TestStateWithdrawalWaitsBehindHeldBack(t *testing.T) {
 	p := d.m.st.Connections[td.peer.ID]
 	in := &envelope.Inner{ID: "w1", Type: "data.revoked", Body: []byte(`{"grant_id":"g-new"}`)}
 	d.m.heldBack = map[string]heldBackEntry{p.ID: {id: "held", until: d.m.now().Add(time.Minute)}}
-	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp != noAck {
-		t.Fatalf("behind a held-back message: %v %v, want noAck", disp, done)
+	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp != openBehindHeld {
+		t.Fatalf("behind a held-back message: %v %v, want openBehindHeld", disp, done)
 	}
 	d.m.heldBack = nil
-	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp == noAck {
+	if disp, done := d.m.gateIn(p, in, d.m.registry["data.revoked"], make([]byte, 200), false, d.m.now()); !done || disp.leftOpen() {
 		t.Fatalf("with nothing held back: %v %v, want a drop", disp, done)
 	}
 }

@@ -482,6 +482,13 @@ func TestR29MalformedRekeyOtherEpochChangesNothing(t *testing.T) {
 	state := func() []byte {
 		c := *f.p(0)
 		c.Sessions = handshake.KeyringState{} // its receive count moves with any message opened
+		kept := map[string]*KeptID{}
+		for id, k := range c.DedupeKept {
+			x := *k
+			x.In = nil // a tick lets a msg_id go once last_msg_id passes it (RK14 step 2)
+			kept[id] = &x
+		}
+		c.DedupeKept = kept
 		j, _ := json.Marshal(&c)
 		return j
 	}

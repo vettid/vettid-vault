@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 )
@@ -139,7 +140,7 @@ func (m *Manager) drainNote(msg Message, mb string, processed bool) {
 		m.oblDone(msg.MsgID)
 		return
 	}
-	m.noteObl(msg, mb)
+	m.noteObl(msg, mb, true)
 	m.s9Note(msg, false)
 	if m.unlockDrain || depositedAfter(msg, m.drainT()) {
 		return
@@ -157,13 +158,22 @@ func (m *Manager) drainNote(msg Message, mb string, processed bool) {
 type obligation struct {
 	dep, seen time.Time
 	mailbox   string
+	// last: when the relay last gave it again (mailboxHeldOpen).
+	last time.Time
+	// why: the reason it was last left open (openReasons), or 0.
+	why disposition
 }
 
 // leftRule is the rule of this specification that leaves a message
 // unacked for redelivery (0.100.7 §12.2 "Handled"): an open handshake
 // answer awaiting its hs.fin (§6.3), or a pending request after the
-// member's own approval (§6.4).
-type leftRule struct{ answer, request string }
+// member's own approval (§6.4). epoch: the answer is to an existing
+// connection's rekey or reconnect, the one kind "A mailbox held open"
+// (§3.4.2 RK14 step 1) bounds.
+type leftRule struct {
+	answer, request string
+	epoch           bool
+}
 
 // LeftUnackedCap is the most distinct relay IDs left unacked per open
 // answer or pending request (0.100.7 §12.2 "A cap on left-unacked
@@ -171,8 +181,12 @@ type leftRule struct{ answer, request string }
 const LeftUnackedCap = 32
 
 // noteObl records an outstanding collected message. With m.mu held.
-func (m *Manager) noteObl(msg Message, mb string) {
-	if _, ok := m.obls[msg.MsgID]; ok {
+func (m *Manager) noteObl(msg Message, mb string, given bool) {
+	if o, ok := m.obls[msg.MsgID]; ok {
+		if given {
+			o.last = m.now() // the relay gave it again
+			m.obls[msg.MsgID] = o
+		}
 		return
 	}
 	if m.obls == nil {
@@ -206,6 +220,16 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 		return true
 	}
 	ids := m.leftIDs[r]
+	if r.epoch && m.openTooLong(m.collectedFrom()) {
+		// §3.4.2 RK14 step 1, "A mailbox held open": past OpenLimit of
+		// messages left open without a settled collect, none of an existing
+		// connection's under a new epoch before its hs.fin is left open, one
+		// left open before included when it comes again; acked and dropped.
+		// (An approved request and a first contact are bounded on their
+		// own, §6.4.)
+		m.heldOpenDropped(peer, conn, now)
+		return false
+	}
 	if !ids[id] && len(ids) >= LeftUnackedCap {
 		at := m.now() // the cap is full: expiry judged at this admission, not at the batch's start
 		for other := range ids {
@@ -230,6 +254,29 @@ func (m *Manager) leaveForRedelivery(r leftRule, peer string, conn bool, now tim
 	}
 	ids[id], m.leftFor[id] = true, r
 	return true
+}
+
+// heldOpenDropped audits a drop by "A mailbox held open", thinned as
+// capDropped's: at the 1st, 2nd, 4th, 8th ... of a peer's in this unlock.
+func (m *Manager) heldOpenDropped(peer string, conn bool, now time.Time) {
+	if m.heldOpenDrops == nil {
+		m.heldOpenDrops = map[string]int{}
+	}
+	m.heldOpenDrops[peer]++
+	if n := m.heldOpenDrops[peer]; n&(n-1) == 0 {
+		m.auditPeer(now, "held_open", peer, strconv.Itoa(n), conn)
+	}
+}
+
+// noteWhy records why message id, just left open, was (mailboxHeldOpen).
+func (m *Manager) noteWhy(id string, d disposition) {
+	if _, named := openReasons[d]; !named && strictOpenReasons {
+		panic(fmt.Sprintf("vault: message %s left open with no named reason (%d)", id, d))
+	}
+	if o, ok := m.obls[id]; ok {
+		o.why = d
+		m.obls[id] = o
+	}
 }
 
 // capDropped audits a message dropped past the cap: drop.unacked_cap for
@@ -552,7 +599,7 @@ func (m *Manager) drainKeep(c Collector) {
 	}
 	if m.unlockDrain {
 		for _, k := range mc.heldMsgs() {
-			m.noteObl(k.msg, k.mailbox)
+			m.noteObl(k.msg, k.mailbox, false) // held since its collect: not given again
 			m.s9Note(k.msg, false)
 		}
 		for mb, at := range mc.shortStarts() {
@@ -573,8 +620,8 @@ func (m *Manager) drainKeep(c Collector) {
 		m.noteShort(mb, at)
 	}
 	for _, k := range mc.heldMsgs() {
-		m.noteObl(k.msg, k.mailbox)
-		m.s9Note(k.msg, false) // S9's boundary owes them too
+		m.noteObl(k.msg, k.mailbox, false) // held since its collect: not given again
+		m.s9Note(k.msg, false)             // S9's boundary owes them too
 	}
 	for _, id := range mc.heldBy(m.drainT()) {
 		if m.drainOwed == nil {

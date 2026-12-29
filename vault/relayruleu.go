@@ -14,7 +14,7 @@ import (
 	"github.com/vettid/vettid-vault/vms/suite"
 )
 
-// Rule U, a relay.address.update (VAULT-MESSAGING 0.90.4 §3.4.1), with
+// Rule U, a relay.address.update (VAULT-MESSAGING 0.90.6 §3.4.1), with
 // §3.4.2 RK5 (the update's identity links, applied first, and the ik
 // requirement) and RK6 (the vault's own reconnects at a follow). Only with
 // Options.RelayKeyRotation; without it hAddressUpdate refuses every update
@@ -73,19 +73,16 @@ type RelayRestart struct {
 // updateParseRefuses is rule U's parse-time refusal ("When it is refused",
 // "Precedence"): a fault in a link's form or the chain's count, in an
 // otherwise well-formed body, is refused relay_unlinked before acceptFrom
-// step 1, and no link is checked or kept. A resend with the same inner id
-// is not audited again (§8.2). It reports whether the update was refused.
+// step 1, and no link is checked or kept. It leaves no mark (§7.5: it is
+// refused before the bucket and the door, and a copy, refused again,
+// changes nothing); its audit rows are thinned (refuseRepeated). It
+// reports whether the update was refused.
 func (m *Manager) updateParseRefuses(p *Peer, in *envelope.Inner, now time.Time) bool {
 	_, err := peerwire.ParseAddressUpdate(in.Body)
 	if err == nil || !errors.Is(err, handshake.ErrRelayLink) {
 		return false
 	}
-	key := p.ID + "|" + in.ID
-	if _, dup := m.st.SeenInner[key]; dup {
-		return true
-	}
-	m.st.SeenInner[key] = now
-	m.refusePeerKey(p, "relay_unlinked", now)
+	m.refuseRepeated(p, "relay_unlinked", now)
 	return true
 }
 
@@ -437,8 +434,9 @@ func updateIKOK(ik, signer []byte, rots []*handshake.Rotation) bool {
 // and the spec should confirm them.
 //
 // §3.4.2 RK14: a deposit held for mailbox_unknown (at old or an earlier
-// mailbox) moves too, sealed again with a fresh ts and seq, and the hold's
-// episode ends.
+// mailbox) moves too, sealed again with a new seq (a fresh ts if it was
+// never tried, its kept ts if it was; readdress), and the hold's episode
+// ends.
 func (m *Manager) readdressQueued(p *Peer, old PeerRelay, now time.Time) {
 	fresh := false
 	for _, e := range m.st.Outbox {

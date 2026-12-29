@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"strings"
 	"time"
 
 	"github.com/vettid/vettid-vault/vms/envelope"
@@ -162,7 +163,7 @@ type gateVerdict int
 
 const (
 	gateAdmit  gateVerdict = iota
-	gateLater              // only what was taken in since the last write refuses: noAck, it comes again
+	gateLater              // only what was taken in since the last write refuses: left open, it comes again
 	gateRefuse             // past the limit or the quarter: refused, nothing left
 )
 
@@ -174,6 +175,11 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}
 	n := m.stateInCost(raw)
+	if te := m.registry[in.Type]; p.Kind == KindConnection && keptRecord && (te == nil || !te.spec.Ephemeral) {
+		kc := keptClassOf(in.Type, class)
+		m.gateKept, m.gateKeptSet = kc, true // its kept id gets the class decided here
+		n += m.keptCostOf(in.ID, kc)         // §3.4.2 RK14 step 2: its kept id, at its largest, through the door its message passes
+	}
 	if in.Type == "message.send" {
 		n += OutcomeMessageBytes // (0.101.4 §8.3) what its outcome adds later is counted now
 	}
@@ -346,6 +352,9 @@ func (m *Manager) gateKeepMark(peer, key string) {
 	ks := append(m.st.KeepMarks[peer], key)
 	for len(ks) > gateKeepMarks {
 		delete(m.st.SeenInner, ks[0])
+		if c, id, ok := strings.Cut(ks[0], "|"); ok && m.st.Connections[c] != nil {
+			delete(m.st.Connections[c].DedupeKept, id) // §3.4.2 RK14 step 2: within the same bound (safe to run twice)
+		}
 		if cr, ok := m.st.Responses[ks[0]]; ok {
 			wipeKept(cr)
 			delete(m.st.Responses, ks[0])
@@ -372,7 +381,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 			if p.Kind == KindConnection {
 				m.bucketRefund(p.ID, in.Type, inboundUpkeep(in.Type, te != nil))
 			}
-			return noAck, true
+			return openBehindHeld, true
 		}
 		if !m.withdrawMatches(p, in, now) {
 			// §7.5: a withdrawal of nothing stored is dropped and leaves
@@ -390,9 +399,19 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if p.Kind == KindConnection && !eph {
 			m.bucketRefund(p.ID, in.Type, inboundUpkeep(in.Type, te != nil))
 		}
-		return noAck, true
+		return openBehindHeld, true
 	}
 	v, _, conv := m.stateGate(p, in, raw, req, answer)
+	estimate := false // refused on the estimate alone: the measured part has room
+	if v == gateLater && (eph || m.openTooLong(m.collectedFrom())) {
+		// §8.2 "Why a message is left open": an ephemeral message is never
+		// held back for room (it has no outcome to tell, and its sender
+		// sends again if it still matters); nor, past "A mailbox held
+		// open"'s limit, any other (§3.4.2 RK14 step 1): refused for room
+		// now, its sender told. The measured part has room: no "full"
+		// notice, and none at all for an ephemeral one.
+		v, estimate = gateRefuse, true
+	}
 	if e, ok := m.heldBack[p.ID]; ok && e.id == in.ID && v != gateLater {
 		delete(m.heldBack, p.ID) // the one held back is decided: in, or refused
 	}
@@ -406,7 +425,7 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		if !eph {
 			m.heldBackMark(p, in, now) // a durable one: the later ones wait behind it
 		}
-		return noAck, true
+		return openForRoom, true
 	}
 	if m.stateBehind {
 		// While writes fail, a drop is acked only after a write has
@@ -417,6 +436,17 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 	case p.Kind == KindConnection:
 		if !eph {
 			m.sendRefused(p, in, now) // 0.101.4 §8.3: the sender's vault is told
+		}
+		if estimate {
+			// Not full: only what this write took says no. No mark, a
+			// thinned drop.full row, no "full" notice (§7.5).
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
+			if m.auditThinned(p.ID + "|full_estimate") {
+				m.auditRef(now, "full", p.ID, in.ID)
+			}
+			break
 		}
 		if m.stateFull(p, in.ID, in.TS, conv, now) {
 			return ackAfterFlush, true // a new notice: acked after the write that holds it

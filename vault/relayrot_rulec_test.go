@@ -320,6 +320,19 @@ func TestRuleCRelayOwnDeviceConflict(t *testing.T) {
 	if got := d.audits("drop.peer_key"); len(got) != 2 {
 		t.Fatalf("the resend was audited again: %+v", got)
 	}
+	// (0.101.8) The refusal leaves no inner mark, nor a kept id: its copy is
+	// refused again, which changes nothing.
+	d.m.mu.Lock()
+	_, marked := d.m.st.SeenInner[p.ID+"|"+conflictID]
+	kept := p.DedupeKept[conflictID] != nil
+	d.m.mu.Unlock()
+	if marked || kept {
+		t.Fatalf("rule C's refusal left a mark (%v) or a kept id (%v)", marked, kept)
+	}
+	// The copy is refused again by the conflict it made, which stays.
+	if p.RelayConflict != c || suite.EqualPublic(p.Relay.PK, rkPub(kb)) {
+		t.Fatal("the refused successor's copy changed the device's relay or its conflict")
+	}
 	// A volatile request's answer (pending.list) is not sent either.
 	deposits = d.depositsTo(p.Relay.Mailbox)
 	if err := d.send("pending.list", []byte(`{}`)); err != nil {

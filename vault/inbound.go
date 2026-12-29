@@ -63,9 +63,34 @@ type disposition int
 const (
 	ackAfterFlush disposition = iota // durable: ack once the batch is flushed
 	ackNow                           // ephemeral: ack after handling
-	noAck                            // leave for redelivery (inactive epoch)
-	deferAck                         // as noAck, but processed for the unlock's drain (a rule-T deferral)
+	// The reasons a message is left open, unacked for redelivery (§8.2
+	// "Why a message is left open"): each its own disposition, so that every
+	// return that leaves one names its reason (openReasons).
+	openNewEpoch     // an existing connection's message in a new epoch before its hs.fin
+	openFirstContact // a first contact's (or device's) message before its hs.fin
+	openApproved     // an approved request's message before the peer's connection.approved
+	openForRoom      // a durable message held back for room, until the next write
+	openBehindHeld   // behind a message of its sender held back for room, in order
+	openHoldRoom     // a device's or agent's request with no room to be held, until the next write
+	openRuleT        // §3.4.1 rule T: a relay.token.issued deferred (processed for the unlock's drain)
+	openEnd          // not a disposition: the end of the reasons (a new one goes above it)
 )
+
+// leftOpen reports whether d leaves the message unacked for redelivery:
+// any disposition but the two acks, so that one declared past openEnd is
+// left open too, and unnamed (noteWhy).
+func (d disposition) leftOpen() bool { return d != ackAfterFlush && d != ackNow }
+
+// strictOpenReasons: a message left open with no named reason panics
+// (tests set it).
+var strictOpenReasons bool
+
+// openReasons names each reason a message is left open, as §8.2's table
+// does (TestOpenReasonsAreTheTable).
+var openReasons = map[disposition]string{
+	openNewEpoch: "new_epoch", openFirstContact: "first_contact", openApproved: "approved_request",
+	openForRoom: "held_for_room", openBehindHeld: "behind_held", openHoldRoom: "hold_room", openRuleT: "rule_t",
+}
 
 // The unlock's drain (0.100.6 §12.2): t is the unlock plus DrainSkew (the
 // skew RELAY-PROTOCOL §4.1 allows); a mailbox's drain point is its first
@@ -469,6 +494,7 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 		return 0, nil // a hand-off's batch replaced the collector: the next step takes the new one
 	}
 	m.collecting = c
+	m.loneStart = m.now() // the start of this collect (a settled collect's, §3.4.2 RK14 step 1)
 	m.mu.Unlock()
 	msgs, err := c.Next(ctx)
 	if collectsCurrent(c) {
@@ -777,12 +803,18 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		case ackNow:
 			ephemeral = append(ephemeral, msg.MsgID)
 			processed[i] = true
-		case noAck, deferAck:
+		default: // left open (leftOpen)
 			if m.st != nil {
 				delete(m.st.SeenMsgIDs, msg.MsgID) // process it again on redelivery
 			}
 		}
-		m.drainNote(msg, mb, processed[i] || d == deferAck)
+		m.drainNote(msg, mb, processed[i] || d == openRuleT)
+		if d == openRuleT {
+			m.noteObl(msg, mb, true) // processed for the unlock's drain, open for "A mailbox held open"'s clock
+		}
+		if d.leftOpen() {
+			m.noteWhy(msg.MsgID, d)
+		}
 		if m.locked {
 			m.msgMailbox, m.msgPolled = "", ""
 			return ErrSplitBrain
@@ -1099,8 +1131,11 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 
 // dispatch handles a decrypted session-mode message from principal p.
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
-	defer func() { m.stateNoCache, m.gateKeepPast, m.gateCharge, m.gateChargeGrownOnly = false, false, 0, false }() // §7.5: set for this message only
-	keepMark := false                                                                                               // §7.5: the request was held or handed to its handler
+	defer func() {
+		m.stateNoCache, m.gateKeepPast, m.gateCharge, m.gateChargeGrownOnly = false, false, 0, false // §7.5: set for this message only
+		m.gateKept, m.gateKeptSet = 0, false
+	}()
+	keepMark := false // §7.5: the request was held or handed to its handler
 	m.msgSender = sender
 	defer func() { m.msgSender = nil }()
 	if m.opt.RelayKeyRotation && in.Type == peerwire.TypeRelayAddressUpdate && m.updateParseRefuses(p, in, now) {
@@ -1155,7 +1190,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		return ackAfterFlush // §3.4.1 acceptFrom step 4, Table A: an earlier key after its cut-off
 	}
 	if m.ruleTDefers(p, in, now) {
-		return deferAck // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
+		return openRuleT // §3.4.1 rule T: a relay.token.issued from a mailbox not yet known, deferred
 	}
 	if m.beforeAccept(p, ep, in, now) {
 		return ackAfterFlush
@@ -1310,7 +1345,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// mark, no kept answer (a copy runs it again, which changes nothing).
 	volatile = volatile || te != nil && te.spec.Request && in.Re == "" && p.Kind != KindConnection && stateReadOnly[in.Type]
 	if !eph {
-		if _, dup := m.st.SeenInner[key]; dup || m.tellDeduped(p, in.ID, now) {
+		if m.seenDup(p, key, in.ID, now) {
 			if m.msgID != "" {
 				delete(m.st.SeenMsgIDs, m.msgID) // §7.5: a copy keeps no relay mark of its own
 			}
@@ -1320,6 +1355,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// the answer sent again takes from the bucket of the copy's
 			// class; with none left it is not sent (the copy was handled
 			// already: nothing is lost). A copy not answered takes nothing.
+			if !volatile {
+				m.noteKept(p, in.ID, in.Type, true, now) // §3.4.2 RK14 step 2: a copy dropped, whatever its answer
+			}
 			if cr, ok := m.st.Responses[key]; ok {
 				if p.Kind == KindConnection && !m.bucketTake(p.ID, in.Type, inboundUpkeep(in.Type, te != nil), now) {
 					m.auditRef(now, "rate_limited", p.ID, in.ID)
@@ -1347,8 +1385,19 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			return d
 		}
 		if !volatile {
-			m.st.SeenInner[key] = now
-			m.noteAbove(key) // §3.4.2 RK14 step 2: kept for the dedupe after the telling
+			m.markSeen(p, key, in.ID, in.Type, now) // with §3.4.2 RK14 step 2's dedupe
+			if m.gateKeepPast && p.Kind == KindConnection {
+				// §7.5: a connection's keep request past the quarter: its
+				// mark is one of the bounded ones from here on, whether or
+				// not its handler is reached (a withdrawal with the
+				// credential not ready). A device's or agent's is taken
+				// before its handler (below): one refused or held before
+				// it leaves no mark at all.
+				m.gateKeepMark(p.ID, key)
+				if m.msgID != "" {
+					delete(m.st.SeenMsgIDs, m.msgID) // its inner mark, bounded, is its dedupe; no relay mark beside it
+				}
+			}
 
 			if p.Kind != KindConnection {
 				// §7.5: a device's or an agent's request refused before
@@ -1538,6 +1587,9 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// held size, whatever its type's class; no room, or 8 held:
 			// limit, and nothing is left.
 			v := m.holdRoom(p, in)
+			if v == holdLater && m.openTooLong(m.collectedFrom()) {
+				v = holdFull // past "A mailbox held open"'s limit: refused for room now (§8.2)
+			}
 			if v != holdOK && p.Kind == KindAgent {
 				for _, f := range m.features {
 					if r, ok := f.(ReferralReturner); ok {
@@ -1548,7 +1600,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			switch v {
 			case holdLater:
 				m.heldBackMark(p, in, now)
-				return noAck
+				return openHoldRoom
 			case holdFull:
 				m.stateNoCache = true
 				m.respondErrorBody(p, in, rkey, "limit", "", limitBody("storage", m.stateLimit(), -1), now)
@@ -1567,8 +1619,8 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	}
 	handled = true
 	keepMark = true
-	if m.gateKeepPast && !volatile {
-		m.gateKeepMark(p.ID, key) // §7.5: a keep request past the quarter: its mark is one of the bounded ones
+	if m.gateKeepPast && !volatile && p.Kind != KindConnection {
+		m.gateKeepMark(p.ID, key) // §7.5: a device's or agent's keep request past its quarter, handed to its handler
 		if m.msgID != "" {
 			delete(m.st.SeenMsgIDs, m.msgID) // its inner mark, bounded, is its dedupe; no relay mark beside it
 		}
@@ -1912,6 +1964,10 @@ func (m *Manager) auditPeer(now time.Time, event, peer, ref string, conn bool) {
 // prune drops expired dedupe, response-cache and ephemeral entries.
 func (m *Manager) prune() {
 	now := m.now()
+	// §3.4.2 RK14 step 2: the record begins with what §8.2 holds, before
+	// §8.2's first prune can forget any of it (the first write after an
+	// upgrade, at the unlock).
+	m.keptStart(now)
 	for k, t := range m.st.SeenMsgIDs {
 		if now.Sub(t) > DedupeRetention {
 			delete(m.st.SeenMsgIDs, k)

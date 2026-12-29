@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-vault/vms/attwire"
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/peerwire"
@@ -219,8 +220,9 @@ func openEntry(t *testing.T, m *Manager, c string, e *OutboxEntry) *envelope.Inn
 }
 
 // Refused at a mailbox the vault has already followed the peer away from:
-// re-addressed at once, sealed fresh; no hold. One on its own token (the
-// passed mailbox's) ends instead.
+// re-addressed at once, sealed again, (0.100.32) with its kept ts since it
+// was tried; no hold. One on its own token (the passed mailbox's) ends
+// instead.
 func TestRK14RefusedAfterAFollow(t *testing.T) {
 	fx, c, mb := heldFx(t)
 	e := send(t, fx, c, "test.note")
@@ -230,15 +232,15 @@ func TestRK14RefusedAfterAFollow(t *testing.T) {
 		p := m.peer(c)
 		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
 		e.Tried = true
-		if !m.muRefused(p, e, "", m.now()) || e.Done || !e.RelayHeld || p.RelayHold != nil || e.Tried {
-			t.Fatal("not held for the drain's re-address, or an episode started")
+		if !m.muRefused(p, e, "", m.now()) || e.Done || !e.RelayHeld || p.RelayHold != nil || !e.Tried {
+			t.Fatal("not held for the drain's re-address, an episode started, or no longer tried")
 		}
 	})
 	fx.setClk(fx.clk.Add(time.Hour))
 	fx.drain()
 	fx.do(func(m *Manager) {
-		if e.RelayHeld || e.Mailbox != "newer-mailbox" || e.Held != nil || !openEntry(t, m, c, e).TS.After(ts) {
-			t.Fatal("not re-addressed and sealed fresh by the drain")
+		if in := openEntry(t, m, c, e); e.RelayHeld || e.Mailbox != "newer-mailbox" || e.Held != nil || !in.TS.Equal(ts) || !e.Tried {
+			t.Fatal("not re-addressed by the drain, with its kept ts, still tried")
 		}
 		p := m.peer(c)
 		own := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("x"), Type: "message", Token: "own-token"}
@@ -537,18 +539,20 @@ func TestRK14OverUpdateEndsResends(t *testing.T) {
 	})
 }
 
-// A refusal clears Tried (mailbox_unknown proves the relay never stored
-// it), so the re-addressed copy takes a fresh ts.
-func TestRK14RefusalClearsTried(t *testing.T) {
-	fx, c, mb := heldFx(t)
-	e := send(t, fx, c, "test.note")
-	fx.do(func(m *Manager) {
-		e.Tried = true
-		m.muRefused(m.peer(c), e, "", m.now())
-		if e.Tried || !e.RelayHeld || e.Mailbox != mb {
-			t.Fatal("the refusal did not clear Tried")
-		}
-	})
+// (0.100.32) A refusal keeps Tried: mailbox_unknown shows only that the
+// relay did not store that attempt, and an earlier one may have reached it.
+func TestRK14RefusalKeepsTried(t *testing.T) {
+	for _, tried := range []bool{false, true} {
+		fx, c, mb := heldFx(t)
+		e := send(t, fx, c, "test.note")
+		fx.do(func(m *Manager) {
+			e.Tried = tried
+			m.muRefused(m.peer(c), e, "", m.now())
+			if e.Tried != tried || !e.RelayHeld || e.Mailbox != mb {
+				t.Fatalf("tried %v: the refusal changed Tried, or did not hold it", tried)
+			}
+		})
+	}
 }
 
 // A held entry at a mailbox older than the one just passed moves too.
@@ -608,20 +612,126 @@ func TestRK14CarriedHandshakeDiscards(t *testing.T) {
 	})
 }
 
-// A deposit refused at a passed mailbox, re-addressed at once, is treated
-// as not tried (a fresh ts).
-func TestRK14RefusedAfterAFollowNotTried(t *testing.T) {
+// (0.100.32) A deposit refused at a passed mailbox, re-addressed at once,
+// keeps Tried: one never tried is sealed again with a fresh ts, one tried
+// keeps its ts and gets a new seq.
+func TestRK14RefusedAfterAFollowKeepsTried(t *testing.T) {
+	for _, tried := range []bool{false, true} {
+		fx, c, _ := heldFx(t)
+		e := send(t, fx, c, "test.note")
+		fx.do(func(m *Manager) {
+			in := openEntry(t, m, c, e)
+			ts, seq := in.TS, in.Seq
+			fx.setClk(fx.clk.Add(time.Hour))
+			p := m.peer(c)
+			p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+			e.Tried = tried
+			m.readdress(p, e, true, m.now())
+			m.sealHeld(p)
+			if e.Tried != tried {
+				t.Fatalf("tried %v: the re-address changed Tried", tried)
+			}
+			got := openEntry(t, m, c, e)
+			if got.ID != in.ID || got.Seq == seq || got.TS.Equal(ts) == !tried {
+				t.Fatalf("tried %v: id kept %v, seq %d (was %d), ts %v (was %v)", tried, got.ID == in.ID, got.Seq, seq, got.TS, ts)
+			}
+		})
+	}
+}
+
+// (0.100.32) A held entry already tried ends by §8.3 case 2 once its ts is
+// 16 days old, at housekeeping, held: undelivered_window, told only that
+// it may not have been delivered. One never tried stays held.
+func TestRK14HeldTriedEndsAtSixteenDays(t *testing.T) {
+	for _, tried := range []bool{false, true} {
+		fx, c, _ := heldFx(t)
+		e := send(t, fx, c, "test.note")
+		fx.do(func(m *Manager) { e.Tried = tried })
+		fx.drain()
+		var ts time.Time
+		fx.do(func(m *Manager) {
+			if !e.RelayHeld || e.Tried != tried {
+				t.Fatalf("tried %v: setup: not held as it was", tried)
+			}
+			ts = openEntry(t, m, c, e).TS
+			m.heldTried(ts.Add(envelope.MaxDurableAge))
+			if e.Done {
+				t.Fatal("ended at 16 days, not past them")
+			}
+			m.housekeeping(ts.Add(envelope.MaxDurableAge + time.Second))
+			if e.Done != tried || tried && !auditedIn(m, "undelivered_window") {
+				t.Fatalf("tried %v: done %v at 16 days", tried, e.Done)
+			}
+		})
+		if tried {
+			kinds := map[string]int{}
+			fx.do(func(m *Manager) {
+				for _, a := range fx.sink.got {
+					kinds[a.Kind]++
+				}
+			})
+			if kinds[NoticeUnconfirmed] == 0 || kinds[NoticeNotDelivered] != 0 {
+				t.Fatalf("told %v", kinds)
+			}
+		}
+	}
+}
+
+// (0.100.32) At the hold's limit, or with the connection, a held entry
+// already tried is told only that it may not have been delivered; one
+// never tried that it was not.
+func TestRK14HeldTriedToldUnconfirmed(t *testing.T) {
+	for _, end := range []string{"limit", "removed"} {
+		for _, tried := range []bool{false, true} {
+			fx, c, _ := heldFx(t)
+			e := send(t, fx, c, "test.note")
+			fx.do(func(m *Manager) { e.Tried = tried })
+			fx.drain()
+			fx.do(func(m *Manager) {
+				p := m.peer(c)
+				switch end {
+				case "limit":
+					m.rk14Tick(p, p.RelayHold.Since.Add(m.opt.scale(HoldLimit)))
+				case "removed":
+					m.removePeer(p, "", m.now())
+				}
+				if !e.Done {
+					t.Fatalf("%s, tried %v: not ended", end, tried)
+				}
+			})
+			kinds := map[string]int{}
+			fx.do(func(m *Manager) {
+				for _, a := range fx.sink.got {
+					kinds[a.Kind]++
+				}
+			})
+			want, not := NoticeNotDelivered, NoticeUnconfirmed
+			if tried {
+				want, not = NoticeUnconfirmed, NoticeNotDelivered
+			}
+			if kinds[want] == 0 || kinds[not] != 0 {
+				t.Fatalf("%s, tried %v: told %v", end, tried, kinds)
+			}
+		}
+	}
+}
+
+// (0.100.32) After an unclean end, a held entry never tried stays untried
+// (it was not sent while held); one not held is marked tried.
+func TestRK14HeldUntriedAfterAnUncleanEnd(t *testing.T) {
 	fx, c, _ := heldFx(t)
 	e := send(t, fx, c, "test.note")
+	st := &State{}
 	fx.do(func(m *Manager) {
-		p := m.peer(c)
-		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
-		e.Tried = true
-		m.readdress(p, e, true, m.now())
-		if e.Tried {
-			t.Fatal("a re-addressed refused deposit kept Tried")
+		st.Outbox = []*OutboxEntry{
+			{ID: "held", Op: OpDeposit, RelayHeld: true, Payload: e.Payload}, // a real session-mode payload
+			{ID: "sent", Op: OpDeposit, Payload: e.Payload},
 		}
 	})
+	st.init()
+	if st.Outbox[0].Tried || !st.Outbox[1].Tried {
+		t.Fatalf("held tried %v, not held tried %v", st.Outbox[0].Tried, st.Outbox[1].Tried)
+	}
 }
 
 // The limit through housekeeping, once: connection.changed at the end of
@@ -868,4 +978,102 @@ func TestRK14ReaddressNoSession(t *testing.T) {
 			t.Fatal("re-addressed with no session, not failed closed")
 		}
 	})
+}
+
+// (0.100.32) A message.attachment.deliver already tried, held and then
+// re-addressed at a follow, keeps its ts like any tried entry; its blob
+// was in the ended mailbox, so P answers missing, and the vault uploads it
+// again (§10.5.1 "Delivery to the peer", RK14 "Deposits sent again").
+func TestRK14ReaddressedAttachmentAnsweredMissing(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	view := attwire.PeerViewJSON(&attwire.Blob{ID: "b-old", Key: make([]byte, 32), Size: 10, Mime: attwire.MimeJPEG},
+		time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC), "photo", 10, 4, 4, []byte{1})
+	e := send(t, fx, c, TypeAttDeliver)
+	var a *AttEntry
+	var ts time.Time
+	fx.do(func(m *Manager) {
+		// Its body: the attachment's view (send queued an empty one).
+		in := openEntry(t, m, c, e)
+		in.Body = []byte(`{"message_id":"` + att9bMsg + `","sent_at":"2026-12-01T00:00:00Z","attachment":` + string(view) + `}`)
+		raw, err := m.sealFor(m.peer(c), m.sessions[c].Current(), in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Payload, e.Tried = raw, true
+		ts = in.TS
+		a = &AttEntry{ID: att9bID, Conn: c, Msg: att9bMsg, Dir: DirOut, State: AttSending, CW: true, Size: 10,
+			Kind: "photo", Width: 4, Height: 4, SentAt: m.now().Add(-time.Hour), DeliverID: e.InnerID}
+		m.st.attach().Entries[att9bID] = a
+	})
+	fx.drain() // its retry meets mailbox_unknown: held, still tried
+	fx.setClk(fx.clk.Add(time.Hour))
+	follow(fx, c)
+	fx.do(func(m *Manager) {
+		if e.RelayHeld || !e.Tried || e.Held != nil {
+			t.Fatalf("not re-addressed and sealed: held %v tried %v", e.RelayHeld, e.Tried)
+		}
+		if got := openEntry(t, m, c, e); !got.TS.Equal(ts) {
+			t.Fatalf("ts %v, kept %v", got.TS, ts)
+		}
+		m.attMissing(c, att9bMsg, a, m.now()) // P's answer: the blob is gone with its old mailbox
+		if !a.Owed || !a.OwedMissing || a.State != AttSending {
+			t.Fatalf("not owed a fresh upload: %+v", a)
+		}
+	})
+}
+
+// (0.100.32) Past the limit, a refused entry already tried ends at once and
+// is told only that it may not have been delivered.
+func TestRK14PastLimitTriedToldUnconfirmed(t *testing.T) {
+	fx, c, mb := heldFx(t)
+	send(t, fx, c, "test.note")
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		m.rk14Tick(p, p.RelayHold.Since.Add(m.opt.scale(HoldLimit)))
+		e := &OutboxEntry{Op: OpDeposit, PeerID: c, RelayURL: p.Relay.URL, Mailbox: mb, Payload: []byte("x"), Type: "message", InnerID: "tried-after-limit", Tried: true}
+		m.queueDeposit(e, m.now())
+		m.muRefused(p, e, "", m.now())
+		if !e.Done {
+			t.Fatal("not ended")
+		}
+	})
+	kind := ""
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			if a.Ref == "tried-after-limit" {
+				kind = a.Kind
+			}
+		}
+	})
+	if kind != NoticeUnconfirmed {
+		t.Fatalf("told %q", kind)
+	}
+}
+
+// (0.100.32) A held entry already tried that cannot be read back at its
+// re-address ends, told only that it may not have been delivered.
+func TestRK14TriedUnreadableAtReaddress(t *testing.T) {
+	fx, c, _ := heldFx(t)
+	e := send(t, fx, c, "test.note")
+	fx.do(func(m *Manager) { e.Tried = true })
+	fx.drain()
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		e.Payload = []byte("unreadable")
+		p.Relay = PeerRelay{URL: p.Relay.URL, Mailbox: "newer-mailbox", PK: rkPub(rkKey(0x61))}
+		m.readdress(p, e, true, m.now())
+		if !e.Done || e.RelayHeld {
+			t.Fatal("not ended")
+		}
+	})
+	kinds := map[string]int{}
+	fx.do(func(m *Manager) {
+		for _, a := range fx.sink.got {
+			kinds[a.Kind]++
+		}
+	})
+	if kinds[NoticeUnconfirmed] == 0 || kinds[NoticeNotDelivered] != 0 {
+		t.Fatalf("told %v", kinds)
+	}
 }

@@ -176,7 +176,7 @@ func TestCapExpiryAtAdmission(t *testing.T) {
 			if !m.leaveForRedelivery(r, "p", true, start) {
 				t.Fatalf("setup: %s not left", id)
 			}
-			m.noteObl(Message{MsgID: id, DepositedAt: dep.Format(time.RFC3339Nano)}, "mb")
+			m.noteObl(Message{MsgID: id, DepositedAt: dep.Format(time.RFC3339Nano)}, "mb", true)
 		}
 		m.msgID = "c-over"
 		if m.leaveForRedelivery(r, "p", true, start) {

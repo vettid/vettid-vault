@@ -703,6 +703,29 @@ func (m *Manager) destroyedEpochMessage(p *Peer, meta *EpochMeta, in *envelope.I
 	m.suspendForkRef(p, "epoch", now)
 }
 
+// refuseRepeated is refusePeerKey for a refusal that leaves no mark, so
+// that its copies are refused again: audited at the 1st, then the 4th,
+// 8th, 16th ... of a peer's for that reason in this unlock (one copy a
+// lost ack brings again is not audited again, a flood only thinly).
+func (m *Manager) refuseRepeated(p *Peer, reason string, now time.Time) {
+	if !m.auditThinned(p.ID + "|" + reason) {
+		m.peerKeyRefusals++
+		return
+	}
+	m.refusePeerKey(p, reason, now)
+}
+
+// auditThinned counts one more of what k names in this unlock and reports
+// whether it is audited: the 1st, then the 4th, 8th, 16th ...
+func (m *Manager) auditThinned(k string) bool {
+	if m.refuseCounts == nil {
+		m.refuseCounts = map[string]int{}
+	}
+	m.refuseCounts[k]++
+	n := m.refuseCounts[k]
+	return n == 1 || n >= 4 && n&(n-1) == 0
+}
+
 // refusePeerKey refuses a message under §3.4.1 (acked, dropped, audited
 // drop.peer_key with the reason).
 func (m *Manager) refusePeerKey(p *Peer, reason string, now time.Time) {

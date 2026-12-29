@@ -109,74 +109,84 @@ func TestTellNotWithTheSwitchOff(t *testing.T) {
 	})
 }
 
-// The record of the ids processed above last_msg_id: kept per msg_id,
-// dropped when last_msg_id passes it, or when §8.2 forgets the key, and
-// never for a stopped mailbox.
-func TestTellAboveRecorded(t *testing.T) {
+// keptProcessed records inner id id from p as processed now, collected
+// from mailbox as msgID.
+func keptProcessed(m *Manager, p *Peer, id, mailbox, msgID string) {
+	m.msgID, m.msgMailbox = msgID, mailbox
+	m.markSeen(p, p.ID+"|"+id, id, "message.deliver", m.now())
+	m.msgID, m.msgMailbox = "", ""
+}
+
+// settledAll gives the current mailbox and every old one not told a
+// settled collect at at, with last_msg_id last: from then on none keeps an
+// id past its 16 days unless it is above last.
+func settledAll(m *Manager, at time.Time, last string) {
+	rs := []*MailboxCollect{&m.st.Relay.Collect}
+	for i := range m.st.Relay.Old {
+		if !m.st.Relay.Old[i].Collect.Told {
+			rs = append(rs, &m.st.Relay.Old[i].Collect)
+		}
+	}
+	for _, r := range rs {
+		r.Settled, r.LastMsgID = at, last
+	}
+}
+
+// The ids processed are recorded with their msg_id above last_msg_id;
+// past §8.2's 16 days, a settled collect that began after them drops one
+// last_msg_id has passed, and keeps one above it.
+func TestKeptAboveRecorded(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
+		p := m.peer(c)
 		r := &m.st.Relay.Collect
+		mb := m.st.Relay.Mailbox
 		a, b := ulidAt(t, m.now().Add(-2*time.Minute)), ulidAt(t, m.now().Add(-time.Minute))
 		r.LastMsgID = ""
-		for _, id := range []string{a, b} {
-			key := c + "|inner-" + id
-			m.st.SeenInner[key] = m.now()
-			m.msgID, m.msgMailbox = id, m.st.Relay.Mailbox
-			m.noteAbove(key)
+		keptProcessed(m, p, "inner-a", mb, a)
+		keptProcessed(m, p, "inner-b", mb, b)
+		if len(p.DedupeKept) != 2 || len(p.DedupeKept["inner-a"].In) != 1 || p.DedupeKept["inner-b"].In[0].MsgID != b {
+			t.Fatalf("recorded %+v", p.DedupeKept)
 		}
-		m.msgID, m.msgMailbox = "", ""
-		if len(r.Above) != 2 {
-			t.Fatalf("recorded %v", r.Above)
+		later := m.now().Add(SeenInnerRetention + time.Hour)
+		settledAll(m, later.Add(-time.Minute), a)
+		m.keptTicks(later)
+		if _, ok := p.DedupeKept["inner-a"]; ok {
+			t.Fatal("last_msg_id passed it and a settled collect began after its 16 days: still kept")
 		}
-		r.Done = []string{a}
-		r.advance()
-		if _, ok := r.Above[a]; ok || len(r.Above) != 1 {
-			t.Fatalf("last_msg_id passed it, still recorded: %v", r.Above)
-		}
-		delete(m.st.SeenInner, c+"|inner-"+b)
-		m.pruneAbove()
-		if len(r.Above) != 0 {
-			t.Fatalf("§8.2 forgot it, still recorded: %v", r.Above)
-		}
-		// Stopped before its telling was queued (mailbox_unknown before the
-		// second write): still recorded, for the telling to come.
-		r.Stopped = m.now()
-		late := ulidAt(t, m.now())
-		m.st.SeenInner[c+"|late"] = m.now()
-		m.msgID, m.msgMailbox = late, m.st.Relay.Mailbox
-		m.noteAbove(c + "|late")
-		m.msgID, m.msgMailbox = "", ""
-		if r.Above[late] != c+"|late" {
-			t.Fatalf("not recorded for a mailbox whose telling is still to come: %v", r.Above)
+		if k := p.DedupeKept["inner-b"]; k == nil || len(k.In) != 1 {
+			t.Fatal("above last_msg_id: dropped")
 		}
 	})
 }
 
 // (Review 1) A message processed after the telling was queued (a batch
 // already collected at the stop, or held back by the order of processing)
-// goes into the sending connection's hold, against the last_msg_id told;
-// one at or below it does not.
+// is kept by the sending connection's hold past §8.2's 16 days, until the
+// hold ends.
 func TestTellLateBatchJoinsTheHold(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.do(func(m *Manager) {
 		told := ulidAt(t, m.now().Add(-time.Hour))
 		mb := oldMailbox(m, told)
+		lastOld(m).Collect.Settled = m.now().Add(-2 * time.Hour)
 		m.queueTellings(m.now())
 		p := m.peer(c)
-		if len(p.TellDedupe) != 1 || len(p.TellDedupe[0].IDs) != 0 || p.TellDedupe[0].LastMsgID != told {
-			t.Fatalf("a hold for every connection, even with no ids yet: %+v", p.TellDedupe)
+		if len(p.TellDedupe) != 1 || p.TellDedupe[0].LastMsgID != told || !p.TellDedupe[0].Settled.Equal(lastOld(m).Collect.Settled) {
+			t.Fatalf("a hold for every connection, with the mailbox's settled collect: %+v", p.TellDedupe)
 		}
-		for i, id := range []string{ulidAt(t, m.now().Add(-2*time.Hour)), ulidAt(t, m.now())} {
-			lastOld(m).Collect.LastMsgID = id // noteCollected moving it on: the told one counts
-			m.msgID, m.msgMailbox = id, mb
-			m.noteAbove(fmt.Sprintf("%s|late-%d", c, i))
+		keptProcessed(m, p, "late-1", mb, ulidAt(t, m.now()))
+		// The other mailboxes keep it no longer.
+		settledAll(m, m.now().Add(SeenInnerRetention+24*time.Hour), ulidAt(t, m.now().Add(SeenInnerRetention+24*time.Hour)))
+		p.TellDedupe[0].Until = m.now().Add(30 * 24 * time.Hour)
+		m.keptTicks(m.now().Add(20 * 24 * time.Hour))
+		if !m.keptDup(p, "late-1", m.now()) {
+			t.Fatal("not deduped past §8.2's window while its hold lasts")
 		}
-		m.msgID, m.msgMailbox = "", ""
-		if !slices.Equal(p.TellDedupe[0].IDs, []string{"late-1"}) {
-			t.Fatalf("the late batch's ids: %v", p.TellDedupe[0].IDs)
-		}
-		if !m.tellDeduped(p, "late-1", m.now()) {
-			t.Fatal("not deduped")
+		m.tellTick(p, p.TellDedupe[0].Until)
+		m.keptTicks(m.now().Add(30 * 24 * time.Hour))
+		if m.keptDup(p, "late-1", m.now()) {
+			t.Fatal("still deduped after its hold ended")
 		}
 	})
 }
@@ -202,15 +212,16 @@ func TestTellOwedUntilItCanGo(t *testing.T) {
 		fx, c := keepFx(t)
 		fx.do(func(m *Manager) {
 			p := m.peer(c)
-			oldMailbox(m, "01J00000000000000000000009")
-			lastOld(m).Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|mine"}
-			m.st.SeenInner[c+"|mine"] = m.now()
+			mb := oldMailbox(m, "01J00000000000000000000009")
+			keptProcessed(m, p, "mine", mb, "01J0000000000000000000000A")
 			p.Fork = &ForkSuspension{} // suspended: nothing can be queued
 			m.queueTellings(m.now())
 			if len(sentTellings(t, m, c)) != 0 || len(p.TellDedupe) != 1 || p.TellDedupe[0].Telling != "" || p.TellDedupe[0].Owed.IsZero() {
 				t.Fatalf("not owed: %+v", p.TellDedupe)
 			}
-			if !m.tellDeduped(p, "mine", m.now()) {
+			settledAll(m, m.now().Add(SeenInnerRetention+time.Hour), "01J0000000000000000000000Z") // the others keep it no longer
+			m.keptTicks(m.now().Add(SeenInnerRetention + 2*time.Hour))
+			if !m.keptDup(p, "mine", m.now()) {
 				t.Fatal("not deduped while owed")
 			}
 			if recovers {
@@ -350,28 +361,22 @@ func TestTellLate201AtAToldMailbox(t *testing.T) {
 	}
 }
 
-// Each connection's ids above last_msg_id go to its dedupe with the
-// telling; they are deduped while the telling waits, for 76 days after its
-// 201 (past §8.2's own 16), and no longer after.
+// Each connection's kept ids are judged by its hold once the telling is
+// queued: deduped while the telling waits, for 76 days after its 201 (past
+// §8.2's own 16), and no longer after.
 func TestTellDedupeRunsSeventySixDaysFromThe201(t *testing.T) {
 	fx, c := keepFx(t)
 	var t201 time.Time
 	fx.do(func(m *Manager) {
 		mb := oldMailbox(m, "")
-		r := &lastOld(m).Collect
-		r.Above = map[string]string{"01J0000000000000000000000A": c + "|mine", "01J0000000000000000000000B": "other-peer|theirs"}
-		m.st.SeenInner[c+"|mine"] = m.now()
-		m.st.SeenInner["other-peer|theirs"] = m.now()
-		m.queueTellings(m.now())
 		p := m.peer(c)
-		if len(p.TellDedupe) != 1 || p.TellDedupe[0].Mailbox != mb || !slices.Equal(p.TellDedupe[0].IDs, []string{"mine"}) || !p.TellDedupe[0].Until.IsZero() {
+		keptProcessed(m, p, "mine", mb, "01J0000000000000000000000A")
+		m.queueTellings(m.now())
+		if len(p.TellDedupe) != 1 || p.TellDedupe[0].Mailbox != mb || !p.TellDedupe[0].Until.IsZero() {
 			t.Fatalf("the hold: %+v", p.TellDedupe)
 		}
-		if !m.tellDeduped(p, "mine", m.now()) || m.tellDeduped(p, "theirs", m.now()) {
-			t.Fatal("not deduped while the telling waits, or another peer's id")
-		}
-		if r.Above != nil {
-			t.Fatal("the record stayed with the old key")
+		if !m.keptDup(p, "mine", m.now()) || m.keptDup(p, "theirs", m.now()) {
+			t.Fatal("not deduped while the telling waits, or an id never processed")
 		}
 	})
 	fx.drain()
@@ -384,12 +389,15 @@ func TestTellDedupeRunsSeventySixDaysFromThe201(t *testing.T) {
 		if d := m.now().Sub(t201); d < 0 || d > time.Minute {
 			t.Fatalf("the 76 days run from %v, not the 201", t201)
 		}
-		delete(m.st.SeenInner, c+"|mine") // §8.2 forgot it at 16 days
-		if !m.tellDeduped(p, "mine", t201.Add(75*24*time.Hour)) {
+		// The current mailbox's settled collect past its 16 days: only the hold keeps it.
+		settledAll(m, t201.Add(SeenInnerRetention+time.Hour), "01J0000000000000000000000Z")
+		m.keptTicks(t201.Add(75 * 24 * time.Hour))
+		if !m.keptDup(p, "mine", t201.Add(75*24*time.Hour)) {
 			t.Fatal("not deduped at 75 days")
 		}
 		m.tellTick(p, t201.Add(TellDedupeWindow))
-		if p.TellDedupe != nil || m.tellDeduped(p, "mine", t201.Add(TellDedupeWindow)) {
+		m.keptTicks(t201.Add(TellDedupeWindow))
+		if p.TellDedupe != nil || m.keptDup(p, "mine", t201.Add(TellDedupeWindow)) {
 			t.Fatal("still deduped at 76 days")
 		}
 	})
@@ -401,11 +409,10 @@ func TestTellDedupeWithoutA201(t *testing.T) {
 	for _, tried := range []bool{false, true} {
 		fx, c := keepFx(t)
 		fx.do(func(m *Manager) {
-			oldMailbox(m, "")
-			lastOld(m).Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|mine"}
-			m.st.SeenInner[c+"|mine"] = m.now()
-			m.queueTellings(m.now())
+			mb := oldMailbox(m, "")
 			p := m.peer(c)
+			keptProcessed(m, p, "mine", mb, "01J0000000000000000000000A")
+			m.queueTellings(m.now())
 			at := m.now().Add(time.Hour)
 			if tried {
 				for _, e := range m.st.Outbox {
@@ -431,29 +438,42 @@ func TestTellDedupeWithoutA201(t *testing.T) {
 }
 
 // Through dispatch: a copy Q deposited again of a message P processed is
-// acked and dropped by the dedupe after the telling, after §8.2 forgot it.
+// acked and dropped by the dedupe after the telling, after §8.2 forgot it:
+// one kept, and one in an earlier release's hold.
 func TestTellDedupeThroughDispatch(t *testing.T) {
-	fx, c := keepFx(t)
-	fx.do(func(m *Manager) {
-		calls := 0
-		old := m.registry["message.receipt"]
-		defer func() { m.registry["message.receipt"] = old }()
-		m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
-			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { calls++; return nil, nil })}
-		p := m.peer(c)
-		id := "01JAAAAAAAAAAAAAAAAAAAAAAB"
-		p.TellDedupe = []TellHold{{Mailbox: "m", Telling: "-", IDs: []string{id}, Until: m.now().Add(time.Hour)}}
-		in := &envelope.Inner{ID: id, Type: "message.receipt", TS: m.now(), Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
-		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, m.now())
-		if calls != 0 {
-			t.Fatal("a re-deposit P had processed was handled again")
-		}
-		in.ID = "01JAAAAAAAAAAAAAAAAAAAAAAC"
-		m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, m.now())
-		if calls != 1 {
-			t.Fatal("another id was dropped")
-		}
-	})
+	for _, legacy := range []bool{false, true} {
+		fx, c := keepFx(t)
+		fx.do(func(m *Manager) {
+			calls := 0
+			old := m.registry["message.receipt"]
+			defer func() { m.registry["message.receipt"] = old }()
+			m.registry["message.receipt"] = &typeEntry{spec: TypeSpec{Type: "message.receipt", From: []string{KindConnection}},
+				handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { calls++; return nil, nil })}
+			p := m.peer(c)
+			id := "01JAAAAAAAAAAAAAAAAAAAAAAB"
+			if legacy {
+				p.TellDedupe = []TellHold{{Mailbox: "m", Telling: "-", IDs: []string{id}, Until: m.now().Add(time.Hour)}}
+			} else {
+				p.DedupeKept = map[string]*KeptID{id: {At: m.now().Add(-20 * 24 * time.Hour)}}
+			}
+			in := &envelope.Inner{ID: id, Type: "message.receipt", TS: m.now(), Body: []byte(`{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)}
+			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, m.now())
+			if calls != 0 {
+				t.Fatalf("legacy %v: a re-deposit P had processed was handled again", legacy)
+			}
+			if !legacy && p.DedupeKept[id].Copy.IsZero() {
+				t.Fatal("the copy's time not recorded")
+			}
+			in.ID = "01JAAAAAAAAAAAAAAAAAAAAAAC"
+			m.dispatch(context.Background(), p, in, m.sessions[c].Current(), nil, nil, m.now())
+			if calls != 1 {
+				t.Fatal("another id was dropped")
+			}
+			if _, ok := p.DedupeKept[in.ID]; !ok {
+				t.Fatal("a processed id not recorded")
+			}
+		})
+	}
 }
 
 // --- Q: steps 4 to 6 ---
@@ -1173,36 +1193,59 @@ func TestTellReDepositKeptAgainKeepsFirstAndCutoff(t *testing.T) {
 	}
 }
 
-// Item 6 (m04): noteAbove is reached from dispatch: a message collected above last_msg_id is recorded.
+// Item 6 (m04): a message collected above last_msg_id is recorded from
+// dispatch, with its msg_id.
 func TestTellAboveFromDispatch(t *testing.T) {
 	d, td, _, k := rkConnU(t)
 	d.withLock(func(m *Manager) {
 		// A gap the relay gave just now (so no drain can show it gone): last_msg_id cannot pass it.
 		m.st.Relay.Collect.Unprocessed = []string{"g000"}
 		m.st.Relay.Collect.GivenAt = map[string]time.Time{"g000": m.now()}
+		m.registry["message.deliver"] = &typeEntry{spec: TypeSpec{Type: "message.deliver", From: []string{KindConnection}},
+			handler: HandlerFunc(func(context.Context, *Session, *envelope.Inner) (json.RawMessage, error) { return nil, nil })}
 	})
-	id, _ := sendCFrom(d, td, rkPub(k), "message.receipt", `{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
+	msgID, _ := sendCFrom(d, td, rkPub(k), "message.deliver", `{"message_id":"m-1","text":"x","sent_at":"2026-11-30T00:00:00Z"}`)
+	sendCFrom(d, td, rkPub(k), "message.receipt", `{"message_id":"m-1","receipt":"delivered","at":"2026-11-30T00:00:00Z"}`)
 	d.withLock(func(m *Manager) {
-		if _, ok := m.st.Relay.Collect.Above[id]; !ok {
-			t.Fatalf("not recorded from dispatch: %v", m.st.Relay.Collect.Above)
+		above, receipt := false, false
+		for _, p := range m.st.Connections {
+			for _, kid := range p.DedupeKept {
+				switch kid.Class {
+				case keptRest:
+					above = above || len(kid.In) == 1 && kid.In[0] == (KeptIn{Mailbox: m.st.Relay.Mailbox, MsgID: strings.ToUpper(msgID)})
+				case keptReceipt:
+					// (0.101.8) a receipt's id: its time and class only
+					receipt = len(kid.In) == 0 && kid.Copy.IsZero()
+				}
+			}
+		}
+		if !above {
+			t.Fatal("not recorded from dispatch above last_msg_id")
+		}
+		if !receipt {
+			t.Fatal("a receipt's id not recorded bare (no copy time, no msg_id)")
 		}
 	})
 }
 
-// Item 6 (m05, m26): housekeeping runs the holds' ticks and prunes what §8.2 forgot.
+// Item 6 (m05, m26): housekeeping runs the holds' ticks, and reads an
+// earlier release's record of the ids above last_msg_id into the kept ids.
 func TestTellTicksAtHousekeeping(t *testing.T) {
 	fx, c := keepFx(t)
 	fx.gateShut = true
 	fx.do(func(m *Manager) {
 		p := m.peer(c)
 		p.TellDedupe = []TellHold{{Mailbox: "m", Telling: "-", IDs: []string{"x"}, Until: m.now().Add(time.Hour)}}
-		m.st.Relay.Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|forgotten"}
+		m.st.Relay.Collect.Above = map[string]string{"01J0000000000000000000000A": c + "|earlier"}
 		m.housekeeping(m.now().Add(2 * time.Hour))
 		if p.TellDedupe != nil {
 			t.Fatal("housekeeping left an ended hold")
 		}
-		if len(m.st.Relay.Collect.Above) != 0 {
-			t.Fatal("housekeeping left a key §8.2 forgot")
+		if m.st.Relay.Collect.Above != nil {
+			t.Fatal("housekeeping left the earlier record")
+		}
+		if k := p.DedupeKept["earlier"]; k == nil || len(k.In) != 1 || k.In[0].MsgID != "01J0000000000000000000000A" {
+			t.Fatalf("the earlier record not read: %+v", p.DedupeKept)
 		}
 	})
 }

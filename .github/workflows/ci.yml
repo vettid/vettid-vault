@@ -255,6 +255,8 @@ jobs:
           commit="$(sed -n 's/^commit=//p' scripts/vault-messaging.lock)"
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/VAULT-MESSAGING.md" "https://raw.githubusercontent.com/vettid/vettid.org/$commit/docs/VAULT-MESSAGING.md"
           VAULT_MESSAGING_REQUIRED=1 VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestVaultMessagingCitations$' -v ./scripts
+          # §8.2 "Why a message is left open": the code's reasons are the table's.
+          VAULT_MESSAGING_SPEC="$RUNNER_TEMP/VAULT-MESSAGING.md" go test -count=1 -run '^TestOpenReasonsAreTheTable$' -v ./vault
 
   gitleaks:
     # Pinned binary over the full history reachable from the checked-out

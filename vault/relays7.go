@@ -73,6 +73,10 @@ func relayHeldJSON(h *RelayHold) []byte {
 //   - Otherwise it is held: not ended, not a failed try, not a reason for
 //     stale. The episode's first refusal sets relay_held (since), with
 //     connection.changed (the version unchanged).
+//
+// (0.100.32, RK14 "Deposits sent again") A held entry keeps Tried: one
+// never tried is sealed again with a fresh ts when it is re-addressed;
+// one already tried keeps its ts (heldTried).
 func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) bool {
 	if !m.holdApplies(p) || e.Op != OpDeposit {
 		return false
@@ -95,14 +99,16 @@ func (m *Manager) muRefused(p *Peer, e *OutboxEntry, tok string, now time.Time) 
 	case e.Mailbox != p.Relay.Mailbox:
 		// Moved by the drain's next pass (releaseHeld), which also keeps
 		// the later deposits to the new mailbox behind it, in order; no
-		// episode starts for it.
-		e.RelayHeld, e.Tried = true, false
+		// episode starts for it. One already tried stays tried (heldTried).
+		e.RelayHeld = true
 	case p.RelayHold != nil && p.RelayHold.Over:
 		m.addressUpdateRefused(e, tok) // past the limit, a refused update ends its resends (§3.4 (b))
 		m.endHeld(e, now)
 	default:
 		m.startEpisode(p, now)
-		e.RelayHeld, e.Tried = true, false // mailbox_unknown proves the relay never stored it
+		// mailbox_unknown shows only that the relay did not store this
+		// attempt: one already tried stays tried (0.100.32, heldTried).
+		e.RelayHeld = true
 		m.note(now, "deposit_held_mailbox_unknown", p.ID)
 	}
 	return true
@@ -164,29 +170,33 @@ func (m *Manager) muHandshake(p *Peer, e *OutboxEntry, tok string, now time.Time
 
 // endHeld ends a held (or refused) entry: a member's message is not
 // delivered (§8.3 case 5, drop.undelivered_mailbox_unknown, with
-// message.not_delivered); anything else ends.
+// message.not_delivered; (0.100.32) message.delivery_unconfirmed for one
+// already tried, notDelivered); anything else ends.
 func (m *Manager) endHeld(e *OutboxEntry, now time.Time) {
-	e.RelayHeld = false
 	if memberDeposit(e) {
+		e.RelayHeld = true // judged held by notDelivered
 		m.notDelivered(e, "undelivered_mailbox_unknown", now)
+		e.RelayHeld = false
 		return
 	}
+	e.RelayHeld = false
 	e.Done, m.dirty = true, true
 }
 
 // readdress moves deposit e to p's current mailbox. One refused
-// mailbox_unknown (fresh) was never stored by the relay: it is treated as
-// not tried and sealed again with the same inner id, a fresh ts and a new
-// seq (RK14 "Deposits sent again"; sealHeld seals it).
-func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) {
+// mailbox_unknown (held) is sealed again with the same inner id and a new
+// seq (RK14 "Deposits sent again"; sealHeld seals it): a fresh ts if it was
+// never tried, (0.100.32) its kept ts if it was, since an earlier attempt
+// may have reached the relay and mailbox_unknown shows only that the
+// relay did not store that one.
+func (m *Manager) readdress(p *Peer, e *OutboxEntry, held bool, now time.Time) {
 	e.Mailbox, e.RelayURL = p.Relay.Mailbox, p.Relay.URL
 	e.RelayHeld = false
 	e.NotBefore = time.Time{}
 	m.dirty = true
-	if !fresh {
+	if !held {
 		return
 	}
-	e.Tried = false
 	if e.Held != nil || len(e.Payload) == 0 {
 		return // already held for sealing
 	}
@@ -203,7 +213,9 @@ func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) 
 		// cannot be sealed again fresh, and its old ts and seq must not go
 		// (fail closed, as reholdAt at a key change).
 		if memberDeposit(e) {
+			e.RelayHeld = true // judged as the held entry it was (notDelivered)
 			m.notDelivered(e, "undelivered_unreadable", now)
+			e.RelayHeld = false
 		} else {
 			e.Done = true
 		}
@@ -216,8 +228,8 @@ func (m *Manager) readdress(p *Peer, e *OutboxEntry, fresh bool, now time.Time) 
 // (a release that turned it off after the hold began) it is released and
 // goes as before; if the vault has since followed its peer to another
 // mailbox by a path that did not move it (an RK8 follow skipped for a
-// suspended peer), it is re-addressed fresh now. It reports whether e is
-// no longer held.
+// suspended peer), it is re-addressed and sealed again now (readdress).
+// It reports whether e is no longer held.
 func (m *Manager) releaseHeld(e *OutboxEntry, now time.Time) bool {
 	p := m.peer(e.PeerID)
 	if !m.relayRotation() || p == nil {
@@ -267,10 +279,56 @@ func (m *Manager) rk14Tick(p *Peer, now time.Time) {
 	}
 }
 
+// heldTried (housekeeping) ends each held entry already tried whose ts is
+// past §8.4's 16 days, held or not (0.100.32, RK14 "Deposits sent again";
+// §8.3 case 2, drop.undelivered_window): the peer would refuse it, and a
+// fresh ts could run it twice. An entry not held is judged by the drain
+// (ageCheck); one whose ts cannot be read now waits.
+func (m *Manager) heldTried(now time.Time) {
+	for _, e := range m.st.Outbox {
+		if e.Done || !e.RelayHeld || !e.Tried || e.Op != OpDeposit || !memberDeposit(e) {
+			continue
+		}
+		ts, ok := m.entryTS(e)
+		if ok && now.Sub(ts) > envelope.MaxDurableAge {
+			m.notDelivered(e, "undelivered_window", now)
+			e.RelayHeld = false
+		}
+	}
+}
+
+// entryTS is the ts outbox entry e goes with: its held plaintext's, or
+// its payload's, opened with its peer's current epoch.
+func (m *Manager) entryTS(e *OutboxEntry) (time.Time, bool) {
+	if e.Held != nil {
+		in, err := envelope.ParseInner(e.Held, envelope.ModeSealed)
+		if err != nil {
+			return time.Time{}, false
+		}
+		defer wipeInner(in)
+		return in.TS, true
+	}
+	kr := m.sessions[e.PeerID]
+	if kr == nil || kr.Current() == nil || len(e.Payload) == 0 {
+		return time.Time{}, false
+	}
+	env, err := envelope.Parse(e.Payload)
+	if err != nil {
+		return time.Time{}, false
+	}
+	in, err := kr.Current().OpenSent(env)
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer wipeInner(in)
+	return in.TS, true
+}
+
 // rk14Ticks runs rk14Tick for every connection with a hold.
 // With rotation off (turned off after a hold began) an episode ends: the
 // drain releases its entries (releaseHeld).
 func (m *Manager) rk14Ticks(now time.Time) {
+	m.heldTried(now)
 	for _, id := range sortedPeerIDs(m.st.Connections) {
 		p := m.st.Connections[id]
 		if p.RelayHold == nil {

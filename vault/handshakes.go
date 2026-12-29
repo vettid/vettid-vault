@@ -1243,10 +1243,14 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 		// A message in the new epoch that arrived before hs.fin: the epoch
 		// is not established yet, so leave it unacked for redelivery
 		// (within 0.100.7's cap: past it, acked and dropped).
-		if !m.leaveForRedelivery(leftRule{answer: id}, aw.PeerID, awaitingConn(m, aw), now) {
+		conn := awaitingConn(m, aw)
+		if !m.leaveForRedelivery(leftRule{answer: id, epoch: conn && aw.New == nil}, aw.PeerID, conn, now) {
 			return ackAfterFlush
 		}
-		return noAck
+		if conn && aw.New == nil {
+			return openNewEpoch
+		}
+		return openFirstContact
 	case errors.Is(err, handshake.ErrSASCommit):
 		// Signed by the initiator, yet n_I does not open its commitment:
 		// abort and drop the request it belonged to (§6.3, §6.4, §6.7).

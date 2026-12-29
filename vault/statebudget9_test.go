@@ -78,7 +78,7 @@ func TestStateKeepAndReadPastHeldBack(t *testing.T) {
 		te := d.m.registry[typ]
 		in := &envelope.Inner{ID: "x-" + typ, Type: typ}
 		disp, done := d.m.gateIn(d.devPeer, in, te, make([]byte, 300), false, d.m.now())
-		if got := done && disp == noAck; got != wait {
+		if got := done && disp.leftOpen(); got != wait {
 			t.Errorf("%s behind a held-back message: waits %v, want %v", typ, got, wait)
 		}
 	}

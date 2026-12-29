@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -82,22 +83,15 @@ func checkEveryWrite(t *testing.T) {
 			failed = true
 			t.Errorf("a write counts %d bytes of unused reservations: a contact past its reservation lowered content", m.acct.unused)
 		}
-		if m.acctUsed(AcctContent) > m.accountBound(AcctContent) {
+		if err := checkContent(m, pt); err != nil {
 			failed = true
 			var parts []string
 			for id, p := range m.st.Connections {
 				r, an := m.acct.measured.reserved[id], m.acct.measured.answers[id]
 				parts = append(parts, fmt.Sprintf("%s: reserved %d answers %d R %d", id, r, an, m.reserveFor(p, r-an)))
 			}
-			t.Errorf("a write leaves content at %d, past L %d (measured %d, unused %d, grown %d; %v; audits %v)", m.acctUsed(AcctContent), m.accountBound(AcctContent),
+			t.Errorf("%v (measured %d, unused %d, grown %d; %v; audits %v)", err,
 				m.acct.measured.total[AcctContent], m.acct.unused, m.acct.grown[AcctContent], parts, auditEvents(m))
-		}
-		for id, p := range m.st.Connections {
-			r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]
-			if c, bound := m.acctContact(id), m.stateLimit()/4+m.reserveFor(p, r-a); c > bound {
-				failed = true
-				t.Errorf("a write leaves contact %s at %d, past its quarter and reservation %d", id, c, bound)
-			}
 		}
 	}
 	finOverRecord.Store(0)
@@ -394,5 +388,90 @@ func TestStateBothAway40Days(t *testing.T) {
 	}
 	if pa.State != PeerActive || pb.State != PeerActive || pa.Owed != 0 || pb.Owed != 0 {
 		t.Fatalf("states %s/%s, owed %d/%d", pa.State, pb.State, pa.Owed, pb.Owed)
+	}
+}
+
+// checkContent is the per-write check on content (§7.5), its two bounds:
+// all of it within L, the shared reserve (2 MiB) and the member's app's
+// own (256 KiB), and each contact's
+// part within its quarter, its own reserve (256 KiB) and its reservation.
+// What a door admitting past L took (ids, their marks, answers) stands
+// within those, whatever it is.
+func checkContent(m *Manager, pt []byte) error {
+	if used, l := m.acctUsed(AcctContent), m.accountBound(AcctContent); used > l+stateAllReserve+stateAppReserve {
+		return fmt.Errorf("a write leaves content at %d, past L %d, the shared reserve %d and the app's %d", used, l, stateAllReserve, stateAppReserve)
+	}
+	for id, p := range m.st.Connections {
+		r, a := m.acct.measured.reserved[id], m.acct.measured.answers[id]
+		if c, bound := m.acctContact(id), m.stateLimit()/4+stateConnReserve+m.reserveFor(p, r-a); c > bound {
+			return fmt.Errorf("a write leaves contact %s at %d, past its quarter, its reserve and its reservation %d", id, c, bound)
+		}
+	}
+	return nil
+}
+
+// The per-write content check (checkContent) holds its two bounds and no
+// other: ids standing past L within a contact's own reserve pass, for one
+// contact or for two at once; one contact past its own reserve fails; all
+// contacts together past the shared reserve fail, though each is within
+// its own.
+func TestCheckContentBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		contacts int     // contacts that take ids past L
+		share    float64 // of each one's room past L (its quarter, reserve and reservation, less its part)
+		want     string  // "" passes; else in the error
+	}{
+		{"one contact within its reserve", 1, 0.9, ""},
+		{"two contacts, each within its own", 2, 0.9, ""},
+		{"one contact past its reserve", 1, 1.3, "past its quarter"},
+		{"all past the shared reserve, each within its own", 10, 0.9, "shared reserve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDevFixture(t)
+			for i := range tc.contacts {
+				d.asConnection(t, fmt.Sprintf("c%d", i), byte(0x30+i))
+			}
+			d.m.mu.Lock()
+			defer d.m.mu.Unlock()
+			measure := func() []byte {
+				d.m.exportLive()
+				pt, err := json.Marshal(d.m.st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				d.m.measureState(pt)
+				return pt
+			}
+			pt := measure()
+			d.m.opt.StateLimit = d.m.acctUsed(AcctContent) // content exactly full
+			if err := checkContent(d.m, pt); err != nil {
+				t.Fatalf("setup: %v", err)
+			}
+			at := keptAt(d.m.now())
+			one, _ := json.Marshal(KeptID{At: at, Copy: at, Class: keptReserve, In: []KeptIn{{Mailbox: d.m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)}}})
+			per := len(`"01JB2Z6V9K3M4N5P6Q7R800000":,`) + len(one) + keptGrowth(&Peer{DedupeKept: map[string]*KeptID{"x": {At: at, Copy: at, Class: keptReserve, In: []KeptIn{{Mailbox: d.m.st.Relay.Mailbox}}}}}, d.m.keptMailboxNames())
+			for i := range tc.contacts {
+				id := fmt.Sprintf("c%d", i)
+				p := d.m.st.Connections[id]
+				r, a := d.m.acct.measured.reserved[id], d.m.acct.measured.answers[id]
+				room := d.m.stateLimit()/4 + stateConnReserve + d.m.reserveFor(p, r-a) - d.m.acctContact(id)
+				n := int(float64(room)*tc.share) / per
+				if p.DedupeKept == nil {
+					p.DedupeKept = map[string]*KeptID{}
+				}
+				for j := range n {
+					p.DedupeKept[fmt.Sprintf("01JB2Z6V9K3M4N5P6Q7R8%05d", j)] = &KeptID{At: at, Copy: at, Class: keptReserve,
+						In: []KeptIn{{Mailbox: d.m.st.Relay.Mailbox, MsgID: strings.Repeat("0", keptMsgIDLength)}}}
+				}
+			}
+			err := checkContent(d.m, measure())
+			switch {
+			case tc.want == "" && err != nil:
+				t.Fatalf("check: %v, want it to pass", err)
+			case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+				t.Fatalf("check: %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

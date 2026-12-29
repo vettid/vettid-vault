@@ -3,6 +3,8 @@ package vault
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -176,7 +178,8 @@ func (r *MailboxCollect) given(id string, now time.Time) {
 // from the mailbox is held and nothing given is unprocessed: a message it
 // stood for and still unprocessed would be in got, given again, unless
 // it is among those held or tracked.
-func (r *MailboxCollect) pruneUnhanded(got, held map[string]bool, now time.Time, bound time.Duration) {
+func (r *MailboxCollect) pruneUnhanded(got, held map[string]bool, now time.Time, bound time.Duration) bool {
+	before, last, ceiling := len(r.Unprocessed), r.LastMsgID, r.Ceiling
 	keep := r.Unprocessed[:0]
 	for _, id := range r.Unprocessed {
 		if !got[id] && !held[id] && now.Sub(r.GivenAt[id]) > bound {
@@ -189,7 +192,9 @@ func (r *MailboxCollect) pruneUnhanded(got, held map[string]bool, now time.Time,
 	if r.Ceiling != "" && len(held) == 0 && len(r.Unprocessed) == 0 && now.Sub(r.CeilingAt) > bound {
 		r.Ceiling, r.CeilingAt = "", time.Time{}
 	}
+	settled := r.Settled
 	r.advance()
+	return len(r.Unprocessed) != before || r.LastMsgID != last || r.Ceiling != ceiling || !r.Settled.Equal(settled)
 }
 
 // leaseBound is how long after a message was given a full drain without
@@ -206,15 +211,14 @@ func (m *Manager) leaseBound() (time.Duration, bool) {
 
 // noteDrained is pruneUnhanded for mailbox, under the lock.
 func (m *Manager) noteDrained(mailbox string, got, held map[string]bool, now time.Time) {
-	if !m.relayRotation() || m.st == nil {
+	if m.st == nil {
 		return
 	}
 	bound, ok := m.leaseBound()
 	if !ok {
 		return
 	}
-	if r := m.collectRec(mailbox); r != nil {
-		r.pruneUnhanded(got, held, now, bound)
+	if r := m.collectRec(mailbox); r != nil && r.pruneUnhanded(got, held, now, bound) {
 		m.dirty = true
 	}
 }
@@ -225,6 +229,9 @@ func (m *Manager) noteDrained(mailbox string, got, held map[string]bool, now tim
 func (r *MailboxCollect) processed(id string) {
 	r.Unprocessed = removeID(r.Unprocessed, id)
 	delete(r.GivenAt, id)
+	if r.Top == "" || msgIDBefore(r.Top, id) {
+		r.Top = id
+	}
 	if r.LastMsgID == "" || msgIDBefore(r.LastMsgID, id) {
 		r.Done, _ = insertID(r.Done, id)
 	}
@@ -242,18 +249,14 @@ func (r *MailboxCollect) advance() {
 	if n > 0 {
 		r.LastMsgID = r.Done[n-1]
 		r.Done = append([]string(nil), r.Done[n:]...)
-		for id := range r.Above {
-			if !msgIDBefore(r.LastMsgID, id) {
-				delete(r.Above, id) // at or below last_msg_id: never deposited again
-			}
-		}
 	}
+	r.trySettle()
 }
 
 // noteGiven records messages the relay gave from a mailbox (the order of
 // processing holds some back before any batch sees them).
 func (m *Manager) noteGiven(mailbox string, ids []string) {
-	if !m.relayRotation() || m.st == nil {
+	if m.st == nil {
 		return
 	}
 	if r := m.collectRec(mailbox); r != nil {
@@ -269,7 +272,7 @@ func (m *Manager) noteGiven(mailbox string, ids []string) {
 // disposition per message (false: left unacked for redelivery). Every
 // message the relay gave counts, in whatever order the batch has them.
 func (m *Manager) noteCollected(c Collector, msgs []Message, processed []bool) {
-	if !m.relayRotation() || len(msgs) == 0 {
+	if m.st == nil || len(msgs) == 0 {
 		return
 	}
 	touched := map[*MailboxCollect]bool{}
@@ -1227,6 +1230,13 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 			m.mu.Lock()
 			defer m.unlockOnPanic()
 			m.noteDrained(mb, got, held, at)
+			if m.st == nil {
+				return // locked meanwhile (zeroize)
+			}
+			if r := m.collectRec(mb); r != nil && len(got) > 0 {
+				r.settleCandidate(at, slices.Collect(maps.Keys(got))) // RK14 step 1: from the collect's start
+				m.dirty = true
+			}
 		},
 		given: func(mb string, ids []string) {
 			m.mu.Lock()
@@ -1329,7 +1339,7 @@ func (m *Manager) collectsOld() bool {
 // a WebSocket session, whose batches never show a drain) that returned
 // fewer than max.
 func (m *Manager) noteBatchDrained(c Collector, msgs []Message, now time.Time) {
-	if !m.relayRotation() || len(msgs) >= MaxBatch {
+	if m.st == nil || len(msgs) >= MaxBatch {
 		return
 	}
 	switch c.(type) {
@@ -1341,4 +1351,12 @@ func (m *Manager) noteBatchDrained(c Collector, msgs []Message, now time.Time) {
 		got[msg.MsgID] = true
 	}
 	m.noteDrained(m.polledMailbox(), got, nil, now) // the mailbox it polls, as drainNote
+	if r := m.collectRec(m.polledMailbox()); r != nil && !m.loneStart.IsZero() && len(msgs) > 0 {
+		ids := make([]string, len(msgs))
+		for i, msg := range msgs {
+			ids[i] = msg.MsgID
+		}
+		r.settleCandidate(m.loneStart, ids) // RK14 step 1: a settled collect starts when its request did
+		m.dirty = true
+	}
 }

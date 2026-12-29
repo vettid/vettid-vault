@@ -136,7 +136,7 @@ var fieldAccount = map[string]Account{
 	"recovery_attempts": AcctOwn, "recovery_used": AcctOwn, "recovered_generation": AcctOwn,
 	"recovered_attempt": AcctOwn, "recovery_counter_notice": AcctOwn, "pending_unlink": AcctOwn,
 	"held_key_rotation": AcctOwn, "recovered_signer": AcctOwn, "kept_signer": AcctOwn,
-	"pending_succeed": AcctOwn, "present_pending": AcctOwn,
+	"pending_succeed": AcctOwn, "present_pending": AcctOwn, "kept_begun": AcctOwn,
 }
 
 // splitFields are split entry by entry (accountsSplit).
@@ -452,12 +452,15 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 		// reserveCompactLinks compact ones before it (they fit in the flat
 		// amount), and the links it was seen with but the newest (their
 		// doors: followLinksF1, rotationConflictRec).
-		f, err := rawFields(e, "name", "profile", "epoch_history", "chain", "seen_links")
+		// So are its kept ids (§3.4.2 RK14 step 2), whatever their class:
+		// each comes with one of its messages, through the door that
+		// message passes, at its largest.
+		f, err := rawFields(e, "name", "profile", "epoch_history", "chain", "seen_links", "dedupe_kept")
 		if err != nil {
 			return 0
 		}
 		links := 0
-		for i, raw := range f[3:] {
+		for i, raw := range f[3:5] {
 			ls, err := rawArray(raw)
 			if err != nil {
 				return 0
@@ -472,7 +475,7 @@ func reservedPart(field string, acct Account, peer string, e json.RawMessage) in
 				}
 			}
 		}
-		return len(e) - len(f[0]) - len(f[1]) - len(f[2]) - links
+		return len(e) - len(f[0]) - len(f[1]) - len(f[2]) - links - len(f[5])
 	}
 	return 0
 }

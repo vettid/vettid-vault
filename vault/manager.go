@@ -589,6 +589,15 @@ type Manager struct {
 	// collecting: the collector Step's Next is running on (dropCollector
 	// leaves it to Step).
 	collecting Collector
+	// heldOpenDrops: per peer, the drops by "A mailbox held open" in this
+	// unlock (heldOpenDropped's thinning).
+	heldOpenDrops map[string]int
+	// refuseCounts: per peer and reason, the refusals that leave no mark in
+	// this unlock (refuseRepeated's thinning).
+	refuseCounts map[string]int
+	// loneStart is when Step began its latest collect: the start of a
+	// lone collector's collect, for a settled collect (§3.4.2 RK14 step 1).
+	loneStart time.Time
 	// inHandOff: the batch being processed is a dropped collector's
 	// (handOff), not a collect.
 	inHandOff bool
@@ -753,6 +762,10 @@ type Manager struct {
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool
 	gateKeepPast  bool // §7.5: a keep request admitted past its sender's reserve
+	// gateKept, gateKeptSet: the class the gate decided for this message's
+	// kept id (§3.4.2 RK14 step 2), for this message only.
+	gateKept    int
+	gateKeptSet bool
 	// heldBack: the senders a message of which was held back (§7.5), in
 	// memory: their later ones wait behind it, across batches, until it
 	// gets in or its lease and a margin have passed.
@@ -1128,9 +1141,11 @@ func (st *State) init() {
 	//     accepted, before the write that stored its Tried);
 	//   - 0.88.7 §8.3: a release 29 state (its answers were not told
 	//     apart, and an attempt cut off by a lock or a crash not counted).
+	// One held for mailbox_unknown is not sent while held, so it keeps what
+	// it was (0.100.32: an untried one is sealed again fresh at its follow).
 	if !st.CleanEnd || !st.OutboxTried {
 		for _, e := range st.Outbox {
-			if e == nil || e.Done || e.Op != OpDeposit || len(e.Payload) == 0 {
+			if e == nil || e.Done || e.Op != OpDeposit || len(e.Payload) == 0 || e.RelayHeld {
 				continue
 			}
 			if env, err := envelope.Parse(e.Payload); err == nil && env.Mode() == envelope.ModeSession {

@@ -191,7 +191,7 @@ func TestCapSlotFreed(t *testing.T) {
 				if !m.leaveForRedelivery(r, "p", true, now) {
 					t.Fatalf("setup: %s not left", id)
 				}
-				m.noteObl(Message{MsgID: id, DepositedAt: dep.Format(time.RFC3339Nano)}, "mb")
+				m.noteObl(Message{MsgID: id, DepositedAt: dep.Format(time.RFC3339Nano)}, "mb", true)
 			}
 		}
 		over := func(r leftRule, id string) bool {

@@ -205,15 +205,11 @@ func (m *Manager) updateRelayEvidence(p *Peer, in *envelope.Inner, sender ed2551
 	}
 	_, ev := m.relayLinksEvidence(p, sender, u.Relay.PK, u.Links, now)
 	if ev == relayEvConflict {
-		// Refused and audited once per inner id: a resend (§8.2) is a
-		// duplicate, acked without a second audit entry. Rule C still ran
-		// on it above (it finds the same conflict and records nothing new).
-		key := p.ID + "|" + in.ID
-		if _, dup := m.st.SeenInner[key]; dup {
-			return true
-		}
-		m.st.SeenInner[key] = now
-		m.refusePeerKey(p, "conflict", now)
+		// Refused, leaving no mark (§7.5: before the bucket and the door; a
+		// copy, refused again, changes nothing), its audit rows thinned
+		// (refuseRepeated). Rule C still ran on it above (it finds the same
+		// conflict and records nothing new).
+		m.refuseRepeated(p, "conflict", now)
 		return true
 	}
 	return false

@@ -737,6 +737,14 @@ func (r *ClientRelay) Collector(ctx context.Context, websocket bool) (Collector,
 	// unless ctx says otherwise (pick).
 	s, err := guarded(r, ctx, r.pick(ctx, r.base).OpenStream)
 	if err != nil {
+		// RELAY-PROTOCOL 0.14.3 §6.3: an open that failed may have been
+		// taken by the relay, and a session leases: an uncertain attempt,
+		// with the longest wait.
+		if RelayCode(err) == "" {
+			r.doubt.noteUnanswered(r.now(), LongPollWait)
+		} else {
+			r.doubt.note(r.now(), LongPollWait)
+		}
 		return nil, err
 	}
 	return r.newWSCollector(s), nil

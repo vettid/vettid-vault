@@ -33,6 +33,7 @@ type doubtAnswer struct {
 	status int
 	body   string
 	fail   bool
+	during func() // run while the relay answers (a clock that moves meanwhile)
 }
 
 func newDoubtRelay(t *testing.T, answers ...doubtAnswer) *doubtRelay {
@@ -45,6 +46,9 @@ func newDoubtRelay(t *testing.T, answers ...doubtAnswer) *doubtRelay {
 			d.answers = d.answers[1:]
 		}
 		d.mu.Unlock()
+		if a.during != nil {
+			a.during()
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(a.status)
 		_, _ = w.Write([]byte(a.body))
@@ -768,5 +772,40 @@ func TestProofWantedBeforeTheDrainPoint(t *testing.T) {
 	pc.need.Store(true)
 	if collectShort(t, pc) || !pc.probe {
 		t.Fatal("a proof waited for before the drain point: no probe is due")
+	}
+}
+
+// A WebSocket session that fails to open is an uncertain attempt too: the
+// relay may have taken it and leased, so no short batch proves the
+// mailbox drained until its leases can have ended.
+func TestCollectDoubtAtAFailedStreamOpen(t *testing.T) {
+	d := newDoubtRelay(t, doubtAnswer{status: 500, body: busyMsg})
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	clk := &clockAt{t: t0}
+	r := NewClientRelay(d.srv.URL, ed25519.NewKeyFromSeed(bytes.Repeat([]byte{23}, 32)), &http.Client{}, clk.now)
+	t.Cleanup(func() { r.Close() })
+	clk.add(time.Hour)
+	if _, err := r.Collector(context.Background(), true); err == nil {
+		t.Fatal("setup: the stream opened")
+	}
+	if got, want := r.doubt.proofFrom(RuleTVisibility), clk.now().Add(LongPollWait+RuleTVisibility+collectProofMargin); got.Before(want) {
+		t.Fatalf("after a failed open: proof from %v, before %v", got, want)
+	}
+}
+
+// §6.3 judges a short batch by when its collect started: one that started
+// before the bound proves nothing, though its answer came after it.
+func TestProofJudgedByTheCollectsStart(t *testing.T) {
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	clk := &clockAt{t: t0}
+	d := newDoubtRelay(t, doubtAnswer{status: 200, body: oneMsg, during: func() { clk.add(time.Minute) }})
+	pc := doubtCollector(t, d, clk, 0)
+	from := pc.r.doubt.proofFrom(pc.vis)
+	clk.add(from.Sub(clk.now()) - time.Second) // starts a second before the bound, answered a minute later
+	if collectShort(t, pc) {
+		t.Fatal("a collect started before the bound proved the mailbox drained")
+	}
+	if !collectShort(t, pc) {
+		t.Fatal("setup: the next collect, started past the bound, proved nothing")
 	}
 }

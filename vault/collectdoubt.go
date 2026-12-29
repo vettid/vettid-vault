@@ -40,7 +40,10 @@ var proofEvery = 10 * time.Minute
 // of a collect whose short batch can prove its mailbox drained (with the
 // visibility timeout, proofFrom). Its relay's creation counts as such an
 // attempt, with the longest wait the vault uses (LongPollWait): before
-// it, the vault does not know its attempts (a restart).
+// it, the vault does not know its attempts (a restart). It adds no
+// collectSentLater: the enclave's host drops a vault process's requests
+// when the process ends, so none from before the restart can still go
+// out. A host that kept them would need it here too.
 type collectDoubt struct {
 	mu sync.Mutex
 	at time.Time // the latest end of an uncertain attempt, plus its wait

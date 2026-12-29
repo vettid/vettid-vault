@@ -761,3 +761,26 @@ func TestKeptSpareNotCountedTwice(t *testing.T) {
 		t.Fatalf("with no mailbox at all: growth %d, want 0", got)
 	}
 }
+
+// Two receipts recorded at the same time, with the same class (a receipt's
+// id is its time and class only) are two kept ids: the record is keyed by
+// the inner id, so neither is lost, and a copy of either is a copy.
+func TestKeptTwoReceiptsSameTimeBothKept(t *testing.T) {
+	fx, c := keepFx(t)
+	fx.do(func(m *Manager) {
+		p := m.peer(c)
+		now := m.now()
+		a, b := ulidAt(t, now), ulidAt(t, now.Add(time.Millisecond))
+		m.noteKept(p, a, "message.receipt", false, now)
+		m.noteKept(p, b, "message.receipt", false, now)
+		ka, kb := p.DedupeKept[a], p.DedupeKept[b]
+		if ka == nil || kb == nil || ka == kb || !ka.At.Equal(kb.At) || ka.Class != keptReceipt || kb.Class != keptReceipt {
+			t.Fatalf("two receipts of one time and class: %+v, %+v", ka, kb)
+		}
+		for _, id := range []string{a, b} {
+			if !m.keptDup(p, id, now.Add(time.Second)) {
+				t.Fatalf("a copy of receipt %s is not taken for one", id)
+			}
+		}
+	})
+}

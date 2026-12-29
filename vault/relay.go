@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -770,9 +771,14 @@ type pollCollector struct {
 	// and from when a drain point is wanted (armProof); lastProof: the
 	// start of the latest collect that proved the mailbox drained; probe:
 	// the next collect asks with wait=0 (RELAY-PROTOCOL 0.14.3 §6.3).
-	vis                 time.Duration
-	wantFrom, lastProof time.Time
-	probe               bool
+	// lastProbe: the start of the latest collect asked with wait=0 for a
+	// proof (one that failed or proved nothing counts); need: the vault
+	// waits for a proof of this mailbox (Manager.noteProofWanted), so one
+	// is asked for proofSoon after the latest, not proofEvery.
+	vis                            time.Duration
+	wantFrom, lastProof, lastProbe time.Time
+	probe                          bool
+	need                           atomic.Bool
 	// start, short: the last collect (Next's caller reads them after it);
 	// short only for one that proves its mailbox drained.
 	start time.Time
@@ -796,7 +802,7 @@ func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
 	}
 	wait := pollWait(p.wait, p.spread)
 	if p.probe {
-		wait = 0
+		wait, p.lastProbe = 0, start
 	}
 	msgs, err := guarded(p.r, ctx, func(c context.Context) ([]Message, error) {
 		return cl.Collect(c, wait, MaxBatch)
@@ -828,13 +834,25 @@ func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
 }
 
 // wantProof: whether a collect with wait=0 is due after an empty answer
-// at now: none has proved the mailbox drained since the unlock's drain
-// wants one (from wantFrom), or the latest did proofEvery ago.
+// at now. At most one every proofSoon: while none has proved the mailbox
+// drained since the unlock's drain wants one (from wantFrom), or while
+// the vault waits for a proof (need); otherwise one every proofEvery. A
+// probe that failed or proved nothing counts as one.
 func (p *pollCollector) wantProof(now time.Time) bool {
-	if p.lastProof.IsZero() || p.lastProof.Before(p.wantFrom) {
-		return !now.Before(p.wantFrom)
+	last := p.lastProof
+	if p.lastProbe.After(last) {
+		last = p.lastProbe
 	}
-	return now.Sub(p.lastProof) >= proofEvery
+	every := proofEvery
+	if p.lastProof.IsZero() || p.lastProof.Before(p.wantFrom) {
+		if now.Before(p.wantFrom) {
+			return false
+		}
+		every = proofSoon
+	} else if p.need.Load() {
+		every = proofSoon
+	}
+	return last.IsZero() || now.Sub(last) >= every
 }
 
 // lastCollect: when the last long-poll collect started, and whether it

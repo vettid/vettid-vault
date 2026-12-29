@@ -856,6 +856,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.bWaits = nil
 	m.s9Boundary(c, end)    // §3.4.1 S9: its 24 hours start at its boundary, after the drain
 	m.batchOutcomes(c, end) // 0.101.4 §8.3: after the seen door, the definite ends, then the computed case
+	m.noteProofWanted(c, len(msgs))
 	// The stream once the drain is complete and no S9 wait is left (not
 	// while old mailboxes are collected): the long-poll gives way.
 	if c == m.collector && !m.collectorStream && m.wantStream() {

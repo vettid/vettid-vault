@@ -612,6 +612,9 @@ type Manager struct {
 	// the one a collector of one mailbox polls: its drain point is that
 	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.
 	collectorMailbox string
+	// unproven: a batch processed messages since the current mailbox's latest
+	// collect that proved it drained (noteProofWanted).
+	unproven bool
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.

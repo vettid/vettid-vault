@@ -34,6 +34,12 @@ const collectSentLater = 75 * time.Second
 // mailbox. A variable so that tests can shorten it.
 var proofEvery = 10 * time.Minute
 
+// proofSoon is how soon after the latest a collect with wait=0 is asked
+// again while something waits for a proof of the current mailbox (the
+// unlock's drain point, a message held for order, confirmed_through, an
+// S9 boundary): at most one a minute for each mailbox.
+var proofSoon = time.Minute
+
 // collectDoubt is a relay key's record of its collect attempts that failed
 // or were not answered (one mailbox: the key's), kept in memory: the
 // latest end of such an attempt plus its wait, and so the earliest start
@@ -139,4 +145,47 @@ func (m *Manager) armProof(c Collector) {
 	if pc, ok := c.(*pollCollector); ok {
 		pc.vis, pc.wantFrom = m.proofVisibility(), m.openedAt.Add(DrainPointAfter)
 	}
+}
+
+// currentPoll is the poll collector of c's current mailbox, if any: c
+// itself, or a collector of several mailboxes' main part.
+func currentPoll(c Collector) *pollCollector {
+	switch x := c.(type) {
+	case *pollCollector:
+		return x
+	case *multiCollector:
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		for _, p := range x.parts {
+			if p.main {
+				pc, _ := p.c.(*pollCollector)
+				return pc
+			}
+		}
+	}
+	return nil
+}
+
+// noteProofWanted, at a batch's end, tells c's current mailbox's poll
+// collector whether the vault waits for a proof that the mailbox is
+// drained (RELAY-PROTOCOL 0.14.3 §6.3), so that it asks with wait=0
+// within proofSoon of an empty answer, not proofEvery: a message of an old
+// mailbox is held for order (§3.4.1, collected-to), something was
+// processed since the latest proof so that confirmed_through could move
+// (§8.3), or an S9 boundary waits to start (§3.4.1). With m.mu held.
+func (m *Manager) noteProofWanted(c Collector, processed int) {
+	pc := currentPoll(c)
+	if pc == nil {
+		return
+	}
+	if _, proved := pc.lastCollect(); proved {
+		m.unproven = false // what the batch took was deposited before its start
+	} else if processed > 0 {
+		m.unproven = true
+	}
+	held := false
+	if mc, ok := c.(*multiCollector); ok {
+		held = mc.holds()
+	}
+	pc.need.Store(held || m.unproven && m.outcomes() != nil || m.judging() && m.s9Waiting())
 }

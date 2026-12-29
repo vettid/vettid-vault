@@ -579,7 +579,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 				p.okAt = start
 			}
 		})
-		if len(msgs) < MaxBatch && !p.stream {
+		if proof { // RELAY-PROTOCOL 0.14.3 §6.3: drained up to its start
 			p.to = start.Add(-collectedToWindow)
 		}
 		if at, short := partCollect(p); short {

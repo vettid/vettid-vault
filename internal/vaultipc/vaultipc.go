@@ -53,6 +53,13 @@ import (
 	"github.com/vettid/vettid-vault/internal/hostproto"
 )
 
+// RelayRequestWithin is how long after its signed time the host may still
+// send a vault's signed relay request (RELAY-PROTOCOL §4.1): it starts none
+// later and ends each by then, whatever waits in its queue. The vault
+// counts a request it gave up on as able to reach the relay that long
+// after (RELAY-PROTOCOL 0.14.3 §6.3).
+const RelayRequestWithin = 75 * time.Second
+
 // Version is the channel version (Open's first field).
 // 2: the job carries the manifest document (VAULT-MESSAGING 0.10.0).
 // 3: Open's answer says whether a recovery register succeeded (0.10.6).

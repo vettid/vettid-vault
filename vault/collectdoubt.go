@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"github.com/vettid/vettid-vault/internal/vaultipc"
 	"net/http"
 	"net/http/httptrace"
 	"strconv"
@@ -21,11 +22,12 @@ import (
 const collectProofMargin = 5 * time.Second
 
 // collectSentLater: how long after the vault gave up on an attempt that got
-// no answer the attempt may still reach the relay. The enclave's host runs
-// each relay request the vault hands it for up to 75 s, whatever the vault
-// does meanwhile (its queue for a connection included), so an attempt the
-// vault gave up on counts as ending that much later.
-const collectSentLater = 75 * time.Second
+// no answer the attempt may still reach the relay. The enclave's host sends
+// a signed relay request no later than RelayRequestWithin after its signed
+// time, however long it waited in the host's queue, and the vault gives up
+// on an attempt no earlier than it signed it, so an attempt the vault gave
+// up on counts as ending that much later (on the one machine's clock).
+const collectSentLater = vaultipc.RelayRequestWithin
 
 // proofEvery is how long a poll collector of the current mailbox goes on
 // long-polling between collects with wait=0 while its mailbox is idle: an

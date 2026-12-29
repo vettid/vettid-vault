@@ -576,9 +576,11 @@ func keptCountedAtItsLargest(t *testing.T, ids int) {
 	}
 }
 
-// Why no receipt's id is kept past §8.2's window: a copy of a refused
-// receipt that comes again after it (sealed again, with the same inner id
-// and a fresh ts) is handled again and changes nothing. The member's
+// Why no receipt's id is kept past §8.2's window, nor its copies or
+// msg_ids within it: a copy of a refused receipt that comes again after it,
+// with its own ts or sealed again with a fresh one, is handled again (the
+// outcome takes a receipt before the dedupe and the ts window) and changes
+// nothing. The member's
 // message took refused at the first and its copies ended then; the
 // repeat stores no outcome (the feature: a repeat stores nothing), ends
 // nothing, audits nothing and tells the member nothing again.
@@ -588,13 +590,15 @@ func TestKeptReceiptReplayedPastTheWindowChangesNothing(t *testing.T) {
 	deposit(f, nil)
 	f.settle()
 	rid, _ := envelope.NewULID(f.clk)
-	receipt := func() {
+	first := f.clk
+	receiptAt := func(ts time.Time) {
 		f.do(1, func(m *Manager, p *Peer) {
-			body := strictjson.NewBuilder().String("message_id", msg).String("receipt", "refused").String("at", envelope.FormatTS(f.clk)).Bytes()
-			m.sealAndQueue(p, &envelope.Inner{ID: rid, Type: "message.receipt", TS: f.clk, Body: body})
+			body := strictjson.NewBuilder().String("message_id", msg).String("receipt", "refused").String("at", envelope.FormatTS(ts)).Bytes()
+			m.sealAndQueue(p, &envelope.Inner{ID: rid, Type: "message.receipt", TS: ts, Body: body})
 		})
 		f.deliver(1, 0, kAny)
 	}
+	receipt := func() { receiptAt(f.clk) }
 	count := func() (audits, notices int) {
 		for _, a := range f.m(0).st.Audit {
 			if a.Event == "message_refused_for_room" && a.Ref == msg {
@@ -635,6 +639,16 @@ func TestKeptReceiptReplayedPastTheWindowChangesNothing(t *testing.T) {
 	}
 	if a, n := count(); a != 1 || n != 1 || len(f.m(0).st.Outbox) != outbox {
 		t.Fatalf("the replay changed something: audited %d, told %d, outbox %d of %d", a, n, len(f.m(0).st.Outbox), outbox)
+	}
+	// A late copy that keeps its ts runs again too (the outcome takes a
+	// receipt before the dedupe and the ts window, §8.2), and changes
+	// nothing either.
+	receiptAt(first)
+	if len(o.refused) != 3 {
+		t.Fatalf("the late copy with its own ts did not reach the handler (asked %d)", len(o.refused))
+	}
+	if a, n := count(); a != 1 || n != 1 || len(f.m(0).st.Outbox) != outbox {
+		t.Fatalf("the late copy with its own ts changed something: audited %d, told %d, outbox %d of %d", a, n, len(f.m(0).st.Outbox), outbox)
 	}
 }
 
@@ -728,5 +742,22 @@ func TestKeptMailboxAddedChangesNoMeasure(t *testing.T) {
 	c3, _ := measure()
 	if want := ids * (keptInGrowth + len(mb) + keptMsgIDLength); c3-c2 != want {
 		t.Fatalf("a third mailbox grew the measure by %d, want %d (one msg_id an id)", c3-c2, want)
+	}
+}
+
+// An id that holds a msg_id under a mailbox no longer live (an old one
+// that ended) has its second place already: once only the current mailbox
+// is live, it can still gain one msg_id there, and no spare place on top.
+func TestKeptSpareNotCountedTwice(t *testing.T) {
+	cur, old := strings.Repeat("c", 43), strings.Repeat("o", 43)
+	at := keptAt(time.Now())
+	p := &Peer{ID: "c1", Kind: KindConnection, DedupeKept: map[string]*KeptID{
+		"01JB2Z6V9K3M4N5P6Q7R8S9T0V": {At: at, Copy: at, In: []KeptIn{{Mailbox: old, MsgID: strings.Repeat("0", keptMsgIDLength)}}},
+	}}
+	if got, want := keptGrowth(p, []string{cur}), keptInGrowth+len(cur)+keptMsgIDLength; got != want {
+		t.Fatalf("growth %d, want %d (one msg_id under the current mailbox, no spare)", got, want)
+	}
+	if got := keptGrowth(p, nil); got != 0 {
+		t.Fatalf("with no mailbox at all: growth %d, want 0", got)
 	}
 }

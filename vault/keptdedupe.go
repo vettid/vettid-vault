@@ -579,7 +579,9 @@ func keptGrowthWhere(p *Peer, mailboxes []string, pick func(*KeptID) bool) int {
 				n += keptMsgIDLength - len(k.In[i].MsgID)
 			}
 		}
-		n += spare * (keptInGrowth + len(mailboxes[0]) + keptMsgIDLength) // a mailbox id has one length
+		if spare > 0 {
+			n += spare * (keptInGrowth + len(mailboxes[0]) + keptMsgIDLength) // a mailbox id has one length
+		}
 		total += n
 	}
 	return total

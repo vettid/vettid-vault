@@ -237,14 +237,17 @@ func TestStateGateBoundsEveryEntry(t *testing.T) {
 			if fill == 1 {
 				d.m.size = stateSize{used: limit + stateAllReserve + 1, conn: map[string]int{e.p.ID: limit/4 + stateConnReserve + 1}}
 			}
-			admitted, past := 0, 0
+			admitted, past, unmarked := 0, 0, 0
 			for i := 0; i < n; i++ {
-				d.m.gateKeepPast, d.m.stateNoCache = false, false
+				d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.stateNoCache = false, false, false
 				v, _, _ := d.m.stateGate(e.p, &envelope.Inner{ID: fmt.Sprintf("b%d", i), Type: e.typ}, raw, e.req, false)
 				if v == gateAdmit {
 					admitted++
 					if d.m.gateKeepPast {
 						past++
+					}
+					if d.m.gateKeepNoMark {
+						unmarked++
 					}
 				}
 			}
@@ -256,8 +259,12 @@ func TestStateGateBoundsEveryEntry(t *testing.T) {
 				bad = admitted == 0 || admitted*cost > stateConnReserve+cost
 			case class == gateReserve:
 				bad = admitted != 0
+			case class == gateKeep && fill == 0:
+				// past its quarter: marked in its reserve while it has room,
+				// then run without a mark
+				bad = admitted != n || past == 0 || past+unmarked != n || past*cost > stateConnReserve+cost
 			case class == gateKeep:
-				bad = admitted != n || past != n
+				bad = admitted != n || past != 0 || unmarked != n // past the reserves too: never a mark
 			case class == gateRead:
 				bad = admitted != n
 			}
@@ -266,5 +273,5 @@ func TestStateGateBoundsEveryEntry(t *testing.T) {
 			}
 		}
 	}
-	d.m.gateKeepPast, d.m.stateNoCache = false, false
+	d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.stateNoCache = false, false, false
 }

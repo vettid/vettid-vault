@@ -799,7 +799,7 @@ func TestKeptKeepMarkBeforeTheHandler(t *testing.T) {
 	d.m.mu.Unlock()
 	for range 200 {
 		d.m.mu.Lock()
-		d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
+		d.m.size = stateSize{used: 1<<20 + 1, conn: map[string]int{"c1": (1<<20)/4 + 1}} // past L and its quarter, within the reserves
 		delete(d.m.buckets, "c1")
 		d.m.mu.Unlock()
 		if err := d.batch([]Message{d.connMsg(t, td, "connection.removed", `{}`)}); err != nil {
@@ -884,7 +884,7 @@ func TestKeptKeepMarkLeavesNoRelayMark(t *testing.T) {
 			d.m.addFeature(&ocFeature{noCred: true})
 		}
 		d.m.opt.StateLimit = 1 << 20
-		d.m.size = stateSize{used: 1 << 10, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}} // its quarter, not the vault
+		d.m.size = stateSize{used: 1 << 10, conn: map[string]int{"c1": (1<<20)/4 + 1}} // its quarter, not the vault
 		d.m.mu.Unlock()
 		msg := d.connMsg(t, td, "connection.removed", `{}`)
 		if err := d.batch([]Message{msg}); err != nil {
@@ -897,5 +897,43 @@ func TestKeptKeepMarkLeavesNoRelayMark(t *testing.T) {
 		if marked || !ready && n != 1 { // reached, the removal takes its marks with the connection
 			t.Fatalf("handler reached %v: relay mark kept %v, keep marks %d (want none, 1)", ready, marked, n)
 		}
+	}
+}
+
+// §7.5: past the reserves too, a keep request runs without any mark: no
+// inner mark, no kept id, no keep mark, no relay mark, no kept answer (a
+// copy runs it again, which each keep type is safe to).
+func TestKeptKeepPastTheReservesLeavesNothing(t *testing.T) {
+	d := newDevFixture(t)
+	td := d.asConnection(t, "c1", 0x7f)
+	d.m.mu.Lock()
+	d.m.addFeature(&ocFeature{noCred: true})
+	d.m.opt.StateLimit = 1 << 20
+	before := countsOf(d.m)
+	kept := len(d.m.st.Connections["c1"].DedupeKept)
+	d.m.mu.Unlock()
+	for range 50 {
+		d.m.mu.Lock()
+		d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
+		delete(d.m.buckets, "c1")
+		d.m.mu.Unlock()
+		msg := d.connMsg(t, td, "connection.removed", `{}`)
+		if err := d.batch([]Message{msg}); err != nil {
+			t.Fatal(err)
+		}
+		d.m.mu.Lock()
+		_, marked := d.m.st.SeenMsgIDs[msg.MsgID]
+		d.m.mu.Unlock()
+		if marked {
+			t.Fatal("past the reserves: a relay mark kept")
+		}
+	}
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	if after := countsOf(d.m); after.inner != before.inner || after.keep != before.keep {
+		t.Fatalf("past the reserves: marks %+v -> %+v", before, after)
+	}
+	if n := len(d.m.st.Connections["c1"].DedupeKept); n != kept || len(d.m.st.KeepMarks["c1"]) != 0 {
+		t.Fatalf("past the reserves: %d kept ids (from %d), %d keep marks", n, kept, len(d.m.st.KeepMarks["c1"]))
 	}
 }

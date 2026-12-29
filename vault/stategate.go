@@ -193,12 +193,19 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		m.gateCharge = n // what the gate took for it (holdRoom counts only the rest)
 		return gateAdmit, class, false
 	case gateKeep:
-		// Within the quarter and the limit as any request; past them,
-		// never in the reserve: its mark is one of the bounded keep marks.
+		// Within the quarter and the limit as any request. Past them, in
+		// the reserves while they have room (the shared one, the app's
+		// own), its mark one of the bounded keep marks; past the reserves
+		// too, it runs without a mark (§7.5: each is safe to run twice), so
+		// that what stands past L stays within the two bounds.
 		if ok, _, _ := m.stateRoomLater(p.ID, n); !ok {
-			m.stateCharge(n)
+			if ok, _, _ := m.stateRoomReserve(p.ID, n); ok {
+				m.gateKeepPast = true // its mark is one of the bounded keep marks
+			} else {
+				m.stateCharge(n)
+				m.gateKeepNoMark = true
+			}
 			m.gateChargeGrownOnly = true
-			m.gateKeepPast = true // its mark is one of the bounded keep marks
 			m.stateNoCache = true
 		}
 		m.tryWriteFor(p) // a delete, a lock, the owner check, PIN, recovery: the write is tried at once

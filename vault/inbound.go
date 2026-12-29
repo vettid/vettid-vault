@@ -1135,6 +1135,7 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
 	defer func() {
 		m.stateNoCache, m.gateKeepPast, m.gateCharge, m.gateChargeGrownOnly = false, false, 0, false // §7.5: set for this message only
+		m.gateKeepNoMark = false
 		m.gateKept, m.gateKeptSet = 0, false
 	}()
 	keepMark := false // §7.5: the request was held or handed to its handler
@@ -1385,6 +1386,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// holds back to come again gives its bucket's token back.
 		if d, done := m.gateIn(p, in, te, raw, false, now); done {
 			return d
+		}
+		if m.gateKeepNoMark {
+			// §7.5: past the reserves a keep request runs without a mark: no
+			// inner mark, no kept id, no kept answer, and no relay mark, so
+			// a copy runs it again, which it is safe to (gateKeepWhy).
+			volatile = true
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
 		}
 		if !volatile {
 			m.markSeen(p, key, in.ID, in.Type, now) // with §3.4.2 RK14 step 2's dedupe

@@ -542,7 +542,7 @@ func TestStateDeviceKeepRefusedLeavesNoKeepMark(t *testing.T) {
 	d.m.mu.Lock()
 	d.m.addFeature(&ocFeature{noCred: true})
 	d.m.mu.Unlock()
-	sbFloodBody(t, d, d.self(), "item.delete", `{"id":"nothing"}`, 40)
+	sbFloodBody(t, d, d.self(), "device.unlink", `{"device_id":"nobody"}`, 40)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	if n := len(d.m.st.KeepMarks[d.devPeer.ID]); n != 0 {

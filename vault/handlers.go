@@ -625,7 +625,8 @@ func (s *Session) SetCollectGap(d time.Duration) { s.collectGap = d }
 // (§3.4.1 "Order of processing": the 90 s freshness window, an old
 // mailbox's retry_after or failing collects): the start of the earliest
 // collect that brought one still held, of any mailbox, and of each
-// mailbox's latest collect that returned fewer than max. Every message
+// mailbox's latest batch that proved it drained (RELAY-PROTOCOL 0.14.3
+// §6.3; a mailbox's gap still ends at any short batch). Every message
 // collected before it has been given to a batch by the batch's end (one
 // not acked comes again; a held message's exp is judged at its collect's
 // start), so work that judges a device's

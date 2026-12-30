@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/vettid/vettid-vault/vms/envelope"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -474,4 +475,69 @@ func TestCheckContentBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+// §7.5 "What may stand past L", at the ceiling: a full vault whose 1,043
+// contacts each send keep requests past the limit (32 marks a contact at
+// most) ends within the two bounds: the keep marks are taken in the shared
+// reserve while it has room and the rest run without a mark, so content
+// stays within L, the shared reserve and the app's whatever the number of
+// contacts, which the parent's object holds (parent.TestStateLimitFitsMaxObject).
+func TestKeepMarksAtTheCeiling(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	const contacts = 1043
+	for i := range contacts {
+		id := fmt.Sprintf("c%04d", i)
+		d.m.st.Connections[id] = &Peer{ID: id, Kind: KindConnection, State: PeerActive}
+	}
+	measure := func() []byte {
+		d.m.exportLive()
+		pt, err := json.Marshal(d.m.st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.m.measureState(pt)
+		return pt
+	}
+	measure()
+	d.m.opt.StateLimit = d.m.acctUsed(AcctContent) // content exactly full: L
+	raw := make([]byte, 200)
+	marked, unmarked := 0, 0
+	at := d.m.now()
+	for round := range 4 { // writes between rounds measure what was stored
+		for i := range contacts {
+			p := d.m.st.Connections[fmt.Sprintf("c%04d", i)]
+			for j := range gateKeepMarks / 4 {
+				d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.stateNoCache = false, false, false
+				in := &envelope.Inner{ID: fmt.Sprintf("01JB2Z6V9K3M4N5P6Q%02d%04d%02d", round, i, j), Type: "connection.removed", TS: at}
+				if v, _, _ := d.m.stateGate(p, in, raw, false, false); v != gateAdmit {
+					t.Fatalf("a keep request refused past the limit (%v)", v)
+				}
+				switch {
+				case d.m.gateKeepPast:
+					key := p.ID + "|" + in.ID
+					d.m.markSeen(p, key, in.ID, in.Type, at)
+					d.m.gateKeepMark(p.ID, key)
+					marked++
+				case d.m.gateKeepNoMark:
+					unmarked++
+				default:
+					t.Fatal("a keep request past the limit neither in the reserve nor unmarked")
+				}
+				d.m.gateKept, d.m.gateKeptSet = 0, false
+			}
+		}
+		measure()
+	}
+	d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.stateNoCache = false, false, false
+	if unmarked == 0 || marked == 0 {
+		t.Fatalf("setup: %d marked, %d without a mark", marked, unmarked)
+	}
+	used, l := d.m.acctUsed(AcctContent), d.m.accountBound(AcctContent)
+	if used > l+stateAllReserve+stateAppReserve {
+		t.Fatalf("%d contacts' keep marks take content to %d, past L %d and the reserves", contacts, used, l)
+	}
+	t.Logf("%d contacts: %d keep requests marked, %d without a mark; content %d past L", contacts, marked, unmarked, used-l)
 }

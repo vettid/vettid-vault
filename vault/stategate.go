@@ -170,7 +170,8 @@ const (
 // stateGate is the one admission point (§7.5). It counts what it admits
 // in the sender's part.
 func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer bool) (v gateVerdict, class gateClass, convFull bool) {
-	class = m.gateClassFor(p, in, answer, req) // no entry: gateNormal
+	m.gateKeepPast, m.gateKeepNoMark = false, false // this message's, whatever came before
+	class = m.gateClassFor(p, in, answer, req)      // no entry: gateNormal
 	if class == gateWithdraw {
 		class = gateKeep // gateIn has dropped one that matches nothing
 	}
@@ -193,12 +194,19 @@ func (m *Manager) stateGate(p *Peer, in *envelope.Inner, raw []byte, req, answer
 		m.gateCharge = n // what the gate took for it (holdRoom counts only the rest)
 		return gateAdmit, class, false
 	case gateKeep:
-		// Within the quarter and the limit as any request; past them,
-		// never in the reserve: its mark is one of the bounded keep marks.
+		// Within the quarter and the limit as any request. Past them, in
+		// the reserves while they have room (the shared one, the app's
+		// own), its mark one of the bounded keep marks; past the reserves
+		// too, it runs without a mark (§7.5: each is safe to run twice), so
+		// that what stands past L stays within the two bounds.
 		if ok, _, _ := m.stateRoomLater(p.ID, n); !ok {
-			m.stateCharge(n)
-			m.gateChargeGrownOnly = true
-			m.gateKeepPast = true // its mark is one of the bounded keep marks
+			if ok, _, _ := m.stateRoomReserve(p.ID, n); ok {
+				m.gateKeepPast = true // its mark is one of the bounded keep marks; charged in its part, as the reserve's
+			} else {
+				m.stateCharge(n)
+				m.gateKeepNoMark = true
+				m.gateChargeGrownOnly = true // charged in the whole only
+			}
 			m.stateNoCache = true
 		}
 		m.tryWriteFor(p) // a delete, a lock, the owner check, PIN, recovery: the write is tried at once

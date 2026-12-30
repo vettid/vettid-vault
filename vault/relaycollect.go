@@ -364,6 +364,8 @@ type collectPart struct {
 	// short: its latest collect returned fewer than max (false until one
 	// returns, and after a full batch or a failure).
 	short bool
+	// proof: its latest collect proved its mailbox drained (partProof).
+	proof bool
 }
 
 type heldMsg struct {
@@ -514,7 +516,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			// top of Next did not.
 			if out := c.release(); len(out) > 0 {
 				c.currentFirst = true
-				c.setPart(p, func() { c.drainedRound = c.collected && allShort && p.short })
+				c.setPart(p, func() { c.drainedRound = c.collected && allShort && p.proof })
 				return out, nil
 			}
 			c.currentFirst = false
@@ -546,7 +548,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			continue
 		}
 		if err != nil {
-			c.setPart(p, func() { p.short = false })
+			c.setPart(p, func() { p.short, p.proof = false, false })
 			if p.main || errors.Is(err, ErrRelayClosed) {
 				return nil, err // closed: the vault was zeroized, Run stops
 			}
@@ -564,11 +566,12 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			allShort = false
 			continue
 		}
-		if len(msgs) >= MaxBatch {
+		proof := partProof(p, msgs) // RELAY-PROTOCOL 0.14.3 §6.3
+		if !proof {
 			allShort = false
 		}
 		c.setPart(p, func() {
-			c.collected, p.short = true, len(msgs) < MaxBatch && !p.stream
+			c.collected, p.short, p.proof = true, len(msgs) < MaxBatch && !p.stream, proof
 			if p.short {
 				if g := start.Sub(p.okAt); !p.okAt.IsZero() && g > c.gap {
 					c.gap = g // the time its mailbox's recent messages went uncollected
@@ -576,7 +579,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 				p.okAt = start
 			}
 		})
-		if len(msgs) < MaxBatch && !p.stream {
+		if proof { // RELAY-PROTOCOL 0.14.3 §6.3: drained up to its start
 			p.to = start.Add(-collectedToWindow)
 		}
 		if at, short := partCollect(p); short {
@@ -603,7 +606,7 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			c.held = append(c.held, heldMsg{msg: msg, at: heldAt(msg, start), part: p, got: start})
 		}
 		var drainedHeld map[string]bool
-		if len(msgs) < MaxBatch && !p.stream && c.drained != nil {
+		if proof && c.drained != nil {
 			drainedHeld = map[string]bool{}
 			for _, h := range c.held {
 				if h.part == p {
@@ -668,6 +671,18 @@ func partCollect(p *collectPart) (time.Time, bool) {
 	return time.Time{}, false // one that does not say gives no drain point
 }
 
+// partProof is whether part p's last collect, which gave msgs, proves its
+// mailbox drained: its collector's own report (RELAY-PROTOCOL 0.14.3 §6.3:
+// a pollCollector's waits out an uncertain attempt's leases and wants a
+// look made then); one that does not report, by its batch alone.
+func partProof(p *collectPart, msgs []Message) bool {
+	if r, ok := p.c.(collectReporter); ok {
+		_, short := r.lastCollect()
+		return short
+	}
+	return len(msgs) < MaxBatch && !p.stream
+}
+
 // drainState reports, for the unlock's drain (0.100.6 §12.2), the
 // mailboxes still in the set and whether each has reached its drain point,
 // and whether a message deposited by t is still held here, collected but
@@ -726,7 +741,7 @@ func (c *multiCollector) holds() bool {
 // mailboxes has been given to a batch, by the vault's clock: the earliest
 // start of a collect that brought a message still held here (from any
 // mailbox, an adopted one included), and of each mailbox still collected
-// its latest collect that returned fewer than max (collected-to plus the
+// its latest batch that proved it drained (collected-to plus the
 // freshness window; zero collected-to: none yet). A mailbox whose relay
 // asked to wait, or whose collects fail, holds it back until it is
 // collected again (a keep-alive deposited there by a device that has not
@@ -1195,6 +1210,7 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 		} else {
 			continue // left out of this collector: neither held for nor bounding the horizon (not with a ClientRelay, which cannot fail here)
 		}
+		m.armProof(c)
 		parts = append(parts, &collectPart{mailbox: o.Mailbox, c: c})
 	}
 	// Each mailbox's latest short collect under an earlier collector bounds
@@ -1346,11 +1362,23 @@ func (m *Manager) noteBatchDrained(c Collector, msgs []Message, now time.Time) {
 	case *multiCollector, *wsCollector, idleCollector:
 		return
 	}
+	// RELAY-PROTOCOL 0.14.3 §6.3: a collector that reports judges its own
+	// short batch (one that does not, by its length).
+	at := now
+	if r, ok := c.(collectReporter); ok {
+		start, short := r.lastCollect()
+		if !short {
+			return
+		}
+		if !start.IsZero() {
+			at = start // RK14 step 1: a drain is judged by when its collect started
+		}
+	}
 	got := map[string]bool{}
 	for _, msg := range msgs {
 		got[msg.MsgID] = true
 	}
-	m.noteDrained(m.polledMailbox(), got, nil, now) // the mailbox it polls, as drainNote
+	m.noteDrained(m.polledMailbox(), got, nil, at) // the mailbox it polls, as drainNote
 	if r := m.collectRec(m.polledMailbox()); r != nil && !m.loneStart.IsZero() && len(msgs) > 0 {
 		ids := make([]string, len(msgs))
 		for i, msg := range msgs {

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -187,6 +188,12 @@ type ClientRelay struct {
 	// attempt's refusal, so that the entry would not be marked as one that
 	// may have reached the relay (Tried).
 	onceClients map[string]*relayclient.Client
+	// doubt: its collect attempts that failed or were not answered
+	// (RELAY-PROTOCOL 0.14.3 §6.3), which its http transport records;
+	// plain is that http client before it was wrapped (WithKey's relays
+	// wrap it for their own key, their own mailbox).
+	doubt *collectDoubt
+	plain *http.Client
 }
 
 // NewClientRelay returns a Relay for the vault whose relay key is key and
@@ -208,8 +215,9 @@ func newClientRelay(baseURL string, key ed25519.PrivateKey, httpClient *http.Cli
 	}
 	own := append(ed25519.PrivateKey(nil), key...)
 	g := newRelayGuard(own)
-	r := &ClientRelay{base: strings.TrimRight(baseURL, "/"), key: own, http: httpClient, now: now, g: g, fam: fam,
-		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}}
+	doubt := newCollectDoubt(now())
+	r := &ClientRelay{base: strings.TrimRight(baseURL, "/"), key: own, http: withDoubt(httpClient, doubt, now), now: now, g: g, fam: fam,
+		clients: map[string]*relayclient.Client{}, onceClients: map[string]*relayclient.Client{}, doubt: doubt, plain: httpClient}
 	g.drop = r.dropKey // set before the family can close it
 	fam.add(g)
 	return r
@@ -608,7 +616,7 @@ func (r *ClientRelay) RegisterCreated(ctx context.Context) (Limits, bool, error)
 // WithKey is a relay for another of the vault's relay keys, of r's family:
 // Close on any of them closes them all, Release only the one.
 func (r *ClientRelay) WithKey(key ed25519.PrivateKey) Relay {
-	return newClientRelay(r.base, key, r.http, r.now, r.fam)
+	return newClientRelay(r.base, key, r.plain, r.now, r.fam)
 }
 
 func (r *ClientRelay) Deposit(ctx context.Context, relayURL, mailbox, token string, payload []byte) (string, error) {
@@ -729,6 +737,14 @@ func (r *ClientRelay) Collector(ctx context.Context, websocket bool) (Collector,
 	// unless ctx says otherwise (pick).
 	s, err := guarded(r, ctx, r.pick(ctx, r.base).OpenStream)
 	if err != nil {
+		// RELAY-PROTOCOL 0.14.3 §6.3: an open that failed may have been
+		// taken by the relay, and a session leases: an uncertain attempt,
+		// with the longest wait.
+		if RelayCode(err) == "" {
+			r.doubt.noteUnanswered(r.now(), LongPollWait)
+		} else {
+			r.doubt.note(r.now(), LongPollWait)
+		}
 		return nil, err
 	}
 	return r.newWSCollector(s), nil
@@ -737,7 +753,7 @@ func (r *ClientRelay) Collector(ctx context.Context, websocket bool) (Collector,
 // newWSCollector is the collector on stream s: its reader runs through
 // r's goFn (the manager's Go, set by track).
 func (r *ClientRelay) newWSCollector(s *relayclient.Stream) *wsCollector {
-	return &wsCollector{s: s, goFn: r.goFn}
+	return &wsCollector{s: s, goFn: r.goFn, r: r}
 }
 
 // NewPollCollector returns a long-poll collector with a custom wait (tests
@@ -759,14 +775,31 @@ type pollCollector struct {
 	// judges a held message's exp at its collect's start, §3.4.1; its own
 	// rounds retry).
 	oneAttempt bool
-	// start, short: the last collect (Next's caller reads them after it).
+	// vis, wantFrom: the visibility timeout a short batch is judged with,
+	// and from when a drain point is wanted (armProof); lastProof: the
+	// start of the latest collect that proved the mailbox drained; probe:
+	// the next collect asks with wait=0 (RELAY-PROTOCOL 0.14.3 §6.3).
+	// lastProbe: the start of the latest collect asked with wait=0 for a
+	// proof (one that failed or proved nothing counts); need: the vault
+	// waits for a proof of this mailbox (Manager.noteProofWanted), so one
+	// is asked for proofSoon after the latest, not proofEvery.
+	vis                            time.Duration
+	wantFrom, lastProof, lastProbe time.Time
+	probe                          bool
+	need                           atomic.Bool
+	// start, short: the last collect (Next's caller reads them after it);
+	// short only for one that proves its mailbox drained.
 	start time.Time
 	short bool
 }
 
 // collectReporter is a collector that says when its last collect started
-// and whether it was a long-poll collect that returned fewer than max (a
-// stream's never is).
+// and whether it was a long-poll collect that proves its mailbox drained:
+// it returned fewer than max, and (a pollCollector) the relay looked
+// after every lease an uncertain attempt may have taken had ended
+// (RELAY-PROTOCOL 0.14.3 §6.3). A stream's never is. A collector without
+// this report (there is none in the product: tests' collectors only) is
+// judged by its batch's length alone.
 type collectReporter interface {
 	lastCollect() (start time.Time, short bool)
 }
@@ -777,16 +810,64 @@ func (p *pollCollector) Next(ctx context.Context) ([]Message, error) {
 	if p.oneAttempt {
 		cl = p.once
 	}
+	wait := pollWait(p.wait, p.spread)
+	if p.probe {
+		wait, p.lastProbe = 0, start
+	}
 	msgs, err := guarded(p.r, ctx, func(c context.Context) ([]Message, error) {
-		return cl.Collect(c, pollWait(p.wait, p.spread), MaxBatch)
+		return cl.Collect(c, wait, MaxBatch)
 	})
-	// A failed collect is no drain point (0.100.6 §12.2).
-	p.start, p.short = start, err == nil && len(msgs) < MaxBatch
+	now := p.r.now()
+	if err != nil {
+		// A body never read, or cut off (the transport saw the rest); with
+		// no status at all, it may still reach the relay later.
+		if RelayCode(err) == "" {
+			p.r.doubt.noteUnanswered(now, wait)
+		} else {
+			p.r.doubt.note(now, wait)
+		}
+	}
+	// A failed collect is no drain point (0.100.6 §12.2), nor a short one
+	// that may be short without what an uncertain attempt leased, nor an
+	// empty answer to a waiting collect, which may rest on an earlier look
+	// (RELAY-PROTOCOL 0.14.3 §6.3).
+	from := p.r.doubt.proofFrom(max(p.vis, RuleTVisibility))
+	short := err == nil && len(msgs) < MaxBatch
+	proof := short && !start.Before(from) && (len(msgs) > 0 || wait == 0)
+	p.start, p.short, p.probe = start, proof, false
+	if proof {
+		p.lastProof = start
+	} else if short && len(msgs) == 0 && wait > 0 && !now.Before(from) && p.wantProof(now) {
+		p.probe = true // the next collect looks now
+	}
 	return msgs, err
 }
 
+// wantProof: whether a collect with wait=0 is due after an empty answer
+// at now. At most one every proofSoon: while none has proved the mailbox
+// drained since the unlock's drain wants one (from wantFrom), or while
+// the vault waits for a proof (need); otherwise one every proofEvery. A
+// probe that failed or proved nothing counts as one.
+func (p *pollCollector) wantProof(now time.Time) bool {
+	last := p.lastProof
+	if p.lastProbe.After(last) {
+		last = p.lastProbe
+	}
+	every := proofEvery
+	switch drainWaits := p.lastProof.IsZero() || p.lastProof.Before(p.wantFrom); {
+	case p.need.Load():
+		every = proofSoon // something waits for a proof, the drain's 180 s or not
+	case drainWaits && now.Before(p.wantFrom):
+		return false
+	case drainWaits:
+		every = proofSoon
+	}
+	return last.IsZero() || now.Sub(last) >= every
+}
+
 // lastCollect: when the last long-poll collect started, and whether it
-// returned fewer than max (0.100.6 §12.2 "A mailbox's drain point").
+// proved its mailbox drained (0.100.6 §12.2 "A mailbox's drain point";
+// RELAY-PROTOCOL 0.14.3 §6.3).
 func (p *pollCollector) lastCollect() (time.Time, bool) { return p.start, p.short }
 
 // pollWait is one poll's wait: whole seconds, evenly from wait - spread
@@ -805,7 +886,10 @@ func (p *pollCollector) Close() error { return nil }
 // wsCollector gathers pushed messages into batches: it blocks for the
 // first, then takes whatever else arrives within a short window.
 type wsCollector struct {
-	s    *relayclient.Stream
+	s *relayclient.Stream
+	// r: its relay, whose doubt its close adds to (the frames it leased
+	// and never gave, RELAY-PROTOCOL 0.14.3 §6.4 as §6.3).
+	r    *ClientRelay
 	goFn func(func()) // nil: a plain goroutine
 	mu   sync.Mutex
 	next chan wsItem
@@ -885,7 +969,15 @@ func (w *wsCollector) Ack(ctx context.Context, id string) error {
 	return w.s.Ack(ctx, id)
 }
 
-func (w *wsCollector) Close() error { return w.s.Close() }
+func (w *wsCollector) Close() error {
+	if w.r != nil {
+		w.r.doubt.noteUnanswered(w.r.now(), LongPollWait) // what it leased and never gave counts as an attempt not answered
+	}
+	if w.s == nil {
+		return nil
+	}
+	return w.s.Close()
+}
 
 // noLimits reports whether l holds no relay limits yet (none read at
 // registration). Limits holds raw JSON members, so it is compared deeply.

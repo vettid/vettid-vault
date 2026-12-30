@@ -277,9 +277,11 @@ func TestOtherStaleEndsArePlain(t *testing.T) {
 
 // The card's "done when": in the two-vault random pair with relay-key
 // rotation, a run in which both sides' old mailboxes end before either
-// reached the other ends both sides stale with relay_moved.
+// reached the other ends both sides stale with relay_moved. (The seed is
+// one whose run is that case: a change in what the vault asks the relay
+// moves the seeded runs, so a seed is chosen again when it no longer is.)
 func TestRelayMovedRandomPair(t *testing.T) {
-	w := rpRunWorld(t, 10258760517264743450, 40, true, rpModes{relayrot: true})
+	w := rpRunWorld(t, 6576604136615883446, 40, true, rpModes{relayrot: true})
 	for s := range 2 {
 		found := false
 		for _, a := range w.f.sink[s].got {

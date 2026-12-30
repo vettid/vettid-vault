@@ -581,6 +581,7 @@ func (m *Manager) getCollector(ctx context.Context) (Collector, error) {
 			return nil, err
 		}
 	}
+	m.armProof(c) // RELAY-PROTOCOL 0.14.3 §6.3: what proves its mailbox drained
 	if m.relayRotation() {
 		c = m.rotationCollector(ctx, c) // §3.4: and the old mailboxes still collected
 	}
@@ -855,6 +856,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.bWaits = nil
 	m.s9Boundary(c, end)    // §3.4.1 S9: its 24 hours start at its boundary, after the drain
 	m.batchOutcomes(c, end) // 0.101.4 §8.3: after the seen door, the definite ends, then the computed case
+	m.noteProofWanted(c, len(msgs))
 	// The stream once the drain is complete and no S9 wait is left (not
 	// while old mailboxes are collected): the long-poll gives way.
 	if c == m.collector && !m.collectorStream && m.wantStream() {
@@ -1133,6 +1135,7 @@ func (m *Manager) peerByRelayKey(pk ed25519.PublicKey) *Peer {
 func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep *handshake.Epoch, raw []byte, sender ed25519.PublicKey, now time.Time) disposition {
 	defer func() {
 		m.stateNoCache, m.gateKeepPast, m.gateCharge, m.gateChargeGrownOnly = false, false, 0, false // §7.5: set for this message only
+		m.gateKeepNoMark = false
 		m.gateKept, m.gateKeptSet = 0, false
 	}()
 	keepMark := false // §7.5: the request was held or handed to its handler
@@ -1383,6 +1386,15 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		// holds back to come again gives its bucket's token back.
 		if d, done := m.gateIn(p, in, te, raw, false, now); done {
 			return d
+		}
+		if m.gateKeepNoMark {
+			// §7.5: past the reserves a keep request runs without a mark: no
+			// inner mark, no kept id, no kept answer, and no relay mark, so
+			// a copy runs it again, which it is safe to (gateKeepWhy).
+			volatile = true
+			if m.msgID != "" {
+				delete(m.st.SeenMsgIDs, m.msgID)
+			}
 		}
 		if !volatile {
 			m.markSeen(p, key, in.ID, in.Type, now) // with §3.4.2 RK14 step 2's dedupe

@@ -76,8 +76,10 @@ type data struct {
 	// connection (rate limits).
 	SentReq map[string]time.Time `json:"sent_req"`
 	RecvReq map[string]time.Time `json:"recv_req"`
-	// Ended holds ended incoming share ids until their expiry, so a
-	// repeated location.shared does not revive them.
+	// Ended holds ended share ids until their expiry: incoming ones, so a
+	// repeated location.shared does not revive them; and (0.101.10)
+	// outgoing ones, so a receiver's location.stopped crossing the
+	// member's own stop is known and leaves no take-back mark (§8.4).
 	Ended map[string]time.Time `json:"ended"`
 	// StopUntold (§7.5): a share's location.stopped the queue did not take
 	// (the vault had no room), by share id, with its connection; sent
@@ -317,7 +319,7 @@ func (f *Feature) start(s *vault.Session, body []byte) (json.RawMessage, error) 
 		Started: ts(now), Expires: ts(now.Add(st.Duration))}
 	if old != nil {
 		f.sendStop(s, old.Conn, old.ID)
-		delete(f.d.Out, old.ID)
+		f.endOut(old)
 		f.syncShare(s, old.ID, "ended")
 	}
 	b := strictjson.NewBuilder().String("share_id", o.ID).String("mode", o.Mode).String("precision", o.Precision)
@@ -374,7 +376,7 @@ func (f *Feature) deviceUpdate(s *vault.Session, body []byte) {
 		}
 		o.LastSent = ts(now)
 		if o.Mode == Once {
-			delete(f.d.Out, o.ID) // its one sample is on its way
+			f.endOut(o) // its one sample is on its way
 			f.syncShare(s, o.ID, "ended")
 		}
 	}
@@ -418,7 +420,7 @@ func (f *Feature) stop(s *vault.Session, body []byte) (json.RawMessage, error) {
 		return nil, err
 	}
 	if o := f.d.Out[id]; o != nil {
-		delete(f.d.Out, id)
+		f.endOut(o)
 		f.sendStop(s, o.Conn, id)
 		f.syncShare(s, id, "ended")
 		s.Record(vault.Activity{Kind: "location.share.stopped", ConnectionID: o.Conn, Ref: id, Direction: "out", Audit: true})
@@ -628,6 +630,9 @@ func (f *Feature) shared(s *vault.Session, body []byte) {
 	if _, ended := f.d.Ended[sh.ShareID]; ended {
 		return
 	}
+	if s.TakenBack("location.stopped", sh.ShareID) {
+		return // §8.4: stopped before it arrived: not stored, and it ends no other share
+	}
 	for _, id := range sortedKeys(f.d.In) {
 		if old := f.d.In[id]; old.Conn == conn {
 			delete(f.d.In, id) // replaced, with its samples
@@ -649,22 +654,31 @@ func (f *Feature) shared(s *vault.Session, body []byte) {
 
 // Withdraws implements vault.WithdrawMatcher: location.stopped matches a
 // share with the sender still running (§7.5).
-func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (ref string, is, matches bool) {
 	if typ != "location.stopped" {
-		return false, false
+		return "", false, false
 	}
 	id, err := ParseShareID(body)
 	if err != nil {
-		return true, false
+		return "", true, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	conn := s.From().ID
 	if sh := f.d.In[id]; sh != nil && sh.Conn == conn {
-		return true, true
+		return "", true, true
 	}
-	o := f.d.Out[id]
-	return true, o != nil && o.Conn == conn
+	if o := f.d.Out[id]; o != nil && o.Conn == conn {
+		return "", true, true
+	}
+	// §8.4: an id the vault knows (another's, or ended until its end, by
+	// the time and not the last sweep) leaves no mark.
+	until, ended := f.d.Ended[id]
+	ended = ended && s.Now().Before(until)
+	if f.d.In[id] != nil || f.d.Out[id] != nil || ended {
+		return "", true, false
+	}
+	return id, true, false
 }
 
 func (f *Feature) stopped(s *vault.Session, body []byte) {
@@ -680,10 +694,17 @@ func (f *Feature) stopped(s *vault.Session, body []byte) {
 		return
 	}
 	if o := f.d.Out[id]; o != nil && o.Conn == conn {
-		delete(f.d.Out, id) // the receiver asked us to stop
+		f.endOut(o) // the receiver asked us to stop
 		s.NotifyAllDevices("location.event", event("stopped", "out", conn, id).Bytes())
 		s.Record(vault.Activity{Kind: "location.share.ended", ConnectionID: conn, Ref: id, Direction: "out", Audit: true})
 	}
+}
+
+// endOut ends the member's own share o before its expiry, keeping its id
+// known until then (Ended).
+func (f *Feature) endOut(o *Outgoing) {
+	delete(f.d.Out, o.ID)
+	f.d.Ended[o.ID] = o.Expires
 }
 
 // ConnectionRemoved implements vault.ConnectionRemovedObserver (§7.4).

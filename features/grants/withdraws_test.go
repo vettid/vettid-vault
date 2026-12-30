@@ -24,16 +24,16 @@ func TestWithdrawsMatcher(t *testing.T) {
 		conn, id string
 		want     bool
 	}{{"c1", id, true}, {"c1", id2, true}, {"c2", id, false}, {"c2", id2, false}, {"c1", "01JB2Z6V9K3M4N5P6Q7R8S9GR9", false}} {
-		is, got := f.Withdraws(wdSession(c.conn), "data.revoked", []byte(`{"grant_id":"`+c.id+`"}`))
+		_, is, got := f.Withdraws(wdSession(c.conn), "data.revoked", []byte(`{"grant_id":"`+c.id+`"}`))
 		if !is || got != c.want {
 			t.Errorf("%s from %s: %v %v, want %v", c.id, c.conn, is, got, c.want)
 		}
 	}
 	f.d.Received["c1|"+id].State = StateRevoked
-	if _, got := f.Withdraws(wdSession("c1"), "data.revoked", []byte(`{"grant_id":"`+id+`"}`)); got {
+	if _, _, got := f.Withdraws(wdSession("c1"), "data.revoked", []byte(`{"grant_id":"`+id+`"}`)); got {
 		t.Error("a revoked grant matched")
 	}
-	if is, _ := f.Withdraws(wdSession("c1"), "data.shared", []byte(`{}`)); is {
+	if _, is, _ := f.Withdraws(wdSession("c1"), "data.shared", []byte(`{}`)); is {
 		t.Error("another type claimed")
 	}
 }

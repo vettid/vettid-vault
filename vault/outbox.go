@@ -1381,6 +1381,7 @@ func (m *Manager) housekeeping(now time.Time) {
 	m.attHousekeeping(m.attNow())
 	m.remintIssued(now)
 	m.pruneHistories(now)
+	m.pruneTakenBackAll(now) // §8.4: marks past their life
 	m.pruneIssued(now)
 	m.pruneEarlierRelays(now) // §3.4.1: an earlier relay key ends with the last token issued to it
 	m.pruneRetiredKEMs(now)

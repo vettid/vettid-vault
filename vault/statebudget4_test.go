@@ -31,11 +31,11 @@ func (r *revokeSink) id(body []byte) string {
 	id, _ := o.String("grant_id")
 	return id
 }
-func (r *revokeSink) Withdraws(_ *Session, typ string, body []byte) (bool, bool) {
+func (r *revokeSink) Withdraws(_ *Session, typ string, body []byte) (string, bool, bool) {
 	if typ != "data.revoked" {
-		return false, false
+		return "", false, false
 	}
-	return true, r.held[r.id(body)]
+	return "", true, r.held[r.id(body)] // every id known: no take-back mark (takeback_test.go has those)
 }
 func (r *revokeSink) Handle(_ context.Context, _ *Session, in *envelope.Inner) (json.RawMessage, error) {
 	r.ran++

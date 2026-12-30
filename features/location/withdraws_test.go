@@ -9,8 +9,11 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
-func wdSession(conn string) *vault.Session {
-	return vault.NewSession(context.Background(), nil, vault.PeerInfo{ID: conn, Kind: vault.KindConnection}, time.Now(), &envelope.Inner{ID: "w"})
+func wdSession(conn string) *vault.Session { return wdSessionAt(conn, time.Now()) }
+
+// wdSessionAt is wdSession at now.
+func wdSessionAt(conn string, now time.Time) *vault.Session {
+	return vault.NewSession(context.Background(), nil, vault.PeerInfo{ID: conn, Kind: vault.KindConnection}, now, &envelope.Inner{ID: "w"})
 }
 
 // VAULT-MESSAGING §7.5: location.stopped matches a share with the sender,
@@ -24,13 +27,13 @@ func TestWithdrawsMatcher(t *testing.T) {
 		conn, id string
 		want     bool
 	}{{"c1", in, true}, {"c1", out, true}, {"c2", in, false}, {"c2", out, false}} {
-		is, got := f.Withdraws(wdSession(c.conn), "location.stopped", []byte(`{"share_id":"`+c.id+`"}`))
+		_, is, got := f.Withdraws(wdSession(c.conn), "location.stopped", []byte(`{"share_id":"`+c.id+`"}`))
 		if !is || got != c.want {
 			t.Errorf("%s from %s: %v %v, want %v", c.id, c.conn, is, got, c.want)
 		}
 	}
 	delete(f.d.In, in)
-	if _, got := f.Withdraws(wdSession("c1"), "location.stopped", []byte(`{"share_id":"`+in+`"}`)); got {
+	if _, _, got := f.Withdraws(wdSession("c1"), "location.stopped", []byte(`{"share_id":"`+in+`"}`)); got {
 		t.Error("an ended share matched")
 	}
 }

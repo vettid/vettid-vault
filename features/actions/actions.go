@@ -185,6 +185,11 @@ type data struct {
 	Seen map[string]time.Time `json:"seen"`
 	// Hits are the invocations received per connection in the last hour.
 	Hits map[string][]time.Time `json:"hits"`
+	// SentSeq and OffersSeq (§10.14, 0.101.10): per connection, the seq of
+	// the last action.offered sent to it, and of the list kept from it
+	// (Offers), so that an older list never replaces a newer one.
+	SentSeq   map[string]uint64 `json:"sent_seq,omitempty"`
+	OffersSeq map[string]uint64 `json:"offers_seq,omitempty"`
 }
 
 func (d *data) init() {
@@ -205,6 +210,12 @@ func (d *data) init() {
 	}
 	if d.Hits == nil {
 		d.Hits = map[string][]time.Time{}
+	}
+	if d.SentSeq == nil {
+		d.SentSeq = map[string]uint64{}
+	}
+	if d.OffersSeq == nil {
+		d.OffersSeq = map[string]uint64{}
 	}
 }
 
@@ -620,37 +631,47 @@ func ParseResult(body []byte) (*Result, error) {
 	return r, nil
 }
 
-// ParseOffered parses a connection's action.offered body strictly.
-func ParseOffered(body []byte) ([]Offer, error) {
+// ParseOffered parses a connection's action.offered body strictly: its seq
+// (0.101.10, required) and its list.
+func ParseOffered(body []byte) (uint64, []Offer, error) {
+	l, seq, err := parseOffered(body)
+	return seq, l, err
+}
+
+func parseOffered(body []byte) ([]Offer, uint64, error) {
 	o, err := strictjson.ParseObject(body)
 	if err != nil {
-		return nil, errBad
+		return nil, 0, errBad
+	}
+	seq, err := o.Uint("seq", 1, strictjson.MaxSafeInteger)
+	if err != nil {
+		return nil, 0, errBad
 	}
 	arr, err := o.Array("actions")
 	if err != nil || len(arr) > MaxOffers {
-		return nil, errBad
+		return nil, 0, errBad
 	}
 	out := []Offer{}
 	seen := map[string]bool{}
 	for _, raw := range arr {
 		e, err := strictjson.AsObject(raw)
 		if err != nil {
-			return nil, errBad
+			return nil, 0, errBad
 		}
 		var of Offer
 		if of.ActionID, err = e.String("action_id"); err != nil || of.ActionID == "" || len(of.ActionID) > 64 || seen[of.ActionID] {
-			return nil, errBad
+			return nil, 0, errBad
 		}
 		if of.Version, err = e.Uint("version", 1, strictjson.MaxSafeInteger); err != nil {
-			return nil, errBad
+			return nil, 0, errBad
 		}
 		if of.Prompt, err = e.Bool("prompt"); err != nil {
-			return nil, errBad
+			return nil, 0, errBad
 		}
 		seen[of.ActionID] = true
 		out = append(out, of)
 	}
-	return out, nil
+	return out, seq, nil
 }
 
 // Descs parses the grant of an items.share result (§10.14).
@@ -729,6 +750,10 @@ func offerOf(l []Offer, id string) (Offer, bool) {
 }
 
 func offersJSON(l []Offer) []byte {
+	return strictjson.NewBuilder().Raw("actions", offersArray(l)).Bytes()
+}
+
+func offersArray(l []Offer) []byte {
 	arr := []byte{'['}
 	for i, o := range l {
 		if i > 0 {
@@ -736,7 +761,17 @@ func offersJSON(l []Offer) []byte {
 		}
 		arr = append(arr, strictjson.NewBuilder().String("action_id", o.ActionID).Uint("version", o.Version).Bool("prompt", o.Prompt).Bytes()...)
 	}
-	return strictjson.NewBuilder().Raw("actions", append(arr, ']')).Bytes()
+	return append(arr, ']')
+}
+
+// sendOffered sends conn the list l (§10.14) with the next seq: the
+// larger of the last sent plus 1 and the clock in milliseconds, so that a
+// vault restored to older state still goes up.
+func (f *Feature) sendOffered(s *vault.Session, conn string, l []Offer) {
+	seq := max(f.d.SentSeq[conn]+1, uint64(max(s.Now().UnixMilli(), 1)))
+	f.d.SentSeq[conn] = seq
+	b := strictjson.NewBuilder().Uint("seq", seq).Raw("actions", offersArray(l)).Bytes()
+	_ = s.SendToConnection(conn, "action.offered", b)
 }
 
 func sameOffers(a, b []Offer) bool {
@@ -827,12 +862,19 @@ func (f *Feature) Handle(_ context.Context, s *vault.Session, in *envelope.Inner
 	case "action.respond":
 		return f.respond(s, in)
 	case "action.offered":
-		offers, err := ParseOffered(in.Body)
+		seq, offers, err := ParseOffered(in.Body)
 		if err != nil {
 			s.Record(vault.Activity{Kind: "drop.action_malformed", ConnectionID: s.From().ID, Audit: true})
 			return nil, nil
 		}
+		if seq <= f.d.OffersSeq[s.From().ID] {
+			// §10.14 (0.101.10): a list that arrives late never replaces a
+			// newer one (§8.4).
+			s.Record(vault.Activity{Kind: "drop.action_stale", ConnectionID: s.From().ID, Audit: true})
+			return nil, nil
+		}
 		f.d.Offers[s.From().ID] = offers
+		f.d.OffersSeq[s.From().ID] = seq
 		// The owner's devices fetch them with action.list{connection_id}.
 		s.SyncEvent("action.offers", strictjson.NewBuilder().String("connection_id", s.From().ID).Bytes())
 		return nil, nil
@@ -909,7 +951,7 @@ func (f *Feature) configure(s *vault.Session, body []byte) (json.RawMessage, err
 			continue
 		}
 		if after := f.offeredTo(p.ID); !sameOffers(before[p.ID], after) {
-			_ = s.SendToConnection(p.ID, "action.offered", offersJSON(after))
+			f.sendOffered(s, p.ID, after)
 		}
 	}
 	s.SyncEvent("action.changed", strictjson.NewBuilder().String("action_id", c.ActionID).Uint("version", next.Version).Bytes())
@@ -923,7 +965,7 @@ func (f *Feature) ConnectionAdded(s *vault.Session, id string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if l := f.offeredTo(id); len(l) > 0 {
-		_ = s.SendToConnection(id, "action.offered", offersJSON(l))
+		f.sendOffered(s, id, l)
 	}
 }
 
@@ -1203,20 +1245,23 @@ func (f *Feature) result(s *vault.Session, body []byte) {
 		return // unknown, late or another connection's
 	}
 	delete(f.d.Outgoing, r.InvocationID)
+	result := r.Result
 	if r.Status == StatusOK && o.ActionID == ItemsShare {
 		descs, err := Descs(r.Result)
 		if err != nil {
 			s.Record(vault.Activity{Kind: "drop.action_malformed", ConnectionID: conn, Audit: true})
 			return
 		}
-		if f.deps.Grants != nil {
-			f.deps.Grants.ReceiveFromAction(s, conn, r.InvocationID, descs)
+		if f.deps.Grants != nil && len(f.deps.Grants.ReceiveFromAction(s, conn, r.InvocationID, descs)) > 0 {
+			// §8.4: the grant was revoked before it arrived and is not
+			// stored; the devices are not shown it (it was never live).
+			result = json.RawMessage(`{"grants":[]}`)
 		}
 	}
 	b := strictjson.NewBuilder().String("connection_id", conn).String("invocation_id", r.InvocationID).
 		String("action_id", o.ActionID).String("status", r.Status)
 	if r.Status == StatusOK {
-		b.Raw("result", r.Result)
+		b.Raw("result", result)
 	}
 	s.NotifyAllDevices("action.result", b.Bytes())
 	s.Record(vault.Activity{Kind: "action.completed", ConnectionID: conn, Ref: r.InvocationID, Direction: "in", Audit: true})
@@ -1239,6 +1284,8 @@ func (f *Feature) ConnectionRemoved(_ *vault.Session, conn string) {
 		c.Connections = kept
 	}
 	delete(f.d.Offers, conn)
+	delete(f.d.OffersSeq, conn)
+	delete(f.d.SentSeq, conn)
 	delete(f.d.Hits, conn)
 	for id, p := range f.d.Pending {
 		if p.Conn == conn {

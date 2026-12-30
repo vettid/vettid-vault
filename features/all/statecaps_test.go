@@ -138,7 +138,7 @@ func TestStateCappedPartsAtTheirCaps(t *testing.T) {
 	feature("critical", "8 in a connection, 64 out, done ids kept 25 h at the peer rate", capConns, capCritical)
 	feature("actions", "4 configs, 64 offers + 8 pending a connection, 256 outgoing, seen/hits at the peer rate", capConns,
 		func(n int) json.RawMessage { return capActions(n, true) })
-	feature("connauth", fmt.Sprintf("8 out + 4 in a connection (documents 64 KiB), chain 32; %d devices", capDevices), capConns,
+	feature("connauth", fmt.Sprintf("8 out + 4 in + 32 ended a connection (documents 64 KiB), chain 32; %d devices", capDevices), capConns,
 		func(n int) json.RawMessage { return capConnAuth(n, capDevices) })
 	feature("credential", "blob 132,287 bytes, 64 devices × 20 LTKs", capDevices, capCredential)
 	feature("wallet", "16 wallets × 2000 addresses, 200 history (64 payees), 200 ledger", capConns, capWallet)
@@ -1200,6 +1200,11 @@ func capActions(conns int, rateFill bool) json.RawMessage {
 	outgoing := map[string]any{}
 	seen := map[string]any{}
 	hits := map[string]any{}
+	// SentSeq, OffersSeq: per connection, the last action.offered seq sent
+	// and kept (§10.14), ≤ MaxSafeInteger. Bound: (b) 1 each per
+	// connection.
+	sentSeq := map[string]uint64{}
+	offersSeq := map[string]uint64{}
 	var offerIDs [][]string
 	for c := 0; c < conns; c++ {
 		conn := ulid(c)
@@ -1216,6 +1221,8 @@ func capActions(conns int, rateFill bool) json.RawMessage {
 		}
 		offers[conn] = l
 		offerIDs = append(offerIDs, ids)
+		sentSeq[conn] = actSafeInt
+		offersSeq[conn] = actSafeInt
 
 		// Pending: ≤ MaxPendingPerConn 8 per connection (actions.go:43,989-998),
 		// kept PendingTTL 24 h (actions.go:45,999, expired at Handle,
@@ -1279,12 +1286,14 @@ func capActions(conns int, rateFill bool) json.RawMessage {
 	}
 
 	b, err := json.Marshal(map[string]any{
-		"configs":  configs,
-		"offers":   offers,
-		"pending":  pending,
-		"outgoing": outgoing,
-		"seen":     seen,
-		"hits":     hits,
+		"configs":    configs,
+		"offers":     offers,
+		"pending":    pending,
+		"outgoing":   outgoing,
+		"seen":       seen,
+		"hits":       hits,
+		"sent_seq":   sentSeq,
+		"offers_seq": offersSeq,
 	})
 	if err != nil {
 		panic(err)
@@ -1311,6 +1320,7 @@ const (
 	caOutBase    = 6_000_000_000
 	caInBase     = 7_000_000_000
 	caDeviceBase = 8_000_000_000
+	caEndedBase  = 8_500_000_000
 )
 
 // caBytes returns n bytes (content irrelevant: []byte is base64 in JSON).
@@ -1345,6 +1355,7 @@ func capConnAuth(conns, devices int) json.RawMessage {
 	states := map[string]*connauth.State{}
 	shown := map[string][]byte{}
 	delivered := map[string][]byte{}
+	ended := map[string]connauth.EndedIn{}
 	doc := caDocument()
 	fetched := make([]string, devices)
 	for d := range fetched {
@@ -1392,6 +1403,13 @@ func capConnAuth(conns, devices int) json.RawMessage {
 		// (connauth.go:646,885). Bound: (b).
 		shown[conn] = caBytes(32, 2)
 		delivered[conn] = caBytes(32, 3)
+		// Ended: received challenges that ended, kept 13 min
+		// (vault.TakenBackMargin), ≤ endedMax 32 per connection, the
+		// soonest forgotten dropped past it; id is the peer's request_id
+		// (a ULID). Bound: (b) 32 per connection.
+		for k := 0; k < 32; k++ {
+			ended[ulid(caEndedBase+c*32+k)] = connauth.EndedIn{Conn: conn, Until: caTime(vault.TakenBackMargin - time.Minute)}
+		}
 	}
 	// Chain: ≤ credwire.MaxKeyChain 32 statements (vms/credwire/rotation.go:17;
 	// trimmed at connauth.go:871-873), each
@@ -1413,6 +1431,7 @@ func capConnAuth(conns, devices int) json.RawMessage {
 		"chain":     chain,
 		"shown":     shown,
 		"delivered": delivered,
+		"ended":     ended,
 	})
 	if err != nil {
 		panic(err)

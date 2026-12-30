@@ -109,6 +109,55 @@ type data struct {
 	// again until a later statement extends it (RotatedBody, for a
 	// ballot, ignores it). Cleared when a response is signed.
 	Delivered map[string][]byte `json:"delivered,omitempty"`
+	// Ended (§8.4, 0.101.10) are the received challenges that ended
+	// (signed, denied, withdrawn, expired), by id, kept for
+	// vault.TakenBackMargin after they ended: a withdraw for one (a second
+	// one, or one crossing the member's answer) is known and leaves no
+	// take-back mark. At most endedMax a connection.
+	Ended map[string]EndedIn `json:"ended,omitempty"`
+}
+
+// EndedIn is an ended received challenge: its connection and when it is
+// forgotten.
+type EndedIn struct {
+	Conn  string    `json:"conn"`
+	Until time.Time `json:"until"`
+}
+
+// endIn ends the received challenge c at now: it leaves In and stays known
+// in Ended.
+func (f *Feature) endIn(c *Challenge, now time.Time) {
+	delete(f.d.In, c.ID)
+	f.ended(c.ID, c.Conn, now)
+}
+
+// endedMax bounds Ended for one connection: past it the soonest
+// forgotten goes (a withdraw for it may then leave a take-back mark).
+const endedMax = 32
+
+// ended keeps id, a challenge of conn's that ended or was dropped at now,
+// known for vault.TakenBackMargin, at most endedMax a connection.
+func (f *Feature) ended(id, conn string, now time.Time) {
+	if f.d.Ended == nil {
+		f.d.Ended = map[string]EndedIn{}
+	}
+	f.d.Ended[id] = EndedIn{Conn: conn, Until: now.Add(vault.TakenBackMargin).UTC().Truncate(time.Millisecond)}
+	for {
+		n, first := 0, ""
+		for k, e := range f.d.Ended {
+			if e.Conn != conn {
+				continue
+			}
+			n++
+			if first == "" || e.Until.Before(f.d.Ended[first].Until) || e.Until.Equal(f.d.Ended[first].Until) && k < first {
+				first = k
+			}
+		}
+		if n <= endedMax {
+			return
+		}
+		delete(f.d.Ended, first)
+	}
 }
 
 // Feature implements vault.Feature and vault.ConnectionRemovedObserver.
@@ -263,9 +312,15 @@ func (f *Feature) expire(now time.Time) bool {
 			dropped = true
 		}
 	}
-	for id, c := range f.d.In {
+	for _, c := range f.d.In {
 		if !now.Before(c.Exp) {
-			delete(f.d.In, id)
+			f.endIn(c, c.Exp)
+			dropped = true
+		}
+	}
+	for id, e := range f.d.Ended {
+		if !now.Before(e.Until) {
+			delete(f.d.Ended, id)
 			dropped = true
 		}
 	}
@@ -348,7 +403,11 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 		// Held back for its order during a relay-key rotation (§3.4.1) and
 		// handled after its exp (the vault judged it at its batch's start;
 		// the handler runs later): it arrives dead (no ask, no bucket, no
-		// notice; its §7.3 rate is charged as for any message).
+		// notice; its §7.3 rate is charged as for any message). Its id
+		// stays known as ended (§8.4): a withdraw for it leaves no mark.
+		if envelope.ValidULID(c.ID) {
+			f.ended(c.ID, conn, now)
+		}
 		return nil
 	}
 	// §10.4 "Approval documents" (0.89.0): document and document_required count only on an approval challenge from
@@ -358,6 +417,7 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 		doc, reason := wc.CheckDocument()
 		if reason != "" {
 			s.Record(vault.Activity{Kind: "drop.approval_document", ConnectionID: conn, Ref: conn + " " + reason, Audit: true})
+			f.ended(c.ID, conn, now)
 			return nil
 		}
 		c.Document, c.DocumentRequired = doc.Bytes(), doc.Required()
@@ -365,8 +425,12 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 	if _, dup := f.d.In[c.ID]; dup {
 		return nil
 	}
+	if s.TakenBack(peerwire.TypeConnAuthWithdraw, c.ID) {
+		return nil // §8.4: withdrawn before it arrived: no ask, no answer
+	}
 	if count(f.d.In, conn) >= MaxPendingIn {
 		s.Record(vault.Activity{Kind: "drop.authenticate_limit", ConnectionID: conn, Audit: true})
+		f.ended(c.ID, conn, now)
 		return nil
 	}
 	c.Conn = conn
@@ -393,6 +457,7 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 		Bucket: c.Purpose, BucketPending: f.countPurpose(conn, c.Purpose), Exp: c.Exp,
 		AnswerType: peerwire.TypeConnAuthResponse, Answer: peerwire.DeniedConnAuth(c.ID).Marshal()})
 	if !v.Passed() {
+		f.ended(c.ID, conn, now) // suppressed: answered later, by the vault; a withdraw for it is known
 		return nil
 	}
 	f.d.In[c.ID] = c
@@ -404,22 +469,31 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 
 // Withdraws implements vault.WithdrawMatcher: a withdrawal matches an open
 // challenge from the sender, or a held answer to one (§7.5).
-func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (ref string, is, matches bool) {
 	if typ != peerwire.TypeConnAuthWithdraw {
-		return false, false
+		return "", false, false
 	}
 	id, ok := peerwire.ParseConnAuthWithdraw(body)
 	if !ok {
-		return true, false
+		return "", true, false
 	}
 	conn := s.From().ID
 	if s.HeldAnswerFor(conn, peerwire.TypeConnAuthResponse, id) {
-		return true, true
+		return "", true, true
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := f.d.In[id]
-	return true, c != nil && c.Conn == conn
+	if c := f.d.In[id]; c != nil && c.Conn == conn {
+		return "", true, true
+	}
+	// §8.4: an id the vault knows (open from another, ended, or its own)
+	// leaves no take-back mark.
+	e, ended := f.d.Ended[id]
+	ended = ended && s.Now().Before(e.Until) // by the time, not the last sweep
+	if f.d.In[id] != nil || f.d.Out[id] != nil || ended || !envelope.ValidULID(id) {
+		return "", true, false // known, or not an id a challenge can have (a ULID)
+	}
+	return id, true, false
 }
 
 // withdraw: the challenger will no longer accept a challenge (0.80.0,
@@ -441,7 +515,7 @@ func (f *Feature) withdraw(s *vault.Session, body []byte) {
 	if c == nil || c.Conn != conn {
 		return
 	}
-	delete(f.d.In, id)
+	f.endIn(c, s.Now())
 	s.Record(vault.Activity{Kind: "connection.authenticate.withdrawn", ConnectionID: conn, Ref: id, Direction: "in", Audit: true})
 	s.SyncEvent("connection.authenticate.decided", strictjson.NewBuilder().String("request_id", id).Bool("approved", false).Bool("withdrawn", true).Bytes())
 }
@@ -668,7 +742,7 @@ func (f *Feature) approve(s *vault.Session, body []byte) (json.RawMessage, error
 	for _, o := range f.respObs {
 		o.ResponseSigned(s, c.Conn)
 	}
-	delete(f.d.In, id)
+	f.endIn(c, s.Now())
 	s.Record(vault.Activity{Kind: "connection.authenticate.signed", ConnectionID: c.Conn, Ref: id, Direction: "out", Audit: true})
 	if docForm {
 		// The member's record of exactly what they signed; the document itself is not kept.
@@ -689,7 +763,7 @@ func (f *Feature) deny(s *vault.Session, body []byte) (json.RawMessage, error) {
 	if c == nil {
 		return nil, errNotFound
 	}
-	delete(f.d.In, id)
+	f.endIn(c, s.Now())
 	_ = s.SendToConnection(c.Conn, peerwire.TypeConnAuthResponse, peerwire.DeniedConnAuth(id).Marshal())
 	s.Record(vault.Activity{Kind: "connection.authenticate.denied", ConnectionID: c.Conn, Ref: id, Direction: "out", Audit: true})
 	s.AskDeclinedIn(c.Conn, c.Purpose, []string{askIdent(c.Purpose)}) // §10.4.1; a sign-in's: 1 hour, no pause (0.65.0); an approval's: none (0.83.10)
@@ -795,6 +869,11 @@ func (f *Feature) ConnectionRemoved(_ *vault.Session, id string) {
 	for k, c := range f.d.In {
 		if c.Conn == id {
 			delete(f.d.In, k)
+		}
+	}
+	for k, e := range f.d.Ended {
+		if e.Conn == id {
+			delete(f.d.Ended, k)
 		}
 	}
 }

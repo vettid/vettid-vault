@@ -2,7 +2,9 @@ package parent_test
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,9 +68,14 @@ func (g *gatedTables) DeleteInstance(ctx context.Context, id string) error {
 	return g.Tables.DeleteInstance(ctx, id)
 }
 
-// rawEnclave is an enclave that answers Ping and Stats.
+// rawEnclave is an enclave that answers Ping and Stats. After
+// holdStats.Store(true) its next Stats answer says so on statsIn and
+// waits for statsGo (or the connection's end).
 type rawEnclave struct {
-	conn *hostproto.Conn
+	conn      *hostproto.Conn
+	holdStats atomic.Bool
+	statsIn   chan struct{}
+	statsGo   chan struct{}
 }
 
 // gatedQueues is a queue service whose next Create can be held: armed,
@@ -94,12 +101,19 @@ func connectRaw(t *testing.T, h *harness, boot string) *rawEnclave {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &rawEnclave{}
+	e := &rawEnclave{statsIn: make(chan struct{}, 1), statsGo: make(chan struct{})}
 	e.conn = hostproto.NewConn(c, func(ctx context.Context, f *hostproto.Frame) [][]byte {
 		switch f.Kind {
 		case hostproto.KindPing:
 			return hostproto.Strings(hostproto.StatusOK, "1")
 		case hostproto.KindStats:
+			if e.holdStats.CompareAndSwap(true, false) {
+				e.statsIn <- struct{}{}
+				select {
+				case <-e.statsGo:
+				case <-ctx.Done():
+				}
+			}
 			return hostproto.Strings(hostproto.StatusOK)
 		case hostproto.KindShutdown:
 			return hostproto.Strings(hostproto.StatusOK)
@@ -240,10 +254,15 @@ func TestEnclaveBackDuringTheDeleteKeepsItsRow(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no delete after the disconnection")
 	}
+	n := g.puts.Load()
 	connectRaw(t, h, "boot-2")
 	time.Sleep(200 * time.Millisecond) // the new session's heartbeats come while the delete is held
+	if p := g.puts.Load(); p != n {
+		g.open()
+		t.Fatalf("%d row writes while a delete was under way", p-n)
+	}
 	g.open()
-	waitFor(t, "the new session's row", func() bool { return hasRow(h) })
+	waitFor(t, "the new session's row", func() bool { return g.puts.Load() > n && hasRow(h) })
 	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if !hasRow(h) {
 			t.Fatal("the new session's row was deleted")
@@ -344,5 +363,72 @@ func TestEnclaveBackBeforeTheDeleteKeepsItsRow(t *testing.T) {
 	}
 	if !hasRow(h) {
 		t.Fatal("no registry row for the connected session")
+	}
+}
+
+// Quick disconnections in a row while a delete hangs: each later one
+// deletes for the earlier ones, so one delete waits behind the hanging
+// one, not one for each, and the row is gone at the end.
+func TestQuickDisconnectionsQueueOneDelete(t *testing.T) {
+	h, g, _ := gatedHarness(t)
+	e := connectRaw(t, h, "boot-1")
+	waitFor(t, "registry row", func() bool { return hasRow(h) })
+	g.mu.Lock()
+	g.holdDel = true
+	g.mu.Unlock()
+	e.conn.Close()
+	select {
+	case <-g.delIn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no delete after the disconnection")
+	}
+	const more = 6
+	for i := range more {
+		e := connectRaw(t, h, fmt.Sprintf("boot-%d", i+2))
+		e.conn.Close()
+		waitFor(t, "the disconnection", func() bool { return strings.Count(h.logged(), `"msg":"enclave disconnected"`) >= i+2 })
+	}
+	g.open()
+	waitFor(t, "a later disconnection's delete", func() bool { return g.dels.Load() >= 2 })
+	time.Sleep(300 * time.Millisecond)
+	if n := g.dels.Load(); n != 2 {
+		t.Fatalf("%d deletes for %d disconnections in a row: want the held one and one more", n, more+1)
+	}
+	if hasRow(h) {
+		t.Fatal("a registry row after the last disconnection")
+	}
+}
+
+// A heartbeat held after its Ping (in the stats call) while the parent
+// shuts down: it writes nothing after the shutdown's delete, although
+// the enclave is still connected then.
+func TestNoRowWrittenAfterTheShutdownDelete(t *testing.T) {
+	h, g, _ := gatedHarness(t)
+	e := connectRaw(t, h, "boot-1")
+	t.Cleanup(func() {
+		select {
+		case <-e.statsGo:
+		default:
+			close(e.statsGo)
+		}
+	})
+	// The descriptor's own publish (the event worker's) is done once the
+	// heartbeats have written the row a few times; the hold then falls
+	// on the heartbeat's publish, which the shutdown does not wait for.
+	waitFor(t, "registry rows", func() bool { return hasRow(h) && g.puts.Load() >= 3 })
+	e.holdStats.Store(true)
+	select {
+	case <-e.statsIn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no heartbeat reached the stats call")
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); h.stop() }()
+	waitFor(t, "the shutdown's delete", func() bool { return g.dels.Load() > 0 })
+	g.putsAfterDel.Store(0)
+	close(e.statsGo)
+	<-stopped
+	if hasRow(h) || g.putsAfterDel.Load() != 0 {
+		t.Fatalf("a registry row written after the shutdown's delete (%d writes)", g.putsAfterDel.Load())
 	}
 }

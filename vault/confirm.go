@@ -620,6 +620,12 @@ func (m *Manager) beforeAccept(p *Peer, ep *handshake.Epoch, in *envelope.Inner,
 		return true
 	}
 	fin := in.Type == handshake.TypeFin
+	if m.keptLine(p, meta, in) {
+		// §3.4.1 "Epochs at a resolve": under an epoch from before the
+		// split, deposited after the kept-line cut-off. Not fork evidence.
+		m.refusePeerKey(p, "superseded_epoch", now)
+		return true
+	}
 	if meta != nil && meta.Demoted && !fin {
 		// (0.88.2, owner decision a) §3.4.1 "The flag is judged whenever it
 		// is set": a message accepted under an epoch demoted with its flag
@@ -648,6 +654,39 @@ func (m *Manager) beforeAccept(p *Peer, ep *handshake.Epoch, in *envelope.Inner,
 		}
 		m.dropStaleReconnectAnswers(p, id[:], in.TS, now)
 		m.unopenedEvidence(p, id[:], now) // 0.100.4 §8.3 "Eligible epoch"
+	}
+	return false
+}
+
+// keptLine is §3.4.1 "Epochs at a resolve", the kept-line cut-off, for a
+// message in from p under the epoch meta that passed the earlier checks
+// (rule C, a demotion's position, R29-K9, rule E, §6.6 "Fork detection").
+// Handshake messages (hs.init, hs.resp, hs.fin) neither fix nor meet it.
+// Under an epoch from before the split with its cut-off fixed, a message
+// deposited after it is refused: it reports true. Under a kept-line epoch
+// (signed by the current ik or an ancestor of it, neither from before the
+// split nor rejected), the message fixes the cut-off of every epoch from
+// before the split that has none, in the write that accepts it.
+func (m *Manager) keptLine(p *Peer, meta *EpochMeta, in *envelope.Inner) bool {
+	if meta == nil || p.Kind != KindConnection {
+		return false
+	}
+	switch in.Type {
+	case handshake.TypeInit, handshake.TypeResp, handshake.TypeFin:
+		return false
+	}
+	mailbox := m.collectedFrom()
+	if meta.PreSplit {
+		return meta.KeptCut != nil && meta.KeptCut.after(m.relayAt, m.msgID, mailbox)
+	}
+	if meta.Rejected || len(meta.Signer) == 0 || !bytes.Equal(meta.Signer, p.IK) && !p.ancestor(meta.Signer) {
+		return false
+	}
+	for i := range p.Epochs {
+		if e := &p.Epochs[i]; e.PreSplit && e.KeptCut == nil {
+			e.KeptCut = &KeptCut{Mailbox: mailbox, Msg: m.msgID, At: m.relayAt}
+			m.dirty = true
+		}
 	}
 	return false
 }

@@ -126,7 +126,8 @@ func rk8IKOK(p *Peer, ik []byte, rots []*handshake.Rotation) bool {
 // deposits on held tokens wait ("No reconnect while carried tokens wait"
 // holds); a reading of this release, the spec should confirm. It returns
 // the passed keys and p's previous address, for rk8After.
-func (m *Manager) rk8Follow(p *Peer, rest []*handshake.RelayLink, to handshake.RelayAddr, now time.Time) ([]ed25519.PublicKey, PeerRelay, bool) {
+// signer is the ik that signed the handshake (the epoch it establishes).
+func (m *Manager) rk8Follow(p *Peer, rest []*handshake.RelayLink, to handshake.RelayAddr, signer []byte, now time.Time) ([]ed25519.PublicKey, PeerRelay, bool) {
 	old := p.Relay
 	if len(rest) == 0 {
 		return nil, old, true
@@ -135,7 +136,7 @@ func (m *Manager) rk8Follow(p *Peer, rest []*handshake.RelayLink, to handshake.R
 	for _, l := range rest {
 		passed = append(passed, l.Old)
 	}
-	if m.followRelayLinks(p, rest, to) != nil {
+	if m.followRelayLinks(p, rest, to, signer) != nil {
 		return nil, old, false
 	}
 	p.Standing = HeldToken{}

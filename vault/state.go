@@ -707,6 +707,12 @@ type Peer struct {
 	// suspended (Fork), connection.rotation.resolve answers not_found and
 	// only a new invitation ends it.
 	RelayFork *ForkSuspension `json:"relay_fork,omitempty"`
+	// RelayProv is the provenance of the relay key on record when the vault
+	// followed it (0.100.3, §3.4.1 "Epochs at a resolve"; RK5, RK8): the
+	// epoch signer of the epoch the message traveled under or established,
+	// and the ik its identity links reached. It names the key it is for;
+	// the key taken at connect has none and needs none.
+	RelayProv *RelayProv `json:"relay_prov,omitempty"`
 	// RelayConflict is the same for an owner device or agent (rule C,
 	// "Between a vault and its own device or agent"): nothing suspends,
 	// the first successor stays, the other is refused (conflict), and the
@@ -829,11 +835,43 @@ type EpochMeta struct {
 	// nothing more is sealed under it; it is P's, not rejected, and stays a
 	// reconnect's ctx.
 	Unseated bool `json:"unseated_at_resolve,omitempty"`
+	// PreSplit (0.100.3, the same paragraph): signed by a resolved
+	// conflict's old_ik or an ancestor (from before the split), current
+	// or not. KeptCut is the kept-line cut-off for it: the first message
+	// from P other than a handshake message accepted under a kept-line
+	// epoch after the resolve. Set once, never moved; a message under it
+	// deposited after the cut-off is refused superseded_epoch.
+	PreSplit bool     `json:"pre_split,omitempty"`
+	KeptCut  *KeptCut `json:"kept_cut,omitempty"`
 	// GotFromPeer is §6.3.1's received flag (owner decision S13 a): a
 	// message from P other than hs.fin (hs.confirm, hs.init and session
 	// messages included) opened under this epoch and passed acceptFrom
 	// steps 1-4.
 	GotFromPeer bool `json:"got_from_peer,omitempty"`
+}
+
+// RelayProv is a followed relay key's provenance (Peer.RelayProv).
+type RelayProv struct {
+	PK     []byte `json:"pk"`
+	Signer []byte `json:"signer,omitempty"`
+	IK     []byte `json:"ik,omitempty"`
+}
+
+// KeptCut is a kept-line cut-off (§3.4.1 "Epochs at a resolve"): the
+// mailbox, msg_id and deposited_at of the message that fixed it.
+type KeptCut struct {
+	Mailbox string    `json:"mailbox"`
+	Msg     string    `json:"msg,omitempty"`
+	At      time.Time `json:"at,omitzero"`
+}
+
+// after reports whether a message at (at, msgID), collected from mailbox,
+// was deposited after c (§3.4.1 Terms, "Cut-off"): in c's mailbox by
+// msg_id, in another by deposited_at. The message at the cut-off is not
+// after it; a position not known is after (fail closed).
+func (c *KeptCut) after(at time.Time, msgID, mailbox string) bool {
+	e := EarlierRelay{CutMailbox: c.Mailbox, CutMsg: c.Msg, CutAt: c.At}
+	return !e.beforeCutoff(at, msgID, mailbox)
 }
 
 // held reports whether nothing is sealed under e: demoted by an ik link, or
@@ -888,6 +926,12 @@ type EpochRecord struct {
 	// epoch's handshake (not the count at activation): the responder's
 	// `rotations` for a reconnect naming this epoch run from it.
 	OwnChain int `json:"own_chain"`
+	// Signer is the peer-side ik that signed the epoch's handshake (0.100.3,
+	// §6.6), and Rejected marks an epoch whose signer a resolve rejected
+	// (§3.4.1 "Epochs at a resolve"): a ctx naming it is refused. An entry
+	// without a signer (recorded before 0.100.3) is dropped at a resolve.
+	Signer   []byte `json:"signer,omitempty"`
+	Rejected bool   `json:"rejected_at_resolve,omitempty"`
 }
 
 // ForkWatch is the line a restored service's accepted reconnect replaced.

@@ -348,6 +348,14 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		// and classify the keys, writing nothing (step 1); refused when it
 		// is not admissible (step 3); otherwise one commit (step 4).
 		plan := proposeKept(p, p.Conflict.OldIK, raw, r)
+		if relayProvRejected(p, plan) {
+			// (0.100.3) §3.4.1 "Epochs at a resolve": Q cannot tell which
+			// mailbox is P's. One write: a relay fork recorded (its feed
+			// item replaces the conflict's), nothing else changed; the
+			// exit is a new invitation.
+			m.suspendRelayFork(p, s.now)
+			return nil, errNotFound
+		}
 		if plan.reason != "" {
 			// One write: the audit (ref the chosen key's fingerprint and
 			// the reason) and the feed item, with the conflict item's two
@@ -384,6 +392,32 @@ func (m *Manager) hRotationResolve(_ context.Context, s *Session, in *envelope.I
 		return json.RawMessage(`{}`), nil
 	}
 	return nil, errNotFound
+}
+
+// relayProvRejected is the relay-provenance check of §3.4.1 "Epochs at a
+// resolve" (0.100.3), against the plan's classification: the relay key on
+// record was followed (it has a provenance, or earlier keys it passed are
+// kept) and its provenance is missing, names another key, or has a signer
+// or reached ik this resolve rejects (a dropped key, or one reached only
+// through it). The key taken at connect has no follow and passes.
+// Residual: a key followed before 0.100.3 whose earlier keys are all pruned
+// cannot be told from the one taken at connect.
+func relayProvRejected(p *Peer, plan keptPlan) bool {
+	pv := p.RelayProv
+	if pv == nil && len(p.EarlierRelays) == 0 {
+		return false
+	}
+	if pv == nil || !suite.EqualPublic(pv.PK, p.Relay.PK) || len(pv.Signer) == 0 || len(pv.IK) == 0 {
+		return true
+	}
+	for _, l := range [][]RejectedSuccessor{plan.dropped, plan.line} {
+		for _, x := range l {
+			if suite.EqualPublic(x.NewIK, pv.Signer) || suite.EqualPublic(x.NewIK, pv.IK) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // candidates is a conflict feed item's ref: its two candidates' key
@@ -683,7 +717,9 @@ func dropRejectedSeen(p *Peer, dropped []RejectedSuccessor) {
 // abandoned, demoted, destroyed or history); the current epoch, if it is
 // from before the split (signed by the conflict's old_ik, split, or an
 // ancestor of it, which the copy holding the dropped key holds too), is
-// unseated. An epoch signed by a kept key after the split is neither. When the
+// unseated. Every epoch from before the split is marked so, for the
+// kept-line cut-off (keptLine). An epoch signed by a kept key after the
+// split is neither. When the
 // current epoch is now either, the outbox entries not yet answered 201
 // are held again, as after a demotion, and it reports true: the caller
 // starts the reconnect after a demotion.
@@ -700,10 +736,14 @@ func (m *Manager) epochsAtResolve(p *Peer, split []byte, now time.Time) bool {
 		case len(e.Signer) == 0:
 		case p.rejected(e.Signer):
 			e.Rejected = true
-		case bytes.Equal(e.ID, cur) && p.signedAtOrBefore(e.Signer, split):
-			e.Unseated = true
+		case p.signedAtOrBefore(e.Signer, split):
+			e.PreSplit = true
+			if bytes.Equal(e.ID, cur) {
+				e.Unseated = true
+			}
 		}
 	}
+	m.historyAtResolve(p)
 	m.dirty = true
 	m.dropHeldVolatile(p)
 	if e := m.demotedMeta(p); e == nil || (!e.Rejected && !e.Unseated) {

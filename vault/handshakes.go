@@ -1575,7 +1575,7 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 	rk8Old := p.Relay
 	if rk8 {
 		var ok bool
-		if rk8Passed, rk8Old, ok = m.rk8Follow(p, rk8Rest, addrOf(*pend.Announced), now); !ok {
+		if rk8Passed, rk8Old, ok = m.rk8Follow(p, rk8Rest, addrOf(*pend.Announced), aw.Signer, now); !ok {
 			fr.Epoch.Destroy()
 			denyIssued()
 			m.dropCarried(p, fid[:])
@@ -2071,7 +2071,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 	rk8Old := p.Relay
 	if rk8 {
 		var ok bool
-		if rk8Passed, rk8Old, ok = m.rk8Follow(p, rk8Rest, *res.Resp.Relay, now); !ok {
+		if rk8Passed, rk8Old, ok = m.rk8Follow(p, rk8Rest, *res.Resp.Relay, res.ResponderIK, now); !ok {
 			m.refusePeerKey(p, "unexpected", now) // cannot occur after rk8Checks
 			res.Epoch.Destroy()
 			revokeOwn()

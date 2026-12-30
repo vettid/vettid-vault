@@ -141,6 +141,12 @@ func TestRuleUFollowsAnUpdate(t *testing.T) {
 	if p.Standing.Token != u.Token || p.Reconnect.Token != u.ReconnectToken {
 		t.Fatal("the update's tokens are not kept")
 	}
+	// (0.100.3) its provenance: the signer of the epoch it traveled under
+	// and the ik its identity links reached (none: the current one).
+	if pv, e := p.RelayProv, p.epochMeta(p.LastEpochID); pv == nil || e == nil || len(e.Signer) == 0 ||
+		!suite.EqualPublic(pv.PK, rkPub(k1)) || !bytes.Equal(pv.Signer, e.Signer) || !bytes.Equal(pv.IK, p.IK) {
+		t.Fatalf("the followed key's provenance: %+v", p.RelayProv)
+	}
 	got := tokensIssued(t, d, td)
 	sub1 := relayauth.EncodeKey(rkPub(k1))
 	if len(got) != 2 || got[0] != [2]string{TokStanding, sub1} || got[1] != [2]string{TokReconnect, sub1} {

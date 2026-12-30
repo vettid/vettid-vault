@@ -148,7 +148,7 @@ func TestRuleCRelaySecondSuccessorOfAFollowedLink(t *testing.T) {
 	ka, kb := rkKey(0x61), rkKey(0x62)
 	d.m.mu.Lock()
 	d.m.relayAt, d.m.msgID = time.Now(), "zz-cut"
-	err := d.m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, ka)}, rkAddr(ka))
+	err := d.m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, ka)}, rkAddr(ka), nil)
 	d.m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

@@ -22,7 +22,7 @@ func (f *r29Fx) rkFollowTo(k ed25519.PrivateKey) {
 	f.m(0).opt.RelayKeyRotation = true
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, rkCut
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, f.m(1).keys.relay, k)}, rkAddr(k)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, f.m(1).keys.relay, k)}, rkAddr(k), nil); err != nil {
 			f.t.Fatal(err)
 		}
 	})

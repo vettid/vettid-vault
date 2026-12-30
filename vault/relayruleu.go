@@ -176,7 +176,14 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 		passed = append(passed, l.Old)
 	}
 	old := p.Relay
-	if m.followRelayLinks(p, links, u.Relay) != nil {
+	var signer []byte
+	if s.epoch != nil {
+		id := s.epoch.ID()
+		if e := p.epochMeta(id[:]); e != nil {
+			signer = e.Signer
+		}
+	}
+	if m.followRelayLinks(p, links, u.Relay, signer) != nil {
 		m.refusePeerKey(p, "relay_unlinked", now) // cannot happen after the checks above
 		return nil
 	}

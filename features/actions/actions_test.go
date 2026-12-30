@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -247,7 +248,8 @@ func TestOffers(t *testing.T) {
 	a, b := pair()
 	a.ok(t, vault.KindApp, "action.configure", `{"action_id":"audit.recent","mode":"allowlist","connections":["`+cB+`"]}`)
 	offs := a.h.SentOfType("action.offered")
-	if len(offs) != 1 || offs[0].To != cB || string(offs[0].Body) != `{"actions":[{"action_id":"audit.recent","version":1,"prompt":false}]}` {
+	if len(offs) != 1 || offs[0].To != cB ||
+		string(offs[0].Body) != `{"seq":`+strconv.FormatInt(a.now.UnixMilli(), 10)+`,"actions":[{"action_id":"audit.recent","version":1,"prompt":false}]}` {
 		t.Fatalf("offers: %+v", offs)
 	}
 	a.h.Reset()
@@ -274,6 +276,82 @@ func TestOffers(t *testing.T) {
 	if r := b.call("connection:"+cA, "action.offered", `{"actions":[{"action_id":"x"}]}`); !r.OK() || !b.h.HasActivity("drop.action_malformed") {
 		t.Fatal("malformed offers not dropped and audited")
 	}
+}
+
+// VAULT-MESSAGING §10.14, §8.4 (0.101.10): action.offered carries seq; a
+// list that arrives after a newer one is dropped and audited, and one
+// without seq is malformed. The sender's seq goes up with each list, also
+// after its record of the last one is lost (a vault restored to older
+// state): the clock carries it.
+func TestOffersSeq(t *testing.T) {
+	a, b := pair()
+	a.ok(t, vault.KindApp, "action.configure", `{"action_id":"audit.recent","mode":"allowlist","connections":["`+cB+`"]}`)
+	a.ok(t, vault.KindApp, "action.configure", `{"action_id":"items.share","mode":"allowlist","connections":["`+cB+`"]}`)
+	offs := a.h.SentOfType("action.offered")
+	if len(offs) != 2 {
+		t.Fatalf("offers: %+v", offs)
+	}
+	older, newer := string(offs[0].Body), string(offs[1].Body)
+	seqOf := func(body string) uint64 {
+		seq, _, err := ParseOffered([]byte(body))
+		if err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		return seq
+	}
+	if seqOf(older) >= seqOf(newer) {
+		t.Fatalf("seq does not go up: %s then %s", older, newer)
+	}
+	// The newer list arrives first, then the older one.
+	for _, body := range []string{newer, older} {
+		if r := b.call("connection:"+cA, "action.offered", body); !r.OK() {
+			t.Fatal(r.Code)
+		}
+	}
+	l := b.ok(t, vault.KindApp, "action.list", `{"connection_id":"`+cA+`"}`)
+	if !strings.Contains(string(l["actions"]), `"items.share"`) {
+		t.Fatalf("the older list replaced the newer one: %s", l["actions"])
+	}
+	if !b.h.HasActivity("drop.action_stale") {
+		t.Fatal("the late list not audited")
+	}
+	// The same list again is not newer either.
+	b.h.Reset()
+	if r := b.call("connection:"+cA, "action.offered", newer); !r.OK() || !b.h.HasActivity("drop.action_stale") {
+		t.Fatal("a repeated seq replaced the list")
+	}
+	// Without seq: malformed, the kept list stays.
+	if r := b.call("connection:"+cA, "action.offered", `{"actions":[]}`); !r.OK() || !b.h.HasActivity("drop.action_malformed") {
+		t.Fatal("a list without seq not dropped as malformed")
+	}
+	l = b.ok(t, vault.KindApp, "action.list", `{"connection_id":"`+cA+`"}`)
+	if !strings.Contains(string(l["actions"]), `"items.share"`) {
+		t.Fatalf("kept list lost: %s", l["actions"])
+	}
+	// The sender's record lost (restored to older state) a second later:
+	// the clock carries the seq above the last one sent.
+	last := seqOf(newer)
+	a.f.d.SentSeq = map[string]uint64{}
+	a.now = time.UnixMilli(int64(last)).Add(time.Second).UTC()
+	a.h.Reset()
+	a.ok(t, vault.KindApp, "action.configure", `{"action_id":"items.share","mode":"default-deny"}`)
+	if s := seqOf(string(last1(t, a))); s <= last {
+		t.Fatalf("after a lost record: seq %d, not above %d", s, last)
+	}
+	// With its record, each list goes up by at least 1, also when the clock
+	// is behind it.
+	last = seqOf(string(last1(t, a))) + 10_000
+	a.f.d.SentSeq[cB] = last
+	a.h.Reset()
+	a.ok(t, vault.KindApp, "action.configure", `{"action_id":"items.share","mode":"allowlist","connections":["`+cB+`"]}`)
+	if s := seqOf(string(last1(t, a))); s != last+1 {
+		t.Fatalf("seq %d after %d", s, last)
+	}
+}
+
+func last1(t *testing.T, x *side) []byte {
+	t.Helper()
+	return last(t, x.h, "action.offered").Body
 }
 
 // Each permission mode (§10.14).
@@ -694,7 +772,7 @@ func FuzzParseResult(f *testing.F) {
 func FuzzParseOffered(f *testing.F) {
 	f.Add([]byte(`{"actions":[{"action_id":"audit.recent","version":1,"prompt":false}]}`))
 	f.Fuzz(func(t *testing.T, b []byte) {
-		if l, err := ParseOffered(b); err == nil && len(l) > MaxOffers {
+		if _, l, err := ParseOffered(b); err == nil && len(l) > MaxOffers {
 			t.Fatal("too many offers")
 		}
 	})

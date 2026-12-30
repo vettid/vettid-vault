@@ -40,9 +40,12 @@ type Host struct {
 	// HeldFrom, when set, is the HeldFrom of the sessions Call builds: a
 	// message a relay-key rotation's collector held back, collected then.
 	HeldFrom time.Time
-	ID       string
-	Conns    map[string]vault.PeerInfo
-	Sent     []Sent
+	// Marks are the take-back marks (vault.TakeBacks, §8.4), by
+	// "conn|type|ref"; true once one has worked.
+	Marks map[string]bool
+	ID    string
+	Conns map[string]vault.PeerInfo
+	Sent  []Sent
 	// Signed are the very ICE configurations SignICEConfig was given, to see what the feature wipes afterwards.
 	Signed     [][]byte
 	Activities []vault.Activity
@@ -227,6 +230,30 @@ func (h *Host) AskDeclined(conn, bucket string, idents []string, now time.Time) 
 }
 
 // DropHeld implements vault.HeldDropper.
+// TakenBack implements vault.TakeBacks.
+func (h *Host) TakenBack(conn, typ, ref string, _ time.Time) bool {
+	k := conn + "|" + typ + "|" + ref
+	used, ok := h.Marks[k]
+	if !ok {
+		return false
+	}
+	if !used {
+		h.Marks[k] = true
+		h.Activities = append(h.Activities, vault.Activity{Kind: "drop.taken_back", ConnectionID: conn, Ref: ref, Audit: true})
+	}
+	return true
+}
+
+// MarkTakenBack implements vault.TakeBacks.
+func (h *Host) MarkTakenBack(conn, typ, ref string, _ time.Time) {
+	if h.Marks == nil {
+		h.Marks = map[string]bool{}
+	}
+	if _, ok := h.Marks[conn+"|"+typ+"|"+ref]; !ok {
+		h.Marks[conn+"|"+typ+"|"+ref] = false
+	}
+}
+
 func (h *Host) DropHeld(conn, typ, ref string) bool {
 	return vault.DropHeldAnswer(h.Asks[conn], typ, ref)
 }

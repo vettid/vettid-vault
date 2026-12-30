@@ -317,16 +317,16 @@ func (m *Manager) heldBackActive(p *Peer, in *envelope.Inner, now time.Time) boo
 
 // withdrawMatches reports whether a contact's withdrawal names something a
 // feature still holds for it (§7.5).
-func (m *Manager) withdrawMatches(p *Peer, in *envelope.Inner, now time.Time) bool {
+func (m *Manager) withdrawMatches(p *Peer, in *envelope.Inner, now time.Time) (match bool, ref string) {
 	s := &Session{m: m, peer: p, host: managerHost{m}, from: info(p), now: now, inner: in}
 	for _, f := range m.features {
 		if w, ok := f.(WithdrawMatcher); ok {
-			if is, match := w.Withdraws(s, in.Type, in.Body); is {
-				return match
+			if ref, is, match := w.Withdraws(s, in.Type, in.Body); is {
+				return match, ref
 			}
 		}
 	}
-	return false
+	return false, ""
 }
 
 // answerExpected reports whether re names one of the vault's own requests
@@ -383,7 +383,8 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 		ack = ackNow
 	}
 	if class == gateWithdraw {
-		if !m.withdrawMatches(p, in, now) && m.heldBackActive(p, in, now) && !eph {
+		match, ref := m.withdrawMatches(p, in, now)
+		if !match && m.heldBackActive(p, in, now) && !eph {
 			// What it withdraws may be the message held back before it:
 			// it waits behind it, in order.
 			if p.Kind == KindConnection {
@@ -391,11 +392,15 @@ func (m *Manager) gateIn(p *Peer, in *envelope.Inner, te *typeEntry, raw []byte,
 			}
 			return openBehindHeld, true
 		}
-		if !m.withdrawMatches(p, in, now) {
+		if !match {
 			// §7.5: a withdrawal of nothing stored is dropped and leaves
-			// nothing.
+			// nothing but (§8.4) its take-back mark: what it names may
+			// still come, and then arrives already taken back.
 			if m.msgID != "" {
 				delete(m.st.SeenMsgIDs, m.msgID)
+			}
+			if p.Kind == KindConnection {
+				m.markTakenBack(p, in.Type, ref, now)
 			}
 			return ack, true
 		}

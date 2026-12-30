@@ -143,9 +143,11 @@ func (f *Feature) IssueForAction(s *vault.Session, conn, invocationID string, it
 
 // ReceiveFromAction records grants an action of connection conn gave
 // this vault, so that grant.fetch works for them. Grants already held or
-// beyond the limit are skipped.
-func (f *Feature) ReceiveFromAction(s *vault.Session, conn, invocationID string, descs []Descriptor) {
+// beyond the limit are skipped. It returns the ids taken back before they
+// arrived (§8.4): never stored, and not to be shown.
+func (f *Feature) ReceiveFromAction(s *vault.Session, conn, invocationID string, descs []Descriptor) (taken []string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.receive(s, conn, invocationID, descs)
+	_, _, taken = f.receive(s, conn, invocationID, descs)
+	return taken
 }

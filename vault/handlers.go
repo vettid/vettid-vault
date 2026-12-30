@@ -1016,7 +1016,11 @@ type ReferralReturner interface {
 // that does not is dropped and leaves nothing. Called with no lock of the
 // feature's held.
 type WithdrawMatcher interface {
-	Withdraws(s *Session, typ string, body []byte) (is, matches bool)
+	// Withdraws reports whether typ is one of the feature's withdrawals,
+	// whether it names something the feature still holds for the sender,
+	// and the one id it names ("" if the body names none), which a
+	// withdrawal that matches nothing leaves as its take-back mark (§8.4).
+	Withdraws(s *Session, typ string, body []byte) (ref string, is, matches bool)
 }
 
 // HeldAnswerFor reports whether the connection conn has a held answer of

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -21,7 +22,19 @@ type Parent struct {
 	now func() time.Time
 	fwd *forwarder
 
-	mu       sync.Mutex
+	// rowMu orders the registry row's writes and deletes: a write under
+	// way ends before a delete starts, and a write starts only for the
+	// session still connected (publish). It is never taken while mu is
+	// held; mu is taken inside it only briefly, never across a call.
+	rowMu sync.Mutex
+
+	mu sync.Mutex
+	// stopping: Run's shutdown has begun; no row is written any more.
+	stopping bool
+	// rowAt is the disconnects value of the session whose row was last
+	// written (set under rowMu): a disconnection's delete leaves a row
+	// that a session connected after it has written.
+	rowAt    int
 	queueURL string // set by Run; again by recreateQueue and ensureQueue
 	// disconnects counts the enclave's disconnections; queueSeenAt is its
 	// value when the queue was last known to exist (publish checks once
@@ -179,9 +192,16 @@ func (p *Parent) Run(ctx context.Context) error {
 		}
 	}
 	p.flushEvents(sctx)
+	p.mu.Lock()
+	p.stopping = true
+	p.mu.Unlock()
+	// A write under way ends first: at most registryWriteTimeout (10 s)
+	// on top of sctx's 60 s, within the unit's TimeoutStopSec of 90 s.
+	p.rowMu.Lock()
 	if err := p.cfg.Tables.DeleteInstance(sctx, p.cfg.InstanceID); err != nil {
 		p.log.Warn("instance row not deleted", "error", err.Error())
 	}
+	p.rowMu.Unlock()
 	if err := p.cfg.Queues.Destroy(sctx, p.queue()); err != nil {
 		p.log.Warn("queue not deleted", "error", err.Error())
 	}
@@ -343,9 +363,29 @@ func (p *Parent) detach(s *session) {
 	p.sess = nil
 	p.desc = nil
 	p.disconnects++
+	mine := p.disconnects
 	p.mu.Unlock()
 	p.log.Warn("enclave disconnected")
-	// Stop routing to this instance at once.
+	if f := detachBeforeRowLock.Load(); f != nil {
+		(*f)()
+	}
+	// Stop routing to this instance at once. A heartbeat's write under
+	// way ends first (it may have pinged the enclave just before it went),
+	// so that it cannot write the row back after this delete; one that
+	// has not started writing finds the session gone and writes nothing.
+	// The wait is at most that write's own limit, registryWriteTimeout.
+	// A session that connected after this disconnection, and wrote its
+	// row before this delete got the lock, keeps that row; and a later
+	// disconnection deletes for this one, so that quick disconnections in
+	// a row queue one delete, not one each, ahead of the next heartbeat.
+	p.rowMu.Lock()
+	defer p.rowMu.Unlock()
+	p.mu.Lock()
+	skip := p.disconnects != mine || p.rowAt >= mine
+	p.mu.Unlock()
+	if skip {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := p.cfg.Tables.DeleteInstance(ctx, p.cfg.InstanceID); err != nil {
@@ -972,6 +1012,10 @@ func (p *Parent) flushEvents(ctx context.Context) {
 
 // --- instance registry (§11.1) ---
 
+// detachBeforeRowLock, if set (tests only), runs in detach after the
+// session is cleared and before the row's lock is taken.
+var detachBeforeRowLock atomic.Pointer[func()]
+
 // registryWriteTimeout bounds the write of the registry row (a variable
 // for tests).
 var registryWriteTimeout = 10 * time.Second
@@ -979,16 +1023,19 @@ var registryWriteTimeout = 10 * time.Second
 // publish writes the registry row if the enclave answers.
 func (p *Parent) publish(ctx context.Context) {
 	p.mu.Lock()
-	s, d := p.sess, p.desc
+	s, d, at := p.sess, p.desc, p.disconnects
 	p.mu.Unlock()
 	if s == nil || d == nil {
 		return
 	}
-	// Ping and row together, in at most 15 s (25 s for the first publish
-	// after a disconnection, which checks for the queue in between, at
-	// most 10 s, ensureQueue): the enclave locks every vault after 120 s
-	// without a Ping, so one write that hangs (a table that does not
-	// answer) must not hold the pings that follow it.
+	// Ping and row together, bounded: the Ping 5 s, the queue check of
+	// the first publish after a disconnection 10 s (ensureQueue), the
+	// stats 5 s, the write 10 s. The write may also wait on rowMu: for
+	// the event worker's own publish (its write, 10 s), and for the
+	// delete of an earlier disconnection (10 s; quick disconnections in a
+	// row queue one delete, detach). The enclave locks every vault
+	// after 120 s without a Ping, so one write that hangs (a table that
+	// does not answer) must not hold the pings that follow it.
 	start := time.Now()
 	defer func() {
 		if took := time.Since(start); took > p.cfg.Heartbeat {
@@ -1018,6 +1065,17 @@ func (p *Parent) publish(ctx context.Context) {
 			heavy = &free
 		}
 	}
+	// The row is written only for the session that answered the Ping,
+	// still connected: a disconnection meanwhile has deleted the row (or
+	// waits on rowMu to delete it), and it must stay deleted.
+	p.rowMu.Lock()
+	defer p.rowMu.Unlock()
+	p.mu.Lock()
+	current := p.sess == s && p.disconnects == at && !p.stopping
+	p.mu.Unlock()
+	if !current {
+		return
+	}
 	now := p.now()
 	wctx, cancel := context.WithTimeout(ctx, registryWriteTimeout)
 	defer cancel()
@@ -1028,6 +1086,7 @@ func (p *Parent) publish(ctx context.Context) {
 	p.stats.heartbeatErr = err != nil
 	if err == nil {
 		p.stats.lastHeartbeat = now
+		p.rowAt = at
 	}
 	p.mu.Unlock()
 	if err != nil {

@@ -19,6 +19,14 @@ func SetQueueRetryForTest(base, max, wait time.Duration) func() {
 // QueueDeletedRecentlyForTest exposes the SQS error classification.
 var QueueDeletedRecentlyForTest = queueDeletedRecently
 
+// SetDetachHookForTest sets a function detach runs after it has cleared
+// the session and before it takes the row's lock; the returned function
+// removes it.
+func SetDetachHookForTest(f func()) func() {
+	detachBeforeRowLock.Store(&f)
+	return func() { detachBeforeRowLock.Store(nil) }
+}
+
 // SetRegistryWriteTimeoutForTest shortens the bound on the registry row's
 // write; the returned function restores it.
 func SetRegistryWriteTimeoutForTest(d time.Duration) func() {

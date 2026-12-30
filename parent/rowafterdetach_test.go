@@ -125,7 +125,32 @@ func gatedHarness(t *testing.T) (*harness, *gatedTables, *gatedQueues) {
 		c.Tables, c.Queues = g, q
 		c.Heartbeat = 50 * time.Millisecond
 	})
+	// Registered after newHarness's, so it runs before the parent stops: a
+	// test that failed with a gate still armed or held does not leave the
+	// stop waiting on it.
+	t.Cleanup(func() { g.open(); q.open() })
 	return h, g, q
+}
+
+// open disarms the gates and lets every held call go on (once).
+func (g *gatedTables) open() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.holdPut, g.holdDel, g.hang = false, false, false
+	select {
+	case <-g.release:
+	default:
+		close(g.release)
+	}
+}
+
+func (q *gatedQueues) open() {
+	q.hold.Store(false)
+	select {
+	case <-q.createGo:
+	default:
+		close(q.createGo)
+	}
 }
 
 func hasRow(h *harness) bool { _, ok := h.tables.Instance("i-test"); return ok }
@@ -164,7 +189,7 @@ func TestHeartbeatPingedBeforeADisconnectWritesNoRow(t *testing.T) {
 	e.conn.Close()
 	waitFor(t, "row deleted again", func() bool { return g.dels.Load() > dels })
 	g.putsAfterDel.Store(0)
-	close(q.createGo)
+	q.open()
 	staysWithoutRow(t, h, g)
 	if n := g.putsAfterDel.Load(); n != 0 {
 		t.Fatalf("%d registry writes after the disconnection's delete", n)
@@ -191,10 +216,10 @@ func TestRowWriteUnderWayEndsBeforeTheDelete(t *testing.T) {
 	// The disconnection is seen, and its delete waits for the write.
 	time.Sleep(300 * time.Millisecond)
 	if n := g.dels.Load(); n != 0 {
-		close(g.release)
+		g.open()
 		t.Fatalf("%d deletes while a row write was under way", n)
 	}
-	close(g.release)
+	g.open()
 	waitFor(t, "row deleted", func() bool { return g.dels.Load() > 0 && !hasRow(h) })
 	staysWithoutRow(t, h, g)
 }
@@ -217,7 +242,7 @@ func TestEnclaveBackDuringTheDeleteKeepsItsRow(t *testing.T) {
 	}
 	connectRaw(t, h, "boot-2")
 	time.Sleep(200 * time.Millisecond) // the new session's heartbeats come while the delete is held
-	close(g.release)
+	g.open()
 	waitFor(t, "the new session's row", func() bool { return hasRow(h) })
 	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if !hasRow(h) {
@@ -270,11 +295,11 @@ func TestShutdownDeleteComesAfterARowWriteUnderWay(t *testing.T) {
 	go func() { defer close(stopped); h.stop() }()
 	time.Sleep(300 * time.Millisecond)
 	if n := g.dels.Load(); n != 0 {
-		close(g.release)
+		g.open()
 		<-stopped
 		t.Fatalf("%d deletes while a row write was under way", n)
 	}
-	close(g.release)
+	g.open()
 	<-stopped
 	if hasRow(h) {
 		t.Fatalf("a registry row after the parent stopped (%d writes after the delete)", g.putsAfterDel.Load())

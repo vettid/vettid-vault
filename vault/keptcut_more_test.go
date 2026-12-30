@@ -361,3 +361,26 @@ func TestKeptLineCutOffEphemeralAckedAfterTheWrite(t *testing.T) {
 		t.Fatalf("after the restart: cut-off %+v, acked %v", c, col2.acked)
 	}
 }
+
+// §7.5: a superseded epoch record whose keys are gone is slim: its
+// kept-line mark and cut-off go together (no message opens under it); a
+// record whose epoch is still named keeps both.
+func TestSlimEpochDropsTheCutOffWithTheKeys(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addSessionConn(t, 0)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	now := d.m.now()
+	cut := func() *KeptCut { return &KeptCut{Mailbox: "m", Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now} }
+	gone := []byte("keys gone, 16 b.")
+	p.Epochs = append(p.Epochs, EpochMeta{ID: gone, Superseded: now, Signer: bytes.Repeat([]byte{1}, 32), PreSplit: true, KeptCut: cut()})
+	named := p.epochMeta(p.LastEpochID)
+	named.PreSplit, named.KeptCut = true, cut()
+	d.m.slimEpochs(p)
+	if e := p.epochMeta(gone); e == nil || e.PreSplit || e.KeptCut != nil || e.Signer == nil {
+		t.Fatalf("a record whose keys are gone: %+v", e)
+	}
+	if e := p.epochMeta(p.LastEpochID); !e.PreSplit || e.KeptCut == nil {
+		t.Fatalf("the current epoch's record: %+v", e)
+	}
+}

@@ -216,6 +216,8 @@ func TestRK5RotsOutcomeReasonsMatchApplyIDLinks(t *testing.T) {
 		{"rejected first old", []*handshake.Rotation{rot(ikR, ik2)}, "rejected_ik"},
 		{"back to an ancestor", []*handshake.Rotation{rot(ik1, ik0)}, "ik_rollback"},
 		{"to a rejected ik", []*handshake.Rotation{rot(ik1, ikR)}, "ik_rollback"},
+		{"back to the current ik", []*handshake.Rotation{rot(ik1, ik2), rot(ik2, ik1)}, "ik_rollback"},
+		{"back to a key it left", []*handshake.Rotation{rot(ik1, ik2), rot(ik2, ik3), rot(ik3, ik2)}, "ik_rollback"},
 		{"a break", []*handshake.Rotation{rot(ik1, ik2), rot(ikX, ik3)}, "bad_rotation"},
 		{"valid", []*handshake.Rotation{rot(ik1, ik2)}, ""},
 	} {

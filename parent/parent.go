@@ -21,6 +21,14 @@ type Parent struct {
 	now func() time.Time
 	fwd *forwarder
 
+	// rowMu orders the registry row's writes and deletes: a write under
+	// way ends before a delete starts, and a write starts only for the
+	// session still connected (publish). It is never taken while mu is
+	// held; mu is taken inside it only briefly, never across a call.
+	rowMu sync.Mutex
+	// stopping: Run's shutdown has begun; no row is written any more.
+	stopping bool
+
 	mu       sync.Mutex
 	queueURL string // set by Run; again by recreateQueue and ensureQueue
 	// disconnects counts the enclave's disconnections; queueSeenAt is its
@@ -179,9 +187,14 @@ func (p *Parent) Run(ctx context.Context) error {
 		}
 	}
 	p.flushEvents(sctx)
+	p.mu.Lock()
+	p.stopping = true
+	p.mu.Unlock()
+	p.rowMu.Lock()
 	if err := p.cfg.Tables.DeleteInstance(sctx, p.cfg.InstanceID); err != nil {
 		p.log.Warn("instance row not deleted", "error", err.Error())
 	}
+	p.rowMu.Unlock()
 	if err := p.cfg.Queues.Destroy(sctx, p.queue()); err != nil {
 		p.log.Warn("queue not deleted", "error", err.Error())
 	}
@@ -345,7 +358,13 @@ func (p *Parent) detach(s *session) {
 	p.disconnects++
 	p.mu.Unlock()
 	p.log.Warn("enclave disconnected")
-	// Stop routing to this instance at once.
+	// Stop routing to this instance at once. A heartbeat's write under
+	// way ends first (it may have pinged the enclave just before it went),
+	// so that it cannot write the row back after this delete; one that
+	// has not started writing finds the session gone and writes nothing.
+	// The wait is at most that write's own limit, registryWriteTimeout.
+	p.rowMu.Lock()
+	defer p.rowMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := p.cfg.Tables.DeleteInstance(ctx, p.cfg.InstanceID); err != nil {
@@ -979,7 +998,7 @@ var registryWriteTimeout = 10 * time.Second
 // publish writes the registry row if the enclave answers.
 func (p *Parent) publish(ctx context.Context) {
 	p.mu.Lock()
-	s, d := p.sess, p.desc
+	s, d, at := p.sess, p.desc, p.disconnects
 	p.mu.Unlock()
 	if s == nil || d == nil {
 		return
@@ -1017,6 +1036,17 @@ func (p *Parent) publish(ctx context.Context) {
 			free := v == 1
 			heavy = &free
 		}
+	}
+	// The row is written only for the session that answered the Ping,
+	// still connected: a disconnection meanwhile has deleted the row (or
+	// waits on rowMu to delete it), and it must stay deleted.
+	p.rowMu.Lock()
+	defer p.rowMu.Unlock()
+	p.mu.Lock()
+	current := p.sess == s && p.disconnects == at && !p.stopping
+	p.mu.Unlock()
+	if !current {
+		return
 	}
 	now := p.now()
 	wctx, cancel := context.WithTimeout(ctx, registryWriteTimeout)

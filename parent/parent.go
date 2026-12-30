@@ -195,8 +195,8 @@ func (p *Parent) Run(ctx context.Context) error {
 	p.mu.Lock()
 	p.stopping = true
 	p.mu.Unlock()
-	// A write under way ends first: at most registryWriteTimeout more,
-	// within sctx's 60 s.
+	// A write under way ends first: at most registryWriteTimeout (10 s)
+	// on top of sctx's 60 s, within the unit's TimeoutStopSec of 90 s.
 	p.rowMu.Lock()
 	if err := p.cfg.Tables.DeleteInstance(sctx, p.cfg.InstanceID); err != nil {
 		p.log.Warn("instance row not deleted", "error", err.Error())

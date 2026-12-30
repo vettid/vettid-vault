@@ -196,6 +196,12 @@ func TestResolveChecksTheRelayKeysProvenance(t *testing.T) {
 		{"followed under a key reached only through the dropped one", func(p *Peer) {
 			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(old), IK: rkPub(c2)}
 		}, b, true},
+		{"a provenance without a signer", func(p *Peer) {
+			p.RelayProv = &RelayProv{PK: p.Relay.PK, IK: rkPub(c2)}
+		}, a, true},
+		{"a provenance without an ik", func(p *Peer) {
+			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(a)}
+		}, a, true},
 		{"a provenance for another key", func(p *Peer) {
 			p.RelayProv = &RelayProv{PK: rkPub(rkKey(0x40)), Signer: rkPub(old), IK: rkPub(old)}
 		}, b, true},

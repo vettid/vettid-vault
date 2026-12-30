@@ -6,6 +6,7 @@ import (
 
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // Activation on confirmation (VAULT-MESSAGING 0.86.0, §6.3.1, owner
@@ -207,7 +208,7 @@ func (m *Manager) slimEpochs(p *Peer) {
 		if !e.Demoted && !e.Rejected && !e.Destroyed && !e.Pending && !e.Abandoned {
 			newestUsable = i
 		}
-		if e.Superseded.IsZero() || named[string(e.ID)] || len(e.ID) != 32 {
+		if e.Superseded.IsZero() || named[string(e.ID)] || len(e.ID) != suite.EpochIDSize {
 			continue
 		}
 		if kr != nil && kr.Find(epochIDOf(e.ID)) != nil {
@@ -215,7 +216,10 @@ func (m *Manager) slimEpochs(p *Peer) {
 			continue
 		}
 		// Its signer stays: a resolve classifies every record by it (§3.4.1).
+		// With its keys gone no message opens under it, so its kept-line
+		// mark and cut-off go together (never the cut-off alone).
 		e.DestroyTS, e.DemotedMsg, e.DemotedAt = time.Time{}, "", time.Time{}
+		e.PreSplit, e.KeptCut = false, nil
 	}
 	if newestUsable >= 0 {
 		named[string(p.Epochs[newestUsable].ID)] = true
@@ -662,9 +666,9 @@ func (m *Manager) beforeAccept(p *Peer, ep *handshake.Epoch, in *envelope.Inner,
 // keptLine is §3.4.1 "Epochs at a resolve", the kept-line cut-off, for a
 // message in from p under the epoch meta that passed the earlier checks
 // (rule C, a demotion's position, R29-K9, rule E, §6.6 "Fork detection").
-// Handshake messages (hs.init, hs.resp, hs.fin) neither fix nor meet it.
 // Under an epoch from before the split with its cut-off fixed, a message
-// deposited after it is refused: it reports true. Under a kept-line epoch
+// deposited after it, other than an hs.fin, is refused: it reports true.
+// Handshake messages (hs.init, hs.resp, hs.fin) never fix it. Under a kept-line epoch
 // (signed by the current ik or an ancestor of it, neither from before the
 // split nor rejected), the message fixes the cut-off of every epoch from
 // before the split that has none, in the write that accepts it.
@@ -672,13 +676,16 @@ func (m *Manager) keptLine(p *Peer, meta *EpochMeta, in *envelope.Inner) bool {
 	if meta == nil || p.Kind != KindConnection {
 		return false
 	}
-	switch in.Type {
-	case handshake.TypeInit, handshake.TypeResp, handshake.TypeFin:
-		return false
-	}
 	mailbox := m.collectedFrom()
 	if meta.PreSplit {
-		return meta.KeptCut != nil && meta.KeptCut.after(m.relayAt, m.msgID, mailbox)
+		// Every message under it is met, a rekey's hs.init and hs.resp
+		// included (the dropped copy holds its keys); only an hs.fin goes
+		// on to its own checks, as at a demotion.
+		return in.Type != handshake.TypeFin && meta.KeptCut != nil && meta.KeptCut.after(m.relayAt, m.msgID, mailbox)
+	}
+	switch in.Type {
+	case handshake.TypeInit, handshake.TypeResp, handshake.TypeFin:
+		return false // the handshake that establishes an epoch fixes nothing
 	}
 	if meta.Rejected || len(meta.Signer) == 0 || !bytes.Equal(meta.Signer, p.IK) && !p.ancestor(meta.Signer) {
 		return false
@@ -686,7 +693,7 @@ func (m *Manager) keptLine(p *Peer, meta *EpochMeta, in *envelope.Inner) bool {
 	for i := range p.Epochs {
 		if e := &p.Epochs[i]; e.PreSplit && e.KeptCut == nil {
 			e.KeptCut = &KeptCut{Mailbox: mailbox, Msg: m.msgID, At: m.relayAt}
-			m.dirty = true
+			m.dirty, m.keptFixed = true, true
 		}
 	}
 	return false

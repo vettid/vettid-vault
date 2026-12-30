@@ -367,6 +367,10 @@ type Manager struct {
 	// order (zero otherwise): an ephemeral message's exp is judged then
 	// (§3.4.1), any other's at its handling.
 	msgGot time.Time
+	// keptFixed is set when the message being handled fixed a kept-line
+	// cut-off (§3.4.1 "Epochs at a resolve"): it is acked after the write
+	// that records the cut-off, even an ephemeral one.
+	keptFixed bool
 	// msgSender is the collect sender of the message being dispatched
 	// (rule U's end checks, §3.4.1).
 	msgSender ed25519.PublicKey

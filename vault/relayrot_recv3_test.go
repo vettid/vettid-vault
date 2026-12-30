@@ -327,3 +327,23 @@ func TestRK5K9SuspensionNoRefusal(t *testing.T) {
 		}
 	}
 }
+
+// (0.100.3) Relay-key provenance at rule U: an update under an epoch ik0
+// signed, carrying the identity link ik0 -> ik1, records the epoch's signer
+// ik0 and the ik its links reached, ik1.
+func TestRuleUProvenanceSignerAndReachedIK(t *testing.T) {
+	f := rkPair(t)
+	ik0 := append([]byte(nil), f.m(1).keys.ik.Public().(ed25519.PublicKey)...)
+	f.rotate(1)
+	f.lose(1, 0, kRotate)
+	f.lose(1, 0, kHSInit)
+	f.rkSendRots(func(m *Manager, _ *Peer) []*handshake.Rotation { return m.ownRotationsSince(0) })
+	f.deliver(1, 0, kOther)
+	ik1 := f.m(1).keys.ik.Public().(ed25519.PublicKey)
+	if !bytes.Equal(f.p(0).IK, ik1) {
+		t.Fatal("setup: the update's identity link was not followed")
+	}
+	if pv := f.p(0).RelayProv; pv == nil || !bytes.Equal(pv.PK, rkPub(rkKey(rkK1))) || !bytes.Equal(pv.Signer, ik0) || !bytes.Equal(pv.IK, ik1) {
+		t.Fatalf("the provenance: %+v", f.p(0).RelayProv)
+	}
+}

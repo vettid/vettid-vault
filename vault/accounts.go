@@ -489,7 +489,7 @@ const (
 	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
-	stateFlatUpkeep  = 23 << 10         // 23,385 measured at the caps with its record, its newest identity link, the reserveCompactLinks compact ones before it and its newest seen link (TestStateStandingFlat); the rest for its bookkeeping marks
+	stateFlatUpkeep  = 27 << 10         // 27,565 measured at the caps with its record, its newest identity link, the reserveCompactLinks compact ones before it, its newest seen link, a kept-line cut-off on each epoch whose keys are held and its relay provenance (TestStateStandingFlat); the rest for its bookkeeping marks
 	// reserveMarks: the replay marks of the contact's answered hs.inits
 	// (16 days and 5 minutes each) beyond the two in the answers above: an
 	// epoch between vaults is rekeyed daily (PolicyVaultToVault), so 17 at

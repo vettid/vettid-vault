@@ -213,12 +213,12 @@ func classifyCtx(p *Peer, ctx string, now time.Time) (ctxKind, int) {
 
 // historyAtResolve is §6.6 "Epoch history" at a resolve (0.100.3): an
 // entry whose signer the resolve rejected is marked rejected; one without
-// a recorded signer cannot be judged and is dropped. What the marks add is
-// noted in the contact's content.
+// a recorded signer cannot be judged and is dropped. What the marks add,
+// less what the dropped entries free, is noted in the contact's content.
 func (m *Manager) historyAtResolve(p *Peer) {
 	before := historyBytes(p.History)
 	defer func() {
-		if grow := historyBytes(p.History) - before; grow > 0 {
+		if grow := historyBytes(p.History) - before; grow != 0 {
 			m.acctGrow(AcctContent, p.ID, grow)
 		}
 	}()

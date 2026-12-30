@@ -621,6 +621,9 @@ func (f *Feature) offer(s *vault.Session, body []byte) {
 		drop(s, "drop.intro")
 		return
 	}
+	if s.TakenBack("intro.closed", of.ID) {
+		return // §8.4: closed before it arrived: no ask, no answer
+	}
 	by, total := f.openOffers(from)
 	if by >= MaxOffersPerIntroducer || total >= MaxOffers {
 		drop(s, "drop.intro_limit")
@@ -770,18 +773,26 @@ func (f *Feature) link(s *vault.Session, body []byte) {
 
 // Withdraws implements vault.WithdrawMatcher: intro.closed matches an
 // introduction from the sender not yet closed (§7.5).
-func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (ref string, is, matches bool) {
 	if typ != "intro.closed" {
-		return false, false
+		return "", false, false
 	}
 	id, err := ParseID(body)
 	if err != nil {
-		return true, false
+		return "", true, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	r := f.fromIntroducer(s, id)
-	return true, r != nil && r.State != StateClosed
+	if r := f.fromIntroducer(s, id); r != nil && r.State != StateClosed {
+		return "", true, true
+	}
+	// §8.4: an id the vault knows (received, closed, or its own) leaves no
+	// take-back mark.
+	_, made := f.d.Made[id]
+	if f.d.Received[id] != nil || made {
+		return "", true, false
+	}
+	return id, true, false
 }
 
 // closed: the introducer ended the introduction (no reason given).

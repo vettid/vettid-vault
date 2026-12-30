@@ -1203,6 +1203,9 @@ func (f *Feature) receive(s *vault.Session, conn, requestID string, ds []Descrip
 		if f.d.Received[key] != nil || countActive(f.d.Received) >= MaxReceived {
 			continue
 		}
+		if s.TakenBack("data.revoked", gr.GrantID) {
+			continue // §8.4: revoked before it arrived, so never stored
+		}
 		g := &Grant{ID: gr.GrantID, Conn: conn, Direction: "received", RequestID: requestID, Kind: KindItem, Ref: gr.Ref,
 			Fields: gr.Fields, Label: gr.Label, RuleID: gr.RuleID, Name: gr.Meta.Name, Category: gr.Meta.Category, Labels: gr.Meta.Labels,
 			Uses: gr.Uses, Expires: gr.Expires, Limits: gr.Limits, State: StateActive, Created: s.Now().UTC().Truncate(time.Millisecond)}
@@ -1793,17 +1796,17 @@ func (f *Feature) revokeGrant(s *vault.Session, g *Grant) {
 
 // Withdraws implements vault.WithdrawMatcher: data.revoked matches a grant
 // with the sender not yet revoked (§7.5).
-func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matches bool) {
+func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (ref string, is, matches bool) {
 	if typ != "data.revoked" {
-		return false, false
+		return "", false, false
 	}
 	o, err := strictjson.ParseObject(body)
 	if err != nil {
-		return true, false
+		return "", true, false
 	}
 	id, err := ulid(o, "grant_id")
 	if err != nil {
-		return true, false
+		return "", true, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1814,7 +1817,15 @@ func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (is, matc
 			g = gv
 		}
 	}
-	return true, g != nil && g.State != StateRevoked
+	if g != nil && g.State != StateRevoked {
+		return "", true, true
+	}
+	// §8.4: an id the vault knows (received from that contact, or one it
+	// gave, in any state) leaves no take-back mark.
+	if g != nil || f.d.Given[id] != nil {
+		return "", true, false
+	}
+	return id, true, false
 }
 
 func (f *Feature) dataRevoked(s *vault.Session, body []byte) {

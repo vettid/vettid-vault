@@ -1,9 +1,9 @@
+//go:build devenclave && e2e
+
 package e2e
 
 import (
 	"bytes"
-	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -159,26 +159,35 @@ func TestTakeBackBeforeItsShareAfterALostAnswer(t *testing.T) {
 	}
 	time.Sleep(2 * time.Second) // the take-back is deposited
 	front.open()
-	ev := waitEvent(t, b.app, "grant.event", has("event", "shared"))
-	var shared struct {
-		Grants []struct {
-			ID string `json:"grant_id"`
-		} `json:"grants"`
+	// The share comes again once its lease has run out. With the
+	// take-back's mark (§8.4, 0.101.10) it arrives already taken back:
+	// audited drop.taken_back, not stored, never announced.
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		audit, err := b.app.AuditSearchAll(ctx, client.AuditQuery{Kinds: []string{"drop.taken_back"}}, false, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(audit) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the share never came again, or came and was not taken back")
+		}
+		time.Sleep(time.Second)
 	}
-	if err := json.Unmarshal(ev.Body, &shared); err != nil || len(shared.Grants) != 1 {
-		t.Fatalf("shared: %s", ev.Body)
+	time.Sleep(3 * time.Second) // a late event's chance
+	for _, ev := range b.app.Events() {
+		if ev.Type == "grant.event" && strings.Contains(string(ev.Body), `"shared"`) {
+			t.Errorf("B's member was told of a share A took back: %s", ev.Body)
+		}
 	}
-	gid := shared.Grants[0].ID
-	// Give a late take-back its chance, then look at B's grants.
-	time.Sleep(3 * time.Second)
 	bl, err := b.app.GrantList(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("B's grants: %s", bl["received"])
-	res, ferr := b.app.GrantFetch(context.Background(), gid)
-	t.Logf("B's fetch: %+v %v", res, ferr)
-	if strings.Contains(string(bl["received"]), gid) && !strings.Contains(string(bl["received"]), `"revoked"`) {
-		t.Errorf("B's member has the share as live after A took it back (grant %s)", gid)
+	if strings.Contains(string(bl["received"]), `"active"`) {
+		t.Errorf("B's member has a share A took back as live: %s", bl["received"])
 	}
+
 }

@@ -24,13 +24,13 @@ func TestWithdrawsMatcher(t *testing.T) {
 		conn, id string
 		want     bool
 	}{{"c1", in, true}, {"c1", out, true}, {"c2", in, false}, {"c2", out, false}} {
-		is, got := f.Withdraws(wdSession(c.conn), "location.stopped", []byte(`{"share_id":"`+c.id+`"}`))
+		_, is, got := f.Withdraws(wdSession(c.conn), "location.stopped", []byte(`{"share_id":"`+c.id+`"}`))
 		if !is || got != c.want {
 			t.Errorf("%s from %s: %v %v, want %v", c.id, c.conn, is, got, c.want)
 		}
 	}
 	delete(f.d.In, in)
-	if _, got := f.Withdraws(wdSession("c1"), "location.stopped", []byte(`{"share_id":"`+in+`"}`)); got {
+	if _, _, got := f.Withdraws(wdSession("c1"), "location.stopped", []byte(`{"share_id":"`+in+`"}`)); got {
 		t.Error("an ended share matched")
 	}
 }

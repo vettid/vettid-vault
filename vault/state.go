@@ -755,6 +755,10 @@ type Peer struct {
 	// only while the peer has an earlier relay key and pruned to those no
 	// other record makes redundant (relayrk7.go).
 	RelayClosures []RelayClosure `json:"relay_closures,omitempty"`
+	// TakenBack (§8.4, 0.101.10) are the peer's take-backs that named
+	// nothing yet, so that what they name arrives already taken back
+	// (takeback.go): oldest first, at most TakenBackMax.
+	TakenBack []TakenBackMark `json:"taken_back,omitempty"`
 }
 
 // RevokedToken is a revoked standing token's jti and exp.

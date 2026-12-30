@@ -162,6 +162,22 @@ type Feature struct {
 	startWait time.Duration
 	waiting   map[string]string
 	withdrawn []string
+	// dropped (§8.4, 0.101.10) are the latest offers this vault dropped
+	// before a record was made ("conn|call_id", newest last, at most
+	// droppedMax; memory only): their caller's call.end is known and
+	// leaves no take-back mark.
+	dropped []string
+}
+
+// droppedMax bounds Feature.dropped.
+const droppedMax = 32
+
+// dropOffer notes an offer of conn's dropped before a record was made.
+func (f *Feature) dropOffer(conn, id string) {
+	f.dropped = append(f.dropped, conn+"|"+id)
+	if n := len(f.dropped) - droppedMax; n > 0 {
+		f.dropped = slices.Delete(f.dropped, 0, n)
+	}
 }
 
 // New returns the feature.
@@ -915,12 +931,14 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		// the handler runs later): the caller has given up. It arrives dead:
 		// no ringing, no glare, no ICE, no missed call (its §7.3 rate is
 		// charged as for any message).
+		f.dropOffer(conn, of.CallID)
 		return nil
 	}
 	if _, dup := f.calls[of.CallID]; dup {
 		return nil // idempotent by call_id
 	}
 	if !checkPeerShare(s, callwire.ShareMessage(callwire.RoleOffer, of.CallID, of.Media, of.EK), of.Vouched) {
+		f.dropOffer(conn, of.CallID)
 		return nil // a swapped or unsigned share: no ringing
 	}
 	// (C2) Every form an offer carries is checked: form 2 incomplete or
@@ -931,18 +949,21 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		if of.Form2Bad || !okP { // (checkPeerShare audits a share that doesn't verify)
 			s.Record(vault.Activity{Kind: "drop.call_share", ConnectionID: conn, Audit: true})
 		}
+		f.dropOffer(conn, of.CallID)
 		return nil
 	}
 	if f.off[conn] {
 		// Calls from this connection are off: no ringing, no answer, no
 		// record, no missed call, no wake (§10.10, V5).
 		s.Record(vault.Activity{Kind: "drop.call_off", ConnectionID: conn, Ref: of.CallID, Audit: true})
+		f.dropOffer(conn, of.CallID)
 		return nil
 	}
 	// Glare comes before the held check: a held vault has no ringing call
 	// of its own (the hold's start ends them, and call.start is refused
 	// while held), so the order changes nothing there.
 	if !f.glare(s, conn, of.CallID, now) {
+		f.dropOffer(conn, of.CallID)
 		return nil // our own call to this connection wins
 	}
 	// The device_ik that signed the offer (both forms carry the same) is kept
@@ -960,6 +981,13 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		// couldn't have answered it (owner decision 2026-11-11).
 		f.finish(s, c, "unavailable")
 		recordMissed(s, c)
+		return nil
+	}
+	if s.TakenBack("call.end", c.ID) {
+		// §8.4: its caller ended it before the offer arrived: no ringing,
+		// no answer; ended as by the caller while it rang, a missed call.
+		f.finish(s, c, "hangup")
+		f.missed(s, c)
 		return nil
 	}
 	if f.limited(conn, now) {
@@ -1305,6 +1333,13 @@ func (f *Feature) end(s *vault.Session, body []byte, fromConn bool) error {
 		return err
 	}
 	c := f.calls[e.CallID]
+	if fromConn && c == nil && e.Reason != "not_encrypted" && f.waiting[e.CallID] == "" && !slices.Contains(f.withdrawn, e.CallID) &&
+		!slices.Contains(f.dropped, s.From().ID+"|"+e.CallID) {
+		// §8.4: a contact's end for a call the vault does not know may
+		// come before its offer: the offer then arrives already ended.
+		// (Only a callee sends not_encrypted.)
+		s.MarkTakenBack("call.end", e.CallID)
+	}
 	if c == nil {
 		// (0.100.29) Its device ends a call whose call.start waits: the call is never placed (no offer, no
 		// record) and its id is never used again; the call.start is answered exists.

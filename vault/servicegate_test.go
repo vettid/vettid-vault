@@ -35,13 +35,13 @@ func (g *gateStub) Handle(_ context.Context, _ *Session, in *envelope.Inner) (js
 // Withdraws: every withdrawal the stub registers names something held, so
 // that these tests see the service gate's decision, not §7.5's (a
 // withdrawal of nothing: TestStateWithdrawalMatchesOrLeavesNothing).
-func (g *gateStub) Withdraws(_ *Session, typ string, _ []byte) (bool, bool) {
+func (g *gateStub) Withdraws(_ *Session, typ string, _ []byte) (string, bool, bool) {
 	for _, sp := range g.specs {
 		if sp.Type == typ {
-			return true, true
+			return "", true, true
 		}
 	}
-	return false, false
+	return "", false, false
 }
 func (g *gateStub) handled(typ string) bool {
 	g.mu.Lock()

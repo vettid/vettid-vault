@@ -98,6 +98,10 @@ func (m *Manager) drainingCollect(c Collector, msgs []Message) bool {
 	if mc, ok := c.(*multiCollector); ok {
 		return mc.drainedAll() && !heldDeposited(mc, m.drainT())
 	}
+	if r, ok := c.(collectReporter); ok {
+		_, short := r.lastCollect() // RELAY-PROTOCOL 0.14.3 §6.3: one that proves the mailbox drained
+		return short
+	}
 	return len(msgs) < MaxBatch
 }
 

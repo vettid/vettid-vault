@@ -139,7 +139,11 @@ func TestAttachmentPhotoEndToEnd(t *testing.T) {
 // waitNoBlobs waits until the vault's mailbox holds no blob.
 func waitNoBlobs(t *testing.T, tv *testVault) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	// The purge waits for the first drain since the unlock, which needs a
+	// batch that proves the mailbox drained: after a start, at least the
+	// longest wait, the visibility timeout (at least 60 s) and 5 s on the
+	// vault's own clock (RELAY-PROTOCOL 0.14.3 §6.3).
+	deadline := time.Now().Add(20*time.Second + vault.LongPollWait + vault.RuleTVisibility + 5*time.Second)
 	for {
 		n, err := tv.blobCount()
 		if err == nil && n == 0 {

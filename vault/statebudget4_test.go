@@ -237,14 +237,17 @@ func TestStateGateBoundsEveryEntry(t *testing.T) {
 			if fill == 1 {
 				d.m.size = stateSize{used: limit + stateAllReserve + 1, conn: map[string]int{e.p.ID: limit/4 + stateConnReserve + 1}}
 			}
-			admitted, past := 0, 0
+			admitted, past, unmarked := 0, 0, 0
 			for i := 0; i < n; i++ {
-				d.m.gateKeepPast, d.m.stateNoCache = false, false
+				d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.stateNoCache = false, false, false
 				v, _, _ := d.m.stateGate(e.p, &envelope.Inner{ID: fmt.Sprintf("b%d", i), Type: e.typ}, raw, e.req, false)
 				if v == gateAdmit {
 					admitted++
 					if d.m.gateKeepPast {
 						past++
+					}
+					if d.m.gateKeepNoMark {
+						unmarked++
 					}
 				}
 			}
@@ -256,8 +259,12 @@ func TestStateGateBoundsEveryEntry(t *testing.T) {
 				bad = admitted == 0 || admitted*cost > stateConnReserve+cost
 			case class == gateReserve:
 				bad = admitted != 0
+			case class == gateKeep && fill == 0:
+				// past its quarter: marked in its reserve while it has room,
+				// then run without a mark
+				bad = admitted != n || past == 0 || past+unmarked != n || past*cost > stateConnReserve+cost
 			case class == gateKeep:
-				bad = admitted != n || past != n
+				bad = admitted != n || past != 0 || unmarked != n // past the reserves too: never a mark
 			case class == gateRead:
 				bad = admitted != n
 			}
@@ -266,5 +273,37 @@ func TestStateGateBoundsEveryEntry(t *testing.T) {
 			}
 		}
 	}
-	d.m.gateKeepPast, d.m.stateNoCache = false, false
+	d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.stateNoCache = false, false, false
+}
+
+// A keep request taken in the reserve is charged in its sender's part as
+// well as the whole, and the gate says so (not grown only), so a hold
+// judged after it does not count it twice; one past the reserves is
+// charged in the whole only.
+func TestKeepReserveChargeIsInThePart(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	const limit = 1 << 22
+	d.m.opt.StateLimit = limit
+	raw := make([]byte, 600)
+	for _, tc := range []struct {
+		name      string
+		size      stateSize
+		part      bool
+		grownOnly bool
+	}{
+		{"in the reserve", stateSize{used: 1000, conn: map[string]int{d.devPeer.ID: limit/4 + 1}}, true, false},
+		{"past the reserves", stateSize{used: limit + stateAllReserve + stateAppReserve + 1, conn: map[string]int{d.devPeer.ID: limit/4 + stateConnReserve + 1}}, false, true},
+	} {
+		d.m.size = tc.size
+		d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.gateChargeGrownOnly, d.m.stateNoCache = false, false, false, false
+		if v, _, _ := d.m.stateGate(d.devPeer, &envelope.Inner{ID: "k1", Type: "device.unlink"}, raw, true, false); v != gateAdmit {
+			t.Fatalf("%s: refused", tc.name)
+		}
+		if inPart := d.m.size.connGrown[d.devPeer.ID] > 0; inPart != tc.part || d.m.gateChargeGrownOnly != tc.grownOnly {
+			t.Fatalf("%s: charged in its part %v, grown only %v; want %v, %v", tc.name, inPart, d.m.gateChargeGrownOnly, tc.part, tc.grownOnly)
+		}
+	}
+	d.m.gateKeepPast, d.m.gateKeepNoMark, d.m.gateChargeGrownOnly, d.m.stateNoCache = false, false, false, false
 }

@@ -612,6 +612,9 @@ type Manager struct {
 	// the one a collector of one mailbox polls: its drain point is that
 	// mailbox's (0.100.6 §12.2), whatever the current mailbox is by then.
 	collectorMailbox string
+	// unproven: a batch processed messages since the current mailbox's latest
+	// collect that proved it drained (noteProofWanted).
+	unproven bool
 	// bWaits: the peers, past B, whose pending epoch the current batch
 	// carries a message under (by recipient kid): B is judged for them
 	// after the batch's messages (§6.3.1, 0.90.13). Set for one batch.
@@ -762,6 +765,9 @@ type Manager struct {
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool
 	gateKeepPast  bool // §7.5: a keep request admitted past its sender's reserve
+	// gateKeepNoMark: a keep request admitted past the reserves too: it
+	// runs without any mark, its relay mark included (§7.5).
+	gateKeepNoMark bool
 	// gateKept, gateKeptSet: the class the gate decided for this message's
 	// kept id (§3.4.2 RK14 step 2), for this message only.
 	gateKept    int

@@ -478,7 +478,6 @@ func TestStateKeepPastTheDeviceReserve(t *testing.T) {
 			t.Errorf("%s refused with the device's reserve used up", typ)
 		}
 	}
-	_ = marks0
 	sbFloodBody(t, d, d.self(), "device.unlink", `{"device_id":"nobody"}`, 200) // a keep type, many times
 	d.m.mu.Lock()
 	after1 := len(d.m.st.SeenInner)
@@ -489,8 +488,10 @@ func TestStateKeepPastTheDeviceReserve(t *testing.T) {
 	if n := len(d.m.st.KeepMarks[d.devPeer.ID]); n > gateKeepMarks {
 		t.Fatalf("%d keep marks for the device, past %d", n, gateKeepMarks)
 	}
-	if after2 := len(d.m.st.SeenInner); after2 > after1 {
-		t.Fatalf("keep requests past the reserve kept adding marks: %d → %d", after1, after2)
+	// Past the reserve each runs without a mark; within it, at most
+	// gateKeepMarks marks, whichever flood takes them.
+	if after2 := len(d.m.st.SeenInner); after2 > marks0+gateKeepMarks || after1 > marks0+gateKeepMarks {
+		t.Fatalf("keep requests past the reserve kept adding marks: %d → %d → %d, past %d more", marks0, after1, after2, gateKeepMarks)
 	}
 }
 

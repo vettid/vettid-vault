@@ -544,8 +544,11 @@ func (m *Manager) keptCostOf(id string, class int) int {
 // keptMailboxesCounted is how many of the vault's mailboxes each kept id
 // is counted with at least (keptGrowth): the current one and one old one,
 // as during a relay-key rotation, so that a rotation does not make ids
-// grow that a contact sent before it. Only a second rotation while an old
-// mailbox is still live can (the member's own doing; §3.4.2 RK14 step 2).
+// grow that a contact sent before it. An id grows past that only when the
+// mailboxes it can hold a msg_id under, the live ones and the ended ones
+// it already holds one under, are more than two: a second rotation while
+// an old mailbox is still live, or a rotation while it holds a msg_id
+// under one that ended (the member's own doing; §3.4.2 RK14 step 2).
 const keptMailboxesCounted = 2
 
 // keptGrowth is what p's kept ids can still gain, with mailboxes the

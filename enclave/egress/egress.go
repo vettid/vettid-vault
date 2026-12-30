@@ -21,7 +21,9 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -216,10 +218,40 @@ func (t *Transport) RoundTrip(r *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if hp.h2 != nil {
-		return hp.h2.RoundTrip(r)
+		return hp.h2.RoundTrip(r) // HTTP/2 sends again only a request the server did not process
 	}
 	i := hp.next.Add(1) % uint64(len(hp.pools))
-	return hp.pools[i].RoundTrip(r)
+	if !collectRequest(r) {
+		return hp.pools[i].RoundTrip(r)
+	}
+	// RELAY-PROTOCOL 0.14.3 §6.3: net/http sends a GET again by itself when
+	// a kept-alive connection closes before the answer, and the relay may
+	// have leased messages for the first send. The vault must not take the
+	// answer for a clean collect: it is failed, and the vault waits out
+	// those leases (the messages come again after them).
+	var mu sync.Mutex
+	writes := 0
+	r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { mu.Lock(); writes++; mu.Unlock() },
+	}))
+	resp, err := hp.pools[i].RoundTrip(r)
+	mu.Lock()
+	again := writes > 1
+	mu.Unlock()
+	if err == nil && again {
+		resp.Body.Close()
+		return nil, ErrCollectSentAgain
+	}
+	return resp, err
+}
+
+// ErrCollectSentAgain: a collect the transport had to send again (an
+// earlier send of it got no answer); its answer is not handed on.
+var ErrCollectSentAgain = errors.New("egress: a collect was sent again after an earlier send got no answer")
+
+// collectRequest reports whether r is a relay collect (GET /v1/mailbox).
+func collectRequest(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL != nil && strings.HasSuffix(r.URL.Path, "/v1/mailbox")
 }
 
 // Client returns an http.Client over the transport that never follows

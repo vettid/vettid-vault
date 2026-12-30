@@ -155,6 +155,12 @@ func TestServiceHistoryAtAResolve(t *testing.T) {
 	if k, _ := classifyCtx(f.p, handshake.EpochCtx(epochIDOf(byKR)), f.now()); k != ctxNone {
 		t.Fatalf("a ctx naming an epoch the dropped key signed: %v, want refused", k)
 	}
+	// On a restore's replaced line too: refused, not a fork sign.
+	f.p.Watch = &ForkWatch{Replaced: [][]byte{byKR}, Until: f.now().Add(time.Hour)}
+	if k, _ := classifyCtx(f.p, handshake.EpochCtx(epochIDOf(byKR)), f.now()); k != ctxNone {
+		t.Fatalf("a rejected epoch on a replaced line: %v, want refused", k)
+	}
+	f.p.Watch = nil
 	if k, _ := classifyCtx(f.p, handshake.EpochCtx(epochIDOf(older)), f.now()); k != ctxOlder {
 		t.Fatalf("a ctx naming an epoch from before the split: %v, want older (%v)", k, got)
 	}

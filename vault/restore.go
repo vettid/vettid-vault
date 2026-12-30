@@ -192,8 +192,8 @@ func classifyCtx(p *Peer, ctx string, now time.Time) (ctxKind, int) {
 			idx = i
 		}
 	}
-	if idx < 0 {
-		return ctxNone, -1
+	if idx < 0 || p.History[idx].Rejected {
+		return ctxNone, -1 // (0.100.3) §6.6 "Accepting ctx": a rejected epoch is never accepted, nor fork evidence
 	}
 	if p.Watch != nil && now.Before(p.Watch.Until) {
 		for _, id := range p.Watch.Replaced {
@@ -203,9 +203,6 @@ func classifyCtx(p *Peer, ctx string, now time.Time) (ctxKind, int) {
 		}
 	}
 	r := p.History[idx]
-	if r.Rejected {
-		return ctxNone, -1 // (0.100.3) §6.6 "Accepting ctx": never accepted
-	}
 	if r.Superseded.IsZero() || now.Sub(r.Superseded) >= EpochHistoryWindow {
 		// The current epoch is ctxCurrent above; an epoch past its window
 		// is refused.

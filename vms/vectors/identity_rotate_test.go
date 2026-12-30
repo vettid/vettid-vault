@@ -115,15 +115,26 @@ func checkIdentityRotateVectors(t *testing.T, dir string) {
 			if libOK != docBool(c, "library_valid") {
 				t.Fatalf("library verdict %v, the file says %v", libOK, docBool(c, "library_valid"))
 			}
+			valid := docBool(c, "valid")
 			if libOK {
-				if rr64(final) != c.str("final_ik_b64") || rr64(kem.Bytes()) != c.str("final_kem_b64") {
+				ik, km := "final_ik_b64", "final_kem_b64"
+				if !valid {
+					ik, km = "library_final_ik_b64", "library_final_kem_b64"
+				}
+				if _, has := c.m["final_ik_b64"]; has && !valid {
+					t.Fatal("a refused case gives final_ik_b64")
+				}
+				if rr64(final) != c.str(ik) || rr64(kem.Bytes()) != c.str(km) {
 					t.Fatal("final ik or kem")
 				}
 			}
-			if !docBool(c, "valid") {
+			if !valid {
 				r := c.str("refusal")
-				if libOK == (r == "library") {
-					t.Fatalf("refusal %q for a case the library accepts: %v", r, libOK)
+				if r == "library" && libOK {
+					t.Fatal("refusal \"library\" for a case the library accepts")
+				}
+				if r != "library" && r != "ik_rollback" && r != "conflict" {
+					t.Fatalf("refusal %q", r)
 				}
 			} else if !libOK {
 				t.Fatal("valid, but the library refuses it")

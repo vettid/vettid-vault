@@ -161,7 +161,8 @@ func TestTakeBackBeforeItsShareAfterALostAnswer(t *testing.T) {
 	front.open()
 	// The share comes again once its lease has run out. With the
 	// take-back's mark (§8.4, 0.101.10) it arrives already taken back:
-	// audited drop.taken_back, not stored, never announced.
+	// audited drop.taken_back, not stored, never announced. Without it,
+	// it is stored as live: the wait ends at whichever comes first.
 	deadline := time.Now().Add(90 * time.Second)
 	for {
 		audit, err := b.app.AuditSearchAll(ctx, client.AuditQuery{Kinds: []string{"drop.taken_back"}}, false, 0)
@@ -171,8 +172,11 @@ func TestTakeBackBeforeItsShareAfterALostAnswer(t *testing.T) {
 		if len(audit) > 0 {
 			break
 		}
+		if bl, err := b.app.GrantList(ctx); err == nil && strings.Contains(string(bl["received"]), `"active"`) {
+			t.Fatalf("B's member has a share A took back as live: %s", bl["received"])
+		}
 		if time.Now().After(deadline) {
-			t.Fatal("the share never came again, or came and was not taken back")
+			t.Fatal("the share never came again")
 		}
 		time.Sleep(time.Second)
 	}

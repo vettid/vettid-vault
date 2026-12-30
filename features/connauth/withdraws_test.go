@@ -9,8 +9,11 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 )
 
-func wdSession(conn string) *vault.Session {
-	return vault.NewSession(context.Background(), nil, vault.PeerInfo{ID: conn, Kind: vault.KindConnection}, time.Now(), &envelope.Inner{ID: "w"})
+func wdSession(conn string) *vault.Session { return wdSessionAt(conn, time.Now()) }
+
+// wdSessionAt is wdSession at now.
+func wdSessionAt(conn string, now time.Time) *vault.Session {
+	return vault.NewSession(context.Background(), nil, vault.PeerInfo{ID: conn, Kind: vault.KindConnection}, now, &envelope.Inner{ID: "w"})
 }
 
 // VAULT-MESSAGING §7.5: a withdrawal matches an open challenge from the

@@ -62,3 +62,63 @@ func countActivity(x *side, kind string) int {
 	}
 	return n
 }
+
+// §8.4: the feed row of a data.shared names the first grant it stored: one
+// taken back before it arrived is not it; with none stored, no row and no
+// grant.event.
+func TestTakeBackSharedFeedRowNamesAStoredGrant(t *testing.T) {
+	a, b := pair()
+	s := vault.NewSession(context.TODO(), a.h, vault.PeerInfo{}, t0, nil)
+	m1, _ := a.it.Readable(s1, nil)
+	m3, _ := a.it.Readable(s3, nil)
+	ids, err := a.f.IssueRuleGrants(s, "cB", "01JB2Z6V9K3M4N5P6Q7R8S9T09", []itemspec.Meta{m1, m3}, 0, itemspec.RateLimits{}, time.Time{})
+	if err != nil || len(ids) != 2 {
+		t.Fatal(err, ids)
+	}
+	b.h.MarkTakenBack("cA", "data.revoked", ids[0], t0)
+	relay(t, a, b, t0, "data.shared")
+	var refs []string
+	for _, x := range b.h.Activities {
+		if x.Kind == "grant.shared" {
+			refs = append(refs, x.Ref)
+		}
+	}
+	if len(refs) != 1 || refs[0] != ids[1] {
+		t.Fatalf("grant.shared rows %v, want one naming %s", refs, ids[1])
+	}
+	// Both taken back: no row, no event.
+	a2, b2 := pair()
+	s = vault.NewSession(context.TODO(), a2.h, vault.PeerInfo{}, t0, nil)
+	m1, _ = a2.it.Readable(s1, nil)
+	ids, _ = a2.f.IssueRuleGrants(s, "cB", "01JB2Z6V9K3M4N5P6Q7R8S9T09", []itemspec.Meta{m1}, 0, itemspec.RateLimits{}, time.Time{})
+	b2.h.MarkTakenBack("cA", "data.revoked", ids[0], t0)
+	relay(t, a2, b2, t0, "data.shared")
+	if countActivity(b2, "grant.shared") != 0 || len(b2.h.SentOfType("grant.event")) != 0 {
+		t.Fatal("a row or event for a share whose grants were all taken back")
+	}
+}
+
+// §8.4: a grant the vault received, live or revoked, is known: a
+// data.revoked for it leaves no mark.
+func TestTakeBackReceivedGrantKnown(t *testing.T) {
+	a, b := pair()
+	s := vault.NewSession(context.TODO(), a.h, vault.PeerInfo{}, t0, nil)
+	m, _ := a.it.Readable(s1, nil)
+	ids, err := a.f.IssueRuleGrants(s, "cB", "01JB2Z6V9K3M4N5P6Q7R8S9T09", []itemspec.Meta{m}, 0, itemspec.RateLimits{}, time.Time{})
+	if err != nil || len(ids) != 1 {
+		t.Fatal(err)
+	}
+	relay(t, a, b, t0, "data.shared")
+	body := []byte(`{"grant_id":"` + ids[0] + `"}`)
+	if ref, _, match := b.f.Withdraws(wdSession("cA"), "data.revoked", body); !match || ref != "" {
+		t.Fatalf("a received live grant: %q %v", ref, match)
+	}
+	ok(t, call(t, a, t0, "app", "grant.revoke", `{"grant_id":"`+ids[0]+`"}`))
+	relay(t, a, b, t0, "data.revoked")
+	if g := b.f.d.Received["cA|"+ids[0]]; g == nil || g.State != StateRevoked {
+		t.Fatal("setup: not revoked at the receiver")
+	}
+	if ref, _, match := b.f.Withdraws(wdSession("cA"), "data.revoked", body); match || ref != "" {
+		t.Fatalf("a received revoked grant: %q %v", ref, match)
+	}
+}

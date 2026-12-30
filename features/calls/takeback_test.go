@@ -2,7 +2,9 @@ package calls
 
 import (
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vettid/vettid-vault/internal/featuretest"
 	"github.com/vettid/vettid-vault/vms/callwire"
@@ -50,6 +52,9 @@ func TestTakeBackEndBeforeItsOffer(t *testing.T) {
 	if n != 1 || !b.h.HasActivity("drop.taken_back") {
 		t.Fatalf("missed calls %d (want 1), taken back audited %v", n, b.h.HasActivity("drop.taken_back"))
 	}
+	if len(b.f.unanswered["cA"]) != 1 {
+		t.Fatalf("the missed call counted %d times toward the unanswered limit, want once", len(b.f.unanswered["cA"]))
+	}
 }
 
 // §8.4: a contact's call.end for a call the vault knows leaves no mark:
@@ -90,5 +95,111 @@ func TestTakeBackDroppedOffersBounded(t *testing.T) {
 	}
 	if len(f.dropped) != droppedMax || f.dropped[0] != "cA|8" || f.dropped[droppedMax-1] != fmt.Sprintf("cA|%d", droppedMax+7) {
 		t.Fatalf("dropped %d: %v", len(f.dropped), f.dropped)
+	}
+}
+
+// §8.4 and §10.10 "Glare": an offer whose caller's end came first is dead
+// and wins against no call of the member's. The member's own call to that
+// contact keeps ringing, whichever id is lower and in both call forms; the
+// dead offer is the one missed call, ended hangup, and no glare is judged.
+func TestTakeBackDeadOfferLosesGlare(t *testing.T) {
+	for _, form2 := range []bool{false, true} {
+		for _, deadLower := range []bool{true, false} {
+			a, b := newSide("cB"), newSide("cA")
+			link(a, b)
+			lo, hi := newCallID("tbglare"), newCallID("tbglare")
+			dead, own := hi, lo
+			if deadLower {
+				dead, own = lo, hi
+			}
+			ska, _ := callwire.NewOfferKey()
+			body := startBodyID("cB", dead, ska.Public().Bytes())
+			if form2 {
+				body = startBody2P("cB", dead, ska.Public().Bytes(), []int{1}, callwire.Parties{Caller: a.h.IK, Callee: b.h.IK})
+			}
+			if r := featuretest.Call(a.f, a.h, t0, "app", "call.start", body); !r.OK() {
+				t.Fatal(r.Code)
+			}
+			off := a.sent(t, "cB", "call.offer")
+			featuretest.Call(b.f, b.h, t0, "connection:cA", "call.end", `{"call_id":"`+dead+`","reason":"hangup"}`)
+			skb, _ := callwire.NewOfferKey()
+			if r := featuretest.Call(b.f, b.h, t0, "app", "call.start", startBodyID("cA", own, skb.Public().Bytes())); !r.OK() {
+				t.Fatal(r.Code)
+			}
+			b.h.Reset()
+			featuretest.CallExp(b.f, b.h, t0.Add(time.Second), off.Opt.Exp, "connection:cA", "call.offer", string(off.Body))
+			name := fmt.Sprintf("form2 %v, dead lower %v", form2, deadLower)
+			if c, _ := b.f.Get(own); c.State != StateRinging {
+				t.Fatalf("%s: the member's own call: %+v", name, c)
+			}
+			if c, _ := b.f.Get(dead); c.State != StateEnded || c.Reason != "hangup" {
+				t.Fatalf("%s: the dead offer: %+v", name, c)
+			}
+			if b.h.HasActivity("drop.call_glare") || len(b.h.SentOfType("call.end")) != 0 || len(b.h.SentOfType("call.offer")) != 0 {
+				t.Fatalf("%s: glare judged, or something sent: %+v", name, b.h.Sent)
+			}
+			n := 0
+			for _, x := range b.h.Activities {
+				if x.Kind == "call.missed" {
+					n++
+				}
+			}
+			if n != 1 {
+				t.Fatalf("%s: missed calls %d, want 1", name, n)
+			}
+		}
+	}
+}
+
+// §8.4: a contact's call.end for an id the vault knows from its own side
+// leaves no mark: a call of the member's waiting for its call.start, one
+// its device ended during the wait. And every offer dropped before a
+// record is made is known: held past its exp, a share that fails, a bad
+// form 2, glare lost (calls off is above).
+func TestTakeBackEndOfAnIDKnownOtherwise(t *testing.T) {
+	_, b := newSide("cB"), newSide("cA")
+	w, wd := newCallID("tbk"), newCallID("tbk")
+	b.f.waiting[w] = "dev-app"
+	b.f.withdrawn = append(b.f.withdrawn, wd)
+	for _, id := range []string{w, wd} {
+		featuretest.Call(b.f, b.h, t0, "connection:cA", "call.end", `{"call_id":"`+id+`","reason":"hangup"}`)
+	}
+	if len(b.h.Marks) != 0 {
+		t.Fatalf("marks for the member's own waiting or withdrawn calls: %v", b.h.Marks)
+	}
+
+	for _, c := range []string{"held past exp", "bad share", "bad form 2", "glare lost"} {
+		a, b := newSide("cB"), newSide("cA")
+		link(a, b)
+		lo, hi := newCallID("tbd"), newCallID("tbd")
+		dead := hi
+		sk, _ := callwire.NewOfferKey()
+		if r := featuretest.Call(a.f, a.h, t0, "app", "call.start", startBodyID("cB", dead, sk.Public().Bytes())); !r.OK() {
+			t.Fatal(r.Code)
+		}
+		off := a.sent(t, "cB", "call.offer")
+		body, at := string(off.Body), t0
+		switch c {
+		case "held past exp":
+			b.h.HeldFrom, at = t0, off.Opt.Exp.Add(time.Second)
+		case "bad share":
+			body = strings.Replace(body, `"media":"video"`, `"media":"audio"`, 1)
+		case "bad form 2":
+			body = strings.Replace(body, `"media":"video"`, `"media":"video","suites":[1]`, 1)
+		case "glare lost":
+			skb, _ := callwire.NewOfferKey()
+			if r := featuretest.Call(b.f, b.h, t0, "app", "call.start", startBodyID("cA", lo, skb.Public().Bytes())); !r.OK() {
+				t.Fatal(r.Code)
+			}
+		}
+		featuretest.CallExp(b.f, b.h, at, off.Opt.Exp, "connection:cA", "call.offer", body)
+		if _, ok := b.f.Get(dead); ok {
+			t.Fatalf("%s: setup: the offer got a record", c)
+		}
+		b.h.HeldFrom = time.Time{}
+		featuretest.Call(b.f, b.h, at, "connection:cA", "call.end", `{"call_id":"`+dead+`","reason":"hangup"}`)
+		if len(b.h.Marks) != 0 {
+			t.Fatalf("%s: a mark for the end of an offer this vault dropped: %v", c, b.h.Marks)
+		}
 	}
 }

@@ -1187,15 +1187,16 @@ func (f *Feature) dataDecided(s *vault.Session, body []byte) {
 		return
 	}
 	r.State = "granted"
-	arr := f.receive(s, conn, d.RequestID, d.Grants)
+	arr, _, _ := f.receive(s, conn, d.RequestID, d.Grants)
 	s.NotifyAllDevices("grant.event", ev.String("event", "granted").String("request_id", d.RequestID).Raw("grants", arr).Bytes())
 }
 
 // receive records grants a connection gave this vault (data.decided,
-// data.shared, an action's result) and returns them as grant JSON.
-// Grants already held, or beyond the limit, are skipped.
-func (f *Feature) receive(s *vault.Session, conn, requestID string, ds []Descriptor) []byte {
-	arr := []byte{'['}
+// data.shared, an action's result) and returns them as grant JSON, with
+// the ids stored and those taken back before they arrived (§8.4, not
+// stored). Grants already held, or beyond the limit, are skipped.
+func (f *Feature) receive(s *vault.Session, conn, requestID string, ds []Descriptor) (arr []byte, stored, taken []string) {
+	arr = []byte{'['}
 	n := 0
 	for i := range ds {
 		gr := &ds[i]
@@ -1204,6 +1205,7 @@ func (f *Feature) receive(s *vault.Session, conn, requestID string, ds []Descrip
 			continue
 		}
 		if s.TakenBack("data.revoked", gr.GrantID) {
+			taken = append(taken, gr.GrantID)
 			continue // §8.4: revoked before it arrived, so never stored
 		}
 		g := &Grant{ID: gr.GrantID, Conn: conn, Direction: "received", RequestID: requestID, Kind: KindItem, Ref: gr.Ref,
@@ -1215,10 +1217,11 @@ func (f *Feature) receive(s *vault.Session, conn, requestID string, ds []Descrip
 		}
 		n++
 		arr = append(arr, g.json()...)
+		stored = append(stored, g.ID)
 		s.Record(vault.Activity{Kind: "grant.received", ConnectionID: conn, Ref: g.ID, Direction: "in", Audit: true})
 		syncChanged(s, g)
 	}
-	return append(arr, ']')
+	return append(arr, ']'), stored, taken
 }
 
 // dataShared records the grants a connection's share rules gave this
@@ -1230,13 +1233,13 @@ func (f *Feature) dataShared(s *vault.Session, body []byte) {
 		malformed(s, conn)
 		return
 	}
-	arr := f.receive(s, conn, "", ds)
-	if len(arr) <= 2 {
-		return // all already held
+	arr, stored, _ := f.receive(s, conn, "", ds)
+	if len(stored) == 0 {
+		return // all already held, or taken back before they arrived
 	}
 	s.NotifyAllDevices("grant.event", strictjson.NewBuilder().String("connection_id", conn).String("event", "shared").
 		Raw("grants", arr).Bytes())
-	s.Record(vault.Activity{Kind: "grant.shared", ConnectionID: conn, Ref: ds[0].GrantID, Feed: true})
+	s.Record(vault.Activity{Kind: "grant.shared", ConnectionID: conn, Ref: stored[0], Feed: true})
 }
 
 func (f *Feature) fetch(s *vault.Session, body []byte) (json.RawMessage, error) {

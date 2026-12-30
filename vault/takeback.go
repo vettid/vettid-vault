@@ -16,11 +16,8 @@ const (
 	// TakenBackMax is the most marks a contact keeps of each take-back
 	// type; a further one drops that type's oldest.
 	TakenBackMax = 32
-	// takenBackRefMax bounds the id a mark keeps (every id it can name is
-	// a ULID or shorter).
-	takenBackRefMax = 64
 	// takenBackCost bounds one mark as stored, for the gate: its type, its
-	// id at takenBackRefMax, its time and the JSON around them.
+	// id (a ULID), its time and the JSON around them.
 	takenBackCost = 160
 	// TakenBackMargin is what a mark lives past what it names can (and an
 	// ended challenge stays known past its exp, §8.4): the 5
@@ -34,7 +31,8 @@ const (
 
 // TakenBackFor is how long a mark of type typ lives (§8.4): 16 days (the
 // ts window for durable types), and for a challenge or an offer only as
-// long as it can still come alive.
+// long as it can still come alive; each with TakenBackMargin, the sender's
+// clock ahead and the hold for order.
 func TakenBackFor(typ string) time.Duration {
 	switch typ {
 	case peerwire.TypeConnAuthWithdraw:
@@ -42,7 +40,7 @@ func TakenBackFor(typ string) time.Duration {
 	case "call.end":
 		return takenBackOfferTTL + TakenBackMargin
 	}
-	return envelope.MaxDurableAge
+	return envelope.MaxDurableAge + TakenBackMargin
 }
 
 // TakenBackMark is one take-back that named an id the vault did not know:
@@ -56,6 +54,19 @@ type TakenBackMark struct {
 }
 
 func (k TakenBackMark) live(now time.Time) bool { return now.Sub(k.At) < TakenBackFor(k.Type) }
+
+// pruneTakenBackAll drops every connection's marks past their life, in
+// the vault's regular cleanup (a mark also goes when its contact leaves
+// another).
+func (m *Manager) pruneTakenBackAll(now time.Time) {
+	for _, p := range m.st.Connections {
+		if n := len(p.TakenBack); n > 0 {
+			if pruneTakenBack(p, now); len(p.TakenBack) != n {
+				m.dirty = true
+			}
+		}
+	}
+}
 
 // pruneTakenBack drops p's marks past their life.
 func pruneTakenBack(p *Peer, now time.Time) {
@@ -84,11 +95,11 @@ func (m *Manager) takenBackRoom(p *Peer) bool {
 
 // markTakenBack records that p took back ref, an id the vault does not
 // know, with a message of type typ. The same mark is not added twice; past
-// TakenBackMax of that type the oldest goes, audited; with no room, none
-// is left.
+// TakenBackMax of that type the oldest goes, audited (thinned), and the new
+// one takes its place; otherwise, with no room, none is left.
 func (m *Manager) markTakenBack(p *Peer, typ, ref string, now time.Time) {
-	if p == nil || ref == "" || len(ref) > takenBackRefMax {
-		return
+	if p == nil || !envelope.ValidULID(ref) {
+		return // every id a take-back names is a ULID; anything else leaves no mark
 	}
 	pruneTakenBack(p, now)
 	n := 0
@@ -100,17 +111,21 @@ func (m *Manager) markTakenBack(p *Peer, typ, ref string, now time.Time) {
 			n++
 		}
 	}
-	if !m.takenBackRoom(p) {
-		return
-	}
 	if n >= TakenBackMax {
+		// The oldest of that type goes first; the new mark takes its place
+		// and grows nothing, so it needs no room. The drop's audit row is
+		// thinned (made-up ids would otherwise fill the audit).
 		for i, k := range p.TakenBack {
 			if k.Type == typ {
-				m.auditPeer(now, "taken_back_mark", p.ID, k.Ref, true)
+				if m.auditThinned(p.ID + "|taken_back_mark") {
+					m.auditPeer(now, "taken_back_mark", p.ID, k.Ref, true)
+				}
 				p.TakenBack = append(p.TakenBack[:i:i], p.TakenBack[i+1:]...)
 				break
 			}
 		}
+	} else if !m.takenBackRoom(p) {
+		return
 	}
 	p.TakenBack = append(p.TakenBack, TakenBackMark{Type: typ, Ref: ref, At: now.UTC()})
 	m.dirty = true

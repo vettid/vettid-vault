@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/vettid/vettid-vault/internal/featuretest"
+	"github.com/vettid/vettid-vault/vault"
+	"github.com/vettid/vettid-vault/vms/peerwire"
 )
 
 // challengeTo has a ask b for a sign-in at now, delivers the challenge to b
@@ -54,7 +56,7 @@ func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 		}
 		body := []byte(`{"request_id":"` + id + `"}`)
 		for j := 0; j < 2; j++ {
-			ref, is, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", body)
+			ref, is, _ := b.f.Withdraws(wdSessionAt("cA", now), "connection.authenticate.withdraw", body)
 			if !is || ref != "" {
 				t.Fatalf("sign-in %d, withdraw %d: names %q, a mark", i, j+1, ref)
 			}
@@ -72,7 +74,7 @@ func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 	if n != endedMax {
 		t.Fatalf("%d ended challenges kept for one connection, want %d", n, endedMax)
 	}
-	if ref, _, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+first+`"}`)); ref != first {
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(40*time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+first+`"}`)); ref != first {
 		t.Fatalf("the first of 40 ended still known past the 32: %q", ref)
 	}
 	// One the member answered, then withdrawn (crossing the answer).
@@ -80,16 +82,112 @@ func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 	if r := featuretest.Call(b.f, b.h, t0.Add(time.Minute), "app", "connection.authenticate.deny", `{"request_id":"`+id+`"}`); !r.OK() {
 		t.Fatal(r.Code)
 	}
-	if ref, _, match := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); match || ref != "" {
+	if ref, _, match := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); match || ref != "" {
 		t.Fatalf("answered: %q %v", ref, match)
 	}
 	// It is known for 13 minutes after it ended, and forgotten past them.
 	b.f.expire(t0.Add(time.Minute + 13*time.Minute - time.Second))
-	if ref, _, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != "" {
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute+13*time.Minute-time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != "" {
 		t.Fatalf("an ended challenge forgotten within its 13 minutes: %q", ref)
 	}
 	b.f.expire(t0.Add(time.Minute + 13*time.Minute + time.Second))
-	if ref, _, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != id {
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute+13*time.Minute+time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != id {
 		t.Fatalf("an ended challenge still known past its 13 minutes: %q", ref)
+	}
+}
+
+// §8.4: "known" is judged by the time, not by the last sweep: an ended
+// challenge past its 13 minutes is forgotten though expire has not run. A
+// challenge held back and handled after its exp (it arrives dead) stays
+// known as ended: its withdraw leaves no mark.
+func TestTakeBackKnownByTheTime(t *testing.T) {
+	a, b := pair()
+	id := challengeTo(t, a, b, t0)
+	featuretest.Call(b.f, b.h, t0, "connection:cA", "connection.authenticate.withdraw", `{"request_id":"`+id+`"}`)
+	body := []byte(`{"request_id":"` + id + `"}`)
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(13*time.Minute+time.Second)), "connection.authenticate.withdraw", body); ref != id {
+		t.Fatalf("an ended challenge past its 13 minutes, before a sweep: %q", ref)
+	}
+
+	a, b = pair()
+	r := featuretest.Call(a.f, a.h, t0, "desktop", "connection.authenticate.request", `{"connection_id":"cB","context":"sign-in"}`)
+	dead, _ := r.Obj(t).String("request_id")
+	ch := last(t, a.h, "connection.authenticate.challenge")
+	b.h.HeldFrom = t0
+	featuretest.CallExp(b.f, b.h, t0.Add(2*time.Minute), t0.Add(time.Minute), "connection:cA", "connection.authenticate.challenge", string(ch.Body))
+	if len(b.f.d.In) != 0 {
+		t.Fatal("setup: the held challenge did not arrive dead")
+	}
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(3*time.Minute)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+dead+`"}`)); ref != "" {
+		t.Fatalf("a challenge that arrived dead is not known: %q", ref)
+	}
+}
+
+// §8.4: only a ULID can be a challenge's id; anything else names nothing.
+func TestTakeBackChallengeIDMustBeAULID(t *testing.T) {
+	_, b := pair()
+	if ref, is, _ := b.f.Withdraws(wdSessionAt("cA", t0), "connection.authenticate.withdraw", []byte(`{"request_id":"not-a-ulid-but-64-bytes-of-anything-0123456789012345678901234567"}`)); !is || ref != "" {
+		t.Fatalf("a non-ULID id: %q %v", ref, is)
+	}
+}
+
+// §8.4: every way a received challenge ends keeps its id known as ended,
+// so that its withdraw leaves no mark: dropped for a bad document, past
+// the pending limit, suppressed, approved, expired.
+func TestTakeBackEndedAtEachEnd(t *testing.T) {
+	known := func(f *Feature, id string) bool { _, ok := f.d.Ended[id]; return ok }
+	// A bad document from a service, and a person's approval approved.
+	m, _ := member()
+	bad := docChallenge(t, m, "cS", `{"action":"A","payload":{},"summary":""}`, false, peerwire.PurposeApproval)
+	if !known(m.f, bad.RequestID) {
+		t.Error("dropped for its document: not known")
+	}
+	p := docChallenge(t, m, "cP", `{"action":"A","payload":{},"summary":""}`, true, peerwire.PurposeApproval)
+	if r := call(m, "app", "connection.authenticate.approve", `{"request_id":"`+p.RequestID+`"}`); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	if !known(m.f, p.RequestID) {
+		t.Error("approved: not known")
+	}
+	// Past the pending limit.
+	a, b := pair()
+	var ids []string
+	for i := 0; i <= MaxPendingIn; i++ {
+		r := featuretest.Call(a.f, a.h, t0, "desktop", "connection.authenticate.request", `{"connection_id":"cB","context":"sign-in"}`)
+		id, _ := r.Obj(t).String("request_id")
+		ids = append(ids, id)
+		ch := last(t, a.h, "connection.authenticate.challenge")
+		featuretest.CallExp(b.f, b.h, t0, ch.Opt.Exp, "connection:cA", "connection.authenticate.challenge", string(ch.Body))
+		delete(a.f.d.Out, id)
+	}
+	if b.f.d.In[ids[MaxPendingIn]] != nil || !known(b.f, ids[MaxPendingIn]) {
+		t.Error("past the pending limit: not known")
+	}
+	// Expired (10 minutes): known 13 minutes past its exp.
+	b.f.expire(t0.Add(11 * time.Minute))
+	if !known(b.f, ids[0]) {
+		t.Error("expired: not known")
+	}
+	// Suppressed (muted).
+	a, b = pair()
+	b.h.AsksOn = true
+	b.h.Asks = map[string]*vault.AskState{"cA": {Muted: true}}
+	r := featuretest.Call(a.f, a.h, t0, "desktop", "connection.authenticate.request", `{"connection_id":"cB","context":"sign-in"}`)
+	sid, _ := r.Obj(t).String("request_id")
+	ch := last(t, a.h, "connection.authenticate.challenge")
+	featuretest.CallExp(b.f, b.h, t0, ch.Opt.Exp, "connection:cA", "connection.authenticate.challenge", string(ch.Body))
+	if b.f.d.In[sid] != nil || !known(b.f, sid) {
+		t.Error("suppressed: not known")
+	}
+}
+
+// §8.4: a removed connection's ended challenges go with it.
+func TestTakeBackEndedClearedWithTheConnection(t *testing.T) {
+	_, b := pair()
+	b.f.ended("01JB2Z6V9K3M4N5P6Q7R8S9TA1", "cA", t0)
+	b.f.ended("01JB2Z6V9K3M4N5P6Q7R8S9TA2", "cX", t0)
+	b.f.ConnectionRemoved(nil, "cA")
+	if _, ok := b.f.d.Ended["01JB2Z6V9K3M4N5P6Q7R8S9TA1"]; ok || len(b.f.d.Ended) != 1 {
+		t.Fatalf("after the connection was removed: %+v", b.f.d.Ended)
 	}
 }

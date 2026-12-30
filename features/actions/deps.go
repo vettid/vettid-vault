@@ -37,7 +37,8 @@ type WalletActions interface {
 // GrantIssuer is the grants feature (grants.Feature).
 type GrantIssuer interface {
 	IssueForAction(s *vault.Session, conn, invocationID string, items []grants.Item, uses uint64, ttl time.Duration) ([]grants.Descriptor, error)
-	ReceiveFromAction(s *vault.Session, conn, invocationID string, descs []grants.Descriptor)
+	// ReceiveFromAction returns the ids taken back before they arrived.
+	ReceiveFromAction(s *vault.Session, conn, invocationID string, descs []grants.Descriptor) (taken []string)
 }
 
 // AuditSource is the audit log (audit.Feature).

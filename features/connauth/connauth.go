@@ -403,7 +403,11 @@ func (f *Feature) challenge(s *vault.Session, in *envelope.Inner) error {
 		// Held back for its order during a relay-key rotation (§3.4.1) and
 		// handled after its exp (the vault judged it at its batch's start;
 		// the handler runs later): it arrives dead (no ask, no bucket, no
-		// notice; its §7.3 rate is charged as for any message).
+		// notice; its §7.3 rate is charged as for any message). Its id
+		// stays known as ended (§8.4): a withdraw for it leaves no mark.
+		if envelope.ValidULID(c.ID) {
+			f.ended(c.ID, conn, now)
+		}
 		return nil
 	}
 	// §10.4 "Approval documents" (0.89.0): document and document_required count only on an approval challenge from
@@ -484,9 +488,10 @@ func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (ref stri
 	}
 	// §8.4: an id the vault knows (open from another, ended, or its own)
 	// leaves no take-back mark.
-	_, ended := f.d.Ended[id]
-	if f.d.In[id] != nil || f.d.Out[id] != nil || ended {
-		return "", true, false
+	e, ended := f.d.Ended[id]
+	ended = ended && s.Now().Before(e.Until) // by the time, not the last sweep
+	if f.d.In[id] != nil || f.d.Out[id] != nil || ended || !envelope.ValidULID(id) {
+		return "", true, false // known, or not an id a challenge can have (a ULID)
 	}
 	return id, true, false
 }

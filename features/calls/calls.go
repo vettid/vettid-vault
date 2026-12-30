@@ -959,10 +959,15 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		f.dropOffer(conn, of.CallID)
 		return nil
 	}
+	// §8.4: an offer its caller ended before it arrived is looked at before
+	// glare: it is dead, and wins against no call of the member's. A held
+	// vault keeps its own path below (it rings nothing of its own).
+	held := s.OwnerHeld()
+	taken := !held && s.TakenBack("call.end", of.CallID)
 	// Glare comes before the held check: a held vault has no ringing call
 	// of its own (the hold's start ends them, and call.start is refused
 	// while held), so the order changes nothing there.
-	if !f.glare(s, conn, of.CallID, now) {
+	if !taken && !f.glare(s, conn, of.CallID, now) {
 		f.dropOffer(conn, of.CallID)
 		return nil // our own call to this connection wins
 	}
@@ -974,7 +979,7 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	f.syncRinging(c)
 	f.prune(now)
 	s.Record(vault.Activity{Kind: "call.incoming", ConnectionID: conn, Ref: c.ID, Direction: DirIn, Audit: true})
-	if s.OwnerHeld() {
+	if held {
 		// A held vault rings no device and does not answer, not even busy:
 		// the caller times out as with a locked callee (§3.6.3, §10.10).
 		// The missed call doesn't count toward the limits: the member
@@ -983,7 +988,7 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		recordMissed(s, c)
 		return nil
 	}
-	if s.TakenBack("call.end", c.ID) {
+	if taken {
 		// §8.4: its caller ended it before the offer arrived: no ringing,
 		// no answer; ended as by the caller while it rang, a missed call.
 		f.finish(s, c, "hangup")

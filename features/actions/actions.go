@@ -1245,20 +1245,23 @@ func (f *Feature) result(s *vault.Session, body []byte) {
 		return // unknown, late or another connection's
 	}
 	delete(f.d.Outgoing, r.InvocationID)
+	result := r.Result
 	if r.Status == StatusOK && o.ActionID == ItemsShare {
 		descs, err := Descs(r.Result)
 		if err != nil {
 			s.Record(vault.Activity{Kind: "drop.action_malformed", ConnectionID: conn, Audit: true})
 			return
 		}
-		if f.deps.Grants != nil {
-			f.deps.Grants.ReceiveFromAction(s, conn, r.InvocationID, descs)
+		if f.deps.Grants != nil && len(f.deps.Grants.ReceiveFromAction(s, conn, r.InvocationID, descs)) > 0 {
+			// §8.4: the grant was revoked before it arrived and is not
+			// stored; the devices are not shown it (it was never live).
+			result = json.RawMessage(`{"grants":[]}`)
 		}
 	}
 	b := strictjson.NewBuilder().String("connection_id", conn).String("invocation_id", r.InvocationID).
 		String("action_id", o.ActionID).String("status", r.Status)
 	if r.Status == StatusOK {
-		b.Raw("result", r.Result)
+		b.Raw("result", result)
 	}
 	s.NotifyAllDevices("action.result", b.Bytes())
 	s.Record(vault.Activity{Kind: "action.completed", ConnectionID: conn, Ref: r.InvocationID, Direction: "in", Audit: true})

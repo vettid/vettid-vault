@@ -671,8 +671,10 @@ func (f *Feature) Withdraws(s *vault.Session, typ string, body []byte) (ref stri
 	if o := f.d.Out[id]; o != nil && o.Conn == conn {
 		return "", true, true
 	}
-	// §8.4: an id the vault knows (another's, or ended) leaves no mark.
-	_, ended := f.d.Ended[id]
+	// §8.4: an id the vault knows (another's, or ended until its end, by
+	// the time and not the last sweep) leaves no mark.
+	until, ended := f.d.Ended[id]
+	ended = ended && s.Now().Before(until)
 	if f.d.In[id] != nil || f.d.Out[id] != nil || ended {
 		return "", true, false
 	}

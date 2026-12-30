@@ -388,8 +388,18 @@ func TestAttachmentDeletion(t *testing.T) {
 	waitFor(b, 4)
 	mustOK(t, b.request(b.app, "message.delete", `{"connection_id":"`+bConn+`","message_id":"`+m1+`"}`))
 	waitFor(b, 2)
-	for _, e := range b.manager().AttachEntries() {
-		if e.Msg == m1 {
+	// The runner removes the entry after deleting its objects, under the
+	// vault's lock: wait for it too.
+	hasEntry := func() bool {
+		for _, e := range b.manager().AttachEntries() {
+			if e.Msg == m1 {
+				return true
+			}
+		}
+		return false
+	}
+	for deadline := time.Now().Add(20 * time.Second); hasEntry(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
 			t.Fatal("entry kept after its objects were deleted")
 		}
 	}

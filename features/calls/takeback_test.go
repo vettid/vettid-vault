@@ -1,6 +1,7 @@
 package calls
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/vettid/vettid-vault/internal/featuretest"
@@ -78,5 +79,16 @@ func TestTakeBackEndOfAKnownCallLeavesNoMark(t *testing.T) {
 	}
 	if !b.h.HasActivity("drop.call_off") {
 		t.Fatal("setup: the offer was not dropped for calls off")
+	}
+}
+
+// §8.4: the dropped offers kept are the latest droppedMax.
+func TestTakeBackDroppedOffersBounded(t *testing.T) {
+	f := newSide("cA").f
+	for i := 0; i < droppedMax+8; i++ {
+		f.dropOffer("cA", fmt.Sprint(i))
+	}
+	if len(f.dropped) != droppedMax || f.dropped[0] != "cA|8" || f.dropped[droppedMax-1] != fmt.Sprintf("cA|%d", droppedMax+7) {
+		t.Fatalf("dropped %d: %v", len(f.dropped), f.dropped)
 	}
 }

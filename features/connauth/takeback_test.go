@@ -45,9 +45,13 @@ func TestTakeBackChallengeBeforeItArrives(t *testing.T) {
 // nor one for a challenge the member answered. An unknown id names itself.
 func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 	a, b := pair()
+	var first string
 	for i := 0; i < 40; i++ {
 		now := t0.Add(time.Duration(i) * time.Second)
 		id := challengeTo(t, a, b, now)
+		if i == 0 {
+			first = id
+		}
 		body := []byte(`{"request_id":"` + id + `"}`)
 		for j := 0; j < 2; j++ {
 			ref, is, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", body)
@@ -57,6 +61,20 @@ func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 			featuretest.Call(b.f, b.h, now, "connection:cA", "connection.authenticate.withdraw", string(body))
 		}
 	}
+	// At most 32 ended a connection: past them the soonest forgotten goes,
+	// and a withdraw for it names it.
+	n := 0
+	for _, e := range b.f.d.Ended {
+		if e.Conn == "cA" {
+			n++
+		}
+	}
+	if n != endedMax {
+		t.Fatalf("%d ended challenges kept for one connection, want %d", n, endedMax)
+	}
+	if ref, _, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+first+`"}`)); ref != first {
+		t.Fatalf("the first of 40 ended still known past the 32: %q", ref)
+	}
 	// One the member answered, then withdrawn (crossing the answer).
 	id := challengeTo(t, a, b, t0.Add(time.Minute))
 	if r := featuretest.Call(b.f, b.h, t0.Add(time.Minute), "app", "connection.authenticate.deny", `{"request_id":"`+id+`"}`); !r.OK() {
@@ -65,19 +83,13 @@ func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 	if ref, _, match := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); match || ref != "" {
 		t.Fatalf("answered: %q %v", ref, match)
 	}
-	// Past the 13 minutes an ended one is forgotten.
+	// It is known for 13 minutes after it ended, and forgotten past them.
+	b.f.expire(t0.Add(time.Minute + 13*time.Minute - time.Second))
+	if ref, _, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != "" {
+		t.Fatalf("an ended challenge forgotten within its 13 minutes: %q", ref)
+	}
 	b.f.expire(t0.Add(time.Minute + 13*time.Minute + time.Second))
 	if ref, _, _ := b.f.Withdraws(wdSession("cA"), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != id {
 		t.Fatalf("an ended challenge still known past its 13 minutes: %q", ref)
-	}
-	// At most 32 ended a connection.
-	n := 0
-	for _, e := range b.f.d.Ended {
-		if e.Conn == "cA" {
-			n++
-		}
-	}
-	if n > endedMax {
-		t.Fatalf("%d ended challenges kept for one connection", n)
 	}
 }

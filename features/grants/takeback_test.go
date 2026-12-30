@@ -43,6 +43,10 @@ func TestTakeBackGrantBeforeItsShare(t *testing.T) {
 	if ref, _, match := a.f.Withdraws(wdSession("cB"), "data.revoked", []byte(`{"grant_id":"`+ids[0]+`"}`)); match || ref != "" {
 		t.Fatalf("a revoked given grant (both sides revoking): %q %v", ref, match)
 	}
+	// One the vault gave is its own, whoever names it.
+	if ref, _, match := a.f.Withdraws(wdSession("cC"), "data.revoked", []byte(`{"grant_id":"`+ids[0]+`"}`)); match || ref != "" {
+		t.Fatalf("a given grant named by another contact: %q %v", ref, match)
+	}
 	unknown := "01JB2Z6V9K3M4N5P6Q7R8S9TZZ"
 	if ref, is, match := a.f.Withdraws(wdSession("cB"), "data.revoked", []byte(`{"grant_id":"`+unknown+`"}`)); !is || match || ref != unknown {
 		t.Fatalf("an unknown grant: %q %v %v", ref, is, match)

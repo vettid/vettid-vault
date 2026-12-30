@@ -460,3 +460,49 @@ func TestKeptLineCutOffInAFullVault(t *testing.T) {
 		t.Fatal("a message under the epoch from before the split, past the cut-off, was not refused")
 	}
 }
+
+// One message fixes one cut-off for every epoch marked at a resolve,
+// stored once; a later resolve's epochs get their own, and each epoch is
+// judged by the one it names (two resolves in a row).
+func TestKeptCutsOnceAndApart(t *testing.T) {
+	d := newDevFixture(t)
+	p := d.addSessionConn(t, 0)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	at := d.m.now()
+	mk := func(b byte) []byte {
+		id := bytes.Repeat([]byte{b}, 16)
+		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Signer: bytes.Repeat([]byte{1}, 32), PreSplit: true})
+		return id
+	}
+	fix := func(at time.Time, msg string) {
+		d.m.relayAt, d.m.msgID = at, msg
+		kept := &EpochMeta{ID: bytes.Repeat([]byte{0x70}, 16), Signer: p.IK}
+		if d.m.keptLine(p, kept, &envelope.Inner{Type: "message.deliver"}) {
+			t.Fatal("a kept-line message refused")
+		}
+	}
+	a1, a2 := mk(0x41), mk(0x42) // the first resolve
+	fix(at, "m-10")
+	if len(p.KeptCuts) != 1 || p.epochMeta(a1).Cut != p.epochMeta(a2).Cut {
+		t.Fatalf("one message fixed %d cut-offs: %+v", len(p.KeptCuts), p.KeptCuts)
+	}
+	b1 := mk(0x51) // the second resolve
+	fix(at.Add(time.Hour), "m-20")
+	if len(p.KeptCuts) != 2 || p.epochMeta(b1).Cut == p.epochMeta(a1).Cut {
+		t.Fatalf("the second resolve's cut-off: %+v", p.KeptCuts)
+	}
+	if c := p.cutOf(a1); c == nil || c.Msg != "m-10" {
+		t.Fatalf("the first resolve's epoch moved to %+v", c)
+	}
+	// A message deposited between the two cut-offs: past the first,
+	// before the second.
+	d.m.relayAt, d.m.msgID = at.Add(30*time.Minute), "m-15"
+	in := &envelope.Inner{Type: "message.deliver"}
+	if !d.m.keptLine(p, p.epochMeta(a1), in) {
+		t.Fatal("under the first resolve's epoch, past its cut-off: taken")
+	}
+	if d.m.keptLine(p, p.epochMeta(b1), in) {
+		t.Fatal("under the second resolve's epoch, before its cut-off: refused")
+	}
+}

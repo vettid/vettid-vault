@@ -279,6 +279,9 @@ func TestTakeBackMarkRoom(t *testing.T) {
 	for i := len(p.TakenBack); i < TakenBackMax; i++ {
 		p.TakenBack = append(p.TakenBack, TakenBackMark{Type: "data.revoked", Ref: tbU(fmt.Sprintf("full%02d", i)), At: d.m.now()})
 	}
+	// The sends before may have counted the state again: past the reserves
+	// once more, so the replacing mark has no room.
+	d.m.size = stateSize{used: 1<<20 + stateAllReserve + 1, conn: map[string]int{"c1": (1<<20)/4 + stateConnReserve + 1}}
 	d.m.mu.Unlock()
 	d.tbSend(t, td, "data.revoked", tbU("replaces"))
 	ks := d.tbMarks("c1")
@@ -300,6 +303,25 @@ func TestTakeBackMarksPrunedInCleanup(t *testing.T) {
 	d.m.pruneTakenBackAll(d.m.now())
 	if len(p.TakenBack) != 1 || p.TakenBack[0].Ref != tbU("young") || !d.m.dirty {
 		t.Fatalf("after the cleanup: %+v (written %v)", p.TakenBack, d.m.dirty)
+	}
+}
+
+// §8.4: the vault's regular cleanup (every batch) drops marks past their
+// life and keeps the others.
+func TestTakeBackMarksDroppedByHousekeeping(t *testing.T) {
+	d, _, _ := tbFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p := d.m.st.Connections["c1"]
+	now := d.m.now()
+	p.TakenBack = []TakenBackMark{
+		{Type: "call.end", Ref: tbU("hk-old"), At: now.Add(-TakenBackFor("call.end") - time.Second)},
+		{Type: "data.revoked", Ref: tbU("hk-old2"), At: now.Add(-TakenBackFor("data.revoked") - time.Second)},
+		{Type: "data.revoked", Ref: tbU("hk-young"), At: now.Add(-TakenBackFor("call.end") - time.Second)},
+	}
+	d.m.housekeeping(now)
+	if len(p.TakenBack) != 1 || p.TakenBack[0].Ref != tbU("hk-young") {
+		t.Fatalf("after housekeeping: %+v", p.TakenBack)
 	}
 }
 

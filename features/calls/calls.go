@@ -959,15 +959,17 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 		f.dropOffer(conn, of.CallID)
 		return nil
 	}
-	// §8.4: an offer its caller ended before it arrived is looked at before
-	// glare: it is dead, and wins against no call of the member's. A held
-	// vault keeps its own path below (it rings nothing of its own).
+	// §8.4: an offer its caller ended before it arrived is dead and wins
+	// against no call of the member's. When the member's own ringing call
+	// would win anyway, glare drops the offer as it would in order;
+	// otherwise the member's call is left ringing. A held vault keeps its
+	// own path below (it rings nothing of its own).
 	held := s.OwnerHeld()
 	taken := !held && s.TakenBack("call.end", of.CallID)
 	// Glare comes before the held check: a held vault has no ringing call
 	// of its own (the hold's start ends them, and call.start is refused
 	// while held), so the order changes nothing there.
-	if !taken && !f.glare(s, conn, of.CallID, now) {
+	if taken && f.glareDrops(s, conn, of.CallID, now) || !taken && !f.glare(s, conn, of.CallID, now) {
 		f.dropOffer(conn, of.CallID)
 		return nil // our own call to this connection wins
 	}
@@ -1057,16 +1059,34 @@ func (f *Feature) CallHeld(callID string, offer bool, now time.Time) bool {
 // whose own call had ended or expired when ours arrived, and so rings for
 // it, stops ringing, a missed call; owner decision 2026-11-11), and
 // y is handled as any offer; true. With no such call of ours: true.
-func (f *Feature) glare(s *vault.Session, conn, y string, now time.Time) bool {
+// ownRinging is the member's own live ringing call to conn, if any: at
+// most one (start refuses while busy).
+func (f *Feature) ownRinging(conn string, now time.Time) *Call {
 	for _, id := range f.sorted() {
 		x := f.calls[id]
-		if x.Conn != conn || x.Dir != DirOut || x.State != StateRinging || !x.live(now) {
-			continue
+		if x.Conn == conn && x.Dir == DirOut && x.State == StateRinging && x.live(now) {
+			return x
 		}
-		if callwire.LowerWins(x.ID, y) {
-			s.Record(vault.Activity{Kind: "drop.call_glare", ConnectionID: conn, Ref: y, Audit: true})
-			return false
-		}
+	}
+	return nil
+}
+
+// glareDrops reports whether the member's own ringing call to conn wins
+// against the offer y, recording the drop: the offer is then dropped.
+func (f *Feature) glareDrops(s *vault.Session, conn, y string, now time.Time) bool {
+	x := f.ownRinging(conn, now)
+	if x == nil || !callwire.LowerWins(x.ID, y) {
+		return false
+	}
+	s.Record(vault.Activity{Kind: "drop.call_glare", ConnectionID: conn, Ref: y, Audit: true})
+	return true
+}
+
+func (f *Feature) glare(s *vault.Session, conn, y string, now time.Time) bool {
+	if f.glareDrops(s, conn, y, now) {
+		return false
+	}
+	if x := f.ownRinging(conn, now); x != nil {
 		f.finish(s, x, "busy")
 		_ = s.SendToConnection(conn, "call.end", endJSON(x.ID, "busy"))
 		body := strictjson.NewBuilder().String("call_id", x.ID).String("reason", "busy").String("superseded_by", y).Bytes()
@@ -1076,7 +1096,6 @@ func (f *Feature) glare(s *vault.Session, conn, y string, now time.Time) bool {
 			except = x.Device
 		}
 		s.NotifyDevicesWith("call.end", body, except, vault.SendOptions{})
-		return true // one own ringing call at most (start refuses while busy)
 	}
 	return true
 }

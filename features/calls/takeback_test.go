@@ -99,10 +99,11 @@ func TestTakeBackDroppedOffersBounded(t *testing.T) {
 }
 
 // §8.4 and §10.10 "Glare": an offer whose caller's end came first is dead
-// and wins against no call of the member's. The member's own call to that
-// contact keeps ringing, whichever id is lower and in both call forms; the
-// dead offer is the one missed call, ended hangup, and no glare is judged.
-func TestTakeBackDeadOfferLosesGlare(t *testing.T) {
+// and wins against no call of the member's, in both call forms. Where in
+// order it would win (the lower id), it is the one missed call, ended
+// hangup, and the member's call keeps ringing. Where the member's call
+// wins anyway, glare drops it as in order: no record, no missed call.
+func TestTakeBackDeadOfferInGlare(t *testing.T) {
 	for _, form2 := range []bool{false, true} {
 		for _, deadLower := range []bool{true, false} {
 			a, b := newSide("cB"), newSide("cA")
@@ -132,11 +133,8 @@ func TestTakeBackDeadOfferLosesGlare(t *testing.T) {
 			if c, _ := b.f.Get(own); c.State != StateRinging {
 				t.Fatalf("%s: the member's own call: %+v", name, c)
 			}
-			if c, _ := b.f.Get(dead); c.State != StateEnded || c.Reason != "hangup" {
-				t.Fatalf("%s: the dead offer: %+v", name, c)
-			}
-			if b.h.HasActivity("drop.call_glare") || len(b.h.SentOfType("call.end")) != 0 || len(b.h.SentOfType("call.offer")) != 0 {
-				t.Fatalf("%s: glare judged, or something sent: %+v", name, b.h.Sent)
+			if len(b.h.SentOfType("call.end")) != 0 || len(b.h.SentOfType("call.offer")) != 0 {
+				t.Fatalf("%s: something sent: %+v", name, b.h.Sent)
 			}
 			n := 0
 			for _, x := range b.h.Activities {
@@ -144,8 +142,24 @@ func TestTakeBackDeadOfferLosesGlare(t *testing.T) {
 					n++
 				}
 			}
-			if n != 1 {
-				t.Fatalf("%s: missed calls %d, want 1", name, n)
+			if deadLower {
+				// In order it would win glare: now a missed call, and the
+				// member's own call is left ringing.
+				if c, _ := b.f.Get(dead); c.State != StateEnded || c.Reason != "hangup" {
+					t.Fatalf("%s: the dead offer: %+v", name, c)
+				}
+				if b.h.HasActivity("drop.call_glare") || n != 1 {
+					t.Fatalf("%s: glare judged, or missed calls %d, want 1", name, n)
+				}
+				continue
+			}
+			// The member's own call wins as it would in order: the offer is
+			// dropped by glare, with no record and no missed call.
+			if c, ok := b.f.Get(dead); ok {
+				t.Fatalf("%s: the dead offer was recorded: %+v", name, c)
+			}
+			if !b.h.HasActivity("drop.call_glare") || n != 0 {
+				t.Fatalf("%s: no glare drop, or missed calls %d, want 0", name, n)
 			}
 		}
 	}

@@ -123,6 +123,34 @@ func TestTakeBackKnownByTheTime(t *testing.T) {
 	}
 }
 
+// §8.4: a challenge id the vault knows from elsewhere leaves no mark when
+// a contact withdraws it: the vault's own open challenge, and one open
+// from another contact (neither is the contact's to withdraw).
+func TestTakeBackChallengeKnownElsewhere(t *testing.T) {
+	a, b := pair()
+	r := featuretest.Call(b.f, b.h, t0, "desktop", "connection.authenticate.request", `{"connection_id":"cA","context":"sign-in"}`)
+	if !r.OK() {
+		t.Fatal(r.Code)
+	}
+	own, _ := r.Obj(t).String("request_id")
+	if b.f.d.Out[own] == nil {
+		t.Fatal("setup: the vault's own challenge is not open")
+	}
+	if ref, is, match := b.f.Withdraws(wdSessionAt("cA", t0), "connection.authenticate.withdraw", []byte(`{"request_id":"`+own+`"}`)); !is || match || ref != "" {
+		t.Fatalf("the vault's own challenge: %q %v %v", ref, is, match)
+	}
+
+	other := challengeTo(t, a, b, t0)
+	b.f.d.In[other].Conn = "cC"
+	if ref, is, match := b.f.Withdraws(wdSessionAt("cA", t0), "connection.authenticate.withdraw", []byte(`{"request_id":"`+other+`"}`)); !is || match || ref != "" {
+		t.Fatalf("another contact's open challenge: %q %v %v", ref, is, match)
+	}
+	featuretest.Call(b.f, b.h, t0, "connection:cA", "connection.authenticate.withdraw", `{"request_id":"`+other+`"}`)
+	if b.f.d.In[other] == nil {
+		t.Fatal("another contact's challenge was closed by this one's withdraw")
+	}
+}
+
 // §8.4: only a ULID can be a challenge's id; anything else names nothing.
 func TestTakeBackChallengeIDMustBeAULID(t *testing.T) {
 	_, b := pair()

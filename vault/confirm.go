@@ -180,6 +180,11 @@ const maxEpochRecords = 32
 // confirmed, a pending or abandoned-but-accepted one, one an open
 // handshake names, the newest usable one.
 func (m *Manager) slimEpochs(p *Peer) {
+	defer func() {
+		if p.dropUnnamedCuts() { // a cut-off no record names any more
+			m.dirty = true
+		}
+	}()
 	kr := m.sessions[p.ID]
 	named := map[string]bool{string(p.LastEpochID): true, string(p.Confirmed): true}
 	for _, a := range p.Abandoned {
@@ -219,7 +224,7 @@ func (m *Manager) slimEpochs(p *Peer) {
 		// With its keys gone no message opens under it, so its kept-line
 		// mark and cut-off go together (never the cut-off alone).
 		e.DestroyTS, e.DemotedMsg, e.DemotedAt = time.Time{}, "", time.Time{}
-		e.PreSplit, e.KeptCut = false, nil
+		e.PreSplit, e.Cut = false, 0
 	}
 	if newestUsable >= 0 {
 		named[string(p.Epochs[newestUsable].ID)] = true
@@ -681,7 +686,8 @@ func (m *Manager) keptLine(p *Peer, meta *EpochMeta, in *envelope.Inner) bool {
 		// Every message under it is met, a rekey's hs.init and hs.resp
 		// included (the dropped copy holds its keys); only an hs.fin goes
 		// on to its own checks, as at a demotion.
-		return in.Type != handshake.TypeFin && meta.KeptCut != nil && meta.KeptCut.after(m.relayAt, m.msgID, mailbox)
+		c := p.keptCut(meta.Cut)
+		return in.Type != handshake.TypeFin && c != nil && c.after(m.relayAt, m.msgID, mailbox)
 	}
 	switch in.Type {
 	case handshake.TypeInit, handshake.TypeResp, handshake.TypeFin:
@@ -690,13 +696,29 @@ func (m *Manager) keptLine(p *Peer, meta *EpochMeta, in *envelope.Inner) bool {
 	if meta.Rejected || len(meta.Signer) == 0 || !bytes.Equal(meta.Signer, p.IK) && !p.ancestor(meta.Signer) {
 		return false
 	}
+	var n uint32 // one cut-off for every epoch this message fixes
 	for i := range p.Epochs {
-		if e := &p.Epochs[i]; e.PreSplit && e.KeptCut == nil {
-			e.KeptCut = &KeptCut{Mailbox: mailbox, Msg: m.msgID, At: m.relayAt}
+		if e := &p.Epochs[i]; e.PreSplit && p.keptCut(e.Cut) == nil {
+			if n == 0 {
+				n = m.newKeptCut(p, KeptCut{Mailbox: mailbox, Msg: m.msgID, At: m.relayAt})
+			}
+			e.Cut = n
 			m.dirty, m.keptFixed = true, true
 		}
 	}
 	return false
+}
+
+// newKeptCut adds c to p's cut-offs, each kept once, and returns its
+// number. They are not bounded: past the flat upkeep they are content
+// (§7.5), as long as an epoch names them.
+func (m *Manager) newKeptCut(p *Peer, c KeptCut) uint32 {
+	for _, k := range p.KeptCuts {
+		c.N = max(c.N, k.N)
+	}
+	c.N++ // one per resolve
+	p.KeptCuts = append(p.KeptCuts, c)
+	return c.N
 }
 
 // dropStaleReconnectAnswers is §3.4.1's fix for "A stale reconnect answer

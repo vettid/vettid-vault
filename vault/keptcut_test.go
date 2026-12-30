@@ -60,7 +60,7 @@ func TestKeptLineCutOffEndsTheEpochFromBeforeTheSplit(t *testing.T) {
 	f.resolvedTo1(rcKey(t, 0x30))
 	m := f.d.m
 	meta := f.p.epochMeta(preID[:])
-	if meta == nil || !meta.PreSplit || meta.KeptCut != nil {
+	if meta == nil || !meta.PreSplit || f.p.keptCut(meta.Cut) != nil {
 		t.Fatalf("ik0's epoch at the resolve: %+v", meta)
 	}
 
@@ -81,7 +81,7 @@ func TestKeptLineCutOffEndsTheEpochFromBeforeTheSplit(t *testing.T) {
 	if fr == nil {
 		t.Fatal("setup: the reconnect at ik1 was not finished")
 	}
-	if f.p.epochMeta(preID[:]).KeptCut != nil {
+	if f.p.cutOf(preID[:]) != nil {
 		t.Fatal("a kept-line handshake fixed the cut-off")
 	}
 	f.off += time.Minute
@@ -90,7 +90,7 @@ func TestKeptLineCutOffEndsTheEpochFromBeforeTheSplit(t *testing.T) {
 
 	conf, _ := f.sealUnder(fr.Epoch, handshake.TypeConfirm, f.now())
 	f.deliverID(conf, f.stJTI, "svc-500")
-	if c := f.p.epochMeta(preID[:]).KeptCut; c == nil || c.Msg != "svc-500" {
+	if c := f.p.cutOf(preID[:]); c == nil || c.Msg != "svc-500" {
 		t.Fatalf("the kept line's first message did not fix the cut-off: %+v", c)
 	}
 
@@ -111,7 +111,7 @@ func TestKeptLineCutOffEndsTheEpochFromBeforeTheSplit(t *testing.T) {
 	// The cut-off never moves.
 	conf2, _ := f.sealUnder(fr.Epoch, "message.deliver", f.now())
 	f.deliverID(conf2, f.stJTI, "svc-502")
-	if c := f.p.epochMeta(preID[:]).KeptCut; c.Msg != "svc-500" {
+	if c := f.p.cutOf(preID[:]); c.Msg != "svc-500" {
 		t.Fatalf("the cut-off moved to %s", c.Msg)
 	}
 }
@@ -256,12 +256,12 @@ func TestKeptLineCutOffNotFixedByAnHsFin(t *testing.T) {
 	if res == nil {
 		t.Fatal("setup: P's reconnect at ik1 was not answered")
 	}
-	if c := f.p.epochMeta(preID[:]).KeptCut; c != nil {
+	if c := f.p.cutOf(preID[:]); c != nil {
 		t.Fatalf("P's kept-line hs.fin fixed the cut-off: %+v", c)
 	}
 	f.off += time.Minute
 	f.sendUnder(res.Epoch, "message.deliver", f.now())
-	if f.p.epochMeta(preID[:]).KeptCut == nil {
+	if f.p.cutOf(preID[:]) == nil {
 		t.Fatal("P's first message after its hs.fin did not fix the cut-off")
 	}
 }
@@ -277,11 +277,11 @@ func TestKeptLineOnlyFromTheKeptLine(t *testing.T) {
 	defer m.mu.Unlock()
 	off := &EpochMeta{ID: []byte("an epoch off the line, 32 bytes."), Signer: rcKey(t, 0x60).ik.Public().(ed25519.PublicKey)}
 	in := &envelope.Inner{Type: "message.deliver"}
-	if m.keptLine(f.p, off, in) || f.p.epochMeta(preID[:]).KeptCut != nil {
+	if m.keptLine(f.p, off, in) || f.p.cutOf(preID[:]) != nil {
 		t.Fatal("an epoch signed off the kept line fixed the cut-off")
 	}
 	kept := &EpochMeta{ID: []byte("an epoch on the kept line, 32 b."), Signer: f.ik1()}
-	if m.keptLine(f.p, kept, in) || f.p.epochMeta(preID[:]).KeptCut == nil {
+	if m.keptLine(f.p, kept, in) || f.p.cutOf(preID[:]) == nil {
 		t.Fatal("setup: a kept-line epoch did not fix it")
 	}
 }

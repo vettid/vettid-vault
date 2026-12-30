@@ -541,3 +541,28 @@ func TestKeepMarksAtTheCeiling(t *testing.T) {
 	}
 	t.Logf("%d contacts: %d keep requests marked, %d without a mark; content %d past L", contacts, marked, unmarked, used-l)
 }
+
+// §7.5: L holds 1,000 contacts, each with its reservation and nothing else
+// stored, without counting as full.
+func TestStateHoldsAThousandContacts(t *testing.T) {
+	if n := StateLimit / contactReservation; n < 1000 {
+		t.Fatalf("L holds %d contacts' reservations (%d bytes each), want 1,000", n, contactReservation)
+	}
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	for i := range 1000 - len(d.m.st.Connections) {
+		id := fmt.Sprintf("c%04d", i)
+		d.m.st.Connections[id] = &Peer{ID: id, Kind: KindConnection, State: PeerActive}
+	}
+	d.m.exportLive()
+	pt, err := json.Marshal(d.m.st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.m.measureState(pt)
+	if used := d.m.stateUsed(); used > StateLimit {
+		t.Fatalf("1,000 contacts with nothing else stored count %d, past L %d", used, StateLimit)
+	}
+	t.Logf("1,000 contacts: %d of L %d (a reservation is %d)", d.m.stateUsed(), StateLimit, contactReservation)
+}

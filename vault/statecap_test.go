@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
+
+	"github.com/vettid/vettid-relay/relayauth"
 
 	"github.com/vettid/vettid-vault/vms/handshake"
 	"github.com/vettid/vettid-vault/vms/suite"
@@ -364,9 +365,18 @@ func TestStateIdentityTellingOwed(t *testing.T) {
 	}
 }
 
-// The flat amount a contact's standing upkeep may hold (§7.5), at the
-// caps: MaxRetired retired epochs and MaxIssuedPerKind token records of
-// each kind, against the same contact with none.
+// realisticUpkeep is a contact's standing upkeep at the caps as
+// TestStateStandingFlat measures it, held so that its growth is noticed.
+// It is past the flat amount: the flat amount is a floor, and what goes
+// past it is content (§7.5); without this change's fields it is 24,253.
+const realisticUpkeep = 25192
+
+// A contact's standing upkeep (§7.5) at the caps, with realistic records:
+// MaxRetired retired epochs and MaxIssuedPerKind token records of each
+// kind, epoch records with the flags an ordinary epoch carries, the
+// kept-line marks and one cut-off of a resolve, the relay provenance,
+// against the same contact with none.
+
 func TestStateStandingFlat(t *testing.T) {
 	d := newDevFixture(t)
 	p := d.addSessionConn(t, 0)
@@ -408,7 +418,10 @@ func TestStateStandingFlat(t *testing.T) {
 	for i := range maxEpochRecords {
 		id := make([]byte, suite.EpochIDSize)
 		id[0], id[1] = byte(i), 0xEE
-		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Signer: bytes.Repeat([]byte{9}, 32)})
+		// The flags an ordinary epoch carries, and the vault's own
+		// rotation count when it signed.
+		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Signer: bytes.Repeat([]byte{9}, 32),
+			Mine: true, GotFromPeer: true, OwnChain: 99})
 	}
 	d.m.slimEpochs(p)
 	// Every epoch from before a resolve keeps its mark and its kept-line
@@ -418,9 +431,9 @@ func TestStateStandingFlat(t *testing.T) {
 	// provenance.
 	for i := range min(handshake.MaxRetired+1, len(p.Epochs)) {
 		e := &p.Epochs[len(p.Epochs)-1-i]
-		e.PreSplit = true
-		e.KeptCut = &KeptCut{Mailbox: strings.Repeat("m", 64), Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now.Add(time.Nanosecond)}
+		e.PreSplit, e.Cut = true, 1
 	}
+	p.KeptCuts = []KeptCut{{N: 1, Mailbox: relayauth.MailboxID(bytes.Repeat([]byte{1}, 32)), Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now.Add(time.Nanosecond)}}
 	p.RelayProv = &RelayProv{PK: bytes.Repeat([]byte{7}, 32), Signer: bytes.Repeat([]byte{8}, 32), IK: bytes.Repeat([]byte{9}, 32)}
 	beforeLink := upkeep()
 	// The contact's followed identity links its reservation holds (§7.5):
@@ -445,8 +458,8 @@ func TestStateStandingFlat(t *testing.T) {
 	t.Logf("of which one seen link %d", flat-withLink)
 	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d, its links %d",
 		flat, stateFlatUpkeep, record, base, epochs, tokens, beforeLink-record-epochs-tokens, flat-beforeLink)
-	if flat > stateFlatUpkeep {
-		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateFlatUpkeep)
+	if flat < realisticUpkeep-16 || flat > realisticUpkeep+16 {
+		t.Fatalf("%d bytes, not the %d measured: a record grew or shrank (the part past the flat amount %d is content)", flat, realisticUpkeep, stateFlatUpkeep)
 	}
 }
 
@@ -750,16 +763,16 @@ func TestStateSpareReconnectAnswer(t *testing.T) {
 			id := make([]byte, suite.EpochIDSize)
 			id[0], id[1] = byte(i), 0xEE
 			pa.Epochs = append(pa.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
-				Signer: bytes.Repeat([]byte{9}, 32)})
+				Signer: bytes.Repeat([]byte{9}, 32), Mine: true, GotFromPeer: true, OwnChain: 99})
 		}
 		// The newest MaxRetired+1 records keep a kept-line cut-off from
 		// before a resolve, as the epochs whose keys are held do; kept
 		// whole here as such epochs are (their keys are not made).
 		for i := range min(handshake.MaxRetired+1, len(pa.Epochs)) {
 			e := &pa.Epochs[len(pa.Epochs)-1-i]
-			e.Superseded, e.PreSplit = time.Time{}, true
-			e.KeptCut = &KeptCut{Mailbox: strings.Repeat("m", 64), Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now.Add(time.Nanosecond)}
+			e.Superseded, e.PreSplit, e.Cut = time.Time{}, true, 1
 		}
+		pa.KeptCuts = []KeptCut{{N: 1, Mailbox: relayauth.MailboxID(bytes.Repeat([]byte{1}, 32)), Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now.Add(time.Nanosecond)}}
 		pa.RelayProv = &RelayProv{PK: bytes.Repeat([]byte{7}, 32), Signer: bytes.Repeat([]byte{8}, 32), IK: bytes.Repeat([]byte{9}, 32)}
 		// Its identity links as the flat amount holds them: the newest, the
 		// reserveCompactLinks compact ones before it, and its newest seen

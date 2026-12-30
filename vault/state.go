@@ -713,6 +713,10 @@ type Peer struct {
 	// and the ik its identity links reached. It names the key it is for;
 	// the key taken at connect has none and needs none.
 	RelayProv *RelayProv `json:"relay_prov,omitempty"`
+	// KeptCuts are the kept-line cut-offs its epochs from before a split
+	// name (EpochMeta.Cut), each once: one message fixes every epoch
+	// marked at a resolve that has none. A cut-off no epoch names goes.
+	KeptCuts []KeptCut `json:"kept_cuts,omitempty"`
 	// RelayConflict is the same for an owner device or agent (rule C,
 	// "Between a vault and its own device or agent"): nothing suspends,
 	// the first successor stays, the other is refused (conflict), and the
@@ -841,12 +845,13 @@ type EpochMeta struct {
 	Unseated bool `json:"unseated_at_resolve,omitempty"`
 	// PreSplit (0.100.3, the same paragraph): signed by a resolved
 	// conflict's old_ik or an ancestor (from before the split), current
-	// or not. KeptCut is the kept-line cut-off for it: the first message
-	// from P other than a handshake message accepted under a kept-line
-	// epoch after the resolve. Set once, never moved; a message under it
-	// deposited after the cut-off is refused superseded_epoch.
-	PreSplit bool     `json:"pre_split,omitempty"`
-	KeptCut  *KeptCut `json:"kept_cut,omitempty"`
+	// or not. Cut names the kept-line cut-off for it in Peer.KeptCuts (0:
+	// none yet): the first message from P other than a handshake message
+	// accepted under a kept-line epoch after the resolve. Set once, never
+	// moved; a message under it deposited after the cut-off is refused
+	// superseded_epoch.
+	PreSplit bool   `json:"pre_split,omitempty"`
+	Cut      uint32 `json:"cut,omitempty"`
 	// GotFromPeer is §6.3.1's received flag (owner decision S13 a): a
 	// message from P other than hs.fin (hs.confirm, hs.init and session
 	// messages included) opened under this epoch and passed acceptFrom
@@ -862,8 +867,10 @@ type RelayProv struct {
 }
 
 // KeptCut is a kept-line cut-off (§3.4.1 "Epochs at a resolve"): the
-// mailbox, msg_id and deposited_at of the message that fixed it.
+// mailbox, msg_id and deposited_at of the message that fixed it, and N,
+// the number the epoch records name it by.
 type KeptCut struct {
+	N       uint32    `json:"n"`
 	Mailbox string    `json:"mailbox"`
 	Msg     string    `json:"msg,omitempty"`
 	At      time.Time `json:"at,omitzero"`
@@ -876,6 +883,44 @@ type KeptCut struct {
 func (c *KeptCut) after(at time.Time, msgID, mailbox string) bool {
 	e := EarlierRelay{CutMailbox: c.Mailbox, CutMsg: c.Msg, CutAt: c.At}
 	return !e.beforeCutoff(at, msgID, mailbox)
+}
+
+// keptCut is the cut-off an epoch record names (nil for 0 or none).
+func (p *Peer) keptCut(n uint32) *KeptCut {
+	if n == 0 {
+		return nil
+	}
+	for i := range p.KeptCuts {
+		if p.KeptCuts[i].N == n {
+			return &p.KeptCuts[i]
+		}
+	}
+	return nil
+}
+
+// dropUnnamedCuts drops the cut-offs no epoch record names.
+func (p *Peer) dropUnnamedCuts() bool {
+	named := map[uint32]bool{}
+	for _, e := range p.Epochs {
+		if e.Cut != 0 {
+			named[e.Cut] = true
+		}
+	}
+	kept := p.KeptCuts[:0]
+	for _, c := range p.KeptCuts {
+		if named[c.N] {
+			kept = append(kept, c)
+		}
+	}
+	changed := len(kept) != len(p.KeptCuts)
+	for i := len(kept); i < len(p.KeptCuts); i++ {
+		p.KeptCuts[i] = KeptCut{}
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	p.KeptCuts = kept
+	return changed
 }
 
 // held reports whether nothing is sealed under e: demoted by an ik link, or

@@ -13,6 +13,14 @@ import (
 	"github.com/vettid/vettid-vault/vms/handshake"
 )
 
+// cutOf is the kept-line cut-off the epoch record id names, if any.
+func (p *Peer) cutOf(id []byte) *KeptCut {
+	if e := p.epochMeta(id); e != nil {
+		return p.keptCut(e.Cut)
+	}
+	return nil
+}
+
 // keptCutFixed is the start of TestKeptLineCutOffEndsTheEpochFromBeforeTheSplit:
 // a resolve keeping ik1, P's reconnect at ik1 finished, and its first
 // other message under the new epoch fixing the cut-off at svc-500. It
@@ -44,7 +52,7 @@ func keptCutFixed(t *testing.T) (*ikl, *handshake.Epoch) {
 	conf, _ := f.sealUnder(fr.Epoch, handshake.TypeConfirm, f.now())
 	f.deliverID(conf, f.stJTI, "svc-500")
 	preID := pre.ID()
-	if c := f.p.epochMeta(preID[:]).KeptCut; c == nil || c.Msg != "svc-500" {
+	if c := f.p.cutOf(preID[:]); c == nil || c.Msg != "svc-500" {
 		t.Fatalf("setup: the cut-off was not fixed: %+v", c)
 	}
 	return f, pre
@@ -111,7 +119,7 @@ func TestKeptLineCutOffNotFixedByAnHsFinAgain(t *testing.T) {
 	}
 	f.off += time.Minute
 	f.deliverID(res.Fin, f.stJTI, "svc-600") // again: now under an epoch it knows
-	if c := f.p.epochMeta(preID[:]).KeptCut; c != nil {
+	if c := f.p.cutOf(preID[:]); c != nil {
 		t.Fatalf("an hs.fin delivered again fixed the cut-off: %+v", c)
 	}
 	f.off += time.Minute
@@ -193,7 +201,7 @@ func TestKeptLineFromAnAncestor(t *testing.T) {
 	}
 	m.dirty, m.keptFixed = false, false
 	byAncestor := &EpochMeta{ID: []byte("ik0 on the line."), Signer: f.ik0()}
-	if m.keptLine(f.p, byAncestor, &envelope.Inner{Type: "message.deliver"}) || f.p.epochMeta(preID[:]).KeptCut == nil {
+	if m.keptLine(f.p, byAncestor, &envelope.Inner{Type: "message.deliver"}) || f.p.cutOf(preID[:]) == nil {
 		t.Fatal("an epoch signed by an ancestor on the kept line did not fix the cut-off")
 	}
 	if !m.dirty || !m.keptFixed {
@@ -330,7 +338,7 @@ func TestKeptLineCutOffEphemeralAckedAfterTheWrite(t *testing.T) {
 		t.Fatal("setup: the batch's write did not fail")
 	}
 	m.mu.Lock()
-	inMemory := f.p.epochMeta(preID[:]).KeptCut
+	inMemory := f.p.cutOf(preID[:])
 	m.mu.Unlock()
 	if len(col.acked) != 0 || inMemory == nil {
 		t.Fatalf("acked %v before the write; cut-off in memory %+v", col.acked, inMemory)
@@ -347,7 +355,7 @@ func TestKeptLineCutOffEphemeralAckedAfterTheWrite(t *testing.T) {
 	p2 := m2.st.Connections[f.p.ID]
 	stored := p2.epochMeta(preID[:])
 	m2.mu.Unlock()
-	if stored == nil || !stored.PreSplit || stored.KeptCut != nil {
+	if stored == nil || !stored.PreSplit || p2.keptCut(stored.Cut) != nil {
 		t.Fatalf("setup: the stored state's epoch from before the split: %+v", stored)
 	}
 	col2 := &fakeCollector{}
@@ -355,7 +363,7 @@ func TestKeptLineCutOffEphemeralAckedAfterTheWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	m2.mu.Lock()
-	c := p2.epochMeta(preID[:]).KeptCut
+	c := p2.cutOf(preID[:])
 	m2.mu.Unlock()
 	if c == nil || c.Msg != "svc-500" || len(col2.acked) != 1 || col2.acked[0] != "svc-500" {
 		t.Fatalf("after the restart: cut-off %+v, acked %v", c, col2.acked)
@@ -371,16 +379,84 @@ func TestSlimEpochDropsTheCutOffWithTheKeys(t *testing.T) {
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
 	now := d.m.now()
-	cut := func() *KeptCut { return &KeptCut{Mailbox: "m", Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now} }
+	p.KeptCuts = []KeptCut{{N: 1, Mailbox: "m", Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now}, {N: 2, Mailbox: "m", Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0W", At: now}}
 	gone := []byte("keys gone, 16 b.")
-	p.Epochs = append(p.Epochs, EpochMeta{ID: gone, Superseded: now, Signer: bytes.Repeat([]byte{1}, 32), PreSplit: true, KeptCut: cut()})
+	p.Epochs = append(p.Epochs, EpochMeta{ID: gone, Superseded: now, Signer: bytes.Repeat([]byte{1}, 32), PreSplit: true, Cut: 2})
 	named := p.epochMeta(p.LastEpochID)
-	named.PreSplit, named.KeptCut = true, cut()
+	named.PreSplit, named.Cut = true, 1
+	d.m.dirty = false
 	d.m.slimEpochs(p)
-	if e := p.epochMeta(gone); e == nil || e.PreSplit || e.KeptCut != nil || e.Signer == nil {
+	if e := p.epochMeta(gone); e == nil || e.PreSplit || e.Cut != 0 || e.Signer == nil {
 		t.Fatalf("a record whose keys are gone: %+v", e)
 	}
-	if e := p.epochMeta(p.LastEpochID); !e.PreSplit || e.KeptCut == nil {
+	if len(p.KeptCuts) != 1 || p.KeptCuts[0].N != 1 || !d.m.dirty {
+		t.Fatalf("the cut-offs no record names are not dropped: %+v (written %v)", p.KeptCuts, d.m.dirty)
+	}
+	if e := p.epochMeta(p.LastEpochID); !e.PreSplit || p.keptCut(e.Cut) == nil {
 		t.Fatalf("the current epoch's record: %+v", e)
+	}
+}
+
+// §7.5 with §3.4.1 "Epochs at a resolve": in a full vault (content at L),
+// the message that fixes a cut-off is taken and the cut-off set, though
+// the epoch records begin to name it: what goes past the flat upkeep is
+// content, and bookkeeping is never refused for it. A later message under
+// the epoch from before the split is still judged by it.
+func TestKeptLineCutOffInAFullVault(t *testing.T) {
+	f := newIKL(t, "")
+	pre := f.cur
+	preID := pre.ID()
+	f.resolvedTo1(rcKey(t, 0x30))
+	m := f.d.m
+	og := f.outgoingFor(handshake.PurposeReconnect)
+	if len(og) != 1 {
+		t.Fatalf("setup: %d reconnects after the resolve", len(og))
+	}
+	var env []byte
+	m.mu.Lock()
+	for _, e := range m.st.Outbox {
+		if e.ID == og[0].InitOutbox {
+			env = e.Payload
+		}
+	}
+	m.mu.Unlock()
+	f.off += time.Minute
+	fr := f.finOf(f.answer(og[0], env, f.k1, nil))
+	if fr == nil {
+		t.Fatal("setup: the reconnect at ik1 was not finished")
+	}
+	m.mu.Lock()
+	m.dirty = true
+	if err := m.persist(context.Background(), false); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	m.opt.StateLimit = m.stateUsed() // content full to the last byte
+	m.mu.Unlock()
+	full := sbAudits(f.d, "full")
+
+	f.off += time.Minute
+	// P's hs.confirm under the new epoch: its first kept-line message.
+	msg, _ := f.sealUnder(fr.Epoch, handshake.TypeConfirm, f.now())
+	col := &fakeCollector{}
+	if err := m.ProcessBatch(context.Background(), col, []Message{{MsgID: "svc-500", Sender: relayauth.EncodeKey(f.n.addr.PK), JTI: f.stJTI, Payload: msg}}); err != nil {
+		t.Fatalf("the batch: %v", err)
+	}
+	m.mu.Lock()
+	c := f.p.cutOf(preID[:])
+	used, l := m.stateUsed(), m.stateLimit()
+	m.mu.Unlock()
+	if c == nil || c.Msg != "svc-500" || len(col.acked) != 1 {
+		t.Fatalf("in a full vault: the cut-off %+v, acked %v", c, col.acked)
+	}
+	t.Logf("content %d of L %d after the cut-off", used, l)
+	if n := sbAudits(f.d, "full"); n != full {
+		t.Fatalf("%d refusals for room", n-full)
+	}
+	f.off += time.Minute
+	late, lateID := f.sealUnder(pre, "message.deliver", f.now())
+	f.deliverID(late, f.stJTI, "svc-501")
+	if f.taken(lateID) || !f.refusedWith("superseded_epoch") {
+		t.Fatal("a message under the epoch from before the split, past the cut-off, was not refused")
 	}
 }

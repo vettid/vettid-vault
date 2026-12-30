@@ -85,6 +85,18 @@ type gatedQueues struct {
 	hold     atomic.Bool
 	createIn chan struct{}
 	createGo chan struct{}
+	// holdDestroy: the next Destroy (the shutdown's) says so on
+	// destroyIn and waits for createGo too.
+	holdDestroy atomic.Bool
+	destroyIn   chan struct{}
+}
+
+func (q *gatedQueues) Destroy(ctx context.Context, url string) error {
+	if q.holdDestroy.CompareAndSwap(true, false) {
+		q.destroyIn <- struct{}{}
+		<-q.createGo
+	}
+	return q.Queues.Destroy(ctx, url)
 }
 
 func (q *gatedQueues) Create(ctx context.Context, name string) (string, error) {
@@ -132,7 +144,7 @@ func connectRaw(t *testing.T, h *harness, boot string) *rawEnclave {
 
 func gatedHarness(t *testing.T) (*harness, *gatedTables, *gatedQueues) {
 	var g *gatedTables
-	q := &gatedQueues{createIn: make(chan struct{}, 1), createGo: make(chan struct{})}
+	q := &gatedQueues{createIn: make(chan struct{}, 1), createGo: make(chan struct{}), destroyIn: make(chan struct{}, 1)}
 	h := newHarness(t, func(c *parent.Config) {
 		g = newGatedTables(c.Tables.(*parenttest.Tables))
 		q.Queues = c.Queues.(*parenttest.Queues)
@@ -160,6 +172,7 @@ func (g *gatedTables) open() {
 
 func (q *gatedQueues) open() {
 	q.hold.Store(false)
+	q.holdDestroy.Store(false)
 	select {
 	case <-q.createGo:
 	default:
@@ -403,7 +416,7 @@ func TestQuickDisconnectionsQueueOneDelete(t *testing.T) {
 // shuts down: it writes nothing after the shutdown's delete, although
 // the enclave is still connected then.
 func TestNoRowWrittenAfterTheShutdownDelete(t *testing.T) {
-	h, g, _ := gatedHarness(t)
+	h, g, q := gatedHarness(t)
 	e := connectRaw(t, h, "boot-1")
 	t.Cleanup(func() {
 		select {
@@ -422,11 +435,23 @@ func TestNoRowWrittenAfterTheShutdownDelete(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no heartbeat reached the stats call")
 	}
+	// The shutdown is held right after its row delete (at the queue's),
+	// with the enclave still connected; the heartbeat goes on then.
+	q.holdDestroy.Store(true)
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); h.stop() }()
-	waitFor(t, "the shutdown's delete", func() bool { return g.dels.Load() > 0 })
+	select {
+	case <-q.destroyIn:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no shutdown")
+	}
+	if g.dels.Load() == 0 {
+		t.Fatal("the queue deleted before the row")
+	}
 	g.putsAfterDel.Store(0)
 	close(e.statsGo)
+	time.Sleep(200 * time.Millisecond)
+	q.open()
 	<-stopped
 	if hasRow(h) || g.putsAfterDel.Load() != 0 {
 		t.Fatalf("a registry row written after the shutdown's delete (%d writes)", g.putsAfterDel.Load())

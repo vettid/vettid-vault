@@ -19,7 +19,7 @@ const ReleasesDir = "../../testdata/releases"
 // they are checked when present. The six newest (rekey, handshake_desktop,
 // inner_reject, relay, relay_rotate, pair-code) exist only from the
 // release that added them on.
-var addedLater = map[string]bool{"recovery.json": true, "leash.json": true, "appkey.json": true, "calls.json": true, "blob.json": true, "attachment.json": true, "unlock.json": true, "connauth.json": true, "connauth_purpose.json": true, "wallet_caps.json": true, "rekey.json": true, "handshake_desktop.json": true, "inner_reject.json": true, "relay.json": true, "relay_rotate.json": true, "pair-code.json": true}
+var addedLater = map[string]bool{"recovery.json": true, "leash.json": true, "appkey.json": true, "calls.json": true, "blob.json": true, "attachment.json": true, "unlock.json": true, "connauth.json": true, "connauth_purpose.json": true, "wallet_caps.json": true, "rekey.json": true, "handshake_desktop.json": true, "inner_reject.json": true, "relay.json": true, "relay_rotate.json": true, "identity_rotate.json": true, "pair-code.json": true}
 
 var releaseDirName = regexp.MustCompile(`^[1-9][0-9]*$`)
 

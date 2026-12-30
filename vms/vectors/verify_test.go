@@ -524,6 +524,7 @@ func checkVectors(t *testing.T, dir string) {
 		{"handshake_desktop.json", checkDesktopVectors},
 		{"relay.json", checkRelayVectors},
 		{"relay_rotate.json", checkRelayRotateVectors},
+		{"identity_rotate.json", checkIdentityRotateVectors},
 		{"pair-code.json", checkPairCodeVectors},
 	} {
 		if _, err := os.Stat(filepath.Join(dir, v.file)); err == nil {

@@ -173,7 +173,7 @@ func TestServiceHistoryAtAResolve(t *testing.T) {
 // whose provenance is on the kept line resolves. The key taken at connect
 // needs none.
 func TestResolveChecksTheRelayKeysProvenance(t *testing.T) {
-	old, a, b := rkKey(1), rkKey(2), rkKey(3)
+	old, a, b, c2 := rkKey(1), rkKey(2), rkKey(3), rkKey(4)
 	for _, c := range []struct {
 		name    string
 		prov    func(p *Peer)
@@ -185,13 +185,16 @@ func TestResolveChecksTheRelayKeysProvenance(t *testing.T) {
 			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(a), IK: rkPub(a)}
 		}, b, true},
 		{"followed under the kept key", func(p *Peer) {
-			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(a), IK: rkPub(a)}
+			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(a), IK: rkPub(c2)}
 		}, a, false},
 		{"followed under a key from before the split, reaching the dropped one", func(p *Peer) {
 			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(old), IK: rkPub(a)}
 		}, b, true},
 		{"followed before provenance was kept", func(p *Peer) {
 			p.EarlierRelays = []EarlierRelay{{Relay: PeerRelay{PK: rkPub(rkKey(0x40))}}}
+		}, b, true},
+		{"followed under a key reached only through the dropped one", func(p *Peer) {
+			p.RelayProv = &RelayProv{PK: p.Relay.PK, Signer: rkPub(old), IK: rkPub(c2)}
 		}, b, true},
 		{"a provenance for another key", func(p *Peer) {
 			p.RelayProv = &RelayProv{PK: rkPub(rkKey(0x40)), Signer: rkPub(old), IK: rkPub(old)}
@@ -205,7 +208,8 @@ func TestResolveChecksTheRelayKeysProvenance(t *testing.T) {
 			ra, _ := handshake.NewRotation(old, a, kem.Public())
 			rb, _ := handshake.NewRotation(old, b, kem.Public())
 			p := rkPeer(m, "c1", rkKey(0x41))
-			p.IK, p.Chain = rkPub(a), []json.RawMessage{ra.Marshal()}
+			rc, _ := handshake.NewRotation(a, c2, kem.Public())
+			p.IK, p.Chain = rkPub(c2), []json.RawMessage{ra.Marshal(), rc.Marshal()} // a, then c2 reached only through it
 			c.prov(p)
 			m.mu.Lock()
 			defer m.mu.Unlock()
@@ -216,7 +220,7 @@ func TestResolveChecksTheRelayKeysProvenance(t *testing.T) {
 			s.from = PeerInfo{ID: "app1", Kind: KindApp}
 			_, err := m.hRotationResolve(context.Background(), s, testInner(`{"connection_id":"c1","new_ik":"`+b64(rkPub(c.keep))+`"}`))
 			if c.refused {
-				if err != errNotFound || p.RelayFork == nil || p.Conflict == nil || !bytes.Equal(p.IK, rkPub(a)) || len(p.Rejected) != 0 {
+				if err != errNotFound || p.RelayFork == nil || p.Conflict == nil || !bytes.Equal(p.IK, rkPub(c2)) || len(p.Rejected) != 0 {
 					t.Fatalf("not refused as a relay fork with nothing else changed: %v", err)
 				}
 				return
@@ -225,5 +229,53 @@ func TestResolveChecksTheRelayKeysProvenance(t *testing.T) {
 				t.Fatalf("not resolved: %v", err)
 			}
 		})
+	}
+}
+
+// §3.4.1 "Epochs at a resolve": a kept-line handshake fixes no cut-off,
+// P's hs.fin included (P starts the reconnect here); its first message
+// after it does.
+func TestKeptLineCutOffNotFixedByAnHsFin(t *testing.T) {
+	f := newIKL(t, "")
+	preID := f.cur.ID()
+	f.resolvedTo1(rcKey(t, 0x30))
+	m := f.d.m
+	for _, og := range f.outgoingFor(handshake.PurposeReconnect) {
+		m.mu.Lock()
+		m.abandonOutgoing(og.ID, f.now())
+		m.mu.Unlock()
+	}
+	f.off += time.Minute
+	res := f.reconnect(preID[:])
+	if res == nil {
+		t.Fatal("setup: P's reconnect at ik1 was not answered")
+	}
+	if c := f.p.epochMeta(preID[:]).KeptCut; c != nil {
+		t.Fatalf("P's kept-line hs.fin fixed the cut-off: %+v", c)
+	}
+	f.off += time.Minute
+	f.sendUnder(res.Epoch, "message.deliver", f.now())
+	if f.p.epochMeta(preID[:]).KeptCut == nil {
+		t.Fatal("P's first message after its hs.fin did not fix the cut-off")
+	}
+}
+
+// keptLine: an epoch whose signer is off the kept line (neither the
+// current ik nor an ancestor) fixes no cut-off.
+func TestKeptLineOnlyFromTheKeptLine(t *testing.T) {
+	f := newIKL(t, "")
+	preID := f.cur.ID()
+	f.resolvedTo1(rcKey(t, 0x30))
+	m := f.d.m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	off := &EpochMeta{ID: []byte("an epoch off the line, 32 bytes."), Signer: rcKey(t, 0x60).ik.Public().(ed25519.PublicKey)}
+	in := &envelope.Inner{Type: "message.deliver"}
+	if m.keptLine(f.p, off, in) || f.p.epochMeta(preID[:]).KeptCut != nil {
+		t.Fatal("an epoch signed off the kept line fixed the cut-off")
+	}
+	kept := &EpochMeta{ID: []byte("an epoch on the kept line, 32 b."), Signer: f.ik1()}
+	if m.keptLine(f.p, kept, in) || f.p.epochMeta(preID[:]).KeptCut == nil {
+		t.Fatal("setup: a kept-line epoch did not fix it")
 	}
 }

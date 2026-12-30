@@ -305,3 +305,44 @@ func TestShutdownDeleteComesAfterARowWriteUnderWay(t *testing.T) {
 		t.Fatalf("a registry row after the parent stopped (%d writes after the delete)", g.putsAfterDel.Load())
 	}
 }
+
+// The enclave comes back at once, and the new session's heartbeat
+// writes its row before the old disconnection's delete gets the row's
+// lock: that delete leaves the new row alone.
+func TestEnclaveBackBeforeTheDeleteKeepsItsRow(t *testing.T) {
+	in, goOn := make(chan struct{}, 1), make(chan struct{})
+	var once atomic.Bool
+	t.Cleanup(parent.SetDetachHookForTest(func() {
+		if once.CompareAndSwap(false, true) {
+			in <- struct{}{}
+			<-goOn
+		}
+	}))
+	h, g, _ := gatedHarness(t)
+	t.Cleanup(func() {
+		select {
+		case <-goOn:
+		default:
+			close(goOn)
+		}
+	})
+	e := connectRaw(t, h, "boot-1")
+	waitFor(t, "registry row", func() bool { return hasRow(h) })
+	e.conn.Close()
+	select {
+	case <-in:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no disconnection seen")
+	}
+	puts := g.puts.Load()
+	connectRaw(t, h, "boot-2")
+	waitFor(t, "the new session's row", func() bool { return g.puts.Load() > puts && hasRow(h) })
+	close(goOn)
+	time.Sleep(200 * time.Millisecond)
+	if n := g.dels.Load(); n != 0 {
+		t.Fatalf("the old disconnection deleted the new session's row (%d deletes)", n)
+	}
+	if !hasRow(h) {
+		t.Fatal("no registry row for the connected session")
+	}
+}

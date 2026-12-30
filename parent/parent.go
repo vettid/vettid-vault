@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -28,6 +29,10 @@ type Parent struct {
 	rowMu sync.Mutex
 	// stopping: Run's shutdown has begun; no row is written any more.
 	stopping bool
+	// rowAt is the disconnects value of the session whose row write was
+	// started last (under rowMu): a disconnection's delete skips a row
+	// that a session connected after it has written.
+	rowAt int
 
 	mu       sync.Mutex
 	queueURL string // set by Run; again by recreateQueue and ensureQueue
@@ -356,15 +361,27 @@ func (p *Parent) detach(s *session) {
 	p.sess = nil
 	p.desc = nil
 	p.disconnects++
+	gen := p.disconnects
 	p.mu.Unlock()
 	p.log.Warn("enclave disconnected")
+	if f := detachBeforeRowLock.Load(); f != nil {
+		(*f)()
+	}
 	// Stop routing to this instance at once. A heartbeat's write under
 	// way ends first (it may have pinged the enclave just before it went),
 	// so that it cannot write the row back after this delete; one that
 	// has not started writing finds the session gone and writes nothing.
 	// The wait is at most that write's own limit, registryWriteTimeout.
+	// A session that connected after this disconnection, and wrote its
+	// row before this delete got the lock, keeps that row.
 	p.rowMu.Lock()
 	defer p.rowMu.Unlock()
+	p.mu.Lock()
+	newer := p.rowAt >= gen
+	p.mu.Unlock()
+	if newer {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := p.cfg.Tables.DeleteInstance(ctx, p.cfg.InstanceID); err != nil {
@@ -991,6 +1008,10 @@ func (p *Parent) flushEvents(ctx context.Context) {
 
 // --- instance registry (§11.1) ---
 
+// detachBeforeRowLock, if set (tests only), runs in detach after the
+// session is cleared and before the row's lock is taken.
+var detachBeforeRowLock atomic.Pointer[func()]
+
 // registryWriteTimeout bounds the write of the registry row (a variable
 // for tests).
 var registryWriteTimeout = 10 * time.Second
@@ -1047,6 +1068,9 @@ func (p *Parent) publish(ctx context.Context) {
 	defer p.rowMu.Unlock()
 	p.mu.Lock()
 	current := p.sess == s && p.disconnects == at && !p.stopping
+	if current {
+		p.rowAt = at
+	}
 	p.mu.Unlock()
 	if !current {
 		return

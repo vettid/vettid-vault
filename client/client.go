@@ -2770,7 +2770,7 @@ func (d *Device) followLinks(links []*handshake.Rotation) {
 	v := d.st.Vault
 	known := d.knownFor(links)
 	final, kem, n, err := handshake.ResolveChainKnown(v.IK, known, links)
-	if err != nil || n == len(links) {
+	if err != nil || n == len(links) || goesBack(v.IK, known, links[n:]) {
 		return
 	}
 	v.IK = final
@@ -2780,6 +2780,26 @@ func (d *Device) followLinks(links []*handshake.Rotation) {
 	for _, r := range links[n:] {
 		v.Chain = append(v.Chain, r.Marshal())
 	}
+}
+
+// goesBack reports whether links, followed from ik after the followed
+// links known, reach a key the chain has left: an old_ik of known, ik
+// itself, or a new_ik of an earlier link among them (§3.4.1 Table B,
+// ik_rollback).
+func goesBack(ik []byte, known, links []*handshake.Rotation) bool {
+	left := [][]byte{ik}
+	for _, r := range known {
+		left = append(left, r.OldIK)
+	}
+	for _, r := range links {
+		for _, k := range left {
+			if bytes.Equal(k, r.NewIK) {
+				return true
+			}
+		}
+		left = append(left, r.NewIK)
+	}
+	return false
 }
 
 // knownFor returns the followed links to resolve links against. A device

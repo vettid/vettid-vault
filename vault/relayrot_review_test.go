@@ -312,7 +312,7 @@ func TestRelayEarlierKeyKeptUntilTheRevokeIsTaken(t *testing.T) {
 		Exp: now.Add(300 * 24 * time.Hour), Denied: true})
 	m.st.Outbox = append(m.st.Outbox, &OutboxEntry{ID: "rv", Op: OpRevoke, Kind: "jti", Value: "t0", Created: now})
 	m.relayAt, m.msgID = now, "m-1"
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 		t.Fatal(err)
 	}
 	m.pruneEarlierRelays(now.Add(time.Hour))

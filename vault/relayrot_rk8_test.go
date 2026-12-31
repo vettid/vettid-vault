@@ -144,6 +144,9 @@ func TestRK8ReconnectInitFollowedAtHsFin(t *testing.T) {
 	if !f.relayIs(k1) || len(f.p(0).EarlierRelays) != 1 {
 		t.Fatal("not followed at the hs.fin")
 	}
+	if pv := f.p(0).RelayProv; pv == nil || !suite.EqualPublic(pv.PK, rkPub(k1)) || !bytes.Equal(pv.Signer, f.p(0).IK) || !bytes.Equal(pv.IK, f.p(0).IK) {
+		t.Fatalf("the followed key's provenance at the hs.fin: %+v", pv) // the epoch it establishes, signed by the peer's ik
+	}
 	if f.p(0).Reconnect.Token != "" || f.p(0).Standing.Token != "" || f.p(0).RelayAwaitRC.IsZero() {
 		t.Fatal("a token held for the passed mailbox still counts")
 	}
@@ -311,7 +314,7 @@ func TestRK8InitAnnouncedKeyAlreadyPassedRefused(t *testing.T) {
 	k, k1, k2 := f.m(1).keys.relay, rkKey(rkK1), rkKey(rkK2)
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, "rk-0500"
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1), rkLink(t, k1, k2)}, rkAddr(k2)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1), rkLink(t, k1, k2)}, rkAddr(k2), nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -330,7 +333,7 @@ func TestRK8InitFromEarlierKeyAfterCutoffAccepted(t *testing.T) {
 	k, k1 := f.m(1).keys.relay, rkKey(rkK1)
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, "rk-0500"
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1)}, rkAddr(k1)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1)}, rkAddr(k1), nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -357,7 +360,7 @@ func TestRK8RollbackAtHsFinNothingFollowed(t *testing.T) {
 	fin := f.rk8Fin(ini, relayauth.MailboxID(rkPub(k1)), "rk-1100")
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, "rk-1050"
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k3)}, rkAddr(k3)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k3)}, rkAddr(k3), nil); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -434,6 +437,9 @@ func TestRK8ReconnectRespFollowed(t *testing.T) {
 	f.process(0, resp)
 	if !f.relayIs(k1) || f.p(0).EarlierRelays[0].CutMsg != "rk-2000" || f.p(0).Pending == nil {
 		t.Fatal("not followed at the hs.resp, or no pending epoch")
+	}
+	if pv := f.p(0).RelayProv; pv == nil || !suite.EqualPublic(pv.PK, rkPub(k1)) || !bytes.Equal(pv.Signer, f.p(0).IK) || !bytes.Equal(pv.IK, f.p(0).IK) {
+		t.Fatalf("the followed key's provenance at the hs.resp: %+v", pv)
 	}
 	moved := false
 	for _, e := range f.m(0).st.Outbox {
@@ -546,7 +552,7 @@ func TestRK8RespFromEarlierKeyAfterCutoffAccepted(t *testing.T) {
 	k, k1 := f.m(1).keys.relay, rkKey(rkK1)
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, "rk-0500"
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1)}, rkAddr(k1)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1)}, rkAddr(k1), nil); err != nil {
 			t.Fatal(err)
 		}
 	})

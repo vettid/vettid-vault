@@ -97,7 +97,11 @@ func (m *Manager) recordEpoch(p *Peer, id []byte, ownChain int, now time.Time) {
 	if n := len(p.History); n > 0 && p.History[n-1].Superseded.IsZero() {
 		p.History[n-1].Superseded = now
 	}
-	p.History = append(p.History, EpochRecord{ID: append([]byte(nil), id...), Activated: now, OwnChain: ownChain})
+	r := EpochRecord{ID: append([]byte(nil), id...), Activated: now, OwnChain: ownChain}
+	if e := p.epochMeta(id); e != nil && len(e.Signer) > 0 {
+		r.Signer = append([]byte(nil), e.Signer...)
+	}
+	p.History = append(p.History, r)
 	pruneHistory(p, now)
 	m.historyRoom(p, before)
 }
@@ -188,8 +192,8 @@ func classifyCtx(p *Peer, ctx string, now time.Time) (ctxKind, int) {
 			idx = i
 		}
 	}
-	if idx < 0 {
-		return ctxNone, -1
+	if idx < 0 || p.History[idx].Rejected {
+		return ctxNone, -1 // (0.100.3) §6.6 "Accepting ctx": a rejected epoch is never accepted, nor fork evidence
 	}
 	if p.Watch != nil && now.Before(p.Watch.Until) {
 		for _, id := range p.Watch.Replaced {
@@ -205,6 +209,36 @@ func classifyCtx(p *Peer, ctx string, now time.Time) (ctxKind, int) {
 		return ctxNone, -1
 	}
 	return ctxOlder, idx
+}
+
+// historyAtResolve is §6.6 "Epoch history" at a resolve (0.100.3): an
+// entry whose signer the resolve rejected is marked rejected; one without
+// a recorded signer cannot be judged and is dropped. What the marks add,
+// less what the dropped entries free, is noted in the contact's content.
+func (m *Manager) historyAtResolve(p *Peer) {
+	before := historyBytes(p.History)
+	defer func() {
+		if grow := historyBytes(p.History) - before; grow != 0 {
+			m.acctGrow(AcctContent, p.ID, grow)
+		}
+	}()
+	kept := p.History[:0]
+	for _, r := range p.History {
+		if len(r.Signer) == 0 {
+			continue
+		}
+		if p.rejected(r.Signer) {
+			r.Rejected = true
+		}
+		kept = append(kept, r)
+	}
+	for i := len(kept); i < len(p.History); i++ {
+		p.History[i] = EpochRecord{}
+	}
+	if len(kept) == 0 {
+		kept = nil
+	}
+	p.History = kept
 }
 
 // setWatch records the line an accepted older reconnect replaced: the epochs

@@ -795,8 +795,13 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		// The mailbox it was collected from: the one polled (collectedFrom),
 		// taken before the handler may change the current one.
 		mb := m.collectedFrom()
+		m.keptFixed = false
 		d := m.handleMessage(ctx, msg, now)
 		m.size.selfMark = 0 // §7.5: its own mark, only while it is judged
+		if d == ackNow && m.keptFixed {
+			d = ackAfterFlush // the cut-off it fixed is recorded in the write that accepts it
+		}
+		m.keptFixed = false
 		switch d {
 		case ackAfterFlush:
 			durable = append(durable, msg.MsgID)

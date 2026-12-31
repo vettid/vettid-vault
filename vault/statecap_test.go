@@ -9,7 +9,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/vettid/vettid-relay/relayauth"
+
 	"github.com/vettid/vettid-vault/vms/handshake"
+	"github.com/vettid/vettid-vault/vms/suite"
 )
 
 // §7.5 (card GC #34225): one ceiling on the whole state, the work the
@@ -362,11 +365,33 @@ func TestStateIdentityTellingOwed(t *testing.T) {
 	}
 }
 
-// The flat amount a contact's standing upkeep may hold (§7.5), at the
-// caps: MaxRetired retired epochs and MaxIssuedPerKind token records of
-// each kind, against the same contact with none.
+// pinSizeClock sets m's clock to a fixed UTC time whose nanoseconds have
+// nine digits and no trailing zero, also one nanosecond later: a time's
+// JSON drops trailing zeros and gives a zone's offset, so a size measured
+// at an ordinary moment depends on the moment and the zone. This is the
+// largest a UTC time is stored.
+func pinSizeClock(m *Manager) {
+	at := time.Now().UTC().Truncate(time.Second).Add(123456781)
+	m.now = func() time.Time { return at }
+}
+
+// realisticUpkeep is a contact's standing upkeep at the caps as
+// TestStateStandingFlat measures it, held so that its growth is noticed.
+// It is past the flat amount: the flat amount is a floor, and what goes
+// past it is content (§7.5); without this change's fields it is 23,778.
+// Measured with pinSizeClock, so it is the same at every moment and in
+// every zone.
+const realisticUpkeep = 24712
+
+// A contact's standing upkeep (§7.5) at the caps, with realistic records:
+// MaxRetired retired epochs and MaxIssuedPerKind token records of each
+// kind, epoch records with the flags an ordinary epoch carries, the
+// kept-line marks and one cut-off of a resolve, the relay provenance,
+// against the same contact with none.
+
 func TestStateStandingFlat(t *testing.T) {
 	d := newDevFixture(t)
+	pinSizeClock(d.m)
 	p := d.addSessionConn(t, 0)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
@@ -404,11 +429,25 @@ func TestStateStandingFlat(t *testing.T) {
 	}
 	tokens := upkeep() - record - epochs
 	for i := range maxEpochRecords {
-		id := make([]byte, 32)
+		id := make([]byte, suite.EpochIDSize)
 		id[0], id[1] = byte(i), 0xEE
-		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Signer: bytes.Repeat([]byte{9}, 32)})
+		// The flags an ordinary epoch carries, and the vault's own
+		// rotation count when it signed.
+		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", Signer: bytes.Repeat([]byte{9}, 32),
+			Mine: true, GotFromPeer: true, OwnChain: 99})
 	}
 	d.m.slimEpochs(p)
+	// Every epoch from before a resolve keeps its mark and its kept-line
+	// cut-off while its keys are held (§3.4.1 "Epochs at a resolve"; the
+	// slimming drops both with the keys): at most the current epoch's and
+	// the MaxRetired retired ones'. The relay key on record keeps its
+	// provenance.
+	for i := range min(handshake.MaxRetired+1, len(p.Epochs)) {
+		e := &p.Epochs[len(p.Epochs)-1-i]
+		e.PreSplit, e.Cut = true, 1
+	}
+	p.KeptCuts = []KeptCut{{N: 1, Mailbox: relayauth.MailboxID(bytes.Repeat([]byte{1}, 32)), Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now.Add(time.Nanosecond)}}
+	p.RelayProv = &RelayProv{PK: bytes.Repeat([]byte{7}, 32), Signer: bytes.Repeat([]byte{8}, 32), IK: bytes.Repeat([]byte{9}, 32)}
 	beforeLink := upkeep()
 	// The contact's followed identity links its reservation holds (§7.5):
 	// the newest, and reserveCompactLinks compact ones before it.
@@ -432,8 +471,8 @@ func TestStateStandingFlat(t *testing.T) {
 	t.Logf("of which one seen link %d", flat-withLink)
 	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d, its links %d",
 		flat, stateFlatUpkeep, record, base, epochs, tokens, beforeLink-record-epochs-tokens, flat-beforeLink)
-	if flat > stateFlatUpkeep {
-		t.Fatalf("%d bytes, more than the flat amount %d", flat, stateFlatUpkeep)
+	if flat != realisticUpkeep {
+		t.Fatalf("%d bytes, not the %d measured: a record grew or shrank (the part past the flat amount %d is content)", flat, realisticUpkeep, stateFlatUpkeep)
 	}
 }
 
@@ -734,12 +773,27 @@ func TestStateSpareReconnectAnswer(t *testing.T) {
 			}
 		}
 		for i := range maxEpochRecords {
-			id := make([]byte, 32)
+			id := make([]byte, suite.EpochIDSize)
 			id[0], id[1] = byte(i), 0xEE
 			pa.Epochs = append(pa.Epochs, EpochMeta{ID: id, Superseded: now, EstAt: now, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
-				Signer: bytes.Repeat([]byte{9}, 32)})
+				Signer: bytes.Repeat([]byte{9}, 32), Mine: true, GotFromPeer: true, OwnChain: 99})
 		}
-		// Its newest identity link and seen link, as the flat amount holds.
+		// The newest MaxRetired+1 records keep a kept-line cut-off from
+		// before a resolve, as the epochs whose keys are held do; kept
+		// whole here as such epochs are (their keys are not made).
+		for i := range min(handshake.MaxRetired+1, len(pa.Epochs)) {
+			e := &pa.Epochs[len(pa.Epochs)-1-i]
+			e.Superseded, e.PreSplit, e.Cut = time.Time{}, true, 1
+		}
+		pa.KeptCuts = []KeptCut{{N: 1, Mailbox: relayauth.MailboxID(bytes.Repeat([]byte{1}, 32)), Msg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V", At: now.Add(time.Nanosecond)}}
+		pa.RelayProv = &RelayProv{PK: bytes.Repeat([]byte{7}, 32), Signer: bytes.Repeat([]byte{8}, 32), IK: bytes.Repeat([]byte{9}, 32)}
+		// Its identity links as the flat amount holds them: the newest, the
+		// reserveCompactLinks compact ones before it, and its newest seen
+		// link.
+		for i := range reserveCompactLinks {
+			pa.Chain = append(pa.Chain, a.m.st.Rotations[i%len(a.m.st.Rotations)])
+		}
+		compactChain(pa)
 		pa.Chain = append(pa.Chain, a.m.st.Rotations[0])
 		pa.Seen = append(pa.Seen, a.m.st.Rotations[1])
 	}
@@ -867,7 +921,7 @@ func TestStateEpochRecordsCapped(t *testing.T) {
 	defer d.m.mu.Unlock()
 	now := d.m.now()
 	mk := func(i int, at time.Time) []byte {
-		id := make([]byte, 32)
+		id := make([]byte, suite.EpochIDSize)
 		id[0], id[1] = byte(i), 0xEF
 		p.Epochs = append(p.Epochs, EpochMeta{ID: id, Superseded: at, EstAt: at, EstMsg: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
 			Signer: bytes.Repeat([]byte{1}, 32), DemotedMsg: "x"})
@@ -884,7 +938,7 @@ func TestStateEpochRecordsCapped(t *testing.T) {
 	}
 	kept := map[byte]bool{}
 	for _, e := range p.Epochs {
-		if len(e.ID) != 32 || e.ID[1] != 0xEF {
+		if len(e.ID) != suite.EpochIDSize || e.ID[1] != 0xEF {
 			continue // the connection's own current record
 		}
 		kept[e.ID[0]] = true

@@ -29,7 +29,7 @@ func TestRK7TableARefusalClosesNothing(t *testing.T) {
 	k1, k2 := rkKey(0xa7), rkKey(0xa8)
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, "rk-0650" // K1's cut-off, before the note
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k1, k2)}, rkAddr(k2)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k1, k2)}, rkAddr(k2), nil); err != nil {
 			t.Fatal(err)
 		}
 	})

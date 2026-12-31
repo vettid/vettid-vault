@@ -153,7 +153,12 @@ var errRelayFollow = errors.New("vault: relay links cannot be followed")
 // It records the keys only, and fails closed: a chain that does not verify
 // from p's current key to to, or a new key the vault keeps for p (rule U,
 // relay_rollback; I3: never a key it followed away from), changes nothing.
-func (m *Manager) followRelayLinks(p *Peer, links []*handshake.RelayLink, to handshake.RelayAddr) error {
+//
+// signer is the epoch signer of the epoch the message traveled under or
+// established, recorded with the ik p's identity links reached (p.IK once
+// they are applied) as the new key's provenance (§3.4.1 "Epochs at a
+// resolve").
+func (m *Manager) followRelayLinks(p *Peer, links []*handshake.RelayLink, to handshake.RelayAddr, signer []byte) error {
 	if handshake.ValidateRelayAddr(to) != nil || handshake.VerifyRelayChain(p.Relay.PK, to.PK, links) != nil {
 		return errRelayFollow
 	}
@@ -174,6 +179,7 @@ func (m *Manager) followRelayLinks(p *Peer, links []*handshake.RelayLink, to han
 			CutAt: m.relayAt, CutMsg: m.msgID, CutMailbox: m.collectedFrom()})
 	}
 	p.Relay = PeerRelay{URL: to.URL, Mailbox: to.Mailbox, PK: append([]byte(nil), to.PK...)}
+	p.RelayProv = &RelayProv{PK: append([]byte(nil), to.PK...), Signer: append([]byte(nil), signer...), IK: append([]byte(nil), p.IK...)}
 	pruneRelaySeen(p)             // a followed link is no longer only seen
 	m.keepPin(p, passed, m.now()) // §3.4.2 RK14 step 3: the passed mailboxes' kept entries are pinned
 	m.dirty = true

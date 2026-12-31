@@ -114,7 +114,7 @@ func TestRK17RK8AllLinksFollowedNotRefused(t *testing.T) {
 		k, k1 := f.m(1).keys.relay, rkKey(rkK1)
 		f.do(0, func(m *Manager, p *Peer) {
 			m.relayAt, m.msgID = f.clk, "rk-0500"
-			if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, k, k1)}, rkAddr(k1)); err != nil {
+			if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, k, k1)}, rkAddr(k1), nil); err != nil {
 				f.t.Fatal(err)
 			}
 		})

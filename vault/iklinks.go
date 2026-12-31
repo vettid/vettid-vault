@@ -82,19 +82,29 @@ func (p *Peer) linksRefused(final []byte, links []*handshake.Rotation) string {
 	if r := p.rejectedLinks(final, links); r != "" {
 		return r
 	}
+	if p.linksGoBack(links) {
+		return "ik_rollback"
+	}
+	return ""
+}
+
+// linksGoBack reports whether links, followed from p's current ik, reach
+// a key the chain has left (§3.4.1 Table B, ik_rollback): an ancestor, the
+// current ik, or a new_ik of an earlier link among them.
+func (p *Peer) linksGoBack(links []*handshake.Rotation) bool {
 	before := [][]byte{p.IK} // the iks these links leave behind
 	for _, r := range links {
 		if p.ancestor(r.NewIK) {
-			return "ik_rollback"
+			return true
 		}
 		for _, b := range before {
 			if bytes.Equal(b, r.NewIK) {
-				return "ik_rollback"
+				return true
 			}
 		}
 		before = append(before, r.NewIK)
 	}
-	return ""
+	return false
 }
 
 // initRefused is §3.4.1 Table B's hs.init column for a rekey or reconnect
@@ -202,7 +212,8 @@ func rotateLinks(body []byte) ([]*handshake.Rotation, error) {
 // already followed are skipped (all followed: ignore); the first one not
 // followed must start at the current ik (an ancestor ik: unexpected; a
 // rejected ik: rejected_ik; any other: unknown_ik); the chain must verify and no new
-// ik may be an ancestor or rejected (ik_rollback). Following applies
+// ik may be rejected or come back to a key the chain has left
+// (ik_rollback). Following applies
 // "Epochs after an ik link" and H5.
 func (m *Manager) hIdentityRotate(_ context.Context, s *Session, in *envelope.Inner) (json.RawMessage, error) {
 	links, err := rotateLinks(in.Body)
@@ -259,11 +270,9 @@ func (m *Manager) applyIDLinks(p *Peer, links []*handshake.Rotation, ep []byte, 
 		m.rotationRefusals++
 		return false
 	}
-	for _, r := range app {
-		if p.ancestor(r.NewIK) || p.rejected(r.NewIK) {
-			m.refusePeerKey(p, "ik_rollback", now)
-			return false
-		}
+	if p.linksGoBack(app) || slices.ContainsFunc(app, func(r *handshake.Rotation) bool { return p.rejected(r.NewIK) }) {
+		m.refusePeerKey(p, "ik_rollback", now)
+		return false
 	}
 	m.followLinks(p, app, ep, now)
 	m.k9(p, links, ep, now)

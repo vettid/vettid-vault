@@ -129,7 +129,7 @@ func rk7Fx(t *testing.T) (*Manager, *Peer, [3][]byte) {
 	p := rkPeer(m, "c7", k0)
 	p.IK = bytes.Repeat([]byte{7}, 32)
 	m.relayAt, m.msgID = testNow().UTC(), "m-0100"
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 		t.Fatal(err)
 	}
 	var ids [3][]byte
@@ -352,7 +352,7 @@ func TestRK7HsFinRefusedWhenInitKeyPruned(t *testing.T) {
 	k, k1, k2 := f.m(1).keys.relay, rkKey(rkK1), rkKey(rkK2)
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, rkCut
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1), rkLink(t, k1, k2)}, rkAddr(k2)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k1), rkLink(t, k1, k2)}, rkAddr(k2), nil); err != nil {
 			t.Fatal(err)
 		}
 		p.EarlierRelays = p.EarlierRelays[1:] // K pruned

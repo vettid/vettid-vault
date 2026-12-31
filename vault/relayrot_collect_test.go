@@ -411,7 +411,7 @@ func TestRelayRotCutOffUsesTheCollectMailbox(t *testing.T) {
 		k1 := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x91}, 32))
 		cut := fx.clk.Add(-time.Hour)
 		m.relayAt, m.msgID, m.msgMailbox = cut, "05", old
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 			t.Fatal(err)
 		}
 		if e := p.EarlierRelays[len(p.EarlierRelays)-1]; e.CutMailbox != old {

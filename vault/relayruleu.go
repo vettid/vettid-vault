@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -175,7 +176,14 @@ func (m *Manager) ruleU(s *Session, in *envelope.Inner) error {
 		passed = append(passed, l.Old)
 	}
 	old := p.Relay
-	if m.followRelayLinks(p, links, u.Relay) != nil {
+	var signer []byte
+	if s.epoch != nil {
+		id := s.epoch.ID()
+		if e := p.epochMeta(id[:]); e != nil {
+			signer = e.Signer
+		}
+	}
+	if m.followRelayLinks(p, links, u.Relay, signer) != nil {
 		m.refusePeerKey(p, "relay_unlinked", now) // cannot happen after the checks above
 		return nil
 	}
@@ -367,9 +375,9 @@ func (m *Manager) rk5Stops(p *Peer, ep []byte) bool {
 // refusal where applyIDLinks would refuse (the same reasons): the leading
 // links already followed are skipped; the rest must start at p's current
 // ik (rejected_ik for a rejected ik, unexpected for an ancestor, unknown_ik
-// otherwise), resolve (bad_rotation: audited, not drop.peer_key) and move
-// to no ancestor or rejected ik (ik_rollback). "-" is a suspended record.
-// No links: p's current ik.
+// otherwise), resolve (bad_rotation: audited, not drop.peer_key), and
+// reach no rejected ik nor come back to a key the chain has left
+// (ik_rollback). "-" is a suspended record. No links: p's current ik.
 func (p *Peer) rotsOutcome(rots []*handshake.Rotation) (ik []byte, reason string) {
 	if p.suspended() {
 		return nil, "-"
@@ -395,10 +403,8 @@ func (p *Peer) rotsOutcome(rots []*handshake.Rotation) (ik []byte, reason string
 	if err != nil {
 		return nil, "bad_rotation"
 	}
-	for _, r := range app {
-		if p.ancestor(r.NewIK) || p.rejected(r.NewIK) {
-			return nil, "ik_rollback"
-		}
+	if p.linksGoBack(app) || slices.ContainsFunc(app, func(r *handshake.Rotation) bool { return p.rejected(r.NewIK) }) {
+		return nil, "ik_rollback"
 	}
 	return end, ""
 }

@@ -36,7 +36,7 @@ func (f *r29Fx) rkFollow() {
 	k, k2 := f.m(1).keys.relay, rkKey(0xa7)
 	f.do(0, func(m *Manager, p *Peer) {
 		m.relayAt, m.msgID = f.clk, rkCut
-		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, k, k2)}, rkAddr(k2)); err != nil {
+		if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(f.t, k, k2)}, rkAddr(k2), nil); err != nil {
 			f.t.Fatal(err)
 		}
 	})
@@ -320,7 +320,7 @@ func rkTokenAfterCutoff(t *testing.T, destroyed bool) (*devFixture, *Peer, strin
 	now := time.Now()
 	d.m.mu.Lock()
 	d.m.relayAt, d.m.msgID = now, "m-cut"
-	if err := d.m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k2)}, rkAddr(k2)); err != nil {
+	if err := d.m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k, k2)}, rkAddr(k2), nil); err != nil {
 		t.Fatal(err)
 	}
 	p.Heard, p.PeerFeatures = false, nil

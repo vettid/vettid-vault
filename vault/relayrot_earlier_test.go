@@ -58,7 +58,7 @@ func TestRelayFollowRecordsEarlierKeysAndCutoffs(t *testing.T) {
 	at := testNow().UTC()
 	m.relayAt, m.msgID = at, "m-0100"
 	l1, l2 := rkLink(t, k0, k1), rkLink(t, k1, k2)
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{l1, l2}, rkAddr(k2)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{l1, l2}, rkAddr(k2), nil); err != nil {
 		t.Fatal(err)
 	}
 	if !suite.EqualPublic(p.Relay.PK, rkPub(k2)) || p.Relay.Mailbox != relayauth.MailboxID(rkPub(k2)) {
@@ -120,15 +120,15 @@ func TestRelayFollowRefusesChainsNotFromTheKeyOnRecord(t *testing.T) {
 		"a bad signature":            {[]*handshake.RelayLink{rkLink(t, k0, k1), bad}, k2},
 		"no links":                   {nil, k1},
 	} {
-		if err := m.followRelayLinks(p, c.links, rkAddr(c.to)); err == nil || len(p.EarlierRelays) != 0 || !suite.EqualPublic(p.Relay.PK, rkPub(k0)) {
+		if err := m.followRelayLinks(p, c.links, rkAddr(c.to), nil); err == nil || len(p.EarlierRelays) != 0 || !suite.EqualPublic(p.Relay.PK, rkPub(k0)) {
 			t.Fatalf("%s: followed", name)
 		}
 	}
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 		t.Fatal(err)
 	}
 	// Back to k0, which the vault followed the peer away from.
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k1, k0)}, rkAddr(k0)); err == nil || !suite.EqualPublic(p.Relay.PK, rkPub(k1)) {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k1, k0)}, rkAddr(k0), nil); err == nil || !suite.EqualPublic(p.Relay.PK, rkPub(k1)) {
 		t.Fatal("followed back to an earlier key")
 	}
 }
@@ -174,7 +174,7 @@ func TestRelayEarlierKeyKeptWhileATokenCanDeposit(t *testing.T) {
 	m.st.Issued = append(m.st.Issued, IssuedToken{JTI: "t0", Kind: TokStanding, Sub: relayauth.EncodeKey(rkPub(k0)), PeerID: p.ID,
 		Exp: now.Add(10 * 24 * time.Hour)})
 	m.relayAt, m.msgID = now, "m-1"
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 		t.Fatal(err)
 	}
 	p.RelaySeen = []json.RawMessage{rkLink(t, k0, kz).Marshal()} // as if seen before the follow
@@ -258,7 +258,7 @@ func TestRelayFollowedLinkLeavesTheSeenLinks(t *testing.T) {
 		t.Fatal("setup: not seen")
 	}
 	m.relayAt, m.msgID = testNow(), "m-1"
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{l01}, rkAddr(k1)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{l01}, rkAddr(k1), nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(p.RelaySeen) != 0 {
@@ -289,7 +289,7 @@ func TestRelayEarlierKeysPrunedFromTheOldestEnd(t *testing.T) {
 	// k0's token lasts 5 days, k1 never had one, k2's lasts 10 days.
 	m.st.Issued = append(m.st.Issued, tok(k0, 5*24*time.Hour), tok(k2, 10*24*time.Hour))
 	m.relayAt, m.msgID = now, "m-1"
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1), rkLink(t, k1, k2), rkLink(t, k2, k3)}, rkAddr(k3)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1), rkLink(t, k1, k2), rkLink(t, k2, k3)}, rkAddr(k3), nil); err != nil {
 		t.Fatal(err)
 	}
 	m.pruneEarlierRelays(now.Add(24 * time.Hour))
@@ -334,7 +334,7 @@ func TestRelayEarlierKeyKeptForAHandshakesToken(t *testing.T) {
 				m.st.Awaiting["a"] = &AwaitingHS{PeerID: p.ID, Issued: ts}
 			}
 			m.relayAt, m.msgID = now, "m-1"
-			if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+			if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 				t.Fatal(err)
 			}
 			m.pruneEarlierRelays(now.Add(24 * time.Hour))
@@ -365,7 +365,7 @@ func TestRelayEarlierKeyRevokedTokensDoNotKeepIt(t *testing.T) {
 		IssuedToken{JTI: "t1", Kind: TokReconnect, Sub: sub, PeerID: p.ID, Exp: now.Add(300 * 24 * time.Hour), Denied: true})
 	p.Pending = &PendingEpoch{Issued: []IssuedToken{{JTI: "t1", Kind: TokReconnect, Sub: sub, PeerID: p.ID, Exp: now.Add(300 * 24 * time.Hour)}}}
 	m.relayAt, m.msgID = now, "m-1"
-	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1)); err != nil {
+	if err := m.followRelayLinks(p, []*handshake.RelayLink{rkLink(t, k0, k1)}, rkAddr(k1), nil); err != nil {
 		t.Fatal(err)
 	}
 	m.pruneEarlierRelays(now.Add(time.Hour))

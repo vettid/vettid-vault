@@ -542,12 +542,16 @@ func TestKeepaliveCountsFromTheUnlockDuringAHold(t *testing.T) {
 	}
 }
 
-// An offer held back for its order during a relay-key rotation and handled
-// after its exp (the vault judges a durable message's exp at its batch's
-// start, GC #30845; the handler runs later in the batch): it arrives dead. It does not ring, records no call and no missed call, and does not
-// take part in glare with the member's own call to that connection. An
-// offer handled as collected is unchanged: one whose exp is now still rings.
-func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {
+// §10.10 "Ring timer" (0.101.12): an offer held back for its order during a
+// relay-key rotation, alive at the start of its first collect and expired
+// when handled, rings nothing and sends nothing; it is recorded as one
+// missed call, ended timeout, not counted toward the unanswered-call
+// limits. Glare is judged as for a dead offer, with no effect: where the
+// offer would win, the member's own ringing call keeps ringing; where the
+// member's call has the lower call_id, the offer is dropped
+// (drop.call_glare), with no record and no missed call. An offer handled as
+// collected is unchanged: one whose exp is now still rings.
+func TestAnOfferExpiredInTheHoldIsAMissedCall(t *testing.T) {
 	a, b := newSide("cB"), newSide("cA")
 	link(a, b)
 	lo, hi := newCallID("dead"), newCallID("dead")
@@ -568,29 +572,91 @@ func TestAnOfferHandledAfterItsExpArrivesDead(t *testing.T) {
 	b.h.HeldFrom = t0
 	late := offLo.Opt.Exp.Add(time.Second)
 	featuretest.CallExp(b.f, b.h, late, offLo.Opt.Exp, "connection:cA", "call.offer", string(offLo.Body))
-	if _, ok := b.f.Get(lo); ok {
-		t.Fatal("a dead offer was recorded as a call")
+	if c, ok := b.f.Get(lo); !ok || c.State != StateEnded || c.Reason != "timeout" {
+		t.Fatalf("an offer expired in the hold: %+v %v, want ended timeout", c, ok)
 	}
 	if c, _ := b.f.Get(hi); c.State != StateRinging {
-		t.Fatalf("a dead offer took part in glare: b's own call %+v", c)
+		t.Fatalf("an offer expired in the hold ended the member's own call: %+v", c)
 	}
 	if len(b.h.Sent) != 0 || b.h.HasActivity("drop.call_glare") {
-		t.Fatalf("a dead offer sent %+v", b.h.Sent)
+		t.Fatalf("an offer expired in the hold sent %+v", b.h.Sent)
+	}
+	if n := missedCount(b); n != 1 {
+		t.Fatalf("%d missed calls from an offer expired in the hold, want 1", n)
+	}
+	if n := len(b.f.unanswered["cA"]); n != 0 {
+		t.Fatalf("an offer expired in the hold counted toward the limits: %d", n)
 	}
 	tickAt(b, late.Add(OfferTTL))
-	if n := missedCount(b); n != 0 {
-		t.Fatalf("%d missed calls from a dead offer", n)
+	if n := missedCount(b); n != 1 {
+		t.Fatalf("%d missed calls after the ring timer, want still 1", n)
+	}
+
+	// The member's own call has the lower call_id: the offer is dropped as
+	// glare drops a dead one, with no record.
+	a2, b2 := newSide("cB"), newSide("cA")
+	link(a2, b2)
+	lo2, hi2 := newCallID("dead"), newCallID("dead")
+	sk1, _ := callwire.NewOfferKey()
+	sk2, _ := callwire.NewOfferKey()
+	if r := featuretest.Call(a2.f, a2.h, t0, "app", "call.start", startBodyID("cB", hi2, sk1.Public().Bytes())); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	// The member's own call, still ringing when the held offer is handled.
+	if r := featuretest.Call(b2.f, b2.h, t0.Add(30*time.Second), "app", "call.start", startBodyID("cA", lo2, sk2.Public().Bytes())); !r.OK() {
+		t.Fatal(r.Code)
+	}
+	offHi := a2.sent(t, "cB", "call.offer")
+	b2.h.Reset()
+	b2.h.HeldFrom = t0
+	featuretest.CallExp(b2.f, b2.h, offHi.Opt.Exp.Add(time.Second), offHi.Opt.Exp, "connection:cA", "call.offer", string(offHi.Body))
+	if c, ok := b2.f.Get(hi2); ok || !b2.h.HasActivity("drop.call_glare") || missedCount(b2) != 0 {
+		t.Fatalf("an expired held offer the member's own call wins against: %+v %v, glare %v, %d missed, %+v", c, ok, b2.h.HasActivity("drop.call_glare"), missedCount(b2), b2.h.Activities)
+	}
+	if c, _ := b2.f.Get(lo2); c.State != StateRinging {
+		t.Fatalf("the member's own call: %+v", c)
 	}
 
 	// A batch that starts before the offer's exp whose handler runs after it
-	// (HandledAt): dead too.
+	// (HandledAt): a missed call too.
 	d := newSide("cA")
 	d.h.HeldFrom, d.h.Clock = t0, t0.Add(time.Minute)
 	skd, _ := callwire.NewOfferKey()
 	idd := "01JB2Z6V9K3M4N5P6Q7R8S9T0C"
 	featuretest.CallExp(d.f, d.h, t0.Add(10*time.Second), t0.Add(30*time.Second), "connection:cA", "call.offer", peerOffer("cA", idd, "audio", skd.Public().Bytes()))
-	if _, ok := d.f.Get(idd); ok {
-		t.Fatal("an offer handled after its exp, in a batch that began before it, was recorded")
+	if c, ok := d.f.Get(idd); !ok || c.Reason != "timeout" || missedCount(d) != 1 {
+		t.Fatalf("an offer handled after its exp, in a batch that began before it: %+v %v", c, ok)
+	}
+
+	// A held vault (§3.6.3): unavailable. A take-back mark names it (§8.4):
+	// hangup. Past the unanswered-call limit: recorded as any offer then
+	// (unavailable, drop.call_rate), still not counted.
+	for _, v := range []struct{ name, reason string }{{"held vault", "unavailable"}, {"taken back", "hangup"}, {"past the limit", "unavailable"}} {
+		e := newSide("cA")
+		ske, _ := callwire.NewOfferKey()
+		id := newCallID("dead")
+		switch v.name {
+		case "held vault":
+			e.h.Hold = vault.OwnerCheckHeld
+		case "taken back":
+			e.h.MarkTakenBack("cA", "call.end", id, t0)
+		case "past the limit":
+			e.f.unanswered["cA"] = []time.Time{t0, t0, t0}
+		}
+		e.h.HeldFrom = t0
+		featuretest.CallExp(e.f, e.h, t0.Add(40*time.Second), t0.Add(30*time.Second), "connection:cA", "call.offer", peerOffer("cA", id, "audio", ske.Public().Bytes()))
+		if c, ok := e.f.Get(id); !ok || c.State != StateEnded || c.Reason != v.reason {
+			t.Fatalf("%s: %+v %v, want ended %s", v.name, c, ok, v.reason)
+		}
+		if missedCount(e) != 1 || len(e.h.Sent) != 0 {
+			t.Fatalf("%s: %d missed calls, sent %+v", v.name, missedCount(e), e.h.Sent)
+		}
+		if v.name == "past the limit" && (!e.h.HasActivity("drop.call_rate") || len(e.f.unanswered["cA"]) != 3) {
+			t.Fatalf("past the limit: rate audited %v, %d counted", e.h.HasActivity("drop.call_rate"), len(e.f.unanswered["cA"]))
+		}
+		if v.name != "past the limit" && len(e.f.unanswered["cA"]) != 0 {
+			t.Fatalf("%s: counted toward the limits", v.name)
+		}
 	}
 
 	// Not held: an offer whose exp is its handling time rings, as before.

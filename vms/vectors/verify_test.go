@@ -521,6 +521,7 @@ func checkVectors(t *testing.T, dir string) {
 		check func(*testing.T, string)
 	}{
 		{"rekey.json", checkRekeyVectors},
+		{"rekey_rotations.json", checkRekeyRotationsVectors},
 		{"handshake_desktop.json", checkDesktopVectors},
 		{"relay.json", checkRelayVectors},
 		{"relay_rotate.json", checkRelayRotateVectors},

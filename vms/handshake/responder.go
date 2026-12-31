@@ -396,6 +396,14 @@ func (r *Responder) CollectSender() ed25519.PublicKey {
 	return append(ed25519.PublicKey(nil), r.sender...)
 }
 
+// PinnedIK is the initiator's ik this answer is pinned to: the key the
+// hs.fin's sig_I must verify under.
+func (r *Responder) PinnedIK() ed25519.PublicKey {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append(ed25519.PublicKey(nil), r.verifyIK...)
+}
+
 // Abort destroys the pending state.
 func (r *Responder) Abort() {
 	r.mu.Lock()

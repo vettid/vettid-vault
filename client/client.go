@@ -465,17 +465,28 @@ func open(cfg Config, st *State) (*Device, error) {
 			return nil, err
 		}
 	}
-	for _, a := range st.Awaiting {
+	stale := false
+	for i, a := range st.Awaiting {
+		if st.Vault == nil || !bytes.Equal(a.VerifyIK, st.Vault.IK) {
+			// H5 (§3.4.1 "A device or agent and its vault's links"): an
+			// answer pinned to an ik that is no longer the vault's, as a
+			// state saved before the drop could hold, is not taken up.
+			stale = true
+			continue
+		}
 		r, err := handshake.RestoreResponder(a)
 		if err != nil {
 			return nil, err
 		}
 		d.awaiting = append(d.awaiting, r)
 		since := cfg.Now()
-		if i := len(d.awaiting) - 1; i < len(st.AwaitingSince) {
+		if i < len(st.AwaitingSince) {
 			since = st.AwaitingSince[i]
 		}
 		d.awaitingSince = append(d.awaitingSince, since)
+	}
+	if stale {
+		d.exportAwaiting()
 	}
 	return d, nil
 }
@@ -683,6 +694,14 @@ func (d *Device) heldFromVault(tok string) (time.Time, error) {
 }
 
 func (d *Device) setVaultFromPrincipal(pr handshake.Principal) {
+	// A new vault record: no answer to the one it replaces stays waiting,
+	// nor its hs.resp in the outbox (H5, as at an ik change).
+	for _, r := range d.awaiting {
+		r.Abort()
+	}
+	d.awaiting, d.awaitingSince = nil, nil
+	d.exportAwaiting()
+	d.removeOutbox(func(o OutboxEntry) bool { return o.Kind == "hs.resp" })
 	d.dropVaultLocked()
 	d.st.Vault = &VaultRecord{IK: pr.IK, KEM: pr.KEM.Bytes(), RelayURL: pr.Relay.URL, Mailbox: pr.Relay.Mailbox, RelayPK: pr.Relay.PK}
 }
@@ -2614,9 +2633,23 @@ func (d *Device) handleRekey(ctx context.Context, raw []byte, in *envelope.Inner
 		return
 	}
 	v := d.st.Vault
+	links := pi.Init().Rotations
+	known := d.knownFor(links)
+	if len(links) > 0 {
+		// §3.4.1 Table B (ik_rollback): links that return to a key the
+		// vault left refuse the hs.init before it is answered, as
+		// followLinks would refuse to follow them.
+		if _, _, n, err := handshake.ResolveChainKnown(v.IK, known, links); err == nil && goesBack(v.IK, known, links[n:]) {
+			if testRekeyRefusedHook != nil {
+				testRekeyRefusedHook(pi)
+			}
+			pi.Discard()
+			return
+		}
+	}
 	resp, env, err := pi.Respond(handshake.ResponderConfig{
 		Identity: d.ik, Policy: d.policy(), PinnedSuite: v.Suite, CollectSender: sender,
-		RecordRelayKey: v.RelayPK, KnownInitiatorIK: v.IK, KnownInitiatorChain: d.knownFor(pi.Init().Rotations), Now: now, Features: Features(),
+		RecordRelayKey: v.RelayPK, KnownInitiatorIK: v.IK, KnownInitiatorChain: known, Now: now, Features: Features(),
 	})
 	if err != nil {
 		if testRekeyRefusedHook != nil {
@@ -2780,6 +2813,32 @@ func (d *Device) followLinks(links []*handshake.Rotation) {
 	for _, r := range links[n:] {
 		v.Chain = append(v.Chain, r.Marshal())
 	}
+	d.dropAnswersPinnedElsewhere(final)
+}
+
+// dropAnswersPinnedElsewhere is H5 for a device (§3.4.1 "A device or
+// agent and its vault's links"): in the write that changes the vault's
+// ik, every answer awaiting hs.fin pinned to another ik is dropped, with
+// its hs.resp if it waits in the outbox. Its hs.fin could otherwise move
+// the device to an epoch an old copy of the vault made. An answer that
+// pins ik stays: a rekey whose links made the change answers under it.
+// Every hs.resp still in the outbox goes: each answers an hs.init judged
+// before the change, so it is pinned to an earlier ik (the vault's ik
+// never returns to a key it left, goesBack), and the answer that made the
+// change is queued only after this.
+func (d *Device) dropAnswersPinnedElsewhere(ik []byte) {
+	dropped := false
+	for i := len(d.awaiting) - 1; i >= 0; i-- {
+		if !bytes.Equal(d.awaiting[i].PinnedIK(), ik) {
+			d.awaiting[i].Abort()
+			d.removeAwaiting(i)
+			dropped = true
+		}
+	}
+	if dropped {
+		d.exportAwaiting()
+	}
+	d.removeOutbox(func(o OutboxEntry) bool { return o.Kind == "hs.resp" })
 }
 
 // goesBack reports whether links, followed from ik after the followed

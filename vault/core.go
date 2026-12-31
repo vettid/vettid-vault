@@ -632,6 +632,66 @@ func (m *Manager) hTokenIssued(_ context.Context, s *Session, in *envelope.Inner
 // RenewEvery bounds a connection's refreshes near its token's end (§7.2).
 const RenewEvery = peerwire.RenewEvery
 
+// DeviceRenewLate is how often a device's refresh is answered in its
+// token's last hour and after its end (§7.2, 0.101.14).
+const DeviceRenewLate = 10 * time.Minute
+
+// deviceRenewKey is a device's entry in Renewed for its refreshes, apart
+// from the one rule U's answer to its update uses (its id).
+func deviceRenewKey(id string) string { return "refresh/" + id }
+
+// deviceRefreshEvery is how often a device's (or agent's) refresh is
+// answered (§7.2, 0.101.14), judged by the standing token it came under
+// (its collect jti), so that a fresh one it has not collected does not lift
+// the bound; a jti the vault no longer has (pruned once ended) as one past
+// its end; with no jti, or a jti of another kind or peer, by the one it
+// holds (DepositJTI), else the latest issued. Not
+// bounded (false) while that token has HolderRefreshBelow or more left,
+// or with none issued; RenewEvery while more than RenewEvery is left;
+// DeviceRenewLate in its last hour and after its end. With m.mu held.
+func (m *Manager) deviceRefreshEvery(p *Peer, now time.Time) (time.Duration, bool) {
+	var t *IssuedToken
+	known := false
+	for i := range m.st.Issued {
+		x := &m.st.Issued[i]
+		if m.msgJTI == "" || x.JTI != m.msgJTI {
+			continue
+		}
+		known = true
+		if x.PeerID == p.ID && x.Kind == TokStanding {
+			t = x
+		}
+		break
+	}
+	if m.msgJTI != "" && !known {
+		// A jti the vault no longer has: a token of its it pruned, once
+		// ended (or denied and confirmed). Judged as one past its end.
+		return DeviceRenewLate, true
+	}
+	if t == nil && p.DepositJTI != "" {
+		for i := range m.st.Issued {
+			if x := &m.st.Issued[i]; x.JTI == p.DepositJTI && x.PeerID == p.ID && x.Kind == TokStanding && !x.Denied {
+				t = x
+				break
+			}
+		}
+	}
+	if t == nil {
+		t = m.latestIssued(p.ID, TokStanding)
+	}
+	if t == nil {
+		return 0, false // none issued: nothing to judge by
+	}
+	switch left := t.Exp.Sub(now); {
+	case left >= HolderRefreshBelow:
+		return 0, false
+	case left > RenewEvery:
+		return RenewEvery, true
+	default:
+		return DeviceRenewLate, true
+	}
+}
+
 func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner) (json.RawMessage, error) {
 	// §7.2 (0.32.0, release A): a connection whose standing token still
 	// has HolderRefreshBelow or more left asks after quota_exceeded. It is
@@ -660,6 +720,19 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 			return nil, tooSoon(t.Add(RenewEvery))
 		}
 		m.st.attach().Renewed[s.peer.ID] = s.now
+		m.dirty = true
+	} else if every, ok := m.deviceRefreshEvery(s.peer, s.now); ok {
+		// A device's (or agent's) refresh near its token's end (§7.2,
+		// 0.101.14): one an hour, one in 10 minutes in the token's last
+		// hour and after its end, counted when the vault handles them, so
+		// that refreshes piled up while it was locked bring one fresh
+		// token, and a lost answer is answered again in time. Its own
+		// entry, apart from rule U's answer (ruleUDuplicate).
+		key := deviceRenewKey(s.peer.ID)
+		if t, ok := m.st.attach().Renewed[key]; ok && s.now.Sub(t) < every {
+			return nil, tooSoon(t.Add(every))
+		}
+		m.st.attach().Renewed[key] = s.now
 		m.dirty = true
 	}
 	m.mintStrict = true

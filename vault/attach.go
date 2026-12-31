@@ -87,7 +87,8 @@ type AttachState struct {
 	// standing token after quota_exceeded (§7.2).
 	Refreshed map[string]time.Time `json:"refreshed,omitempty"`
 	// Renewed is when each connection last got a refresh near its token's
-	// end: at most one an hour (§7.2, owner decision of 2026-10-15).
+	// end: at most one an hour (§7.2, owner decision of 2026-10-15); and,
+	// under deviceRenewKey, each device (0.101.14).
 	Renewed map[string]time.Time `json:"renewed,omitempty"`
 	// Gone are outgoing attachments the member deleted, until their
 	// missing_window ends: a missing for one is answered withdrawn

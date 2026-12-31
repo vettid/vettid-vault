@@ -1017,6 +1017,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 			in, ep, err := kr.Open(env, now)
 			if err == nil {
 				defer wipeInner(in) // handled: nothing keeps its body (dispatch copies what it keeps)
+				m.noteDepositJTI(p, msg.JTI, now)
 				return m.dispatch(ctx, p, in, ep, msg.Payload, sender, now)
 			}
 			if !errors.Is(err, envelope.ErrKid) {

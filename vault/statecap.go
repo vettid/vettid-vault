@@ -342,8 +342,9 @@ var errIssuedFull = errors.New("vault: token records full")
 // denied ones whose denial the relay has (none queued or owed), are
 // dropped; past the cap the oldest live one is denied, never one §6.3.1
 // protects (of an open handshake, of the newest handshake, the newest
-// re-mint). Only a peer's own refresh (mintStrict) is refused when nothing
-// can be denied. With m.mu held.
+// re-mint), nor the one the peer last deposited under (DepositJTI), which
+// it holds; the next oldest goes instead. Only a peer's own refresh
+// (mintStrict) is refused when nothing can be denied. With m.mu held.
 func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.Time) bool {
 	pending := map[string]bool{}
 	for _, e := range m.st.Outbox {
@@ -402,10 +403,62 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 		if i == newestHS || i == newestRemint || open[t.JTI] {
 			continue // §6.3.1 protects it
 		}
+		if t.JTI == p.DepositJTI {
+			continue // the one the peer holds: its next deposit would be refused token_revoked
+		}
 		m.denyJTI(t.JTI, now)
 		n--
 	}
-	return n < MaxIssuedPerKind || !m.mintStrict
+	if n < MaxIssuedPerKind {
+		return true
+	}
+	if !m.mintStrict {
+		// Every record left is protected (§6.3.1's three and the one the
+		// peer holds): a path that must mint (a re-mint, a handshake's
+		// token, rule U's answer) goes over the cap, told by an audit. It
+		// ends by itself: the next mint finds an unprotected one once the
+		// open handshake ends or the peer deposits under a newer token.
+		m.audit(now, "issued_over_cap", p.ID)
+	}
+	return !m.mintStrict
+}
+
+// noteDepositJTI records jti as the standing token p holds (DepositJTI)
+// when it is a standing token the vault issued p, and newer than the one
+// recorded by §7.2's order (a later exp, then a later place in the
+// registry): a late deposit under an older token does not move it back.
+// A recorded one that was denied, ended or is gone holds nothing, and any
+// deposit under one of p's standing tokens replaces it. With m.mu held.
+func (m *Manager) noteDepositJTI(p *Peer, jti string, now time.Time) {
+	if p == nil || jti == "" || jti == p.DepositJTI {
+		return
+	}
+	cur, prev := -1, -1
+	for i := range m.st.Issued {
+		t := &m.st.Issued[i]
+		if t.PeerID != p.ID || t.Kind != TokStanding {
+			continue
+		}
+		switch t.JTI {
+		case jti:
+			cur = i
+		case p.DepositJTI:
+			if !t.Denied && now.Before(t.Exp) {
+				prev = i
+			}
+		}
+	}
+	if cur < 0 {
+		return
+	}
+	if prev >= 0 {
+		c, q := m.st.Issued[cur], m.st.Issued[prev]
+		if c.Exp.Before(q.Exp) || c.Exp.Equal(q.Exp) && cur < prev {
+			return // older than the one it holds
+		}
+	}
+	p.DepositJTI = jti
+	m.dirty = true
 }
 
 // withdrawTypes are the member's withdrawals and a deletion's removal

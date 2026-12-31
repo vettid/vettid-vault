@@ -193,3 +193,85 @@ func TestDropAnswersPinnedElsewhereOutbox(t *testing.T) {
 		t.Fatalf("outbox after the drop: %v, want [b d e]", got)
 	}
 }
+
+// §3.4.1 Table B (ik_rollback): a rekey whose links return to a key the
+// vault left (keys.json-like vault ik -> key 1 -> back to the vault ik) is
+// refused before it is answered: no hs.resp, no answer awaiting hs.fin,
+// and the vault's ik stays.
+func TestRekeyBackToALeftKeyIsRefused(t *testing.T) {
+	_, v, d := pair(t)
+	ctx := context.Background()
+	ik1, _, l1 := newVaultKeys(t, v)
+	back, err := handshake.NewRotation(ik1, v.ik, v.kem.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := append([]byte(nil), d.st.Vault.IK...)
+	v.rekey = rekeyWith(t, v, []*handshake.Rotation{l1, back}) // from.ik: the vault's ik again
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	v.process()
+	if v.rekeyResps != 0 || v.droppedResps != 0 || len(d.awaiting) != 0 {
+		t.Fatalf("a rekey returning to a left key was answered (%d answers, %d awaiting)", v.rekeyResps+v.droppedResps, len(d.awaiting))
+	}
+	if !bytes.Equal(d.st.Vault.IK, before) {
+		t.Fatal("the vault's ik moved")
+	}
+}
+
+// H5 at a new vault record (setVaultFromPrincipal, a pairing again): no
+// answer to the record it replaces stays waiting, nor its queued hs.resp.
+func TestReplacedVaultRecordDropsAnswers(t *testing.T) {
+	_, v, d := pair(t)
+	v.startRekey()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.awaiting) != 1 {
+		t.Fatalf("setup: %d answers awaiting", len(d.awaiting))
+	}
+	d.mu.Lock()
+	d.st.Outbox = append(d.st.Outbox, OutboxEntry{Kind: "hs.resp", Payload: []byte("x"), Created: time.Now()})
+	d.setVaultFromPrincipal(handshake.Principal{IK: v.ik.Public().(ed25519.PublicKey), KEM: v.kem.Public(), Relay: v.addr()})
+	n, stored, queued := len(d.awaiting), len(d.st.Awaiting), 0
+	for _, o := range d.st.Outbox {
+		if o.Kind == "hs.resp" {
+			queued++
+		}
+	}
+	d.mu.Unlock()
+	if n != 0 || stored != 0 || queued != 0 {
+		t.Fatalf("after a new vault record: %d answers, %d stored, %d hs.resp queued", n, stored, queued)
+	}
+}
+
+// At load, an answer pinned to an ik that is no longer the vault's (a
+// state saved before the drop) is not taken up; one pinned to it is.
+func TestLoadDropsAnswersPinnedElsewhere(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		r, v, d := pair(t)
+		v.startRekey()
+		if err := d.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if stale {
+			ik, _, _ := newVaultKeys(t, v)
+			d.mu.Lock()
+			d.st.Vault.IK = ik.Public().(ed25519.PublicKey) // moved without the drop
+			d.mu.Unlock()
+		}
+		saved, err := d.Save()
+		if err != nil {
+			t.Fatal(err)
+		}
+		d2 := reload(t, r, saved, nil)
+		want := 1
+		if stale {
+			want = 0
+		}
+		if len(d2.awaiting) != want || len(d2.st.Awaiting) != want {
+			t.Fatalf("stale=%v: %d answers after load (%d stored), want %d", stale, len(d2.awaiting), len(d2.st.Awaiting), want)
+		}
+	}
+}

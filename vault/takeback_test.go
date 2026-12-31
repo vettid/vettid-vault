@@ -189,13 +189,13 @@ func TestTakeBackMarksPerType(t *testing.T) {
 }
 
 // §8.4: a mark lives as long as what it names can still come alive, with
-// the 13 minutes' margin: 16 days 13 min; a challenge 24 h 13 min; an
-// offer 14 min 30 s. Past it, nothing is
+// the 15 minutes' margin: 16 days 15 min; a challenge 24 h 15 min; an
+// offer 16 min 30 s. Past it, nothing is
 // taken back, and the next mark prunes it.
 func TestTakeBackMarkLives(t *testing.T) {
-	for typ, want := range map[string]time.Duration{"data.revoked": 16*24*time.Hour + 13*time.Minute, "location.stopped": 16*24*time.Hour + 13*time.Minute,
-		"intro.closed": 16*24*time.Hour + 13*time.Minute, "connection.authenticate.withdraw": 24*time.Hour + 13*time.Minute,
-		"call.end": 14*time.Minute + 30*time.Second} {
+	for typ, want := range map[string]time.Duration{"data.revoked": 16*24*time.Hour + 15*time.Minute, "location.stopped": 16*24*time.Hour + 15*time.Minute,
+		"intro.closed": 16*24*time.Hour + 15*time.Minute, "connection.authenticate.withdraw": 24*time.Hour + 15*time.Minute,
+		"call.end": 16*time.Minute + 30*time.Second} {
 		if got := TakenBackFor(typ); got != want {
 			t.Errorf("%s lives %v, want %v", typ, got, want)
 		}
@@ -208,20 +208,20 @@ func TestTakeBackMarkLives(t *testing.T) {
 	t0 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	d.m.markTakenBack(p, "call.end", tbU("call1"), t0)
 	d.m.markTakenBack(p, "data.revoked", tbU("g1"), t0)
-	if !h.TakenBack("c1", "call.end", tbU("call1"), t0.Add(14*time.Minute+29*time.Second)) {
-		t.Error("an offer's mark gone before 14 min 30 s")
+	if !h.TakenBack("c1", "call.end", tbU("call1"), t0.Add(16*time.Minute+29*time.Second)) {
+		t.Error("an offer's mark gone before 16 min 30 s")
 	}
-	if h.TakenBack("c1", "call.end", tbU("call1"), t0.Add(14*time.Minute+30*time.Second)) {
-		t.Error("an offer's mark past 14 min 30 s")
+	if h.TakenBack("c1", "call.end", tbU("call1"), t0.Add(16*time.Minute+30*time.Second)) {
+		t.Error("an offer's mark past 16 min 30 s")
 	}
-	g := 16*24*time.Hour + 13*time.Minute
+	g := 16*24*time.Hour + 15*time.Minute
 	if !h.TakenBack("c1", "data.revoked", tbU("g1"), t0.Add(g-time.Second)) || h.TakenBack("c1", "data.revoked", tbU("g1"), t0.Add(g)) {
-		t.Error("a grant's mark does not live 16 days 13 min")
+		t.Error("a grant's mark does not live 16 days 15 min")
 	}
 	if h.TakenBack("c1", "location.stopped", tbU("g1"), t0) {
 		t.Error("a mark of one type took back another's")
 	}
-	d.m.markTakenBack(p, "data.revoked", tbU("g2"), t0.Add(15*time.Minute))
+	d.m.markTakenBack(p, "data.revoked", tbU("g2"), t0.Add(17*time.Minute))
 	if len(p.TakenBack) != 2 {
 		t.Fatalf("the offer's mark not pruned: %+v", p.TakenBack)
 	}

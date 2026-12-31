@@ -405,9 +405,12 @@ type multiCollector struct {
 	// false for a key the vault knows for no one, a sender of its own. It
 	// takes the vault's lock; nil: every key is a known sender of its own.
 	senderOf func(key string) (id string, known bool)
-	from     map[string]*collectPart
-	now      func() time.Time
-	idle     time.Duration // the wait of a round with no long-poll
+	// halted reports whether the vault is locked (no state to judge a
+	// release by); it takes the vault's lock. nil: never.
+	halted func() bool
+	from   map[string]*collectPart
+	now    func() time.Time
+	idle   time.Duration // the wait of a round with no long-poll
 	// vault, if set, waits it (idleWait: the held neutral answers' bound
 	// within it); nil: a plain sleep.
 	vault *Manager
@@ -512,11 +515,13 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		if p.gone {
 			continue
 		}
-		if c.limitDue(c.clock()) {
+		if c.dueNow() {
 			// §3.4.1 "When the limit acts": before each mailbox's collect.
-			// What goes is no collect's: the round is no drained one.
+			// What goes is no collect's: the round is no drained one, and
+			// the next round polls the current mailbox first, so that
+			// releases before its poll do not put it off round after round.
 			if out := c.release(); len(out) > 0 {
-				c.setPart(nil, func() { c.drainedRound = false })
+				c.setPart(nil, func() { c.drainedRound, c.currentFirst = false, true })
 				return out, nil
 			}
 		}
@@ -676,6 +681,9 @@ func (c *multiCollector) pauseIdle(ctx context.Context) ([]Message, error) {
 	d := time.Until(c.idleEnd)
 	if at, ok := c.nextLimit(); ok {
 		d = min(d, at.Sub(c.clock()))
+	}
+	if c.keptKnown() {
+		d = 0 // a message kept back whose key is known now goes at once
 	}
 	if d > 0 {
 		if err := idlePause(ctx, c.vault, d); err != nil {
@@ -963,8 +971,18 @@ func (c *multiCollector) adopt(dropped *multiCollector) {
 		c.from[h.msg.MsgID] = h.part
 		if i := c.heldIndex(h.msg.MsgID); i < 0 {
 			c.held = append(c.held, h)
-		} else if h.got.Before(c.held[i].got) {
-			c.held[i].got = h.got // a redelivery collected here first: the earlier collect counts
+		} else {
+			// A copy held here already (a redelivery collected here too): the
+			// earlier collect, the earlier ordering time and a keeping back
+			// count, so it gets no limit again and keeps its sender's order.
+			e := &c.held[i]
+			if h.got.Before(e.got) {
+				e.got = h.got
+			}
+			if h.at.Before(e.at) {
+				e.at = h.at
+			}
+			e.kept = e.kept || h.kept
 		}
 	}
 	c.mu.Unlock()
@@ -1089,6 +1107,9 @@ func (c *multiCollector) hasMain() bool {
 // as they come, a backlog of more than a batch included (its relay gives
 // each again, unacked, after its lease, and a copy is not kept twice).
 func (c *multiCollector) release() []Message {
+	if c.halted != nil && c.halted() {
+		return nil // the vault locked: nothing is judged, nothing goes
+	}
 	snd := c.resolveSenders()
 	now := c.clock()
 	c.mu.Lock()
@@ -1105,10 +1126,18 @@ func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) [
 	defer c.mu.Unlock()
 	c.sortHeld()
 	sel := make([]bool, len(c.held))
+	waitKey := map[string]bool{} // keys behind a message kept back
 	for n := range c.held {
 		h := c.held[n]
+		if waitKey[h.msg.Sender] {
+			continue
+		}
 		if h.kept && !c.proven(h) {
-			break // kept back: only its key or the proof ends it, no exception (§3.4.1 "Kept back")
+			// Kept back: only its key or the proof ends it, no exception
+			// (§3.4.1 "Kept back"); later messages under its key wait behind
+			// it, and it holds back no other sender's.
+			waitKey[h.msg.Sender] = true
+			continue
 		}
 		if limit, bounded := limitFor(h); bounded && h.at.After(limit) {
 			break
@@ -1171,7 +1200,13 @@ type idleCollector struct {
 }
 
 func (c idleCollector) Next(ctx context.Context) ([]Message, error) {
-	if err := idlePause(ctx, c.vault, c.wait); err != nil {
+	d := c.wait
+	if c.vault != nil {
+		if lw, ok := c.vault.holdLimitWait(); ok {
+			d = min(d, lw) // a dropped collector's held message: the pause ends at its limit (§3.4.1)
+		}
+	}
+	if err := idlePause(ctx, c.vault, d); err != nil {
 		return nil, err
 	}
 	return nil, nil
@@ -1252,6 +1287,11 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 			m.mu.Lock()
 			defer m.unlockOnPanic()
 			return m.holdSenderOf(key)
+		},
+		halted: func() bool {
+			m.mu.Lock()
+			defer m.unlockOnPanic()
+			return m.locked || m.st == nil
 		},
 		gone: func(mb string) {
 			m.mu.Lock()

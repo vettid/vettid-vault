@@ -922,7 +922,13 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	}
 	now := s.Now()
 	conn := s.From().ID
-	if in.Exp.IsZero() || in.Exp.Sub(now) > 2*OfferTTL {
+	// The longest lifetime is judged where its exp is: at the first collect
+	// for one held for order (§10.10, ExpAtCollect), else at its handling.
+	at := now
+	if h := s.HeldFrom(); !h.IsZero() {
+		at = h
+	}
+	if in.Exp.IsZero() || in.Exp.Sub(at) > 2*OfferTTL {
 		return errBad // offers carry exp (45 s by default)
 	}
 	// Held back for its order during a relay-key rotation (§3.4.1), alive at
@@ -964,7 +970,7 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	held := s.OwnerHeld()
 	taken := !held && s.TakenBack("call.end", of.CallID)
 	if expiredHeld {
-		f.expiredHeldOffer(s, conn, of.CallID, in.Exp, held, taken, now)
+		f.expiredHeldOffer(s, conn, of.CallID, of.Media, in.Exp, held, taken, now)
 		return nil
 	}
 	// Glare comes before the held check: a held vault has no ringing call
@@ -1050,12 +1056,12 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 // keeps ringing). It rings nothing, allocates nothing, causes no call wake
 // (its feed item wakes as any missed call's does) and sends the caller
 // nothing: the caller times out as with a locked callee.
-func (f *Feature) expiredHeldOffer(s *vault.Session, conn, id string, exp time.Time, held, taken bool, now time.Time) {
+func (f *Feature) expiredHeldOffer(s *vault.Session, conn, id, media string, exp time.Time, held, taken bool, now time.Time) {
 	if f.glareDrops(s, conn, id, now) {
 		f.dropOffer(conn, id)
 		return
 	}
-	c := &Call{ID: id, Conn: conn, Dir: DirIn, State: StateRinging, Created: now, Exp: exp}
+	c := &Call{ID: id, Conn: conn, Dir: DirIn, Media: media, State: StateRinging, Created: now, Exp: exp}
 	f.calls[id] = c
 	f.prune(now)
 	s.Record(vault.Activity{Kind: "call.incoming", ConnectionID: conn, Ref: id, Direction: DirIn, Audit: true})

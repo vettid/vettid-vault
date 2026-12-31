@@ -283,8 +283,19 @@ func (c *multiCollector) takeEarlier(id string, sameSender, known func(key strin
 	c.sortHeld()
 	var out []Message
 	rest := c.held[:0:0]
+	same := map[string]bool{} // each key judged once a call
+	sameKey := func(k string) bool {
+		v, ok := same[k]
+		if !ok {
+			v = sameSender(k)
+			same[k] = v
+		}
+		return v
+	}
 	for _, e := range c.held {
-		if heldMsgBefore(e, h) && sameSender(e.msg.Sender) && (!e.kept || known(e.msg.Sender)) {
+		// At most a batch a call: the rest is taken at the next call, in
+		// order, before the message itself is (ProcessBatch).
+		if len(out) < MaxBatch && heldMsgBefore(e, h) && sameKey(e.msg.Sender) && (!e.kept || known(e.msg.Sender)) {
 			out = append(out, e.msg)
 			c.lastGot[e.msg.MsgID] = e.got
 			c.lastHeld[e.msg.MsgID] = e
@@ -301,6 +312,9 @@ func (c *multiCollector) takeEarlier(id string, sameSender, known func(key strin
 // (§3.4.1 "Per sender"); false for a key the vault knows for no one. With
 // m.mu held.
 func (m *Manager) holdSenderOf(key string) (string, bool) {
+	if m.locked || m.st == nil {
+		return "", false // locked: no state to judge by (release() lets nothing go then, halted)
+	}
 	pk, ok := relayauth.DecodeKey(key)
 	if !ok {
 		return "", false
@@ -349,6 +363,9 @@ func (m *Manager) holdLimitWait() (time.Duration, bool) {
 	var best time.Duration
 	ok := false
 	for _, c := range cs {
+		if c.keptKnown() {
+			return 0, true // a message kept back whose key is known now goes at once
+		}
 		if at, has := c.nextLimit(); has {
 			if d := at.Sub(now); !ok || d < best {
 				best, ok = d, true
@@ -373,7 +390,7 @@ func (m *Manager) releaseByLimit(ctx context.Context) (bool, error) {
 	live, _ := m.collector.(*multiCollector)
 	m.mu.Unlock()
 	for _, c := range cs {
-		if !c.limitDue(c.clock()) {
+		if !c.dueNow() {
 			continue
 		}
 		msgs := c.release()
@@ -425,4 +442,34 @@ func (c *multiCollector) keptBefore(id string) bool {
 		}
 	}
 	return false
+}
+
+// keptKnown reports whether a message kept back has a key the vault knows
+// now: it goes at once (§3.4.1 "Kept back"), with no limit to wait for. It
+// takes the vault's lock (senderOf): never with it held.
+func (c *multiCollector) keptKnown() bool {
+	c.mu.Lock()
+	var keys []string
+	for _, h := range c.held {
+		if h.kept {
+			keys = append(keys, h.msg.Sender)
+		}
+	}
+	c.mu.Unlock()
+	if c.senderOf == nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := c.senderOf(k); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// dueNow reports whether a check of the limit lets something go now: a
+// held message's limit has passed, or one kept back has a key known now.
+// Never with the vault's lock held.
+func (c *multiCollector) dueNow() bool {
+	return c.limitDue(c.clock()) || c.keptKnown()
 }

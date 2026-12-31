@@ -572,8 +572,8 @@ func TestAnOfferExpiredInTheHoldIsAMissedCall(t *testing.T) {
 	b.h.HeldFrom = t0
 	late := offLo.Opt.Exp.Add(time.Second)
 	featuretest.CallExp(b.f, b.h, late, offLo.Opt.Exp, "connection:cA", "call.offer", string(offLo.Body))
-	if c, ok := b.f.Get(lo); !ok || c.State != StateEnded || c.Reason != "timeout" {
-		t.Fatalf("an offer expired in the hold: %+v %v, want ended timeout", c, ok)
+	if c, ok := b.f.Get(lo); !ok || c.State != StateEnded || c.Reason != "timeout" || c.Media == "" {
+		t.Fatalf("an offer expired in the hold: %+v %v, want ended timeout, with its media", c, ok)
 	}
 	if c, _ := b.f.Get(hi); c.State != StateRinging {
 		t.Fatalf("an offer expired in the hold ended the member's own call: %+v", c)
@@ -785,5 +785,20 @@ func TestTheTwelveHourBoundCountsFromTheFirstLook(t *testing.T) {
 		if c, _ := b.f.Get(id); c.State != StateEnded || c.Reason != "failed" {
 			t.Fatalf("gap %v: not ended 90 s after the first look: %+v", gap, c)
 		}
+	}
+}
+
+// An offer's longest lifetime (twice OfferTTL) is judged where its exp is:
+// for one held for order, at its first collect (§10.10, ExpAtCollect). One
+// whose exp was too far then does not pass because it waited in the hold.
+func TestAHeldOffersLifetimeIsJudgedAtItsCollect(t *testing.T) {
+	b := newSide("cA")
+	sk, _ := callwire.NewOfferKey()
+	id := newCallID("long")
+	b.h.HeldFrom = t0
+	exp := t0.Add(3 * OfferTTL)
+	featuretest.CallExp(b.f, b.h, exp.Add(-10*time.Second), exp, "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
+	if c, ok := b.f.Get(id); ok {
+		t.Fatalf("a held offer whose exp was too far at its collect was taken: %+v", c)
 	}
 }

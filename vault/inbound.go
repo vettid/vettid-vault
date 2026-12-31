@@ -265,6 +265,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration, pace *hkPace) (bool, error) {
 	deadline := time.Now().Add(d)
 	every := m.housekeepEvery()
+	limitWoke := false // the latest wait ended for a held message's limit
 	for {
 		m.mu.Lock()
 		locked, last := m.locked, m.batchedAt
@@ -285,9 +286,10 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 			// passed goes now, without a collect, before a housekeeping
 			// round; the wait goes on to the relay's deadline after it.
 			done, err := m.releaseByLimit(ctx)
-			if err != nil {
+			if err := m.roundErr(err); err != nil {
 				return false, err
 			}
+			limitWoke = !done && limitWoke // a wake for the limit that released nothing
 			if done {
 				continue
 			}
@@ -305,8 +307,16 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 			pace.end = time.Now()
 			continue
 		}
-		if lw, ok := m.holdLimitWait(); ok {
-			w = min(w, max(lw, heldPollFloor)) // the wait ends at the earliest limit
+		if lw, ok := m.holdLimitWait(); ok && lw < w {
+			// The wait ends at the earliest limit; at least heldPollFloor
+			// after a wake for it that released nothing, so that a clock
+			// read before the limit is not polled hard.
+			if limitWoke {
+				lw = max(lw, heldPollFloor)
+			}
+			w, limitWoke = lw, true
+		} else {
+			limitWoke = false
 		}
 		if ok, err := m.waitWithoutBatch(ctx, wake, w); err != nil || !ok {
 			return ok, err
@@ -391,7 +401,14 @@ func (m *Manager) housekeepRound(ctx context.Context) error {
 		rctx, cancel = context.WithTimeout(ctx, hkRoundBound)
 		defer cancel()
 	}
-	err := m.ProcessBatch(rctx, idleCollector{vault: m}, nil)
+	return m.roundErr(m.ProcessBatch(rctx, idleCollector{vault: m}, nil))
+}
+
+// roundErr is what a batch processed during Run's wait (a housekeeping
+// round, a release by the hold's limit) returns to it: another writer, a
+// crash, or a failure that left the vault locked; anything else (a write
+// refused, which keeps its backoff) lets the wait go on.
+func (m *Manager) roundErr(err error) error {
 	if err == nil || errors.Is(err, ErrLocked) {
 		return nil
 	}
@@ -1061,6 +1078,10 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	// §7.1 (0.10.3): a request token covers only the rest of a handshake
 	// that awaits approval and connection.approved.
 	if m.issuedKind(msg.JTI) == TokRequest {
+		// Never kept back (§3.4.1 "Kept back"): the relay takes a deposit on
+		// a request token only from the key the vault minted it for (its
+		// sub), a pending request's, so its key is never one the vault knows
+		// for no one.
 		return m.handleOnRequestToken(ctx, env, msg.Payload, sender, p, now)
 	}
 	// §6.6 permitted use, decided by the collect jti (RELAY-PROTOCOL 0.4.0):

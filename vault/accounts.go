@@ -127,7 +127,7 @@ var fieldAccount = map[string]Account{
 	"app_document_told": AcctContent, "app_document_pending": AcctContent, "denied_subs": AcctContent, "owed_subs": AcctContent,
 	"invites": AcctContent, "requests": AcctRequests, "deferred": AcctContent, "storage_warned": AcctOwn,
 	"storage_full_fed": AcctOwn, "storage_conv_fed": AcctOwn, "storage_conv_warned": AcctOwn,
-	"keep_marks": AcctOwn, "deposit_times": AcctOwn, "audit": AcctAudit, "settings": AcctContent,
+	"keep_marks": AcctOwn, "reserve_marks": AcctOwn, "deposit_times": AcctOwn, "audit": AcctAudit, "settings": AcctContent,
 	"blocks": AcctContent, "access_requests": AcctContent, "held": AcctContent, "pair_code_issued": AcctOwn,
 	"pair_code_seen": AcctOwn, "pair_code_attempts": AcctOwn, "transfer": AcctContent, "deleting": AcctContent,
 	"sealed_release": AcctOwn, "release_move": AcctOwn, "announced_release": AcctOwn, "account": AcctContent,

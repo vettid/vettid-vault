@@ -180,6 +180,7 @@ func (m *Manager) measureState(pt []byte) {
 	m.acct = acctState{measured: acc}
 	m.acct.unused = m.reservedUnused() + grows // §7.5: content counts each contact's whole reservation, and what can still grow
 	m.acct.grows = grows
+	m.dropReserveMarks()
 	if testAfterMeasure != nil {
 		testAfterMeasure(m, pt, err)
 	}
@@ -514,6 +515,9 @@ const (
 	// member's own app alone, so that no other sender can use up what the
 	// member needs.
 	stateAppReserve = 256 << 10
+	// stateShareReserve (0.101.15): of the shared reserve, the most one
+	// contact or agent takes past the limit (its share).
+	stateShareReserve = 256 << 10
 	// stateRequestCost bounds a stranger's pending connection request as
 	// stored, at its worst, with what it adds (its names cut to 64
 	// characters and the name it shows, a token of MaxTokenLen, 32
@@ -551,6 +555,19 @@ func (m *Manager) stateRoomReserve(peer string, n int) (ok, convFull, later bool
 	if !ok {
 		return ok, convFull, later
 	}
+	if m.shareLimited(peer) && m.pastLimit(n) {
+		if _, marked := m.st.ReserveMarks[peer]; !marked {
+			// Its first message admitted past the limit: its part now is
+			// the mark its share counts from (§7.5, 0.101.15).
+			if m.st.ReserveMarks == nil {
+				m.st.ReserveMarks = map[string]int{}
+			}
+			// Its part as measured: what this batch took before is in its
+			// share (an estimate there could only set the mark too high).
+			m.st.ReserveMarks[peer] = m.size.conn[peer]
+			m.dirty = true
+		}
+	}
 	m.size.grown += n
 	if m.size.connGrown == nil {
 		m.size.connGrown = map[string]int{}
@@ -576,7 +593,50 @@ func (m *Manager) stateRoomReservePeek(peer string, n int) (ok, convFull, later 
 	if m.size.conn[peer]+m.size.connGrown[peer]+n > q {
 		return false, true, measured
 	}
+	if m.shareLimited(peer) && m.pastLimit(n) {
+		// (0.101.15) Past the limit, a contact or an agent takes at most
+		// stateShareReserve of the shared reserve: its part's growth over
+		// its mark (its measured size at its first message admitted past
+		// the limit).
+		// Its first message past the limit is admitted within the shared
+		// reserve whatever its size (a reserve message's estimate can be
+		// past the share by itself); it sets the mark (stateRoomReserve).
+		if mark, marked := m.st.ReserveMarks[peer]; marked {
+			part := m.size.conn[peer] + m.size.connGrown[peer]
+			if part+n-mark > stateShareReserve {
+				return false, false, m.size.conn[peer]+n-mark <= stateShareReserve
+			}
+		}
+	}
 	return true, false, false
+}
+
+// shareLimited reports whether peer's use of the shared reserve is limited
+// to its share (§7.5, 0.101.15): a contact or an agent, not the member's
+// apps and desktops.
+func (m *Manager) shareLimited(peer string) bool {
+	if _, ok := m.st.Connections[peer]; ok {
+		return true
+	}
+	d := m.st.Devices[peer]
+	return d != nil && d.Kind == KindAgent
+}
+
+// pastLimit reports whether n more bytes take the state past its limit:
+// into the shared reserve.
+func (m *Manager) pastLimit(n int) bool {
+	grown := max(m.size.grown-m.size.selfMark, 0)
+	return m.stateUsed()+grown+n > m.stateLimit()
+}
+
+// dropReserveMarks drops every share's mark once the state is under its
+// limit again (§7.5, 0.101.15): the next time past it starts each share
+// afresh. At a measure.
+func (m *Manager) dropReserveMarks() {
+	if len(m.st.ReserveMarks) > 0 && m.stateUsed() <= m.stateLimit() {
+		m.st.ReserveMarks = nil
+		m.dirty = true
+	}
 }
 
 // stateUnlockHeadroom: the room the unlock's last resort leaves below the
@@ -604,6 +664,7 @@ func (m *Manager) forgetPeerMarks(id string) {
 	delete(m.st.StorageConvFed, id)
 	delete(m.st.StorageConvWarned, id)
 	delete(m.st.KeepMarks, id)
+	delete(m.st.ReserveMarks, id)  // its share's mark (0.101.15)
 	for k := range m.st.SeenInit { // its answered hs.inits' marks: a removed peer's are refused anyway
 		if strings.HasPrefix(k, pre) || strings.Contains(k, "|"+pre) {
 			delete(m.st.SeenInit, k)

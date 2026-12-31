@@ -93,6 +93,11 @@ type State struct {
 	// KeepMarks: per sender, the marks of keep requests admitted past its
 	// reserve, oldest first, at most gateKeepMarks (§7.5).
 	KeepMarks map[string][]string `json:"keep_marks,omitempty"`
+	// ReserveMarks (0.101.15, §7.5): per contact or agent, its part's size
+	// at its first message admitted past the limit; its share of the
+	// shared reserve is what its part grows over it. All go once the state
+	// is under the limit again; one goes with its sender.
+	ReserveMarks map[string]int `json:"reserve_marks,omitempty"`
 	// DepositTimes are, per inner id of a timed request (vote.cast,
 	// vote.status), the relay's times of its deposits: the msg_id the relay
 	// returned for each, as milliseconds, kept across retries and restarts

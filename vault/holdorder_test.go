@@ -94,8 +94,18 @@ func (m *holdModel) take(out []Message) {
 		same := func(k string) bool {
 			return k == msg.Sender || m.known[msg.Sender] && m.known[k] && m.owner[k] == m.owner[msg.Sender]
 		}
-		if earlier := m.c.takeEarlier(msg.MsgID, same, func(k string) bool { return m.known[k] }); len(earlier) > 0 {
+		earlier, full := m.c.takeEarlier(msg.MsgID, MaxBatch-len(out), same, func(k string) bool { return m.known[k] })
+		if len(earlier) == 0 && full {
+			if !m.c.holdAgain(msg.MsgID, false) {
+				m.t.Fatalf("%s not held again", msg.MsgID)
+			}
+			continue
+		}
+		if len(earlier) > 0 {
 			out = append(append(append([]Message{}, out[:i]...), earlier...), out[i:]...)
+			if len(out) > MaxBatch {
+				m.t.Fatalf("a batch of %d", len(out))
+			}
 			i--
 			continue
 		}

@@ -924,11 +924,13 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	conn := s.From().ID
 	// The longest lifetime is judged where its exp is: at the first collect
 	// for one held for order (§10.10, ExpAtCollect), else at its handling.
-	at := now
+	// A collect starts up to a long poll's wait before the offer reaches
+	// the relay, so one judged at its collect may be ahead by that too.
+	at, longest := now, 2*OfferTTL
 	if h := s.HeldFrom(); !h.IsZero() {
-		at = h
+		at, longest = h, 2*OfferTTL+vault.LongPollWait
 	}
-	if in.Exp.IsZero() || in.Exp.Sub(at) > 2*OfferTTL {
+	if in.Exp.IsZero() || in.Exp.Sub(at) > longest {
 		return errBad // offers carry exp (45 s by default)
 	}
 	// Held back for its order during a relay-key rotation (§3.4.1), alive at

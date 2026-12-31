@@ -452,6 +452,11 @@ type multiCollector struct {
 	// after round, and a failure of that poll comes before a new batch is
 	// collected from the old ones. Only Next reads and writes it.
 	currentFirst bool
+	// oldFirst: an old mailbox whose collect a release by the limit put
+	// off (it went just before its turn); the next rounds poll it first of
+	// the old ones until it is polled, so that with several old mailboxes
+	// none is put off round after round. Only Next reads and writes it.
+	oldFirst *collectPart
 	// dropped reports whether the vault has dropped this collector
 	// (dropCollector: a stop, a rotation, a new set of mailboxes; or a
 	// lock): a round already under way then collects no more. It takes
@@ -517,11 +522,18 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		}
 		if c.dueNow() {
 			// §3.4.1 "When the limit acts": before each mailbox's collect.
-			// What goes is no collect's: the round is no drained one, and
-			// the next round polls the current mailbox first, so that
-			// releases before its poll do not put it off round after round.
+			// What goes is no collect's: the round is no drained one. If
+			// the current mailbox was not polled yet in this round, the
+			// next round polls it first, so that releases before its poll
+			// do not put it off round after round; if it was, the next
+			// round keeps the base order, so that releases during its
+			// long poll do not put off the old mailboxes instead.
 			if out := c.release(); len(out) > 0 {
-				c.setPart(nil, func() { c.drainedRound, c.currentFirst = false, true })
+				first := !c.polledCurrent
+				if !p.main {
+					c.oldFirst = p // the next round polls it first of the old ones
+				}
+				c.setPart(nil, func() { c.drainedRound, c.currentFirst = false, first })
 				return out, nil
 			}
 		}
@@ -575,6 +587,9 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 			continue // its relay asked to wait: as a failed collect, its collected-to does not move
 		}
 		start := c.now()
+		if c.oldFirst == p {
+			c.oldFirst = nil
+		}
 		msgs, err := p.c.Next(ctx)
 		if RelayCode(err) == CodeMailboxUnknown && !p.main {
 			c.setPart(p, func() { p.gone = true })
@@ -682,9 +697,8 @@ func (c *multiCollector) pauseIdle(ctx context.Context) ([]Message, error) {
 	if at, ok := c.nextLimit(); ok {
 		d = min(d, at.Sub(c.clock()))
 	}
-	if c.keptKnown() {
-		d = 0 // a message kept back whose key is known now goes at once
-	}
+	// A message kept back whose key is known now went at Next's release
+	// already, before this pause.
 	if d > 0 {
 		if err := idlePause(ctx, c.vault, d); err != nil {
 			return nil, err
@@ -699,20 +713,33 @@ func (c *multiCollector) pauseIdle(ctx context.Context) ([]Message, error) {
 // roundOrder is the order a round polls the mailboxes in: the old ones,
 // then the current one's long poll; after a round that let messages go
 // before that long poll (currentFirst), the current one first, then the
+// old ones. An old one a release put off (oldFirst) comes first of the
 // old ones.
 func (c *multiCollector) roundOrder() []*collectPart {
-	if !c.currentFirst {
+	if !c.currentFirst && c.oldFirst == nil {
 		return c.parts
 	}
 	order := make([]*collectPart, 0, len(c.parts))
+	if c.currentFirst {
+		for _, p := range c.parts {
+			if p.main {
+				order = append(order, p)
+			}
+		}
+	}
+	if c.oldFirst != nil && slices.Contains(c.parts, c.oldFirst) {
+		order = append(order, c.oldFirst)
+	}
 	for _, p := range c.parts {
-		if p.main {
+		if !p.main && p != c.oldFirst {
 			order = append(order, p)
 		}
 	}
-	for _, p := range c.parts {
-		if !p.main {
-			order = append(order, p)
+	if !c.currentFirst {
+		for _, p := range c.parts {
+			if p.main {
+				order = append(order, p)
+			}
 		}
 	}
 	return order
@@ -1122,6 +1149,7 @@ func (c *multiCollector) release() []Message {
 // the first one deposited after its limitFor (false: nothing bounds it).
 // With c.mu held while limitFor runs.
 func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) []Message {
+	known := c.keptKeysKnown()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sortHeld()
@@ -1132,10 +1160,13 @@ func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) [
 		if waitKey[h.msg.Sender] {
 			continue
 		}
-		if h.kept && !c.proven(h) {
+		if h.kept && !c.proven(h) && !known[h.msg.Sender] {
 			// Kept back: only its key or the proof ends it, no exception
 			// (§3.4.1 "Kept back"); later messages under its key wait behind
-			// it, and it holds back no other sender's.
+			// it, and it holds back no other sender's. One whose key is known
+			// now goes, as the release does (selectRelease): a later message
+			// of its sender under another key would otherwise find it held
+			// and wait behind it again.
 			waitKey[h.msg.Sender] = true
 			continue
 		}

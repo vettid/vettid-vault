@@ -165,3 +165,126 @@ func TestKeptBeforeIsPerKey(t *testing.T) {
 		t.Fatal("keptBefore: want only the later message under the same key")
 	}
 }
+
+// A dropped collector with no collector of several to adopt it holds a
+// message kept back under K1, which has since become a device's earlier
+// key, and more than a batch of that device's later messages under its
+// current key, with no limit due: the hand-off lets the kept one go first
+// (its key is known, §3.4.1 "Kept back"), then the rest in batches, and
+// ends; it does not hold the later ones again behind it round after round.
+func TestHandOffLetsAKeptMessageWhoseKeyIsKnownGoFirst(t *testing.T) {
+	fx := newLiveFx(t)
+	kept := fx.sealedUnknown(t, "01KEPT00000000000000000002")
+	var mc *multiCollector
+	fx.do(func(m *Manager) {
+		m.st.Relay.Collect.Stopped = m.now() // the set is the old mailbox alone
+		pk, _ := relayauth.DecodeKey(kept.Sender)
+		d := m.st.Devices["dev1"]
+		d.EarlierRelays = append(d.EarlierRelays, EarlierRelay{Relay: PeerRelay{PK: pk}})
+		// A token it can still deposit with keeps the earlier key on record.
+		m.st.Issued = append(m.st.Issued, IssuedToken{Sub: kept.Sender, JTI: "earlier-k1", Kind: TokReconnect, PeerID: "dev1", Exp: m.now().Add(time.Hour)})
+		cur := relayauth.EncodeKey(d.Relay.PK)
+		p := &collectPart{mailbox: fx.old, c: &fakeCollector{}}
+		mc = &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{kept.MsgID: p}, now: m.now,
+			senderOf: func(k string) (string, bool) { m.mu.Lock(); defer m.mu.Unlock(); return m.holdSenderOf(k) },
+			halted:   func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.locked || m.st == nil }}
+		now := m.now()
+		mc.held = []heldMsg{{msg: kept, part: p, at: now, got: now, kept: true}}
+		for i := range MaxBatch + 1 {
+			msg := kept
+			msg.MsgID = fmt.Sprintf("01LATE%020d", i)
+			msg.Sender = cur
+			at := now.Add(time.Duration(i+1) * time.Millisecond)
+			msg.DepositedAt = at.UTC().Format(time.RFC3339Nano)
+			mc.from[msg.MsgID] = p
+			mc.held = append(mc.held, heldMsg{msg: msg, part: p, at: at, got: now})
+		}
+		m.collector, m.handoffs = nil, []*multiCollector{mc}
+	})
+	done := make(chan error, 1)
+	go func() { done <- fx.m.handOff(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("handOff does not end: the later messages are held again behind the kept one")
+	}
+	if mc.holdsID(kept.MsgID) {
+		t.Fatal("the kept message whose key is known is still held")
+	}
+}
+
+// A message not yet kept back, under a key known for no one, in a dropped
+// collector with no collector of several to adopt it: the hand-off's
+// exception lets it go to the batch, but its proof (every mailbox, its own
+// included, no exception) has not come, so it is kept back there, not
+// refused (§3.4.1 "Kept back": provenFor counts no exception).
+func TestHandOffKeepsBackAnUnknownKeysMessage(t *testing.T) {
+	fx := newLiveFx(t)
+	msg := fx.sealedUnknown(t, "01KEPT00000000000000000003")
+	var mc *multiCollector
+	fx.do(func(m *Manager) {
+		m.st.Relay.Collect.Stopped = m.now() // the set is the old mailbox alone
+		p := &collectPart{mailbox: fx.old, c: &fakeCollector{}}
+		mc = &multiCollector{parts: []*collectPart{p}, from: map[string]*collectPart{msg.MsgID: p}, now: m.now,
+			held: []heldMsg{{msg: msg, part: p, at: m.now(), got: m.now()}}}
+		m.collector, m.handoffs = nil, []*multiCollector{mc}
+	})
+	done := make(chan error, 1)
+	go func() { done <- fx.m.handOff(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("handOff does not end")
+	}
+	kept := false
+	mc.mu.Lock()
+	for _, h := range mc.held {
+		kept = kept || h.msg.MsgID == msg.MsgID && h.kept
+	}
+	mc.mu.Unlock()
+	if seen(fx.rotFx, msg.MsgID) || !kept {
+		t.Fatalf("refused %v, kept back %v", seen(fx.rotFx, msg.MsgID), kept)
+	}
+}
+
+// A later message under the same unknown key as one kept back waits behind
+// it in ProcessBatch, whatever it is (§3.4.1 "Kept back"): here one whose
+// own proof has come, so that its handling would not keep it back.
+func TestALaterMessageWaitsBehindAKeptOne(t *testing.T) {
+	fx, pk, _ := keptBackHeld(t)
+	var mc *multiCollector
+	later := fx.sealedUnknown(t, "01KLATER000000000000000000")
+	later.Sender = relayauth.EncodeKey(pk)
+	fx.do(func(m *Manager) {
+		mc = m.collector.(*multiCollector)
+		mc.mu.Lock()
+		at := m.now().Add(time.Second)
+		later.DepositedAt = at.UTC().Format(time.RFC3339Nano)
+		var part *collectPart
+		for _, p := range mc.parts {
+			p.to = at.Add(time.Hour) // every mailbox collected past it: its proof has come
+			if p.main {
+				part = p
+			}
+		}
+		mc.from[later.MsgID] = part
+		if mc.lastHeld == nil {
+			mc.lastHeld = map[string]heldMsg{}
+		}
+		mc.lastHeld[later.MsgID] = heldMsg{msg: later, part: part, at: at, got: m.now()}
+		mc.mu.Unlock()
+	})
+	if err := fx.m.ProcessBatch(context.Background(), mc, []Message{later}); err != nil {
+		t.Fatal(err)
+	}
+	_, acks := fx.worldLog()
+	if seen(fx.rotFx, later.MsgID) || slices.Contains(acks, fx.cur+"/"+later.MsgID) || !mc.isHeld(later.MsgID) {
+		t.Fatalf("not held behind the kept one: refused %v, held %v", seen(fx.rotFx, later.MsgID), mc.isHeld(later.MsgID))
+	}
+}

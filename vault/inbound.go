@@ -837,13 +837,20 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	var durable, ephemeral []string
 	processed := make([]bool, len(msgs))
 	mc, _ := c.(*multiCollector)
+	keys := m.holdKeys() // each relay key judged once until a message is handled
 	for i := 0; i < len(msgs); i++ {
 		msg := msgs[i]
 		if mc != nil {
 			// §3.4.1 "Taken one at a time": whose message it is, and whether
 			// an earlier one of that sender is still held, is judged now; that
-			// one goes first.
-			if earlier := mc.takeEarlier(msg.MsgID, m.sameHoldSender(msg.Sender), m.holdKnown); len(earlier) > 0 {
+			// one goes first, as far as the batch has room (MaxBatch); if it
+			// has none, the message is held again behind it.
+			earlier, full := mc.takeEarlier(msg.MsgID, MaxBatch-len(msgs), keys.same(msg.Sender), keys.known)
+			if len(earlier) == 0 && full {
+				m.holdAgainIn(mc, msg.MsgID, false)
+				continue
+			}
+			if len(earlier) > 0 {
 				msgs = append(append(append(make([]Message, 0, len(msgs)+len(earlier)), msgs[:i]...), earlier...), msgs[i:]...)
 				processed = append(append(append(make([]bool, 0, len(processed)+len(earlier)), processed[:i]...), make([]bool, len(earlier))...), processed[i:]...)
 				if got == nil {
@@ -865,7 +872,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		// taken before the handler may change the current one.
 		mb := m.collectedFrom()
 		m.keptFixed = false
-		if mc != nil && !m.holdKnown(msg.Sender) && mc.keptBefore(msg.MsgID) {
+		if mc != nil && !keys.known(msg.Sender) && mc.keptBefore(msg.MsgID) {
 			// A later message under the same unknown key waits behind one kept
 			// back, whatever it is (§3.4.1 "Kept back").
 			m.keepBackIn(mc, msg.MsgID)
@@ -873,6 +880,7 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		}
 		m.mayKeepBack = mc != nil && !mc.provenFor(msg.MsgID)
 		d := m.handleMessage(ctx, msg, now)
+		keys.reset() // its handler may have made a key known
 		m.mayKeepBack = false
 		m.size.selfMark = 0 // §7.5: its own mark, only while it is judged
 		if d == keptBack {

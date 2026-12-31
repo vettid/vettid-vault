@@ -802,3 +802,36 @@ func TestAHeldOffersLifetimeIsJudgedAtItsCollect(t *testing.T) {
 		t.Fatalf("a held offer whose exp was too far at its collect was taken: %+v", c)
 	}
 }
+
+// A collect starts up to a long poll's wait before the offer it brings
+// reaches the relay: an offer judged at its collect may be that much
+// further ahead (§10.10 "Ringing"). A caller whose clock is 30 s ahead,
+// collected 25 s before the offer arrived, still rings; past that it is
+// refused, and an offer judged at its handling keeps the 90 s.
+func TestAHeldOfferMayBeAheadByALongPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		held  bool
+		ahead time.Duration // exp beyond the judging point
+		rings bool
+	}{
+		{"held, clock 30 s ahead", true, 2*OfferTTL + 10*time.Second, true},
+		{"held, at the bound", true, 2*OfferTTL + vault.LongPollWait, true},
+		{"held, past the bound", true, 2*OfferTTL + vault.LongPollWait + time.Second, false},
+		{"not held, past 90 s", false, 2*OfferTTL + 10*time.Second, false},
+	} {
+		b := newSide("cA")
+		sk, _ := callwire.NewOfferKey()
+		id := newCallID("ahead")
+		handled := t0
+		if tc.held {
+			b.h.HeldFrom = t0
+			handled = t0.Add(vault.LongPollWait)
+		}
+		featuretest.CallExp(b.f, b.h, handled, t0.Add(tc.ahead), "connection:cA", "call.offer", peerOffer("cA", id, "audio", sk.Public().Bytes()))
+		c, ok := b.f.Get(id)
+		if rings := ok && c.State == StateRinging; rings != tc.rings {
+			t.Fatalf("%s: rings %v, want %v (%+v)", tc.name, rings, tc.rings, c)
+		}
+	}
+}

@@ -253,13 +253,22 @@ func (c *multiCollector) provenFor(id string) bool {
 // limit of its own any more. A message not of the latest release is not
 // kept (false).
 func (c *multiCollector) keepBack(id string) bool {
+	return c.holdAgain(id, true)
+}
+
+// holdAgain holds a message of the latest release again, in its place and
+// with its first collect; kept: kept back (keepBack), else as it was held
+// (a batch with no room for its sender's earlier messages, ProcessBatch).
+func (c *multiCollector) holdAgain(id string, kept bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	h, ok := c.lastHeld[id]
 	if !ok || c.isHeld(id) {
 		return false
 	}
-	h.kept = true
+	if kept {
+		h.kept = true
+	}
 	c.held = append(c.held, h)
 	c.sortHeld()
 	return true
@@ -271,17 +280,18 @@ func (c *multiCollector) keepBack(id string) bool {
 // earlier message of its sender still held goes first). One kept back
 // whose key is still unknown (known) stays: it waits for its key or the
 // proof, and a later message under the same key waits behind it, kept back
-// in turn. Each taken is recorded as released (releasedGot, keepBack). With
-// the vault's lock held, for sameSender and known.
-func (c *multiCollector) takeEarlier(id string, sameSender, known func(key string) bool) []Message {
+// in turn. Each taken is recorded as released (releasedGot, keepBack). At
+// most room are taken: full reports that more are held, so the message
+// waits behind them for a later release. With the vault's lock held, for
+// sameSender and known.
+func (c *multiCollector) takeEarlier(id string, room int, sameSender, known func(key string) bool) (out []Message, full bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	h, ok := c.lastHeld[id]
 	if !ok {
-		return nil
+		return nil, false
 	}
 	c.sortHeld()
-	var out []Message
 	rest := c.held[:0:0]
 	same := map[string]bool{} // each key judged once a call
 	sameKey := func(k string) bool {
@@ -293,9 +303,14 @@ func (c *multiCollector) takeEarlier(id string, sameSender, known func(key strin
 		return v
 	}
 	for _, e := range c.held {
-		// At most a batch a call: the rest is taken at the next call, in
-		// order, before the message itself is (ProcessBatch).
-		if len(out) < MaxBatch && heldMsgBefore(e, h) && sameKey(e.msg.Sender) && (!e.kept || known(e.msg.Sender)) {
+		if heldMsgBefore(e, h) && sameKey(e.msg.Sender) && (!e.kept || known(e.msg.Sender)) {
+			if len(out) >= room {
+				// At most a batch: what does not fit stays held, and so
+				// does the message itself (full), for a later release.
+				full = true
+				rest = append(rest, e)
+				continue
+			}
 			out = append(out, e.msg)
 			c.lastGot[e.msg.MsgID] = e.got
 			c.lastHeld[e.msg.MsgID] = e
@@ -304,7 +319,7 @@ func (c *multiCollector) takeEarlier(id string, sameSender, known func(key strin
 		rest = append(rest, e)
 	}
 	c.held = rest
-	return out
+	return out, full
 }
 
 // holdSenderOf names the sender of a relay key for the hold for order:
@@ -325,22 +340,47 @@ func (m *Manager) holdSenderOf(key string) (string, bool) {
 	return "", false
 }
 
-// sameHoldSender returns whether a relay key belongs, now, to the same
-// sender as key (§3.4.1 "Taken one at a time"): the same key, or another
-// key on record for the same contact, device or agent. With m.mu held.
-func (m *Manager) sameHoldSender(key string) func(string) bool {
-	id, known := m.holdSenderOf(key)
+// holdKeys judges relay keys for the hold within one batch (§3.4.1
+// "Taken one at a time"): each key once, until a message is handled, since
+// a handler can make a key known (reset). With m.mu held.
+type holdKeys struct {
+	m   *Manager
+	ids map[string]holdSender
+}
+
+func (m *Manager) holdKeys() *holdKeys { return &holdKeys{m: m, ids: map[string]holdSender{}} }
+
+// of is the sender of key now (holdSenderOf).
+func (h *holdKeys) of(key string) holdSender {
+	if s, ok := h.ids[key]; ok {
+		return s
+	}
+	var s holdSender
+	if id, ok := h.m.holdSenderOf(key); ok {
+		s = holdSender{id: id, known: true}
+	}
+	h.ids[key] = s
+	return s
+}
+
+// known reports whether the vault knows key for someone now.
+func (h *holdKeys) known(key string) bool { return h.of(key).known }
+
+// same returns whether a relay key belongs, now, to the same sender as
+// key: the same key, or another key on record for the same contact,
+// device or agent.
+func (h *holdKeys) same(key string) func(string) bool {
 	return func(k string) bool {
 		if k == key {
 			return true
 		}
-		if !known {
-			return false
-		}
-		other, ok := m.holdSenderOf(k)
-		return ok && other == id
+		a, b := h.of(key), h.of(k)
+		return a.known && b.known && a.id == b.id
 	}
 }
+
+// reset forgets what was judged: a message was handled.
+func (h *holdKeys) reset() { clear(h.ids) }
 
 // holdCollectors is the collectors that hold messages for their order: the
 // vault's collector of several mailboxes, and the dropped ones waiting in
@@ -406,20 +446,26 @@ func (m *Manager) releaseByLimit(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// holdKnown reports whether the vault knows a relay key for someone now.
-// With m.mu held.
-func (m *Manager) holdKnown(key string) bool {
-	_, ok := m.holdSenderOf(key)
-	return ok
-}
-
 // keepBackIn keeps a message of mc's latest release back in mc (§3.4.1
 // "Kept back"). A collector that is no longer the vault's (dropped during
 // its collect or its batch) then waits in handoffs, to be adopted by the
 // next one or to release it at its proof, never closed while it holds it.
 // With m.mu held.
 func (m *Manager) keepBackIn(mc *multiCollector, id string) {
-	mc.keepBack(id)
+	m.holdAgainIn(mc, id, true)
+}
+
+// holdAgainIn holds a message of mc's latest release again (holdAgain;
+// kept: kept back), in mc or, for a collector that is no longer the
+// vault's, in handoffs as keepBackIn says; the batch's handled-through
+// time goes back to its collect. With m.mu held, in ProcessBatch.
+func (m *Manager) holdAgainIn(mc *multiCollector, id string, kept bool) {
+	mc.holdAgain(id, kept)
+	if h, ok := mc.takenMeta(id); ok && !h.got.IsZero() && (m.horizon.IsZero() || h.got.Before(m.horizon)) {
+		// Not handled after all: the batch's handled-through time
+		// (Session.HandledThrough) stays before its collect.
+		m.horizon = h.got
+	}
 	if mc != m.collector && !m.handedOff(mc) {
 		m.handoffs = append(m.handoffs, mc)
 	}
@@ -448,23 +494,31 @@ func (c *multiCollector) keptBefore(id string) bool {
 // now: it goes at once (§3.4.1 "Kept back"), with no limit to wait for. It
 // takes the vault's lock (senderOf): never with it held.
 func (c *multiCollector) keptKnown() bool {
+	return len(c.keptKeysKnown()) > 0
+}
+
+// keptKeysKnown is the relay keys of messages kept back here that the vault
+// knows now (none with no senderOf). Never with the vault's lock or c.mu
+// held.
+func (c *multiCollector) keptKeysKnown() map[string]bool {
 	c.mu.Lock()
-	var keys []string
+	keys := map[string]bool{}
 	for _, h := range c.held {
 		if h.kept {
-			keys = append(keys, h.msg.Sender)
+			keys[h.msg.Sender] = true
 		}
 	}
 	c.mu.Unlock()
+	out := map[string]bool{}
 	if c.senderOf == nil {
-		return false
+		return out
 	}
-	for _, k := range keys {
+	for k := range keys {
 		if _, ok := c.senderOf(k); ok {
-			return true
+			out[k] = true
 		}
 	}
-	return false
+	return out
 }
 
 // dueNow reports whether a check of the limit lets something go now: a

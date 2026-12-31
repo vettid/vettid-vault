@@ -5,10 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	mrand "math/rand/v2"
+	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +48,7 @@ func heldKeepalive(t *testing.T) *liveFx {
 // housekeeping round's failed write (roundErr).
 func TestALimitBatchsFailedWriteDoesNotEndRunsWait(t *testing.T) {
 	fx := heldKeepalive(t)
+	_, before := fx.live.state()
 	fx.setClk(fx.clk.Add(HoldForOrderMax + time.Minute)) // past its limit
 	fx.fs.setFail(1000)
 	var wake <-chan struct{}
@@ -59,6 +63,9 @@ func TestALimitBatchsFailedWriteDoesNotEndRunsWait(t *testing.T) {
 			t.Fatal("the vault locked")
 		}
 	})
+	if _, after := fx.live.state(); after <= before {
+		t.Fatalf("no release in the wait: handled %d, before %d", after, before)
+	}
 }
 
 // A lock between two collects: the collector's release judges nothing
@@ -110,6 +117,49 @@ func TestALimitReleaseBeforeAPollPutsTheCurrentMailboxFirst(t *testing.T) {
 	}
 	if curC.n == 0 {
 		t.Fatal("the current mailbox was not polled in the next round")
+	}
+}
+
+// tickCollector counts its collects and runs onNext in each.
+type tickCollector struct {
+	fakeCollector
+	n      int
+	onNext func()
+}
+
+func (c *tickCollector) Next(context.Context) ([]Message, error) {
+	c.n++
+	if c.onNext != nil {
+		c.onNext()
+	}
+	return nil, nil
+}
+
+// The other way round (§3.4.1 "When the limit acts"): a round that polls
+// the current mailbox first, with a limit passing during each of its long
+// polls, so that the check before the old mailbox lets a message go every
+// round. The next round then keeps the base order, and the old mailbox is
+// polled as often as the current one.
+func TestALimitReleaseAfterTheCurrentPollKeepsTheBaseOrder(t *testing.T) {
+	t0 := testNow().UTC()
+	now := t0.Add(HoldForOrderMax)
+	oldC, curC := &tickCollector{}, &tickCollector{}
+	curC.onNext = func() { now = now.Add(30 * time.Second) } // a long poll, a limit passing in it
+	old, cur := &collectPart{mailbox: "old", c: oldC}, &collectPart{mailbox: "cur", c: curC, main: true}
+	c := &multiCollector{parts: []*collectPart{old, cur}, from: map[string]*collectPart{}, now: func() time.Time { return now },
+		stopped: func(string) bool { return false }, gone: func(string) {}, given: func(string, []string) {}}
+	for i := range 40 {
+		got := t0.Add(time.Duration(i)*30*time.Second + 15*time.Second)
+		c.held = append(c.held, heldMsg{msg: Message{MsgID: fmt.Sprintf("01A%03d", i), Sender: "k"}, part: cur, at: got, got: got})
+	}
+	c.currentFirst = true // a limit passed during the old mailbox's poll
+	for range 30 {
+		if _, err := c.Next(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if oldC.n+1 < curC.n {
+		t.Fatalf("the old mailbox polled %d times, the current one %d", oldC.n, curC.n)
 	}
 }
 
@@ -287,9 +337,11 @@ func TestIdlePauseEndsAtADroppedCollectorsLimit(t *testing.T) {
 	fx := heldKeepalive(t)
 	fx.do(func(m *Manager) { m.dropCollector() })
 	fx.setClk(fx.clk.Add(HoldForOrderMax + time.Minute))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	start := time.Now()
-	if _, err := (idleCollector{wait: time.Hour, vault: fx.m}).Next(context.Background()); err != nil {
-		t.Fatal(err)
+	if _, err := (idleCollector{wait: time.Hour, vault: fx.m}).Next(ctx); err != nil {
+		t.Fatalf("the idle pause ran on past a held message's limit: %v", err)
 	}
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("the idle pause ran %v past a held message's limit", d)
@@ -348,6 +400,7 @@ type orderFeature struct {
 	k     ed25519.PublicKey
 	mu    sync.Mutex
 	order []string
+	all   []string // every message handled, the update ("known") too
 }
 
 func (f *orderFeature) Name() string { return "order" }
@@ -360,7 +413,9 @@ func (f *orderFeature) Handle(_ context.Context, _ *Session, in *envelope.Inner)
 	switch in.Type {
 	case "test.ord":
 		f.order = append(f.order, in.ID)
+		f.all = append(f.all, in.ID)
 	case "test.known": // with m.mu held, in the batch
+		f.all = append(f.all, "known")
 		d := *f.m.st.Devices["dev1"]
 		d.ID = "dev2"
 		d.Relay.PK = f.k
@@ -373,11 +428,12 @@ func (f *orderFeature) Handle(_ context.Context, _ *Session, in *envelope.Inner)
 // §3.4.1 "Taken one at a time", through ProcessBatch: K1 under a key known
 // for no one is kept back; a later message of the same batch makes the key
 // known; K2 under it, taken next, finds K1 still held as an earlier message
-// of its sender, and K1 goes first.
+// of its sender, and K1 goes first, in that same batch: the key counts at
+// once.
 func TestTakenOneAtATimeAKeyMadeKnownMidBatch(t *testing.T) {
 	fx := newLiveFx(t)
 	k, _, _ := ed25519.GenerateKey(nil)
-	f := &orderFeature{m: fx.m, k: k}
+	f := &batchOrderFeature{orderFeature: orderFeature{m: fx.m, k: k}}
 	fx.do(func(m *Manager) { m.addFeature(f) })
 	fx.wait(&relayclient.Error{Status: 503, Code: "unavailable"})
 	fx.run(30*time.Second, 5*time.Second, false)
@@ -409,6 +465,10 @@ func TestTakenOneAtATimeAKeyMadeKnownMidBatch(t *testing.T) {
 	defer f.mu.Unlock()
 	if fmt.Sprint(f.order) != fmt.Sprint([]string{k1, k2}) {
 		t.Fatalf("handled %v, want K1 then K2 (%s %s)", f.order, k1, k2)
+	}
+	// The key counts at once: both go in the batch that made it known.
+	if fmt.Sprint(f.batches) != fmt.Sprint([][]string{{"known", k1, k2}}) {
+		t.Fatalf("batches %v, want the update, K1 and K2 in one", f.batches)
 	}
 }
 
@@ -553,5 +613,592 @@ func holdLoopRun(t *testing.T, seed uint64, short bool) {
 		if fmt.Sprint(sg) != fmt.Sprint(sw) {
 			t.Fatalf("seed %d: a message handled twice or not at all", seed)
 		}
+	}
+}
+
+// batchOrderFeature is orderFeature that also records how many messages
+// each batch handled.
+type batchOrderFeature struct {
+	orderFeature
+	ends    []int      // len(order) at each batch's end
+	batches [][]string // every message handled, by batch
+}
+
+func (f *batchOrderFeature) BatchEnd(*Session) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	last := 0
+	if len(f.ends) > 0 {
+		last = f.ends[len(f.ends)-1]
+	}
+	if n := len(f.order); n != last {
+		f.ends = append(f.ends, n) // a batch that handled some
+	}
+	seen := 0
+	for _, b := range f.batches {
+		seen += len(b)
+	}
+	if len(f.all) > seen {
+		f.batches = append(f.batches, append([]string(nil), f.all[seen:]...))
+	}
+}
+
+// At most a batch (§8.3), also with earlier messages taken one at a time
+// (§3.4.1): 40 messages kept back under a key known for no one, the
+// message that makes it known, and one more under that key. The batch
+// that takes the kept ones before the last takes no more than MaxBatch;
+// what does not fit, the last message included, goes at a later release,
+// in order.
+func TestTakenEarlierFitsTheBatch(t *testing.T) {
+	fx := newLiveFx(t)
+	k, _, _ := ed25519.GenerateKey(nil)
+	f := &batchOrderFeature{orderFeature: orderFeature{m: fx.m, k: k}}
+	fx.do(func(m *Manager) { m.addFeature(f) })
+	fx.wait(&relayclient.Error{Status: 503, Code: "unavailable"})
+	fx.run(30*time.Second, 5*time.Second, false)
+	seal := func(typ string, at time.Time) ([]byte, string) {
+		id, _ := envelope.NewULID(at)
+		raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: typ, TS: at, Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, id
+	}
+	put := func(raw []byte, sender ed25519.PublicKey, at time.Time) {
+		fx.n++
+		fx.w.mu.Lock()
+		fx.w.queue[fx.cur] = append(fx.w.queue[fx.cur], Message{MsgID: fmt.Sprintf("01KO%08d", fx.n), Sender: relayauth.EncodeKey(sender),
+			DepositedAt: at.UTC().Format(time.RFC3339Nano), Payload: raw})
+		fx.w.mu.Unlock()
+	}
+	var dev1 ed25519.PublicKey
+	fx.do(func(m *Manager) { dev1 = m.st.Devices["dev1"].Relay.PK })
+	var want []string
+	at := fx.clk
+	for i := 0; i < 40; i++ {
+		r, id := seal("test.ord", at)
+		put(r, k, at)
+		want = append(want, id)
+		at = at.Add(time.Millisecond)
+	}
+	ru, _ := seal("test.known", at)
+	put(ru, dev1, at)
+	at = at.Add(time.Millisecond)
+	rl, last := seal("test.ord", at)
+	put(rl, k, at)
+	want = append(want, last)
+	fx.run(HoldForOrderMax+2*time.Minute, 5*time.Second, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fmt.Sprint(f.order) != fmt.Sprint(want) {
+		t.Fatalf("handled %d in %v, want %d in order", len(f.order), f.order, len(want))
+	}
+	prev := 0
+	for _, n := range f.ends {
+		if n-prev > MaxBatch {
+			t.Fatalf("a batch handled %d (ends %v), more than %d", n-prev, f.ends, MaxBatch)
+		}
+		prev = n
+	}
+}
+
+// Neither mailbox is put off round after round by the limit's releases
+// (§3.4.1 "When the limit acts"), through the real loop: the app sends a
+// message every 10 s, the current mailbox's collects are long polls of 10
+// to 25 s, and the old one answers retry_after for 20 minutes, its failing
+// collects taking 5 to 15 s, so messages wait for their limit, which
+// passes during the polls. Once the old mailbox answers again, both are
+// polled at least every 2 minutes, and every message is handled.
+func TestNoMailboxIsPutOffByTheLimit(t *testing.T) {
+	for seed := range uint64(10) {
+		noPutOffRun(t, seed)
+	}
+}
+
+func noPutOffRun(t *testing.T, seed uint64) {
+	t.Helper()
+	rng := mrand.New(mrand.NewPCG(seed, 11))
+	fx := newLiveFx(t)
+	f := &orderFeature{m: fx.m}
+	fx.do(func(m *Manager) { m.addFeature(f) })
+	var dev1 ed25519.PublicKey
+	fx.do(func(m *Manager) { dev1 = m.st.Devices["dev1"].Relay.PK })
+	sent := 0
+	nextSend := fx.clk
+	send := func() { // with the clock at or past nextSend
+		for !fx.clk.Before(nextSend) {
+			id, _ := envelope.NewULID(nextSend)
+			raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: "test.ord", TS: nextSend, Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fx.n++
+			fx.w.mu.Lock()
+			fx.w.queue[fx.cur] = append(fx.w.queue[fx.cur], Message{MsgID: fmt.Sprintf("01KS%08d", fx.n), Sender: relayauth.EncodeKey(dev1),
+				DepositedAt: nextSend.UTC().Format(time.RFC3339Nano), Payload: raw})
+			fx.w.mu.Unlock()
+			sent++
+			nextSend = nextSend.Add(10 * time.Second)
+		}
+	}
+	polls := map[string][]time.Time{}
+	var pmu sync.Mutex
+	oldFails := true
+	fx.w.mu.Lock()
+	fx.w.onCollect = func(mb string) {
+		pmu.Lock()
+		polls[mb] = append(polls[mb], fx.clk)
+		pmu.Unlock()
+		switch {
+		case mb == fx.cur:
+			fx.setClk(fx.clk.Add(time.Duration(10+rng.IntN(16)) * time.Second)) // the long poll's wait
+		case oldFails:
+			fx.setClk(fx.clk.Add(time.Duration(5+rng.IntN(11)) * time.Second)) // a failing collect's time
+		default:
+			fx.setClk(fx.clk.Add(time.Duration(1+rng.IntN(3)) * time.Second))
+		}
+		send()
+	}
+	fx.w.mu.Unlock()
+	defer func() {
+		fx.w.mu.Lock()
+		fx.w.onCollect = nil
+		fx.w.mu.Unlock()
+	}()
+	loop := func(d time.Duration) {
+		end := fx.clk.Add(d)
+		for fx.clk.Before(end) {
+			send()
+			fx.step()
+			fx.setClk(fx.clk.Add(time.Second))
+		}
+	}
+	fx.wait(&relayclient.Error{Status: 429, Code: "rate_limited", RetryAfter: 60})
+	loop(20 * time.Minute)
+	fx.wait(nil)
+	pmu.Lock()
+	oldFails = false
+	pmu.Unlock()
+	back := fx.clk
+	loop(time.Hour)
+	pmu.Lock()
+	defer pmu.Unlock()
+	for _, mb := range []string{fx.old, fx.cur} {
+		last := back
+		for _, at := range append(polls[mb], fx.clk) {
+			if at.Before(back) {
+				continue
+			}
+			if gap := at.Sub(last); gap > 2*time.Minute {
+				t.Fatalf("seed %d: mailbox %s not polled for %v, from %v after the old one answered again", seed, mb, gap, last.Sub(back))
+			}
+			last = at
+		}
+	}
+	fx.w.mu.Lock()
+	fx.w.onCollect = nil
+	fx.w.mu.Unlock()
+	fx.run(5*time.Minute, 5*time.Second, false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.order) != sent {
+		t.Fatalf("seed %d: handled %d of %d", seed, len(f.order), sent)
+	}
+}
+
+// A lock during a real Step, between two collects of one round, while
+// the collector holds a message kept back under a key known for no one and
+// a keep-alive, whose limit passes in the first collect or not: the round
+// judges no sender (no state to judge by), lets nothing go and acks
+// nothing; the Step ends with the lock.
+func TestALockDuringARealStepLetsNothingGo(t *testing.T) {
+	for _, due := range []bool{true, false} {
+		lockDuringStep(t, due)
+	}
+}
+
+func lockDuringStep(t *testing.T, due bool) {
+	t.Helper()
+	fx, _, _ := keptBackHeld(t)
+	fx.keepaliveExp(fx.cur, fx.clk.Add(time.Hour))
+	fx.run(30*time.Second, 5*time.Second, false)
+	kept, held := false, 0
+	fx.do(func(m *Manager) {
+		mc := m.collector.(*multiCollector)
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		held = len(mc.held)
+		for _, h := range mc.held {
+			kept = kept || h.kept
+		}
+	})
+	if !kept || held < 2 {
+		t.Fatalf("setup: kept back %v, held %d", kept, held)
+	}
+	_, before := fx.live.state()
+	_, acksBefore := fx.worldLog()
+	locked := false
+	fx.w.mu.Lock()
+	fx.w.onCollect = func(string) {
+		if locked {
+			return // the round's first collect only, whichever mailbox
+		}
+		locked = true
+		if due {
+			fx.setClk(fx.clk.Add(HoldForOrderMax + time.Minute)) // the keep-alive's limit passes
+		}
+		if err := fx.m.Lock(context.Background()); err != nil {
+			t.Errorf("lock: %v", err)
+		}
+	}
+	fx.w.mu.Unlock()
+	_, err := fx.m.Step(context.Background())
+	fx.w.mu.Lock()
+	fx.w.onCollect = nil
+	fx.w.mu.Unlock()
+	if !locked {
+		t.Fatal("setup: no mailbox was polled")
+	}
+	if !errors.Is(err, ErrLocked) {
+		t.Fatalf("due %v: the step: %v, want ErrLocked", due, err)
+	}
+	if _, after := fx.live.state(); after != before {
+		t.Fatalf("due %v: handled %d after the lock, %d before", due, after, before)
+	}
+	if _, acks := fx.worldLog(); len(acks) != len(acksBefore) {
+		t.Fatalf("due %v: acked after the lock: %v", due, acks[len(acksBefore):])
+	}
+}
+
+// keptBackHeld has the collector hold a keep-alive from the app under a
+// relay key the vault knows for no one, kept back past its limit while the
+// old mailbox's collects fail; it returns that key and the relay msg_id.
+func keptBackHeld(t *testing.T) (*liveFx, ed25519.PublicKey, string) {
+	t.Helper()
+	fx := newLiveFx(t)
+	fx.wait(&relayclient.Error{Status: 503, Code: "unavailable"})
+	fx.run(30*time.Second, 5*time.Second, false)
+	newPK, _, _ := ed25519.GenerateKey(nil) // a key the vault knows for no one
+	id, _ := envelope.NewULID(fx.clk)
+	raw, err := fx.ep.Seal(&envelope.Inner{ID: id, Type: "test.ka", TS: fx.clk, Exp: fx.clk.Add(time.Hour), Body: []byte(`{}`), Features: []string{handshake.CapConfirm}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fx.n++
+	msgID := fmt.Sprintf("01KL%08d", fx.n)
+	fx.w.mu.Lock()
+	fx.w.queue[fx.cur] = append(fx.w.queue[fx.cur], Message{MsgID: msgID, Sender: relayauth.EncodeKey(newPK),
+		DepositedAt: fx.clk.UTC().Format(time.RFC3339Nano), Payload: raw})
+	fx.w.mu.Unlock()
+	fx.run(HoldForOrderMax+time.Minute, 5*time.Second, false) // past its limit: kept back
+	kept := false
+	fx.do(func(m *Manager) {
+		mc := m.collector.(*multiCollector)
+		mc.mu.Lock()
+		defer mc.mu.Unlock()
+		for _, h := range mc.held {
+			kept = kept || h.msg.MsgID == msgID && h.kept
+		}
+	})
+	if !kept {
+		t.Fatal("setup: not kept back")
+	}
+	return fx, newPK, msgID
+}
+
+// keyKnown makes the app's relay key pk: its device's update processed.
+func (fx *liveFx) keyKnown(pk ed25519.PublicKey) {
+	fx.do(func(m *Manager) { m.st.Devices["dev1"].Relay.PK = pk })
+}
+
+// A message kept back whose key becomes known goes at once (§3.4.1 "Kept
+// back"), with no limit of its own to wait for and no collect: through
+// Run's wait (waitWithHousekeeping, its check of the limit), and through
+// releaseByLimit itself.
+func TestAKeptMessageWhoseKeyBecomesKnownGoesInRunsWait(t *testing.T) {
+	for _, via := range []string{"run's wait", "releaseByLimit"} {
+		fx, pk, msgID := keptBackHeld(t)
+		_, before := fx.live.state()
+		fx.keyKnown(pk)
+		switch via {
+		case "run's wait":
+			var wake <-chan struct{}
+			fx.do(func(m *Manager) { wake = m.runWake })
+			var pace hkPace
+			if ok, err := fx.m.waitWithHousekeeping(context.Background(), wake, 100*time.Millisecond, &pace); err != nil || !ok {
+				t.Fatalf("%s: the wait: %v %v", via, ok, err)
+			}
+		case "releaseByLimit":
+			if done, err := fx.m.releaseByLimit(context.Background()); err != nil || !done {
+				t.Fatalf("%s: released %v, %v", via, done, err)
+			}
+		}
+		_, acks := fx.worldLog()
+		if _, after := fx.live.state(); after != before+1 || !slices.Contains(acks, fx.cur+"/"+msgID) {
+			t.Fatalf("%s: handled %d, acked %v", via, after-before, slices.Contains(acks, fx.cur+"/"+msgID))
+		}
+	}
+}
+
+// The idle pause ends for a message kept back whose key becomes known, in
+// a collector the vault dropped (§3.4.1: every wait between collects ends
+// for the limit's check, which lets it go at once).
+func TestTheIdlePauseEndsForAKeptMessageWhoseKeyIsKnown(t *testing.T) {
+	fx, pk, _ := keptBackHeld(t)
+	fx.do(func(m *Manager) { m.dropCollector() })
+	fx.keyKnown(pk)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := (idleCollector{wait: time.Hour, vault: fx.m}).Next(ctx); err != nil {
+		t.Fatalf("the idle pause ran on: %v", err)
+	}
+}
+
+// With two old mailboxes, a limit passing during the first old one's
+// collect and during each long poll of the current one: a release just
+// before the second old one's turn must not put it off round after round
+// (rounds alternating between the base order and the current one first).
+// The old mailbox a release put off is polled first of the old ones next.
+func TestALimitReleaseDoesNotPutOffASecondOldMailbox(t *testing.T) {
+	t0 := testNow().UTC()
+	now := t0.Add(HoldForOrderMax)
+	old1C, old2C, curC := &tickCollector{}, &tickCollector{}, &tickCollector{}
+	old1C.onNext = func() { now = now.Add(30 * time.Second) } // a slow collect, a limit passing in it
+	curC.onNext = func() { now = now.Add(30 * time.Second) }  // a long poll, a limit passing in it
+	old1, old2 := &collectPart{mailbox: "old1", c: old1C}, &collectPart{mailbox: "old2", c: old2C}
+	cur := &collectPart{mailbox: "cur", c: curC, main: true}
+	c := &multiCollector{parts: []*collectPart{old1, old2, cur}, from: map[string]*collectPart{}, now: func() time.Time { return now },
+		stopped: func(string) bool { return false }, gone: func(string) {}, given: func(string, []string) {}}
+	for i := range 80 {
+		got := t0.Add(time.Duration(i)*30*time.Second + 15*time.Second)
+		c.held = append(c.held, heldMsg{msg: Message{MsgID: fmt.Sprintf("01A%03d", i), Sender: "k"}, part: cur, at: got, got: got})
+	}
+	for range 60 {
+		if _, err := c.Next(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if old2C.n*3 < curC.n {
+		t.Fatalf("polled: old1 %d, old2 %d, current %d", old1C.n, old2C.n, curC.n)
+	}
+}
+
+// A message held again in its batch (a keep-alive among them) is not
+// handled: the batch's handled-through time goes back to its collect's
+// start, for the sessions after it and the batch's end.
+func TestHeldAgainKeepsTheHandledThroughBeforeIt(t *testing.T) {
+	fx := heldKeepalive(t)
+	fx.do(func(m *Manager) {
+		mc := m.collector.(*multiCollector)
+		mc.mu.Lock()
+		h := mc.held[0]
+		mc.held = mc.held[1:]
+		mc.lastHeld = map[string]heldMsg{h.msg.MsgID: h}
+		mc.mu.Unlock()
+		for _, kept := range []bool{false, true} {
+			m.horizon = h.got.Add(time.Minute) // the batch's, computed after the release
+			if kept {
+				mc.mu.Lock()
+				mc.held = nil
+				mc.mu.Unlock()
+			}
+			m.holdAgainIn(mc, h.msg.MsgID, kept)
+			if !m.horizon.Equal(h.got) || !mc.isHeld(h.msg.MsgID) {
+				t.Fatalf("kept %v: horizon %v, want its collect %v; held %v", kept, m.horizon, h.got, mc.isHeld(h.msg.MsgID))
+			}
+		}
+		m.horizon = time.Time{}
+	})
+}
+
+// The check before each mailbox's collect (§3.4.1 "When the limit acts"):
+// a limit that passes during one mailbox's collect lets its message go
+// before the next mailbox's collect, not after it.
+func TestALimitPassingInARoundGoesBeforeTheLongPoll(t *testing.T) {
+	t.Run("before the current mailbox", func(t *testing.T) { limitInARound(t, false) })
+	t.Run("before an old mailbox", func(t *testing.T) { limitInARound(t, true) })
+}
+
+// limitInARound: the first mailbox's collect takes past the held message's
+// limit (the old one's, or with currentFirst the current one's long poll);
+// the message goes before the next mailbox's collect.
+func limitInARound(t *testing.T, currentFirst bool) {
+	t0 := testNow().UTC()
+	now := t0
+	oldC, curC := &tickCollector{}, &tickCollector{}
+	first, next := oldC, curC
+	if currentFirst {
+		first, next = curC, oldC
+	}
+	first.onNext = func() { now = now.Add(HoldForOrderMax + 2*time.Second) } // its limit passes during this collect
+	old, cur := &collectPart{mailbox: "old", c: oldC}, &collectPart{mailbox: "cur", c: curC, main: true}
+	c := &multiCollector{parts: []*collectPart{old, cur}, from: map[string]*collectPart{}, now: func() time.Time { return now },
+		stopped: func(string) bool { return false }, gone: func(string) {}, given: func(string, []string) {}}
+	c.held = []heldMsg{{msg: Message{MsgID: "01A", Sender: "k"}, part: cur, at: t0, got: t0.Add(time.Second)}}
+	c.currentFirst = currentFirst
+	out, err := c.Next(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) != 1 || first.n != 1 || next.n != 0 {
+		t.Fatalf("released %v after %d collects of the next mailbox, want it before", out, next.n)
+	}
+}
+
+// Run's wait ends at the earliest limit among the held messages (§3.4.1):
+// with the relay's wait far longer, the held message goes once its limit
+// passes, not when the relay's wait ends.
+func TestRunsWaitEndsAtTheLimit(t *testing.T) {
+	fx := heldKeepalive(t)
+	_, before := fx.live.state()
+	var lim time.Time
+	fx.do(func(m *Manager) {
+		at, ok := m.collector.(*multiCollector).nextLimit()
+		if !ok {
+			t.Fatal("setup: no limit")
+		}
+		lim = at
+	})
+	fx.setClk(lim.Add(-200 * time.Millisecond)) // the limit 200 ms ahead, by the vault's clock
+	var wake <-chan struct{}
+	fx.do(func(m *Manager) {
+		wake = m.runWake
+		m.opt.PollWait = 30 * time.Second // housekeeping every 30 s, as in production about
+	})
+	go func() {
+		time.Sleep(300 * time.Millisecond) // the vault's clock moves past it meanwhile
+		fx.setClk(lim.Add(time.Second))
+	}()
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var pace hkPace
+		_, _ = fx.m.waitWithHousekeeping(context.Background(), wake, 20*time.Second, &pace)
+	}()
+	for {
+		if _, after := fx.live.state(); after > before {
+			break
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatal("the held message did not go at its limit during Run's wait")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	fx.do(func(m *Manager) { m.zeroize() }) // ends the wait
+	<-done
+}
+
+// The rest of an idle pause the limit ended early (pauseIdle) ends at
+// once for a message kept back whose key is known now, and at the next
+// held message's limit; it goes without a collect.
+func TestTheRestOfAnIdlePauseEndsForTheLimitAndAKnownKey(t *testing.T) {
+	for _, why := range []string{"key known", "limit"} {
+		t0 := testNow().UTC()
+		real0 := time.Now()
+		clock := func() time.Time { return t0.Add(time.Since(real0)) } // the vault's clock moves with the real one
+		oldC, curC := &tickCollector{}, &tickCollector{}
+		old, cur := &collectPart{mailbox: "old", c: oldC}, &collectPart{mailbox: "cur", c: curC, main: true}
+		c := &multiCollector{parts: []*collectPart{old, cur}, from: map[string]*collectPart{}, now: clock,
+			stopped: func(string) bool { return false }, gone: func(string) {}, given: func(string, []string) {},
+			senderOf: func(k string) (string, bool) { return "s", k == "known" }}
+		switch why {
+		case "key known":
+			c.held = []heldMsg{{msg: Message{MsgID: "01A", Sender: "known"}, part: cur, at: t0, got: t0, kept: true}}
+		case "limit":
+			c.held = []heldMsg{{msg: Message{MsgID: "01A", Sender: "known"}, part: cur, at: t0, got: t0.Add(100*time.Millisecond - HoldForOrderMax)}}
+		}
+		c.idleEnd = time.Now().Add(time.Hour)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := c.Next(ctx)
+		cancel()
+		if err != nil || len(out) != 1 || oldC.n+curC.n != 0 {
+			t.Fatalf("%s: released %v, %v, after %d collects", why, out, err, oldC.n+curC.n)
+		}
+	}
+}
+
+// The 10 ms floor in Run's wait (§3.4.1 "When the limit acts"): a wake for
+// a limit that released nothing, because the clock was read just before
+// it, waits at least heldPollFloor before the next look, rather than
+// polling the clock hard.
+func TestRunsWaitDoesNotPollTheLimitHard(t *testing.T) {
+	fx := heldKeepalive(t)
+	var lim time.Time
+	fx.do(func(m *Manager) {
+		at, ok := m.collector.(*multiCollector).nextLimit()
+		if !ok {
+			t.Fatal("setup: no limit")
+		}
+		lim = at
+	})
+	fx.setClk(lim.Add(-time.Nanosecond)) // a nanosecond before it, the clock still
+	var reads atomic.Int64
+	var wake <-chan struct{}
+	fx.do(func(m *Manager) {
+		wake = m.runWake
+		m.opt.PollWait = 30 * time.Second
+		now := m.now
+		m.now = func() time.Time { reads.Add(1); return now() }
+	})
+	var pace hkPace
+	if _, err := fx.m.waitWithHousekeeping(context.Background(), wake, 300*time.Millisecond, &pace); err != nil {
+		t.Fatal(err)
+	}
+	if n := reads.Load(); n > 1000 {
+		t.Fatalf("the clock read %d times in a 300 ms wait", n)
+	}
+}
+
+// A collector dropped during its collect that holds nothing then, and
+// keeps a message of its batch back (a key known for no one, before its
+// proof): it is handed off, and Step does not close it after the batch.
+func TestStepDoesNotCloseACollectorItsBatchKeptAMessageIn(t *testing.T) {
+	fx := newLiveFx(t)
+	fx.wait(&relayclient.Error{Status: 503, Code: "unavailable"})
+	fx.run(30*time.Second, 5*time.Second, false)
+	msg := fx.sealedUnknown(t, "01KDROP0000000000000000000")
+	fx.w.mu.Lock()
+	fx.w.queue[fx.cur] = append(fx.w.queue[fx.cur], msg)
+	fx.w.mu.Unlock()
+	fx.run(time.Minute, 5*time.Second, false) // collected and held
+	var mc *multiCollector
+	var lim time.Time
+	fx.do(func(m *Manager) {
+		mc = m.collector.(*multiCollector)
+		at, ok := mc.nextLimit()
+		if !ok || !mc.isHeld(msg.MsgID) {
+			t.Fatal("setup: not held")
+		}
+		lim = at
+	})
+	fx.setClk(lim.Add(-time.Second))
+	fired := false
+	fx.w.mu.Lock()
+	fx.w.onCollect = func(mb string) {
+		if mb != fx.old || fired {
+			return
+		}
+		fired = true
+		fx.setClk(lim.Add(time.Second)) // its limit passes during this collect
+		fx.do(func(m *Manager) { m.dropCollector() })
+	}
+	closesBefore := fx.w.closes[fx.old] + fx.w.closes[fx.cur]
+	fx.w.mu.Unlock()
+	if _, err := fx.m.Step(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fx.w.mu.Lock()
+	fx.w.onCollect = nil
+	closes := fx.w.closes[fx.old] + fx.w.closes[fx.cur]
+	fx.w.mu.Unlock()
+	if !fired {
+		t.Fatal("setup: the old mailbox was not collected")
+	}
+	var handed bool
+	fx.do(func(m *Manager) { handed = m.handedOff(mc) })
+	if !mc.isHeld(msg.MsgID) || !handed || closes != closesBefore {
+		t.Fatalf("held %v, handed off %v, collectors closed %d", mc.isHeld(msg.MsgID), handed, closes-closesBefore)
 	}
 }

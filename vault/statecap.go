@@ -380,13 +380,12 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 			continue
 		}
 		live = append(live, i)
-		// Newest by §7.2's order: a later exp, then for the same exp a
-		// later place in the registry (0.101.14).
+		// Newest by the cap's order (capNewer, 0.101.14).
 		if t.Handshake {
-			if newestHS < 0 || !t.Exp.Before(m.st.Issued[newestHS].Exp) {
+			if newestHS < 0 || m.capNewer(i, newestHS) {
 				newestHS = i
 			}
-		} else if newestRemint < 0 || !t.Exp.Before(m.st.Issued[newestRemint].Exp) {
+		} else if newestRemint < 0 || m.capNewer(i, newestRemint) {
 			newestRemint = i
 		}
 	}
@@ -396,8 +395,9 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 			n++
 		}
 	}
-	// Oldest first by §7.2's order: for the same exp, the earlier place.
-	sort.SliceStable(live, func(a, b int) bool { return m.st.Issued[live[a]].Exp.Before(m.st.Issued[live[b]].Exp) })
+	// Oldest first by the cap's order: the last it would call newest goes
+	// first.
+	sort.SliceStable(live, func(a, b int) bool { return m.capNewer(live[b], live[a]) })
 	for _, i := range live {
 		if n < MaxIssuedPerKind {
 			return true
@@ -424,6 +424,24 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 		m.audit(now, "issued_over_cap", p.ID)
 	}
 	return !m.mintStrict
+}
+
+// capNewer reports whether registry record a is newer than b for the cap
+// (§7.2, 0.101.14): one issued by the vault's current mailbox before one
+// of an earlier key, then a later exp, then for the same exp the earlier
+// place: a device keeps the first of two tokens with the same exp, so
+// that one is the newer it may hold (heldNewer keeps the later place for
+// the mark of a deposit already seen).
+func (m *Manager) capNewer(a, b int) bool {
+	x, y := m.st.Issued[a], m.st.Issued[b]
+	cur := m.issuingMailbox()
+	if xc, yc := x.Iss == "" || x.Iss == cur, y.Iss == "" || y.Iss == cur; xc != yc {
+		return xc
+	}
+	if !x.Exp.Equal(y.Exp) {
+		return x.Exp.After(y.Exp)
+	}
+	return a < b
 }
 
 // heldNewer reports whether registry record a is newer than b for the held

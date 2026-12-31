@@ -1651,7 +1651,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		keepMark = false      // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
 		m.stateNoCache = true // and its answer is not kept
 	}
-	if herr != nil && !errors.Is(herr, ErrDeferred) {
+	if herr != nil && !errors.Is(herr, ErrDeferred) && !errors.Is(herr, ErrUnanswered) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
 		// DEK replacement changes nothing more: the `next` part is dropped
 		// (a generation it closed stays closed), and a transfer it
@@ -1679,6 +1679,8 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// Answered later: from memory for a volatile request
 			// (message.attachment.get, §10.5.1), or when a blob call has run
 			// (BlobHost, vote.site.sync).
+		case errors.Is(herr, ErrUnanswered):
+			// No answer at all (a device's refresh inside its bound, §7.2).
 		case herr == nil:
 			m.respondCached(p, in, rkey, body, s.cacheBody, s.sentOnce, s.holdCall, now)
 		case errors.As(herr, &he):

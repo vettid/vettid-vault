@@ -415,6 +415,10 @@ type AttachmentHost interface {
 // answer, §10.5.1 "Fetching"), not now.
 var ErrDeferred = errors.New("vault: answered later")
 
+// ErrUnanswered from a handler: the request gets no answer at all, as if
+// its answer were lost (a device's refresh inside its bound, §7.2).
+var ErrUnanswered = errors.New("vault: not answered")
+
 // Attachments returns the session's AttachmentHost (nil without one).
 func (s *Session) Attachments() AttachmentHost {
 	if h, ok := s.host.(AttachmentHost); ok {

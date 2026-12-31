@@ -2,7 +2,6 @@ package vault
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -11,6 +10,20 @@ import (
 	"github.com/vettid/vettid-vault/vms/envelope"
 	"github.com/vettid/vettid-vault/vms/handshake"
 )
+
+// refreshAnswers counts the vault's answers to the device's refreshes, any
+// answer (a token or an error): inside its bound a device's refresh gets
+// none (§7.2, 0.101.14).
+func (d *devFixture) refreshAnswers(t *testing.T) int {
+	t.Helper()
+	n := 0
+	for _, r := range d.responses(t) {
+		if r.Type == "relay.token.refresh" {
+			n++
+		}
+	}
+	return n
+}
 
 // refreshUnder seals a device's relay.token.refresh, deposited under the
 // standing token jti (its collect jti).
@@ -79,7 +92,7 @@ func TestPiledUpDesktopRefreshesSpareTheHeldToken(t *testing.T) {
 }
 
 // A device's refresh is bounded (§7.2, §7.5): one an hour, near its token's
-// end and far from it; the next within the hour is answered too_soon.
+// end and far from it; the next within the hour gets no answer.
 func TestADevicesRefreshNearTheEndIsHourly(t *testing.T) {
 	for _, near := range []bool{true, false} {
 		d := newDevFixture(t)
@@ -98,14 +111,8 @@ func TestADevicesRefreshNearTheEndIsHourly(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		tooSoon := 0
-		for _, r := range d.responses(t) {
-			if r.Type == "relay.token.refresh" && r.Error != nil && r.Error.Code == "too_soon" {
-				tooSoon++
-			}
-		}
-		if tooSoon != 1 {
-			t.Fatalf("near the end %v: %d answered too_soon, want 1 (bounded hourly whatever is left)", near, tooSoon)
+		if n := d.refreshAnswers(t); n != 1 {
+			t.Fatalf("near the end %v: %d refreshes answered, want 1 (bounded hourly whatever is left; the second gets no answer)", near, n)
 		}
 	}
 }
@@ -321,13 +328,7 @@ func TestADevicesRefreshBoundByWhatIsLeft(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		tooSoon := 0
-		for _, r := range d.responses(t) {
-			if r.Type == "relay.token.refresh" && r.Error != nil && r.Error.Code == "too_soon" {
-				tooSoon++
-			}
-		}
-		if got := tooSoon == 0; got != c.later {
+		if got := d.refreshAnswers(t) == 2; got != c.later {
 			t.Fatalf("%s: the second answered %v, want %v", c.name, got, c.later)
 		}
 	}
@@ -538,9 +539,9 @@ func TestTheRecordKeepsTheBatchsExpForAnotherClock(t *testing.T) {
 	}
 }
 
-// Two re-mints with the same exp (minted in one second): the newest by
-// §7.2's order is the later in the registry, and that is the one the cap
-// protects; the earlier goes first.
+// Two re-mints with the same exp (minted in one second): a device keeps the
+// first of them (client.TestEqualExpKeepsTheFirstToken), so for the cap the
+// earlier place is the newer, the one it protects; the later goes first.
 func TestTheCapBreaksAnExpTieByRegistryPlace(t *testing.T) {
 	d, ps := capFix(t, 1, 1<<20)
 	d.m.mu.Lock()
@@ -561,8 +562,8 @@ func TestTheCapBreaksAnExpTieByRegistryPlace(t *testing.T) {
 	for _, x := range d.m.st.Issued {
 		denied[x.JTI] = x.Denied
 	}
-	if denied["b"] || !denied["a"] {
-		t.Fatalf("denied %v: want a (the earlier of the tie) denied, b kept", denied)
+	if denied["a"] || !denied["b"] {
+		t.Fatalf("denied %v: want b (the later of the tie) denied, a kept: a device keeps the first of two with the same exp", denied)
 	}
 }
 
@@ -646,34 +647,96 @@ func TestTheHeldTokenRanksTheCurrentMailboxFirst(t *testing.T) {
 	}
 }
 
-// A too_soon an hour after the last refresh never asks a device to wait
-// past its token's last hour's start (or 10 minutes after that refresh,
-// whichever is later): there the bound is 10 minutes.
-func TestTooSoonNeverWaitsPastTheLastHour(t *testing.T) {
+// A device whose granted answer was lost asks again after every message it
+// handles (the Go client, Android and the iPhone do). Inside its bound
+// those refreshes get no answer, so nothing it handles comes back to ask
+// once more: one refresh for each real message, and the next grant comes
+// at its time.
+func TestADevicesRefreshesInsideTheBoundDoNotLoop(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
 	p := d.devPeer
-	p.Kind = KindDesktop
+	p.Kind = KindApp
 	start := d.m.now()
-	end := start.Add(80 * time.Minute)
-	d.m.st.Issued = []IssuedToken{{JTI: "held", Kind: TokStanding, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: end}}
+	d.m.st.Issued = []IssuedToken{{JTI: "held", Kind: TokStanding, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: start.Add(60 * time.Hour)}}
 	d.m.mu.Unlock()
-	for range 2 {
+	// The first refresh is granted; its answer is lost on the way.
+	if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{d.refreshUnder(t, "held")}); err != nil {
+		t.Fatal(err)
+	}
+	grants := func() int {
+		d.m.mu.Lock()
+		defer d.m.mu.Unlock()
+		n := 0
+		for _, x := range d.m.st.Issued {
+			if x.PeerID == p.ID && x.JTI != "held" {
+				n++
+			}
+		}
+		return n
+	}
+	granted := grants() // the grant, and the vault's own re-mint of a token under 10 days
+	deposits := func() int {
+		d.relay.mu.Lock()
+		defer d.relay.mu.Unlock()
+		return len(d.relay.deposits)
+	}
+	sent := deposits()
+	// Twenty real messages to the device in the next hour, a refresh after
+	// each, as the client sends them.
+	for i := range 20 {
+		at := start.Add(time.Duration(i+1) * 2 * time.Minute)
+		d.m.mu.Lock()
+		d.m.now = func() time.Time { return at }
+		d.m.mu.Unlock()
 		if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{d.refreshUnder(t, "held")}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	var after time.Time
-	for _, r := range d.responses(t) {
-		if r.Error != nil && r.Error.Code == "too_soon" {
-			var b struct {
-				AllowedAfter time.Time `json:"allowed_after"`
-			}
-			_ = json.Unmarshal(r.Body, &b)
-			after = b.AllowedAfter
-		}
+	if n := grants() - granted; n != 0 {
+		t.Fatalf("%d tokens inside the bound, want none", n)
 	}
-	if want := end.Add(-RenewEvery); after.IsZero() || after.After(want.Add(time.Second)) {
-		t.Fatalf("allowed_after %v, want at most the last hour's start %v", after, want)
+	if n := deposits() - sent; n != 0 {
+		t.Fatalf("%d deposits to the device inside the bound, want none (each answer would bring another refresh)", n)
+	}
+	at := start.Add(61 * time.Minute)
+	d.m.mu.Lock()
+	d.m.now = func() time.Time { return at }
+	d.m.mu.Unlock()
+	if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{d.refreshUnder(t, "held")}); err != nil {
+		t.Fatal(err)
+	}
+	if n := grants() - granted; n != 1 {
+		t.Fatalf("after the hour: %d tokens, want the next grant", n)
+	}
+}
+
+// The cap ranks the current mailbox's tokens first too (§7.2, 0.101.14):
+// N from the current key and F from an earlier one that ends an hour
+// later; N is the newest re-mint it protects, F goes first.
+func TestTheCapRanksTheCurrentMailboxFirst(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	sub, cur := relayauth.EncodeKey(p.Relay.PK), d.m.issuingMailbox()
+	d.m.st.Outbox = nil
+	d.m.st.Issued = []IssuedToken{
+		{JTI: "pairing", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(24 * time.Hour), Handshake: true, Iss: cur},
+		{JTI: "held", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(48 * time.Hour), Iss: cur},
+		{JTI: "n", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(30 * 24 * time.Hour), Iss: cur},
+		{JTI: "f", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(30*24*time.Hour + time.Hour), Iss: "old-mailbox"},
+		// A handshake's token of the earlier key, ending later than the
+		// current key's handshake: not the newest handshake's.
+		{JTI: "hs-old", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(36 * time.Hour), Handshake: true, Iss: "old-mailbox"},
+	}
+	d.m.noteDepositJTI(p, "held", now)
+	d.m.issuedRoom(p, TokStanding, nil, now)
+	denied := map[string]bool{}
+	for _, x := range d.m.st.Issued {
+		denied[x.JTI] = x.Denied
+	}
+	if denied["n"] || !denied["f"] || denied["pairing"] || !denied["hs-old"] {
+		t.Fatalf("denied %v: want the earlier key's f and hs-old denied, the current key's n and pairing kept", denied)
 	}
 }

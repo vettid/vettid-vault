@@ -247,11 +247,21 @@ func Generate() (map[string][]byte, error) {
 
 	// rekey.json (§6.5) and handshake_desktop.json (§6.7): both follow
 	// handshake.json.
+	// rekey_rotations.json starts each case from the session as it is
+	// before rekey.json uses it.
+	iniState, vaultState := iniEpoch.Export(), vaultEpoch.Export()
 	rk, err := genRekey(t0, vault, ini, iniEpoch, vaultEpoch)
 	if err != nil {
 		return nil, err
 	}
 	if err := put("rekey.json", rk); err != nil {
+		return nil, err
+	}
+	rrot, err := genRekeyRotations(t0, vault, ini, iniState, vaultState)
+	if err != nil {
+		return nil, err
+	}
+	if err := put("rekey_rotations.json", rrot); err != nil {
 		return nil, err
 	}
 	dh, err := genDesktop(t0, vault)

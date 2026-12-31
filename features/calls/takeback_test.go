@@ -168,8 +168,8 @@ func TestTakeBackDeadOfferInGlare(t *testing.T) {
 // §8.4: a contact's call.end for an id the vault knows from its own side
 // leaves no mark: a call of the member's waiting for its call.start, one
 // its device ended during the wait. And every offer dropped before a
-// record is made is known: held past its exp, a share that fails, a bad
-// form 2, glare lost (calls off is above).
+// record is made is known: a share that fails, a bad form 2, glare lost
+// (calls off is above; one held past its exp is a missed call, 0.101.12).
 func TestTakeBackEndOfAnIDKnownOtherwise(t *testing.T) {
 	_, b := newSide("cB"), newSide("cA")
 	w, wd := newCallID("tbk"), newCallID("tbk")
@@ -182,7 +182,7 @@ func TestTakeBackEndOfAnIDKnownOtherwise(t *testing.T) {
 		t.Fatalf("marks for the member's own waiting or withdrawn calls: %v", b.h.Marks)
 	}
 
-	for _, c := range []string{"held past exp", "bad share", "bad form 2", "glare lost"} {
+	for _, c := range []string{"bad share", "bad form 2", "glare lost"} {
 		a, b := newSide("cB"), newSide("cA")
 		link(a, b)
 		lo, hi := newCallID("tbd"), newCallID("tbd")
@@ -194,8 +194,6 @@ func TestTakeBackEndOfAnIDKnownOtherwise(t *testing.T) {
 		off := a.sent(t, "cB", "call.offer")
 		body, at := string(off.Body), t0
 		switch c {
-		case "held past exp":
-			b.h.HeldFrom, at = t0, off.Opt.Exp.Add(time.Second)
 		case "bad share":
 			body = strings.Replace(body, `"media":"video"`, `"media":"audio"`, 1)
 		case "bad form 2":

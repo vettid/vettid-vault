@@ -53,6 +53,12 @@ type TypeSpec struct {
 	// Ephemeral types are acked after handling, deduped in memory for
 	// 10 minutes and require `exp` (§8.5). Everything else is durable.
 	Ephemeral bool
+	// ExpAtCollect (0.101.12 §3.4.1, §10.10): a message of this type held for
+	// order is judged by its exp at the start of its first collect, as an
+	// ephemeral one is, not at its batch's start: one alive then is not
+	// refused for its exp (a call.offer, which the calls feature records
+	// as a missed call when it has expired by its handling).
+	ExpAtCollect bool
 	// From lists the principal kinds allowed to send this type: "app",
 	// "desktop", "agent", "connection".
 	From []string

@@ -367,6 +367,15 @@ type Manager struct {
 	// order (zero otherwise): an ephemeral message's exp is judged then
 	// (§3.4.1), any other's at its handling.
 	msgGot time.Time
+	// mayKeepBack: the message being handled was released by the hold for
+	// order before its proof came (§3.4.1 "Kept back"): where it would be
+	// refused only because its relay key is one the vault knows for no
+	// one, it is kept back instead (keptBack), before anything is changed.
+	mayKeepBack bool
+	// batchC is the collector whose batch ProcessBatch is processing: one
+	// dropped meanwhile is handed off, not closed, since the batch may
+	// still keep a message back into it (§3.4.1 "Kept back").
+	batchC Collector
 	// keptFixed is set when the message being handled fixed a kept-line
 	// cut-off (§3.4.1 "Epochs at a resolve"): it is acked after the write
 	// that records the cut-off, even an ephemeral one.

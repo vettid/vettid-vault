@@ -89,8 +89,8 @@ func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth
 	// the vault ranks its tokens as the peer does (§7.5); the batch's time
 	// only if it cannot be read.
 	exp := now.UTC().Truncate(time.Second).Add(-tokenBackdate).Add(ttl)
-	if c, err := relayauth.ParseToken(tok, pubOf(m.keys.relay)); err == nil && c.Jti == jti && absDur(c.Exp.Sub(exp)) <= time.Minute {
-		exp = c.Exp // a relay client on another clock keeps the batch's
+	if c, err := relayauth.ParseToken(tok, pubOf(m.keys.relay)); err == nil && c.Jti == jti && absDur(c.Exp.Sub(exp)) <= time.Hour {
+		exp = c.Exp // a relay client on another clock (not a long batch's minting) keeps the batch's
 	}
 	// The issuing mailbox, with relay key rotation off too (issuingMailbox).
 	it := IssuedToken{JTI: jti, Kind: kind, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: exp, Iss: m.issuingMailbox()}

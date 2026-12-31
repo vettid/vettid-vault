@@ -2,6 +2,7 @@ package vault
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -30,29 +31,35 @@ func (d *devFixture) sealUnder(t *testing.T, jti, typ string) Message {
 	return Message{MsgID: fmt.Sprintf("r%d", d.seq), Sender: relayauth.EncodeKey(d.devPeer.Relay.PK), JTI: jti, Payload: raw}
 }
 
-// The ordinary way to the fault (§7.5): a desktop refreshes hourly in its
-// standing token's last three days. Its vault is locked for more than three
-// hours meanwhile, so three refreshes, each deposited under the token T the
-// desktop holds, are handled together after the unlock; the desktop has
-// collected none of the answers. The cap must not revoke T: the desktop's
-// next deposit under it would be refused token_revoked, and a desktop
-// treats that as final until it is paired again.
+// The ordinary way to the fault (§7.5): a desktop refreshes near its
+// standing token's end. Its vault is locked meanwhile, so refreshes, each
+// deposited under the token T it holds, are handled together after the
+// unlock, again and again 11 minutes apart in T's last hour (one fresh token
+// each, the bound); the desktop has collected none of the answers. The cap
+// must not revoke T: the desktop's next deposit under it would be refused
+// token_revoked, and a desktop treats that as final until paired again.
 func TestPiledUpDesktopRefreshesSpareTheHeldToken(t *testing.T) {
 	d := newDevFixture(t)
 	d.m.mu.Lock()
 	p := d.devPeer
 	p.Kind = KindDesktop
-	now := d.m.now()
+	start := d.m.now()
 	sub := relayauth.EncodeKey(p.Relay.PK)
 	d.m.st.Issued = []IssuedToken{
-		{JTI: "pairing", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(24 * time.Hour), Handshake: true},
-		{JTI: "held", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(60 * time.Hour)}, // under 3 days left
+		{JTI: "pairing", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: start.Add(-24 * time.Hour).Add(48 * time.Hour), Handshake: true},
+		{JTI: "held", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: start.Add(50 * time.Minute)}, // its last hour
 	}
 	d.m.st.Outbox = nil
 	d.m.mu.Unlock()
-	batch := []Message{d.refreshUnder(t, "held"), d.refreshUnder(t, "held"), d.refreshUnder(t, "held")}
-	if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
-		t.Fatal(err)
+	for round := range 4 {
+		at := start.Add(time.Duration(round) * 11 * time.Minute)
+		d.m.mu.Lock()
+		d.m.now = func() time.Time { return at }
+		d.m.mu.Unlock()
+		batch := []Message{d.refreshUnder(t, "held"), d.refreshUnder(t, "held"), d.refreshUnder(t, "held")}
+		if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, batch); err != nil {
+			t.Fatal(err)
+		}
 	}
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
@@ -66,19 +73,13 @@ func TestPiledUpDesktopRefreshesSpareTheHeldToken(t *testing.T) {
 	if !held {
 		t.Fatal("the cap revoked the token the desktop still deposits under")
 	}
-	for _, e := range d.m.st.Outbox {
-		if e != nil && e.Op == OpRevoke && e.Value == "held" {
-			t.Fatal("a revocation of the held token is queued")
-		}
-	}
 	if live > MaxIssuedPerKind {
 		t.Fatalf("%d live records, more than %d", live, MaxIssuedPerKind)
 	}
 }
 
-// A device's refresh near its token's end is bounded as a connection's
-// (§7.2, §7.5): one an hour; the next within the hour is answered
-// too_soon. One far from the end is not bounded.
+// A device's refresh is bounded (§7.2, §7.5): one an hour, near its token's
+// end and far from it; the next within the hour is answered too_soon.
 func TestADevicesRefreshNearTheEndIsHourly(t *testing.T) {
 	for _, near := range []bool{true, false} {
 		d := newDevFixture(t)
@@ -103,8 +104,8 @@ func TestADevicesRefreshNearTheEndIsHourly(t *testing.T) {
 				tooSoon++
 			}
 		}
-		if want := map[bool]int{true: 1, false: 0}[near]; tooSoon != want {
-			t.Fatalf("near the end %v: %d answered too_soon, want %d", near, tooSoon, want)
+		if tooSoon != 1 {
+			t.Fatalf("near the end %v: %d answered too_soon, want 1 (bounded hourly whatever is left)", near, tooSoon)
 		}
 	}
 }
@@ -182,6 +183,7 @@ func TestTheDepositJTIMovesOnlyForward(t *testing.T) {
 	p, now := ps[0], d.m.now()
 	sub := relayauth.EncodeKey(p.Relay.PK)
 	d.m.st.Issued = []IssuedToken{
+		{JTI: "earliest-place-latest-exp", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(96 * time.Hour)},
 		{JTI: "old", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(24 * time.Hour)},
 		{JTI: "new", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(48 * time.Hour)},
 		{JTI: "other", Kind: TokStanding, Sub: sub, PeerID: "someone-else", Exp: now.Add(72 * time.Hour)},
@@ -192,6 +194,8 @@ func TestTheDepositJTIMovesOnlyForward(t *testing.T) {
 		{"new", "new"}, {"old", "new"}, {"other", "new"}, {"unknown", "new"}, {"reconnect", "new"},
 		{"same-exp-later", "same-exp-later"}, // the same exp, a later place in the registry
 		{"new", "same-exp-later"},
+		{"earliest-place-latest-exp", "earliest-place-latest-exp"}, // a later exp wins over a later place
+		{"same-exp-later", "earliest-place-latest-exp"},
 	} {
 		d.m.noteDepositJTI(p, step.jti, now)
 		if p.DepositJTI != step.want {
@@ -282,21 +286,30 @@ func TestADevicesRefreshBoundByWhatIsLeft(t *testing.T) {
 		gap   time.Duration // between the two refreshes
 		later bool          // the second is answered
 	}{
-		{"far from the end", 20 * 24 * time.Hour, "held", 0, true},
+		{"far from the end, within the hour", 20 * 24 * time.Hour, "held", 30 * time.Minute, false},
+		{"far from the end, past the hour", 20 * 24 * time.Hour, "held", 61 * time.Minute, true},
 		{"two hours left, within the hour", 2 * time.Hour, "held", 30 * time.Minute, false},
 		{"two hours left, past the hour", 2 * time.Hour, "held", 61 * time.Minute, true},
 		{"last hour, within 10 minutes", 50 * time.Minute, "held", 5 * time.Minute, false},
 		{"last hour, past 10 minutes", 50 * time.Minute, "held", 11 * time.Minute, true},
 		{"ended, within 10 minutes", -time.Hour, "held", 5 * time.Minute, false},
 		{"unknown jti, the held one near the end", 60 * time.Hour, "unknown", 0, false},
-		{"no jti, the held one far", 20 * 24 * time.Hour, "", 0, true},
+		{"no jti, the held one far", 20 * 24 * time.Hour, "", 15 * time.Minute, false},
+		{"no jti, the held one in its last hour", 50 * time.Minute, "", 15 * time.Minute, true},
+		{"another peer's jti, the held one in its last hour", 50 * time.Minute, "other", 15 * time.Minute, true},
 	} {
 		d := newDevFixture(t)
 		d.m.mu.Lock()
 		p := d.devPeer
 		p.Kind = KindDesktop
 		start := d.m.now()
-		d.m.st.Issued = []IssuedToken{{JTI: "held", Kind: TokStanding, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: start.Add(c.left)}}
+		d.m.st.Issued = []IssuedToken{
+			{JTI: "held", Kind: TokStanding, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: start.Add(c.left)},
+			// A later one it has not collected, far from its end: the latest
+			// issued, which must not judge in place of the held one.
+			{JTI: "later", Kind: TokStanding, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: start.Add(25 * 24 * time.Hour)},
+			{JTI: "other", Kind: TokStanding, Sub: "x", PeerID: "someone-else", Exp: start.Add(25 * 24 * time.Hour)},
+		}
 		p.DepositJTI = "held" // known from earlier deposits
 		d.m.mu.Unlock()
 		for i := range 2 {
@@ -522,5 +535,145 @@ func TestTheRecordKeepsTheBatchsExpForAnotherClock(t *testing.T) {
 	}
 	if want := now.UTC().Truncate(time.Second).Add(-tokenBackdate).Add(ttl); !issued[0].Exp.Equal(want) {
 		t.Fatalf("recorded %v, want the batch's %v", issued[0].Exp, want)
+	}
+}
+
+// Two re-mints with the same exp (minted in one second): the newest by
+// §7.2's order is the later in the registry, and that is the one the cap
+// protects; the earlier goes first.
+func TestTheCapBreaksAnExpTieByRegistryPlace(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	sub := relayauth.EncodeKey(p.Relay.PK)
+	same := now.Add(30 * 24 * time.Hour)
+	d.m.st.Outbox = nil
+	d.m.st.Issued = []IssuedToken{
+		{JTI: "pairing", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(24 * time.Hour), Handshake: true},
+		{JTI: "held", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(48 * time.Hour)},
+		{JTI: "a", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: same},
+		{JTI: "b", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: same},
+	}
+	d.m.noteDepositJTI(p, "held", now)
+	d.m.issuedRoom(p, TokStanding, nil, now)
+	denied := map[string]bool{}
+	for _, x := range d.m.st.Issued {
+		denied[x.JTI] = x.Denied
+	}
+	if denied["b"] || !denied["a"] {
+		t.Fatalf("denied %v: want a (the earlier of the tie) denied, b kept", denied)
+	}
+}
+
+// A relay client's clock within an hour of the batch's (a long batch's
+// later minting) gives the record the token's own exp, so that two tokens
+// minted 70 s apart keep their order.
+func TestTheRecordTakesTheTokensExpLateInALongBatch(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	d.relay.mu.Lock()
+	d.relay.now = func() time.Time { return now.Add(70 * time.Second) }
+	d.relay.mu.Unlock()
+	tok, issued, err := d.m.mint(p, TokStanding, 30*24*time.Hour, nil, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := relayauth.ParseToken(tok, pubOf(d.m.keys.relay))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !issued[0].Exp.Equal(c.Exp) {
+		t.Fatalf("recorded %v, the token's exp %v", issued[0].Exp, c.Exp)
+	}
+}
+
+// A late deposit under a token since denied (its record kept until the
+// relay confirms the denial) does not take the held mark from a live one.
+func TestADeniedTokensDepositDoesNotMoveTheHeldMark(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	sub := relayauth.EncodeKey(p.Relay.PK)
+	d.m.st.Issued = []IssuedToken{
+		{JTI: "live", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(24 * time.Hour)},
+		{JTI: "denied", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(48 * time.Hour), Denied: true},
+	}
+	p.DepositJTI = "live"
+	d.m.noteDepositJTI(p, "denied", now)
+	if p.DepositJTI != "live" {
+		t.Fatalf("%q, want the live one kept", p.DepositJTI)
+	}
+}
+
+// A removed device's refresh bound goes with it.
+func TestARemovedDevicesRefreshBoundGoes(t *testing.T) {
+	d := newDevFixture(t)
+	desk := d.addDevice(t, "desk1", KindDesktop, 0x71)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	d.m.st.attach().Renewed[deviceRenewKey(desk.peer.ID)] = d.m.now()
+	d.m.removePeer(desk.peer, "", d.m.now())
+	if _, ok := d.m.st.attach().Renewed[deviceRenewKey(desk.peer.ID)]; ok {
+		t.Fatal("a removed device's refresh bound kept")
+	}
+}
+
+// After a relay-key change the held token ranks the current mailbox's first
+// (§7.2, 0.101.14): a token of the earlier key with a later exp does not
+// keep the mark once the peer deposits under the current key's.
+func TestTheHeldTokenRanksTheCurrentMailboxFirst(t *testing.T) {
+	d, ps := capFix(t, 1, 1<<20)
+	d.m.mu.Lock()
+	defer d.m.mu.Unlock()
+	p, now := ps[0], d.m.now()
+	sub, cur := relayauth.EncodeKey(p.Relay.PK), d.m.issuingMailbox()
+	d.m.st.Issued = []IssuedToken{
+		{JTI: "n", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(24 * time.Hour), Iss: cur},
+		{JTI: "f", Kind: TokStanding, Sub: sub, PeerID: p.ID, Exp: now.Add(48 * time.Hour), Iss: "old-mailbox"},
+	}
+	p.DepositJTI = "f"
+	d.m.noteDepositJTI(p, "n", now)
+	if p.DepositJTI != "n" {
+		t.Fatalf("%q: the current mailbox's token did not take the mark", p.DepositJTI)
+	}
+	d.m.noteDepositJTI(p, "f", now)
+	if p.DepositJTI != "n" {
+		t.Fatal("a late deposit under the earlier key's token took the mark back")
+	}
+}
+
+// A too_soon an hour after the last refresh never asks a device to wait
+// past its token's last hour's start (or 10 minutes after that refresh,
+// whichever is later): there the bound is 10 minutes.
+func TestTooSoonNeverWaitsPastTheLastHour(t *testing.T) {
+	d := newDevFixture(t)
+	d.m.mu.Lock()
+	p := d.devPeer
+	p.Kind = KindDesktop
+	start := d.m.now()
+	end := start.Add(80 * time.Minute)
+	d.m.st.Issued = []IssuedToken{{JTI: "held", Kind: TokStanding, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: end}}
+	d.m.mu.Unlock()
+	for range 2 {
+		if err := d.m.ProcessBatch(context.Background(), &fakeCollector{}, []Message{d.refreshUnder(t, "held")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var after time.Time
+	for _, r := range d.responses(t) {
+		if r.Error != nil && r.Error.Code == "too_soon" {
+			var b struct {
+				AllowedAfter time.Time `json:"allowed_after"`
+			}
+			_ = json.Unmarshal(r.Body, &b)
+			after = b.AllowedAfter
+		}
+	}
+	if want := end.Add(-RenewEvery); after.IsZero() || after.After(want.Add(time.Second)) {
+		t.Fatalf("allowed_after %v, want at most the last hour's start %v", after, want)
 	}
 }

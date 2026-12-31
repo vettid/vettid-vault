@@ -380,11 +380,13 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 			continue
 		}
 		live = append(live, i)
+		// Newest by §7.2's order: a later exp, then for the same exp a
+		// later place in the registry (0.101.14).
 		if t.Handshake {
-			if newestHS < 0 || t.Exp.After(m.st.Issued[newestHS].Exp) {
+			if newestHS < 0 || !t.Exp.Before(m.st.Issued[newestHS].Exp) {
 				newestHS = i
 			}
-		} else if newestRemint < 0 || t.Exp.After(m.st.Issued[newestRemint].Exp) {
+		} else if newestRemint < 0 || !t.Exp.Before(m.st.Issued[newestRemint].Exp) {
 			newestRemint = i
 		}
 	}
@@ -394,7 +396,8 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 			n++
 		}
 	}
-	sort.Slice(live, func(a, b int) bool { return m.st.Issued[live[a]].Exp.Before(m.st.Issued[live[b]].Exp) })
+	// Oldest first by §7.2's order: for the same exp, the earlier place.
+	sort.SliceStable(live, func(a, b int) bool { return m.st.Issued[live[a]].Exp.Before(m.st.Issued[live[b]].Exp) })
 	for _, i := range live {
 		if n < MaxIssuedPerKind {
 			return true
@@ -423,10 +426,27 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 	return !m.mintStrict
 }
 
+// heldNewer reports whether registry record a is newer than b for the held
+// token (§7.2, 0.101.14): one issued by the vault's current mailbox before
+// one of an earlier key (after a relay-key change the peer follows the
+// newer key, §3.4.2 RK17), then a later exp, then a later place.
+func (m *Manager) heldNewer(a, b int) bool {
+	x, y := m.st.Issued[a], m.st.Issued[b]
+	cur := m.issuingMailbox()
+	if xc, yc := x.Iss == "" || x.Iss == cur, y.Iss == "" || y.Iss == cur; xc != yc {
+		return xc
+	}
+	if !x.Exp.Equal(y.Exp) {
+		return x.Exp.After(y.Exp)
+	}
+	return a > b
+}
+
 // noteDepositJTI records jti as the standing token p holds (DepositJTI)
 // when it is a standing token the vault issued p, and newer than the one
-// recorded by §7.2's order (a later exp, then a later place in the
-// registry): a late deposit under an older token does not move it back.
+// recorded (heldNewer: the current mailbox's first, then a later exp, then
+// a later place in the registry): a late deposit under an older token does
+// not move it back.
 // A recorded one that was denied, ended or is gone holds nothing, and any
 // deposit under one of p's standing tokens replaces it. With m.mu held.
 func (m *Manager) noteDepositJTI(p *Peer, jti string, now time.Time) {
@@ -441,6 +461,9 @@ func (m *Manager) noteDepositJTI(p *Peer, jti string, now time.Time) {
 		}
 		switch t.JTI {
 		case jti:
+			if t.Denied || !now.Before(t.Exp) {
+				return // a deposit the relay took under a token since denied or ended holds nothing
+			}
 			cur = i
 		case p.DepositJTI:
 			if !t.Denied && now.Before(t.Exp) {
@@ -451,11 +474,8 @@ func (m *Manager) noteDepositJTI(p *Peer, jti string, now time.Time) {
 	if cur < 0 {
 		return
 	}
-	if prev >= 0 {
-		c, q := m.st.Issued[cur], m.st.Issued[prev]
-		if c.Exp.Before(q.Exp) || c.Exp.Equal(q.Exp) && cur < prev {
-			return // older than the one it holds
-		}
+	if prev >= 0 && !m.heldNewer(cur, prev) {
+		return // older than the one it holds
 	}
 	p.DepositJTI = jti
 	m.dirty = true

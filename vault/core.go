@@ -441,8 +441,9 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 		kr.Destroy()
 	}
 	delete(m.sessions, p.ID)
-	delete(m.buckets, p.ID) // §7.3: its buckets go with it
-	m.forgetPeerMarks(p.ID) // §7.5: a removed peer's dedupe marks and kept answers go with it
+	delete(m.buckets, p.ID)                             // §7.3: its buckets go with it
+	m.forgetPeerMarks(p.ID)                             // §7.5: a removed peer's dedupe marks and kept answers go with it
+	delete(m.st.attach().Renewed, deviceRenewKey(p.ID)) // a device's refresh bound (§7.2, 0.101.14)
 	for _, id := range sortedKeys(m.st.Outgoing) {
 		og, sortedOK := m.st.Outgoing[id]
 		if !sortedOK {
@@ -645,11 +646,12 @@ func deviceRenewKey(id string) string { return "refresh/" + id }
 // (its collect jti), so that a fresh one it has not collected does not lift
 // the bound; a jti the vault no longer has (pruned once ended) as one past
 // its end; with no jti, or a jti of another kind or peer, by the one it
-// holds (DepositJTI), else the latest issued. Not
-// bounded (false) while that token has HolderRefreshBelow or more left,
-// or with none issued; RenewEvery while more than RenewEvery is left;
-// DeviceRenewLate in its last hour and after its end. With m.mu held.
-func (m *Manager) deviceRefreshEvery(p *Peer, now time.Time) (time.Duration, bool) {
+// holds (DepositJTI), else the latest issued. RenewEvery while more than
+// RenewEvery is left, whatever is left (an honest device asks near the end,
+// or at a launch); DeviceRenewLate in its last hour and after its end. Not
+// bounded (false) with none issued. It also returns that token's exp (zero:
+// none known). With m.mu held.
+func (m *Manager) deviceRefreshEvery(p *Peer, now time.Time) (time.Duration, time.Time, bool) {
 	var t *IssuedToken
 	known := false
 	for i := range m.st.Issued {
@@ -666,7 +668,7 @@ func (m *Manager) deviceRefreshEvery(p *Peer, now time.Time) (time.Duration, boo
 	if m.msgJTI != "" && !known {
 		// A jti the vault no longer has: a token of its it pruned, once
 		// ended (or denied and confirmed). Judged as one past its end.
-		return DeviceRenewLate, true
+		return DeviceRenewLate, time.Time{}, true
 	}
 	if t == nil && p.DepositJTI != "" {
 		for i := range m.st.Issued {
@@ -680,16 +682,12 @@ func (m *Manager) deviceRefreshEvery(p *Peer, now time.Time) (time.Duration, boo
 		t = m.latestIssued(p.ID, TokStanding)
 	}
 	if t == nil {
-		return 0, false // none issued: nothing to judge by
+		return 0, time.Time{}, false // none issued: nothing to judge by
 	}
-	switch left := t.Exp.Sub(now); {
-	case left >= HolderRefreshBelow:
-		return 0, false
-	case left > RenewEvery:
-		return RenewEvery, true
-	default:
-		return DeviceRenewLate, true
+	if t.Exp.Sub(now) > RenewEvery {
+		return RenewEvery, t.Exp, true
 	}
+	return DeviceRenewLate, t.Exp, true
 }
 
 func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner) (json.RawMessage, error) {
@@ -721,16 +719,25 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 		}
 		m.st.attach().Renewed[s.peer.ID] = s.now
 		m.dirty = true
-	} else if every, ok := m.deviceRefreshEvery(s.peer, s.now); ok {
-		// A device's (or agent's) refresh near its token's end (§7.2,
-		// 0.101.14): one an hour, one in 10 minutes in the token's last
-		// hour and after its end, counted when the vault handles them, so
+	} else if every, end, ok := m.deviceRefreshEvery(s.peer, s.now); ok {
+		// A device's (or agent's) refresh (§7.2, 0.101.14): one an hour,
+		// one in 10 minutes in the token's last hour and after its end,
+		// counted when the vault handles them, so
 		// that refreshes piled up while it was locked bring one fresh
 		// token, and a lost answer is answered again in time. Its own
 		// entry, apart from rule U's answer (ruleUDuplicate).
 		key := deviceRenewKey(s.peer.ID)
 		if t, ok := m.st.attach().Renewed[key]; ok && s.now.Sub(t) < every {
-			return nil, tooSoon(t.Add(every))
+			after := t.Add(every)
+			if late := end.Add(-RenewEvery); every == RenewEvery && !end.IsZero() && after.After(late) {
+				// In the token's last hour the bound is 10 minutes: not
+				// asked to wait past that hour's start, or its 10 minutes.
+				after = late
+				if t10 := t.Add(DeviceRenewLate); t10.After(after) {
+					after = t10
+				}
+			}
+			return nil, tooSoon(after)
 		}
 		m.st.attach().Renewed[key] = s.now
 		m.dirty = true

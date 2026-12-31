@@ -955,32 +955,47 @@ func TestTheIdlePauseEndsForAKeptMessageWhoseKeyIsKnown(t *testing.T) {
 	}
 }
 
-// With two old mailboxes, a limit passing during the first old one's
-// collect and during each long poll of the current one: a release just
-// before the second old one's turn must not put it off round after round
-// (rounds alternating between the base order and the current one first).
-// The old mailbox a release put off is polled first of the old ones next.
-func TestALimitReleaseDoesNotPutOffASecondOldMailbox(t *testing.T) {
-	t0 := testNow().UTC()
-	now := t0.Add(HoldForOrderMax)
-	old1C, old2C, curC := &tickCollector{}, &tickCollector{}, &tickCollector{}
-	old1C.onNext = func() { now = now.Add(30 * time.Second) } // a slow collect, a limit passing in it
-	curC.onNext = func() { now = now.Add(30 * time.Second) }  // a long poll, a limit passing in it
-	old1, old2 := &collectPart{mailbox: "old1", c: old1C}, &collectPart{mailbox: "old2", c: old2C}
-	cur := &collectPart{mailbox: "cur", c: curC, main: true}
-	c := &multiCollector{parts: []*collectPart{old1, old2, cur}, from: map[string]*collectPart{}, now: func() time.Time { return now },
-		stopped: func(string) bool { return false }, gone: func(string) {}, given: func(string, []string) {}}
-	for i := range 80 {
-		got := t0.Add(time.Duration(i)*30*time.Second + 15*time.Second)
-		c.held = append(c.held, heldMsg{msg: Message{MsgID: fmt.Sprintf("01A%03d", i), Sender: "k"}, part: cur, at: got, got: got})
-	}
-	for range 60 {
-		if _, err := c.Next(context.Background()); err != nil {
-			t.Fatal(err)
+// With several old mailboxes (two to five), a limit passing during the
+// first old one's collect and during each long poll of the current one: a
+// release just before an old mailbox's turn must not put it off round
+// after round, whichever it is. The old ones are polled cyclically from the
+// one a release put off, so each gets its turn.
+func TestALimitReleaseDoesNotPutOffAnyOldMailbox(t *testing.T) {
+	for olds := 2; olds <= 5; olds++ {
+		t0 := testNow().UTC()
+		now := t0.Add(HoldForOrderMax)
+		var parts []*collectPart
+		var oldCs []*tickCollector
+		for i := range olds {
+			c := &tickCollector{}
+			if i == 0 {
+				c.onNext = func() { now = now.Add(30 * time.Second) } // a slow collect, a limit passing in it
+			}
+			oldCs = append(oldCs, c)
+			parts = append(parts, &collectPart{mailbox: fmt.Sprintf("old%d", i), c: c})
 		}
-	}
-	if old2C.n*3 < curC.n {
-		t.Fatalf("polled: old1 %d, old2 %d, current %d", old1C.n, old2C.n, curC.n)
+		curC := &tickCollector{onNext: func() { now = now.Add(30 * time.Second) }} // a long poll, a limit passing in it
+		parts = append(parts, &collectPart{mailbox: "cur", c: curC, main: true})
+		c := &multiCollector{parts: parts, from: map[string]*collectPart{}, now: func() time.Time { return now },
+			stopped: func(string) bool { return false }, gone: func(string) {}, given: func(string, []string) {}}
+		for i := range 400 {
+			got := t0.Add(time.Duration(i)*30*time.Second + 15*time.Second)
+			c.held = append(c.held, heldMsg{msg: Message{MsgID: fmt.Sprintf("01A%04d", i), Sender: "k"}, part: parts[olds], at: got, got: got})
+		}
+		for range 300 {
+			if _, err := c.Next(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lo, hi := oldCs[0].n, oldCs[0].n
+		var ns []int
+		for _, oc := range oldCs {
+			lo, hi = min(lo, oc.n), max(hi, oc.n)
+			ns = append(ns, oc.n)
+		}
+		if lo == 0 || hi > 2*lo+1 {
+			t.Fatalf("%d old mailboxes polled %v times, the current one %d: one is put off", olds, ns, curC.n)
+		}
 	}
 }
 
@@ -1200,5 +1215,21 @@ func TestStepDoesNotCloseACollectorItsBatchKeptAMessageIn(t *testing.T) {
 	fx.do(func(m *Manager) { handed = m.handedOff(mc) })
 	if !mc.isHeld(msg.MsgID) || !handed || closes != closesBefore {
 		t.Fatalf("held %v, handed off %v, collectors closed %d", mc.isHeld(msg.MsgID), handed, closes-closesBefore)
+	}
+}
+
+// A message kept back has no limit of its own (§3.4.1 "Kept back"): past
+// its 8 minutes it gives nextLimit nothing, so it does not end every wait
+// at once; another held message's limit still counts.
+func TestNextLimitSkipsKeptMessages(t *testing.T) {
+	t0 := testNow().UTC()
+	c := &multiCollector{now: func() time.Time { return t0 }}
+	c.held = []heldMsg{{msg: Message{MsgID: "01K"}, at: t0.Add(-time.Hour), got: t0.Add(-time.Hour), kept: true}}
+	if at, ok := c.nextLimit(); ok {
+		t.Fatalf("a kept message gave a limit: %v", at)
+	}
+	c.held = append(c.held, heldMsg{msg: Message{MsgID: "01L"}, at: t0, got: t0})
+	if at, ok := c.nextLimit(); !ok || !at.Equal(t0.Add(HoldForOrderMax)) {
+		t.Fatalf("limit %v %v, want the other message's", at, ok)
 	}
 }

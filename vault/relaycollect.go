@@ -453,9 +453,10 @@ type multiCollector struct {
 	// collected from the old ones. Only Next reads and writes it.
 	currentFirst bool
 	// oldFirst: an old mailbox whose collect a release by the limit put
-	// off (it went just before its turn); the next rounds poll it first of
-	// the old ones until it is polled, so that with several old mailboxes
-	// none is put off round after round. Only Next reads and writes it.
+	// off (it went just before its turn); the next rounds poll the old
+	// ones cyclically from it until it is polled, so that with several old
+	// mailboxes none is put off round after round. Only Next reads and
+	// writes it.
 	oldFirst *collectPart
 	// dropped reports whether the vault has dropped this collector
 	// (dropCollector: a stop, a rotation, a new set of mailboxes; or a
@@ -713,8 +714,8 @@ func (c *multiCollector) pauseIdle(ctx context.Context) ([]Message, error) {
 // roundOrder is the order a round polls the mailboxes in: the old ones,
 // then the current one's long poll; after a round that let messages go
 // before that long poll (currentFirst), the current one first, then the
-// old ones. An old one a release put off (oldFirst) comes first of the
-// old ones.
+// old ones. The old ones go cyclically from the one a release put off
+// (oldFirst).
 func (c *multiCollector) roundOrder() []*collectPart {
 	if !c.currentFirst && c.oldFirst == nil {
 		return c.parts
@@ -727,14 +728,19 @@ func (c *multiCollector) roundOrder() []*collectPart {
 			}
 		}
 	}
-	if c.oldFirst != nil && slices.Contains(c.parts, c.oldFirst) {
-		order = append(order, c.oldFirst)
-	}
+	// The old mailboxes in their base order, cyclically from oldFirst: the
+	// one put off first, then those after it, then those before it, so
+	// that with several old mailboxes none is put off round after round.
+	var olds []*collectPart
 	for _, p := range c.parts {
-		if !p.main && p != c.oldFirst {
-			order = append(order, p)
+		if !p.main {
+			olds = append(olds, p)
 		}
 	}
+	if i := slices.Index(olds, c.oldFirst); i > 0 {
+		olds = slices.Concat(olds[i:], olds[:i])
+	}
+	order = append(order, olds...)
 	if !c.currentFirst {
 		for _, p := range c.parts {
 			if p.main {

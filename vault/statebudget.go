@@ -180,8 +180,7 @@ func (m *Manager) measureState(pt []byte) {
 			share[id] += rs.content[id] // of a contact's record, what its reservation does not hold
 		}
 		for id, n := range rs.agents {
-			conn[id] += n // an agent's record in its part (§7.5)
-			share[id] += n
+			conn[id] += n // an agent's record in its part (§7.5); in copies' account, so not its share
 		}
 		residue = rs.residue
 	} else {
@@ -192,9 +191,7 @@ func (m *Manager) measureState(pt []byte) {
 			if d := n - before[id]; d != 0 {
 				if _, ok := m.st.Connections[id]; ok {
 					share[id] += content[id]
-				} else {
-					share[id] += d // an agent's record
-				}
+				} // an agent's record: in copies' account, not its share
 			}
 		}
 	}
@@ -886,7 +883,7 @@ func (m *Manager) stateRecordSizesMarshal(conn, content map[string]int) int {
 	for id, p := range m.st.Connections {
 		if b, err := json.Marshal(p); err == nil {
 			conn[id] += len(b)
-			content[id] += len(b) - reservedPart("connections", AcctContent, id, b)
+			content[id] += len(b) - reservedPart("connections", AcctContent, id, b) - linkTermBytes(b)
 			suite.Wipe(b) // a record holds its epochs' keys
 		}
 	}
@@ -946,7 +943,7 @@ func (m *Manager) stateRecordSizes(pt []byte) (recordSizes, bool) {
 			return rs, false
 		}
 		rs.conns[id] += len(kv.val)
-		rs.content[id] += len(kv.val) - reservedPart("connections", AcctContent, id, kv.val)
+		rs.content[id] += len(kv.val) - reservedPart("connections", AcctContent, id, kv.val) - linkTermBytes(kv.val) // its links in the link term are not content
 		f, err := rawFields(kv.val, "sessions")
 		if err != nil {
 			return rs, false

@@ -102,3 +102,6 @@ func (v *ShareVault) ShareGrowth(i int) (int, bool) {
 
 // ShareReserve is a contact's share (stateShareReserve).
 const ShareReserve = stateShareReserve
+
+// HeavyState skips a long single-vault simulation under -race (heavyState).
+func HeavyState(t *testing.T) { heavyState(t) }

@@ -450,8 +450,12 @@ func (m *Manager) dropCollector() {
 	if c == m.collecting {
 		return // Step is collecting with it: it hands it off or closes it once Next returns
 	}
-	if mc, ok := c.(*multiCollector); ok && mc.holds() {
-		m.handoffs = append(m.handoffs, mc)
+	if mc, ok := c.(*multiCollector); ok && (mc.holds() || c == m.batchC) {
+		// Its batch may still keep a message back into it: handOff closes it
+		// once it holds nothing.
+		if !m.handedOff(mc) {
+			m.handoffs = append(m.handoffs, mc)
+		}
 		return
 	}
 	_ = c.Close()
@@ -491,6 +495,22 @@ func (m *Manager) handOff(ctx context.Context) error {
 			return nil
 		}
 		mc := m.handoffs[i]
+		if mc.limitDue(mc.clock()) {
+			// §3.4.1 "When the limit acts": on a collector the vault drops,
+			// before the next one adopts its held messages.
+			m.mu.Unlock()
+			if msgs := mc.release(); len(msgs) > 0 {
+				if err := m.handOffBatch(ctx, mc, msgs); err != nil {
+					return err
+				}
+				continue
+			}
+			m.mu.Lock()
+			if m.locked || i >= len(m.handoffs) || m.handoffs[i] != mc {
+				m.mu.Unlock()
+				continue
+			}
+		}
 		var limitFor func(heldMsg) (time.Time, bool)
 		if live, ok := m.collector.(*multiCollector); ok {
 			live.adopt(mc) // it takes them all: nothing is left here to release

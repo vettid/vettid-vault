@@ -202,11 +202,12 @@ func TestARotationsHoldDoesNotEndALiveCall(t *testing.T) {
 	}
 }
 
-// An old mailbox whose relay asked to wait an hour holds every message of
-// the current mailbox for that hour: no live call ends for it, nor at the
-// release: the old mailbox's gap starts the count again, and the held
-// keep-alives collected within EphemeralDedupe count (each judged by its
-// exp at its collect's start).
+// An old mailbox whose relay asked to wait an hour: the hold's limit
+// (0.101.12 §3.4.1, HoldForOrderMax) lets the current mailbox's keep-alives
+// go after 8 minutes, and no live call ends for it, during the wait or at
+// its end: the limit creates no proof, so HandledThrough stays at the
+// proofs the mailboxes have, and the old mailbox's gap starts the count
+// again at its collect.
 func TestAnHourLongHoldDoesNotEndALiveCall(t *testing.T) {
 	fx := newLiveFx(t)
 	fx.w.mu.Lock()
@@ -217,22 +218,17 @@ func TestAnHourLongHoldDoesNotEndALiveCall(t *testing.T) {
 	delete(fx.w.collectErr, fx.old)
 	fx.w.mu.Unlock()
 	_, before := fx.live.state()
-	sent := fx.n
 	fx.run(time.Hour-2*time.Minute, 20*time.Second, true) // within the wait
-	sent = fx.n - sent
-	if failedAt, handled := fx.live.state(); !failedAt.IsZero() || handled != before {
-		t.Fatalf("during the hour's wait: ended at %v, %d keep-alives handled (want none, all held)", failedAt, handled-before)
-	}
-	fx.run(7*time.Minute, 5*time.Second, true) // past the wait's end
 	failedAt, handled := fx.live.state()
 	if !failedAt.IsZero() {
-		t.Fatalf("a live device's call ended at %v, at the hour's release", failedAt)
+		t.Fatalf("a live device's call ended at %v, during the hour's wait", failedAt)
 	}
-	// Those collected more than EphemeralDedupe before their release are
-	// refused (a copy could be handled twice); the later ones count, and the
-	// old mailbox's gap started the count again at its collect.
-	if n := handled - before; n == 0 || n >= sent {
-		t.Fatalf("%d keep-alives handled after the release, want the last %v's of the wait's %d only", n, EphemeralDedupe, sent)
+	if handled == before {
+		t.Fatal("no keep-alive went within the hour: the limit released nothing")
+	}
+	fx.run(7*time.Minute, 5*time.Second, true) // past the wait's end
+	if failedAt, _ := fx.live.state(); !failedAt.IsZero() {
+		t.Fatalf("a live device's call ended at %v, at the hour's release", failedAt)
 	}
 }
 

@@ -20,10 +20,12 @@ const (
 	// id (a ULID), its time and the JSON around them.
 	takenBackCost = 160
 	// TakenBackMargin is what a mark lives past what it names can (and an
-	// ended challenge stays known past its exp, §8.4): the 5
-	// minutes a sender's clock may be ahead and the hold for order's 8
-	// minutes (§3.4.1).
-	TakenBackMargin = envelope.MaxClockSkewFuture + 8*time.Minute
+	// ended challenge stays known past its exp, §8.4): the 5 minutes a
+	// sender's clock may be ahead and 10 minutes for the hold for order
+	// (§3.4.1): its limit is 8 minutes (HoldForOrderMax), but a release by
+	// the limit can come a step and a batch later, and EphemeralDedupe is
+	// the bound the hold is built to stay below. 15 in all.
+	TakenBackMargin = envelope.MaxClockSkewFuture + EphemeralDedupe
 	// takenBackOfferTTL is the longest an offer can live past its arrival
 	// (twice the calls feature's 45 s, §10.10).
 	takenBackOfferTTL = 90 * time.Second

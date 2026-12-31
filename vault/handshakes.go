@@ -109,10 +109,16 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 			return ackAfterFlush
 		}
 	} else if !suite.EqualPublic(sender, body.From.Relay.PK) { // §6.3
+		if p == nil && m.mayKeepBack {
+			return keptBack // §3.4.1 "Kept back": refused only for its key, before the proof
+		}
 		m.audit(now, "hs_init_sender_mismatch", peerID(p))
 		return ackAfterFlush
 	}
 	if body.Purpose == handshake.PurposeReconnect {
+		if p == nil && m.mayKeepBack {
+			return keptBack // §3.4.1 "Kept back": refused only for its key, before the proof
+		}
 		if p == nil || p.Kind != KindConnection {
 			m.audit(now, "reconnect_unknown_peer", "")
 			return ackAfterFlush
@@ -1834,6 +1840,9 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 			m.audit(now, "hs_resp_dropped", og.PeerID)
 			return ackAfterFlush
 		}
+	}
+	if m.mayKeepBack && !suite.EqualPublic(sender, ini.ResponderRelayKey()) && m.peerByRelayKey(sender) == nil {
+		return keptBack // §3.4.1 "Kept back": refused only for its key (the handshake kept), before the proof
 	}
 	from := m.unpinnedSender(og.New == nil, og.PeerID, ini.ResponderRelayKey(), sender)
 	prechecked := false // step 3 already ran on the earlier key's answer (below)

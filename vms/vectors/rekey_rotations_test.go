@@ -109,16 +109,38 @@ func checkRekeyRotationsVectors(t *testing.T, dir string) {
 				t.Fatal("valid")
 			}
 			if !valid {
-				if !errors.Is(rerr, handshake.ErrRotation) || c.str("refusal") != "ErrRotation" {
-					t.Fatalf("refused case: %v", rerr)
-				}
-				_, _, err := pend.Respond(handshake.ResponderConfig{Identity: peer.ik, Policy: handshake.PolicyVaultToVault,
-					CollectSender: vaultRelay, RecordRelayKey: vaultRelay, KnownInitiatorIK: stored, KnownInitiatorChain: known, Now: t1})
-				if !errors.Is(err, handshake.ErrRotation) {
-					t.Fatalf("Respond: %v", err)
-				}
 				if _, ok := c.m["hs_resp_envelope_b64"]; ok {
 					t.Error("a refused case carries an hs.resp")
+				}
+				respond := func() error {
+					_, _, err := pend.Respond(handshake.ResponderConfig{Identity: peer.ik, Policy: handshake.PolicyVaultToVault,
+						CollectSender: vaultRelay, RecordRelayKey: vaultRelay, KnownInitiatorIK: stored, KnownInitiatorChain: known, Now: t1})
+					return err
+				}
+				var libValid bool
+				if json.Unmarshal(c.m["library_valid"], &libValid) != nil {
+					t.Fatal("library_valid")
+				}
+				switch r := c.str("refusal"); r {
+				case "ErrRotation":
+					if err := respond(); !errors.Is(rerr, handshake.ErrRotation) || !errors.Is(err, handshake.ErrRotation) || libValid {
+						t.Fatalf("refused case: %v, %v", rerr, err)
+					}
+				case "ErrIdentity":
+					if err := respond(); !errors.Is(err, handshake.ErrIdentity) || libValid {
+						t.Fatalf("refused case: %v", err)
+					}
+				case "ik_rollback":
+					// The library accepts it; the text refuses it: past the links
+					// followed, the chain returns to a key it left.
+					if rerr != nil || !returnsToLeftKey(stored, known, rots[n:]) || !libValid {
+						t.Fatalf("ik_rollback case: %v", rerr)
+					}
+					if err := respond(); err != nil {
+						t.Fatalf("the library refuses the ik_rollback case: %v", err)
+					}
+				default:
+					t.Fatalf("refusal %q", r)
 				}
 				return
 			}
@@ -128,8 +150,14 @@ func checkRekeyRotationsVectors(t *testing.T, dir string) {
 			// The ik the hs.fin is verified under: from.ik.
 			initIK := vaultIK
 			if len(rots) > 0 {
-				if !bytes.Equal(final, body.From.IK) || !kem.Equal(body.From.KEM) {
+				if !bytes.Equal(final, body.From.IK) || kem != nil && !kem.Equal(body.From.KEM) {
 					t.Fatal("the links do not reach from.ik and from.kem")
+				}
+				if kem == nil { // every link followed already: the key held
+					if n != len(rots) || !bytes.Equal(final, stored) {
+						t.Fatal("no new KEM key, yet a link to follow")
+					}
+					kem = body.From.KEM
 				}
 				initIK = final
 				if !same(rots[n:], stmts(c, "followed")) {
@@ -231,9 +259,29 @@ func checkRekeyRotationsVectors(t *testing.T, dir string) {
 			}
 		})
 	}
-	for _, n := range []string{"init_one_link", "init_two_links", "init_followed_then_new", "init_broken_chain", "resp_one_link"} {
+	for _, n := range []string{"init_one_link", "init_two_links", "init_followed_then_new", "init_broken_chain", "resp_one_link",
+		"init_all_followed", "init_back_to_left_key", "init_from_ik_not_last", "init_from_kem_not_last", "init_old_ik_without_links"} {
 		if !names[n] {
 			t.Errorf("case %s missing", n)
 		}
 	}
+}
+
+// returnsToLeftKey reports whether links, followed from stored past the
+// links known, reach a key the chain has left: stored, an old_ik of known,
+// or a new_ik of an earlier one of links (§3.4.1 Table B, ik_rollback).
+func returnsToLeftKey(stored []byte, known, links []*handshake.Rotation) bool {
+	left := [][]byte{stored}
+	for _, r := range known {
+		left = append(left, r.OldIK)
+	}
+	for _, r := range links {
+		for _, k := range left {
+			if bytes.Equal(k, r.NewIK) {
+				return true
+			}
+		}
+		left = append(left, r.NewIK)
+	}
+	return false
 }

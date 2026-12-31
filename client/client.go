@@ -2780,6 +2780,32 @@ func (d *Device) followLinks(links []*handshake.Rotation) {
 	for _, r := range links[n:] {
 		v.Chain = append(v.Chain, r.Marshal())
 	}
+	d.dropAnswersPinnedElsewhere(final)
+}
+
+// dropAnswersPinnedElsewhere is H5 for a device (§3.4.1 "A device or
+// agent and its vault's links"): in the write that changes the vault's
+// ik, every answer awaiting hs.fin pinned to another ik is dropped, with
+// its hs.resp if it waits in the outbox. Its hs.fin could otherwise move
+// the device to an epoch an old copy of the vault made. An answer that
+// pins ik stays: a rekey whose links made the change answers under it.
+// Every hs.resp still in the outbox goes: each answers an hs.init judged
+// before the change, so it is pinned to an earlier ik (the vault's ik
+// never returns to a key it left, goesBack), and the answer that made the
+// change is queued only after this.
+func (d *Device) dropAnswersPinnedElsewhere(ik []byte) {
+	dropped := false
+	for i := len(d.awaiting) - 1; i >= 0; i-- {
+		if !bytes.Equal(d.awaiting[i].PinnedIK(), ik) {
+			d.awaiting[i].Abort()
+			d.removeAwaiting(i)
+			dropped = true
+		}
+	}
+	if dropped {
+		d.exportAwaiting()
+	}
+	d.removeOutbox(func(o OutboxEntry) bool { return o.Kind == "hs.resp" })
 }
 
 // goesBack reports whether links, followed from ik after the followed

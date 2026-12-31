@@ -1104,6 +1104,10 @@ type HeldRequest struct {
 	// Folders is what the approval of an agent's item.run with a cwd,
 	// inputs or an output shows (approval.pending{folders}, 0.93.0).
 	Folders *ApprovalFolders `json:"folders,omitempty"`
+	// Git and GitPins are what the approval of an agent's item.run shows
+	// for git (approval.pending{git, git_pins}, 0.101.0).
+	Git     *ApprovalGit     `json:"git,omitempty"`
+	GitPins []ApprovalGitPin `json:"git_pins,omitempty"`
 }
 
 // PeerRelay is a peer's relay address.

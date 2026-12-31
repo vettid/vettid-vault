@@ -48,6 +48,20 @@ type Program struct {
 	SHA256  string   `json:"sha256,omitempty"`
 	Path    string   `json:"path,omitempty"`
 	Env     []string `json:"env"`
+	// User and Git (0.101.0 §10.11 "Git transfers") belong to a git entry
+	// only (GitTransferEntry): the user a transfer's secret goes with
+	// ("": DefaultGitUser), and the transfer pins the vault records on the
+	// member's approval (0-MaxGitPins), resting on the program pin.
+	User string   `json:"user,omitempty"`
+	Git  []GitPin `json:"git,omitempty"`
+}
+
+// GitPin is one transfer pin of a git entry: op, url and a branch
+// pattern (§10.11).
+type GitPin struct {
+	Op     string `json:"op"`
+	URL    string `json:"url"`
+	Branch string `json:"branch"`
 }
 
 // RunWays are the settings of the run way.
@@ -118,6 +132,7 @@ func (w *ItemWays) Clone() *ItemWays {
 		r.Programs = make([]Program, len(w.Run.Programs))
 		for i, p := range w.Run.Programs {
 			p.Env = append([]string{}, p.Env...)
+			p.Git = append([]GitPin(nil), p.Git...)
 			r.Programs[i] = p
 		}
 		r.Folders = append([]Folder(nil), w.Run.Folders...)
@@ -141,7 +156,11 @@ func (w *ItemWays) Equal(o *ItemWays) bool {
 
 // JSON is the item_ways wire form (§10.11) for agent and item: version and
 // updated_at only for stored settings.
-func (w *ItemWays) JSON(agent, item string) []byte {
+func (w *ItemWays) JSON(agent, item string) []byte { return w.JSONGit(agent, item, true) }
+
+// JSONGit is JSON with a git entry's user and transfer pins shown or not
+// (0.101.16: with git transfers off they are kept but not shown).
+func (w *ItemWays) JSONGit(agent, item string, git bool) []byte {
 	b := strictjson.NewBuilder().String("agent_id", agent).String("item_id", item)
 	if w != nil {
 		b.Uint("version", w.Version)
@@ -150,7 +169,7 @@ func (w *ItemWays) JSON(agent, item string) []byte {
 	if w != nil && w.Run != nil {
 		// (0.93.0) folders always, an empty list when none: how an app learns
 		// the vault is 0.93.0 or later (§10.11).
-		b.Raw("run", strictjson.NewBuilder().Raw("programs", programsJSON(w.Run.Programs, true)).Bool("each", w.Run.Each).
+		b.Raw("run", strictjson.NewBuilder().Raw("programs", programsJSON(w.Run.Programs, true, git)).Bool("each", w.Run.Each).
 			Raw("folders", foldersJSON(w.Run.Folders)).Bytes())
 	}
 	if w != nil && w.Proxy != nil {
@@ -169,7 +188,7 @@ func (w *ItemWays) CatalogPrograms() []byte {
 	if w == nil || w.Run == nil {
 		return nil
 	}
-	return programsJSON(w.Run.Programs, false)
+	return programsJSON(w.Run.Programs, false, false)
 }
 
 // CatalogFolders is the catalog's folders (§10.11, 0.93.0): [{path,
@@ -190,7 +209,7 @@ func (w *ItemWays) CatalogHosts() []byte {
 	return StrList(w.Proxy.Hosts)
 }
 
-func programsJSON(ps []Program, withHash bool) []byte {
+func programsJSON(ps []Program, withHash, withGit bool) []byte {
 	arr := []byte{'['}
 	for i, p := range ps {
 		if i > 0 {
@@ -203,7 +222,26 @@ func programsJSON(ps []Program, withHash bool) []byte {
 		if p.Path != "" {
 			b.String("path", p.Path)
 		}
-		arr = append(arr, b.Raw("env", StrList(nonNilStrs(p.Env))).Bytes()...)
+		b.Raw("env", StrList(nonNilStrs(p.Env)))
+		if withGit && p.User != "" {
+			b.String("user", p.User)
+		}
+		if withGit && len(p.Git) > 0 {
+			b.Raw("git", gitPinsJSON(p.Git))
+		}
+		arr = append(arr, b.Bytes()...)
+	}
+	return append(arr, ']')
+}
+
+// gitPinsJSON is a git entry's transfer pins, [{op, url, branch}].
+func gitPinsJSON(pins []GitPin) []byte {
+	arr := []byte{'['}
+	for i, g := range pins {
+		if i > 0 {
+			arr = append(arr, ',')
+		}
+		arr = append(arr, strictjson.NewBuilder().String("op", g.Op).String("url", g.URL).String("branch", g.Branch).Bytes()...)
 	}
 	return append(arr, ']')
 }
@@ -227,6 +265,12 @@ func nonNilStrs(l []string) []string {
 // prefix; entries by index), and for a rule between entries the later
 // entry (0.93.2 "Why a setting is refused").
 func ParseWays(o strictjson.Object, cur *ItemWays) (*ItemWays, error) {
+	return ParseWaysGit(o, cur, false)
+}
+
+// ParseWaysGit is ParseWays with git transfers on or off (0.101.16): off,
+// a git entry's user and transfer pins are refused, as on any other entry.
+func ParseWaysGit(o strictjson.Object, cur *ItemWays, gitTransfers bool) (*ItemWays, error) {
 	raw, err := o.Array("ways")
 	if err != nil {
 		return nil, refuseType(o, "ways", ruleNotList)
@@ -262,7 +306,7 @@ func ParseWays(o strictjson.Object, cur *ItemWays) (*ItemWays, error) {
 		return nil, refuse("run", presence(hasRun, "the run way")) // present exactly when ways holds run
 	}
 	if hasRun {
-		if w.Run, err = parseRun(runRaw, cur); err != nil {
+		if w.Run, err = parseRun(runRaw, cur, gitTransfers); err != nil {
 			return nil, err
 		}
 	}
@@ -321,7 +365,7 @@ func presence(present bool, way string) string {
 // at is a member path with an index: run.programs[2].
 func at(member string, i int) string { return member + "[" + strconv.Itoa(i) + "]" }
 
-func parseRun(raw []byte, cur *ItemWays) (*RunWays, error) {
+func parseRun(raw []byte, cur *ItemWays, gitTransfers bool) (*RunWays, error) {
 	o, err := strictjson.AsObject(raw)
 	if err != nil {
 		return nil, refuse("run", ruleNotObject)
@@ -342,7 +386,7 @@ func parseRun(raw []byte, cur *ItemWays) (*RunWays, error) {
 		old = cur.Run.Programs
 	}
 	for i, pr := range arr {
-		p, err := parseProgram(at("run.programs", i), pr, old, r.Programs)
+		p, err := parseProgram(at("run.programs", i), pr, old, r.Programs, gitTransfers)
 		if err != nil {
 			return nil, err
 		}
@@ -376,7 +420,7 @@ func programsClash(a, b string) bool {
 
 // parseProgram parses one entry of run.programs; before are the entries
 // read before it.
-func parseProgram(member string, raw []byte, old, before []Program) (Program, error) {
+func parseProgram(member string, raw []byte, old, before []Program, gitTransfers bool) (Program, error) {
 	o, err := strictjson.AsObject(raw)
 	if err != nil {
 		return Program{}, refuse(member, ruleNotObject)
@@ -448,7 +492,122 @@ func parseProgram(member string, raw []byte, old, before []Program) (Program, er
 			p.Env = append(p.Env, n)
 		}
 	}
+	return parseGitMembers(o, member, p, old, gitTransfers)
+}
+
+// parseGitMembers reads a git entry's user and transfer pins (§10.11
+// "Git transfers", 0.101.16): only with transfers on (on), on an entry
+// whose last element is git or git.exe; each pin sent must be one a recorded pin of the same entry
+// (same program) may become: the same, an exact branch widened to a
+// pattern whose prefix it has, or a pattern narrowed to a branch under
+// it; no more pins than recorded, no two equal.
+func parseGitMembers(o strictjson.Object, member string, p Program, old []Program, on bool) (Program, error) {
+	user, hasUser, err := o.OptString("user")
+	if err != nil {
+		return Program{}, refuse(member+".user", ruleNotString)
+	}
+	pinsRaw, hasGit, err := o.OptArray("git")
+	if err != nil {
+		return Program{}, refuse(member+".git", ruleNotList)
+	}
+	if (hasUser || hasGit) && (!on || !GitTransferEntry(p.Program)) {
+		m := member + ".user"
+		if !hasUser {
+			m = member + ".git"
+		}
+		return Program{}, refuse(m, ruleNotGitEntry)
+	}
+	if !on {
+		// Off (0.101.16): what is stored stays, unseen and unused.
+		if q, ok := findProgram(old, p.Program); ok {
+			p.User, p.Git = q.User, append([]GitPin(nil), q.Git...)
+		}
+		return p, nil
+	}
+	if hasUser {
+		if !ValidGitUser(user) {
+			return Program{}, refuse(member+".user", ruleNotGitUser)
+		}
+		p.User = user
+	}
+	if !hasGit {
+		return p, nil
+	}
+	var stored []GitPin
+	if q, ok := findProgram(old, p.Program); ok {
+		stored = q.Git
+	}
+	if len(pinsRaw) > len(stored) {
+		return Program{}, refuse(member+".git", ruleNotRecordedPin)
+	}
+	for k, r := range pinsRaw {
+		m := at(member+".git", k)
+		po, err := strictjson.AsObject(r)
+		if err != nil {
+			return Program{}, refuse(m, ruleNotObject)
+		}
+		var g GitPin
+		for _, f := range []struct {
+			name string
+			v    *string
+		}{{"op", &g.Op}, {"url", &g.URL}, {"branch", &g.Branch}} {
+			if *f.v, err = po.String(f.name); err != nil {
+				return Program{}, refuseType(po, f.name, ruleNotString).(*Refusal).in(m)
+			}
+		}
+		switch {
+		case g.Op != GitFetch && g.Op != GitPush:
+			return Program{}, refuse(m+".op", ruleNotGitOp)
+		case !ValidGitURL(g.URL):
+			return Program{}, refuse(m+".url", ruleNotGitURL)
+		case !ValidBranchPattern(g.Branch):
+			return Program{}, refuse(m+".branch", ruleNotBranch)
+		}
+		for _, q := range p.Git {
+			if q == g {
+				return Program{}, refuse(m, ruleRepeated)
+			}
+		}
+		if !pinMayBecome(stored, g) {
+			return Program{}, refuse(m, ruleNotRecordedPin)
+		}
+		p.Git = append(p.Git, g)
+	}
 	return p, nil
+}
+
+// pinMayBecome reports whether some recorded pin may become g: the same
+// op and url, and the same branch, an exact branch widened to a pattern
+// whose prefix it has, or a pattern narrowed to a branch under it. A
+// pattern never becomes another pattern.
+func pinMayBecome(stored []GitPin, g GitPin) bool {
+	for _, s := range stored {
+		if s.Op != g.Op || s.URL != g.URL {
+			continue
+		}
+		sPat, gPat := strings.HasSuffix(s.Branch, "/*"), strings.HasSuffix(g.Branch, "/*")
+		switch {
+		case s.Branch == g.Branch:
+			return true
+		case !sPat && gPat && BranchMatches(g.Branch, s.Branch):
+			return true // widened to a pattern whose prefix it has
+		case sPat && !gPat && BranchMatches(s.Branch, g.Branch):
+			return true // narrowed to a branch under it
+		}
+	}
+	return false
+}
+
+// pinCovered reports whether a recorded pin already covers g: the same op
+// and url, and a branch pattern that matches g's (an exact branch only
+// itself; a pattern only an equal pattern).
+func pinCovered(stored []GitPin, g GitPin) bool {
+	for _, s := range stored {
+		if s.Op == g.Op && s.URL == g.URL && (s.Branch == g.Branch || !strings.HasSuffix(g.Branch, "/*") && BranchMatches(s.Branch, g.Branch)) {
+			return true
+		}
+	}
+	return false
 }
 
 // in prefixes the member path with parent's.
@@ -559,6 +718,17 @@ func Widens(cur, next *ItemWays) bool {
 			}
 			for _, n := range p.Env {
 				if !contains(q.Env, n) {
+					return true
+				}
+			}
+			// (0.101.16) A git entry's user set, changed or removed, or a
+			// transfer pin no recorded one already covers (an exact branch
+			// widened to a pattern).
+			if p.User != q.User {
+				return true
+			}
+			for _, g := range p.Git {
+				if !pinCovered(q.Git, g) {
 					return true
 				}
 			}
@@ -674,6 +844,13 @@ const (
 	ruleNotForProxy = "not allowed for the proxy"
 	ruleNotHeader   = "not a valid header name"
 	ruleNotASCII    = "holds a character outside printable ASCII"
+	// Git transfers (0.101.0, 0.101.16).
+	ruleNotGitEntry    = "not a git entry"
+	ruleNotGitUser     = "not a valid user"
+	ruleNotGitOp       = "not fetch or push"
+	ruleNotGitURL      = "not a canonical https URL"
+	ruleNotBranch      = "not a branch or branch pattern"
+	ruleNotRecordedPin = "not one its recorded pins may become"
 )
 
 // programProblem is the rule a binding's program breaks (ValidProgram), or

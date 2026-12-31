@@ -106,7 +106,7 @@ func (f *Feature) itemSet(s *vault.Session, body []byte) (json.RawMessage, error
 	if hasVer != (cur != nil) || cur != nil && cur.Version != ver {
 		return nil, errConflict
 	}
-	next, err := itemspec.ParseWays(o, cur)
+	next, err := itemspec.ParseWaysGit(o, cur, f.gitTransfers)
 	if err != nil {
 		// (0.93.2) error.message names the member and the rule broken
 		// (§10.11 "Why a setting is refused").
@@ -130,7 +130,7 @@ func (f *Feature) itemSet(s *vault.Session, body []byte) (json.RawMessage, error
 	s.SyncEvent("leash.item.changed", strictjson.NewBuilder().String("agent_id", agentID).String("item_id", itemID).
 		Uint("version", next.Version).Bytes())
 	s.Record(vault.Activity{Kind: "leash.item.changed", DeviceID: agentID, Ref: itemID, Audit: true})
-	return next.JSON(agentID, itemID), nil
+	return next.JSONGit(agentID, itemID, f.gitTransfers), nil
 }
 
 // itemList handles leash.item.list (app, desktop): {agent_id, item_id?}:
@@ -162,7 +162,7 @@ func (f *Feature) itemList(s *vault.Session, body []byte) (json.RawMessage, erro
 			if n > 0 {
 				arr = append(arr, ',')
 			}
-			arr = append(arr, e.Ways.JSON(agentID, e.ItemID)...)
+			arr = append(arr, e.Ways.JSONGit(agentID, e.ItemID, f.gitTransfers)...)
 			n++
 		}
 	}

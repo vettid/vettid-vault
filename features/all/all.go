@@ -100,6 +100,10 @@ type Options struct {
 	// development build without a channel file they are empty, so no
 	// service list verifies and every proposal stays `checking`.
 	Vote vote.Options
+	// GitTransfers switches agents' git transfers on (VAULT-MESSAGING
+	// §10.11 "Git transfers", 0.101.16). Off in every build until the
+	// owner decides to offer them.
+	GitTransfers bool
 }
 
 // Set is one vault's features, with typed access for tests and tools.
@@ -161,6 +165,7 @@ func NewSet(o Options) *Set {
 		// rules include. Without it no feature keeps agent rules, and a
 		// share rule for an agent is answered not_found (§11.10.8).
 		s.Leash = leash.New(cred, it)
+		s.Leash.SetGitTransfers(o.GitTransfers)
 		it.SetAgents(s.Leash)
 	}
 	if on[Wallet] {

@@ -282,8 +282,30 @@ type Approval struct {
 	// Folders is what approval.pending{folders} shows for an agent's
 	// item.run with a cwd, inputs or an output (§10.11, 0.93.0).
 	Folders *ApprovalFolders
+	// Git and GitPins are what approval.pending{git, git_pins} shows for an
+	// agent's item.run (§10.11 "Git transfers", 0.101.0): its transfer,
+	// and the transfer pins that apply again once a program pin is
+	// approved.
+	Git     *ApprovalGit
+	GitPins []ApprovalGitPin
 	// replaces is the approval a re-referral replaces (set by runHeld only).
 	replaces string
+}
+
+// ApprovalGit is approval.pending{git} (§10.11 "Git transfers"): the
+// transfer's op, url, branch and the git entry's user.
+type ApprovalGit struct {
+	Op     string `json:"op"`
+	URL    string `json:"url"`
+	Branch string `json:"branch"`
+	User   string `json:"user"`
+}
+
+// ApprovalGitPin is one of approval.pending{git_pins}.
+type ApprovalGitPin struct {
+	Op     string `json:"op"`
+	URL    string `json:"url"`
+	Branch string `json:"branch"`
 }
 
 func (a Approval) clone() Approval {
@@ -297,6 +319,11 @@ func (a Approval) clone() Approval {
 		f := a.Folders.clone()
 		a.Folders = &f
 	}
+	if a.Git != nil {
+		g := *a.Git
+		a.Git = &g
+	}
+	a.GitPins = append([]ApprovalGitPin(nil), a.GitPins...)
 	return a
 }
 
@@ -398,6 +425,18 @@ func (s *Session) ProxyApproval(p ApprovalProxy) {
 func (s *Session) FoldersApproval(f ApprovalFolders) {
 	c := f.clone()
 	s.approval.Folders = &c
+}
+
+// GitApproval sets what the approval of an agent's item.run shows for git
+// (approval.pending{git, git_pins}, §10.11 "Git transfers"): its transfer
+// (nil: none) and the transfer pins (none: no git_pins). Only an
+// AgentPolicy calls it, during AgentDecision.
+func (s *Session) GitApproval(g *ApprovalGit, pins []ApprovalGitPin) {
+	if g != nil {
+		c := *g
+		s.approval.Git = &c
+	}
+	s.approval.GitPins = append([]ApprovalGitPin(nil), pins...)
 }
 
 // AgentRefusal and ApprovalFlags return what RefuseAgentWith and

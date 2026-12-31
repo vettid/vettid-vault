@@ -39,11 +39,48 @@ type runNote struct {
 	Folders bool             `json:"folders,omitempty"`
 	Cwd     *itemspec.Folder `json:"cwd,omitempty"`
 	Output  *itemspec.Folder `json:"output,omitempty"`
+	// (0.101.0) Git and User are the transfer and the entry's user the
+	// approval showed; GitPins the transfer pins it showed (git_pins).
+	Git     *itemspec.RunGit  `json:"git,omitempty"`
+	User    string            `json:"user,omitempty"`
+	GitPins []itemspec.GitPin `json:"git_pins,omitempty"`
 }
 
 func noteOf(j itemspec.RunJudgement, version uint64) runNote {
 	return runNote{Version: version, Flags: j.Flags, PreviousSHA256: j.PreviousSHA256, PreviousPath: j.PreviousPath,
-		Folders: j.Folders, Cwd: j.CwdFolder, Output: j.OutputFolder}
+		Folders: j.Folders, Cwd: j.CwdFolder, Output: j.OutputFolder, Git: j.Git, User: j.User, GitPins: j.GitPins}
+}
+
+// has reports whether the note's approval showed flag.
+func (n runNote) has(flag string) bool {
+	for _, f := range n.Flags {
+		if f == flag {
+			return true
+		}
+	}
+	return false
+}
+
+// showsGit reports whether the approval n was held with showed the git
+// settings j judges now (§10.11 "Approvals judged again", 0.101.16): the
+// same user for a transfer, and the same transfer pins when it carried
+// git_pins. A recorded program pin is no change here (shows compares the
+// pin flags only when approving records the program pin).
+func (n runNote) showsGit(j itemspec.RunJudgement) bool {
+	if j.Git != nil && n.User != j.User {
+		return false
+	}
+	if n.has(itemspec.FlagGitPins) {
+		if len(n.GitPins) != len(j.GitPins) {
+			return false
+		}
+		for i := range n.GitPins {
+			if n.GitPins[i] != j.GitPins[i] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // showsFolders reports whether the approval n was held with showed the
@@ -76,6 +113,12 @@ func (n runNote) approval() vault.Approval {
 		f := vault.ApprovalFolders{Cwd: approvalFolder(n.Cwd), Output: approvalFolder(n.Output)}
 		a.Folders = &f
 	}
+	if n.Git != nil {
+		a.Git = &vault.ApprovalGit{Op: n.Git.Op, URL: n.Git.URL, Branch: n.Git.Branch, User: n.User}
+	}
+	for _, g := range n.GitPins {
+		a.GitPins = append(a.GitPins, vault.ApprovalGitPin{Op: g.Op, URL: g.URL, Branch: g.Branch})
+	}
 	return a
 }
 
@@ -98,6 +141,9 @@ func holdRun(s *vault.Session, j itemspec.RunJudgement, version uint64) {
 	}
 	if a.Folders != nil {
 		s.FoldersApproval(*a.Folders)
+	}
+	if a.Git != nil || len(a.GitPins) > 0 {
+		s.GitApproval(a.Git, a.GitPins)
 	}
 	s.NoteApproval(a.Note)
 }
@@ -128,12 +174,12 @@ func holdRun(s *vault.Session, j itemspec.RunJudgement, version uint64) {
 // its own sha256 and program as the matched entry's pin, raising the
 // settings' version, announced and audited as leash.item.changed: only
 // from an approval, never from the agent's request alone.
-func (f *Feature) itemRun(s *vault.Session, agent string, rules []itemspec.AgentRule, r *Request) (json.RawMessage, error) {
+func (f *Feature) itemRun(s *vault.Session, agent string, gs []*Grant, rules []itemspec.AgentRule, r *Request) (json.RawMessage, error) {
 	w, ok := f.items.AgentWays(agent, rules, r.ItemID)
 	if !ok {
 		return nil, errNotFound
 	}
-	j := itemspec.JudgeRun(w, r.Run)
+	j := f.judgeRun(w, r.Run, agent, ScopeItems, r.ItemID, gs, s.Now())
 	if j.Refusal != "" {
 		return nil, runRefusal(j, w)
 	}
@@ -149,13 +195,25 @@ func (f *Feature) itemRun(s *vault.Session, agent string, rules []itemspec.Agent
 		if !n.showsFolders(j) {
 			return nil, f.referAgain(s, agent, noteOf(j, w.Version).approval())
 		}
-		if j.RecordsPin() && !n.shows(j) {
+		if j.RecordsPin() && !n.shows(j) || !n.showsGit(j) {
 			return nil, f.referAgain(s, agent, noteOf(j, w.Version).approval())
 		}
 		if j.RecordsPin() {
 			// The member's approval records the pin even if the field is
 			// then gone (the answer below is not_found).
 			if err := f.recordPin(s, agent, rules, r, w, j); err != nil {
+				return nil, err
+			}
+			if w, ok = f.items.AgentWays(agent, rules, r.ItemID); !ok {
+				return nil, errNotFound
+			}
+		}
+		// (0.101.16) A transfer pin only if the approval showed
+		// git_unrecorded, and not with every run asking or 16 pins by now:
+		// then it runs once and nothing is recorded.
+		if r.Run.Git != nil && n.has(itemspec.FlagGitUnrecorded) && !w.Run.Each &&
+			!f.askCovers(agent, ScopeItems, r.ItemID, gs, s.Now()) {
+			if err := f.recordGitPin(s, agent, rules, r, w, j); err != nil {
 				return nil, err
 			}
 		}
@@ -172,6 +230,11 @@ func (f *Feature) itemRun(s *vault.Session, agent string, rules []itemspec.Agent
 	b := strictjson.NewBuilder().String("item_id", r.ItemID).String("field_id", r.FieldID)
 	if j.Folders {
 		b = b.Raw("folders", answerFolders(j))
+	}
+	if j.Git != nil {
+		// (0.101.0) the transfer as the vault judged it, and the user.
+		b = b.Raw("git", strictjson.NewBuilder().String("op", j.Git.Op).String("url", j.Git.URL).String("branch", j.Git.Branch).
+			String("user", j.User).Bytes())
 	}
 	return b.String("value", value).Bytes(), nil
 }
@@ -197,12 +260,47 @@ func answerFolders(j itemspec.RunJudgement) json.RawMessage {
 	return b.Bytes()
 }
 
+// recordGitPin records the approved transfer as a pin of the matched git
+// entry (0.101.0): {op, url, branch} with the run's exact branch, only if
+// the entry still has the same program and the run's sha256 is its pin
+// now; a pin equal to one there, or a 17th, is not added.
+func (f *Feature) recordGitPin(s *vault.Session, agent string, rules []itemspec.AgentRule, r *Request, w *itemspec.ItemWays, j itemspec.RunJudgement) error {
+	e, ok := itemspec.MatchProgram(w.Run.Programs, r.Run.Program)
+	if !ok || e.Program != j.Entry.Program || e.SHA256 != r.Run.SHA256 {
+		return nil // the program changed meanwhile: it runs, nothing recorded
+	}
+	next, ok := itemspec.WithGitPin(w, e.Program, itemspec.GitPin{Op: r.Run.Git.Op, URL: r.Run.Git.URL, Branch: r.Run.Git.Branch})
+	if !ok {
+		return nil
+	}
+	next.Version = w.Version + 1
+	next.Updated = s.Now().UTC().Truncate(time.Millisecond)
+	if !f.items.AgentSetWays(agent, rules, r.ItemID, next) {
+		return errNotFound
+	}
+	s.SyncEvent("leash.item.changed", strictjson.NewBuilder().String("agent_id", agent).String("item_id", r.ItemID).
+		Uint("version", next.Version).Bytes())
+	s.Record(vault.Activity{Kind: "leash.item.changed", DeviceID: agent, Ref: r.ItemID, Audit: true})
+	return nil
+}
+
 // recordPin records the approved run's sha256 and program as the matched
 // entry's pin (§10.11, 0.85.3).
 func (f *Feature) recordPin(s *vault.Session, agent string, rules []itemspec.AgentRule, r *Request, w *itemspec.ItemWays, j itemspec.RunJudgement) error {
 	next, ok := itemspec.WithPin(w, j.Entry.Program, r.Run.SHA256, r.Run.Program)
 	if !ok {
 		return errForbidden
+	}
+	if !f.gitTransfers {
+		// (0.101.16) Transfers off: the member approved a new program pin
+		// without seeing the entry's transfer pins, which rest on the old
+		// one. They go; each place is approved anew once transfers are on.
+		// The user stays: every approval shows it.
+		for i := range next.Run.Programs {
+			if next.Run.Programs[i].Program == j.Entry.Program {
+				next.Run.Programs[i].Git = nil
+			}
+		}
 	}
 	next.Version = w.Version + 1
 	next.Updated = s.Now().UTC().Truncate(time.Millisecond)

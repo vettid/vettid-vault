@@ -169,6 +169,24 @@ func approvalPendingBody(h *HeldRequest, p *Peer, in *envelope.Inner) []byte {
 		}
 		b.Raw("folders", f.Bytes())
 	}
+	if h.Git != nil {
+		// (0.101.0) an item.run's transfer and the entry's user (§10.11 "Git
+		// transfers").
+		b.Raw("git", strictjson.NewBuilder().String("op", h.Git.Op).String("url", h.Git.URL).String("branch", h.Git.Branch).
+			String("user", h.Git.User).Bytes())
+	}
+	if len(h.GitPins) > 0 {
+		// (0.101.0) the transfer pins that apply again once the program pin
+		// is approved (git_pins).
+		arr := []byte{'['}
+		for i, g := range h.GitPins {
+			if i > 0 {
+				arr = append(arr, ',')
+			}
+			arr = append(arr, strictjson.NewBuilder().String("op", g.Op).String("url", g.URL).String("branch", g.Branch).Bytes()...)
+		}
+		b.Raw("git_pins", append(arr, ']'))
+	}
 	return b.Bytes()
 }
 
@@ -461,9 +479,10 @@ func (m *Manager) holdAs(p *Peer, in *envelope.Inner, stored []byte, key string,
 		if len(a.Note) > 0 {
 			h.Note = a.Note
 		}
-		h.Proxy = a.Proxy       // an item.proxy's host, header and prefix, shown (0.92.0)
-		h.Folders = a.Folders   // an item.run's matched folders entries, shown (0.93.0)
-		h.Replaces = a.replaces // a re-referral names the approval it replaces
+		h.Proxy = a.Proxy                   // an item.proxy's host, header and prefix, shown (0.92.0)
+		h.Folders = a.Folders               // an item.run's matched folders entries, shown (0.93.0)
+		h.Git, h.GitPins = a.Git, a.GitPins // an item.run's transfer and pins, shown (0.101.0)
+		h.Replaces = a.replaces             // a re-referral names the approval it replaces
 	}
 	m.st.Held[h.ID] = h
 	exp := envelope.FormatTS(h.Expires)

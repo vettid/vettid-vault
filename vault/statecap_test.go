@@ -365,11 +365,23 @@ func TestStateIdentityTellingOwed(t *testing.T) {
 	}
 }
 
+// pinSizeClock sets m's clock to a fixed UTC time whose nanoseconds have
+// nine digits and no trailing zero, also one nanosecond later: a time's
+// JSON drops trailing zeros and gives a zone's offset, so a size measured
+// at an ordinary moment depends on the moment and the zone. This is the
+// largest a UTC time is stored.
+func pinSizeClock(m *Manager) {
+	at := time.Now().UTC().Truncate(time.Second).Add(123456781)
+	m.now = func() time.Time { return at }
+}
+
 // realisticUpkeep is a contact's standing upkeep at the caps as
 // TestStateStandingFlat measures it, held so that its growth is noticed.
 // It is past the flat amount: the flat amount is a floor, and what goes
-// past it is content (§7.5); without this change's fields it is 24,253.
-const realisticUpkeep = 25192
+// past it is content (§7.5); without this change's fields it is 23,778.
+// Measured with pinSizeClock, so it is the same at every moment and in
+// every zone.
+const realisticUpkeep = 24712
 
 // A contact's standing upkeep (§7.5) at the caps, with realistic records:
 // MaxRetired retired epochs and MaxIssuedPerKind token records of each
@@ -379,6 +391,7 @@ const realisticUpkeep = 25192
 
 func TestStateStandingFlat(t *testing.T) {
 	d := newDevFixture(t)
+	pinSizeClock(d.m)
 	p := d.addSessionConn(t, 0)
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
@@ -458,7 +471,7 @@ func TestStateStandingFlat(t *testing.T) {
 	t.Logf("of which one seen link %d", flat-withLink)
 	t.Logf("a contact's upkeep at the caps: %d bytes (flat %d): its record %d (%d when new), retired epochs %d, token records %d, epoch records %d, its links %d",
 		flat, stateFlatUpkeep, record, base, epochs, tokens, beforeLink-record-epochs-tokens, flat-beforeLink)
-	if flat < realisticUpkeep-16 || flat > realisticUpkeep+16 {
+	if flat != realisticUpkeep {
 		t.Fatalf("%d bytes, not the %d measured: a record grew or shrank (the part past the flat amount %d is content)", flat, realisticUpkeep, stateFlatUpkeep)
 	}
 }

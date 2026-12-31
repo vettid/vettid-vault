@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -426,12 +428,31 @@ func TestKeptLineCutOffInAFullVault(t *testing.T) {
 		t.Fatal("setup: the reconnect at ik1 was not finished")
 	}
 	m.mu.Lock()
+	// The contact's upkeep past the flat amount, so its reservation has no
+	// room left: the cut-off it brings is taken past it, as content.
+	upkeep := func() int {
+		m.exportLive()
+		raw, _ := json.Marshal(m.st)
+		acc, err := m.measureAccounts(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return acc.reserved[f.p.ID] - acc.answers[f.p.ID]
+	}
+	for i := 0; upkeep() <= stateFlatUpkeep+1024; i++ {
+		for range 16 {
+			m.st.Issued = append(m.st.Issued, IssuedToken{Acct: AcctContent, For: f.p.ID, JTI: fmt.Sprintf("pad-%05d", i), Kind: TokStanding,
+				Sub: relayauth.EncodeKey(f.n.addr.PK), PeerID: f.p.ID, Exp: m.now().Add(30 * 24 * time.Hour)})
+			i++
+		}
+	}
 	m.dirty = true
 	if err := m.persist(context.Background(), false); err != nil {
 		m.mu.Unlock()
 		t.Fatal(err)
 	}
 	m.opt.StateLimit = m.stateUsed() // content full to the last byte
+	before := upkeep()
 	m.mu.Unlock()
 	full := sbAudits(f.d, "full")
 
@@ -452,6 +473,12 @@ func TestKeptLineCutOffInAFullVault(t *testing.T) {
 	t.Logf("content %d of L %d after the cut-off", used, l)
 	if n := sbAudits(f.d, "full"); n != full {
 		t.Fatalf("%d refusals for room", n-full)
+	}
+	m.mu.Lock()
+	after := upkeep()
+	m.mu.Unlock()
+	if before <= stateFlatUpkeep || after <= before || used <= l {
+		t.Fatalf("the upkeep went %d to %d (flat %d), content %d of L %d: the cut-off was not taken past the reservation", before, after, stateFlatUpkeep, used, l)
 	}
 	f.off += time.Minute
 	late, lateID := f.sealUnder(pre, "message.deliver", f.now())
@@ -504,5 +531,26 @@ func TestKeptCutsOnceAndApart(t *testing.T) {
 	}
 	if d.m.keptLine(p, p.epochMeta(b1), in) {
 		t.Fatal("under the second resolve's epoch, before its cut-off: refused")
+	}
+	// The first resolve's epochs go with their keys, and their cut-off with
+	// them; a third resolve's cut-off takes a number no other has had, not
+	// the second's.
+	eps := p.Epochs[:0]
+	for _, e := range p.Epochs {
+		if !bytes.Equal(e.ID, a1) && !bytes.Equal(e.ID, a2) {
+			eps = append(eps, e)
+		}
+	}
+	p.Epochs = eps
+	if !p.dropUnnamedCuts() || len(p.KeptCuts) != 1 {
+		t.Fatalf("the first resolve's cut-off kept: %+v", p.KeptCuts)
+	}
+	c1 := mk(0x61)
+	fix(at.Add(2*time.Hour), "m-30")
+	if len(p.KeptCuts) != 2 || p.epochMeta(c1).Cut == p.epochMeta(b1).Cut {
+		t.Fatalf("the third resolve's cut-off shares a number: %+v", p.KeptCuts)
+	}
+	if b, c := p.cutOf(b1), p.cutOf(c1); b == nil || b.Msg != "m-20" || c == nil || c.Msg != "m-30" {
+		t.Fatalf("the second resolve's epoch judged by %+v, the third's by %+v", b, c)
 	}
 }

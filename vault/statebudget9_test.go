@@ -28,7 +28,7 @@ func (d *devFixture) addSessionConn(t testing.TB, i int) *Peer {
 	kem, _ := suite.NewPrivateKey(seed("kem"))
 	pk := rk.Public().(ed25519.PublicKey)
 	addr := handshake.RelayAddr{URL: "https://relay.example.org", Mailbox: relayauth.MailboxID(pk), PK: pk}
-	now := time.Now()
+	now := m.now() // the vault's clock, so a test that pins it measures fixed sizes
 	ini, err := handshake.NewInitiator(handshake.InitiatorConfig{Purpose: handshake.PurposeConnection, Ctx: "01JB2Z6V9K3M4N5P6Q7R8S9T0V",
 		Identity: ik, StaticKEM: kem.Public(), Relay: addr, Token: "v4.public.VEVTVA",
 		ResponderIK: m.keys.ik.Public().(ed25519.PublicKey), ResponderEK: m.keys.kem.Public(), ResponderRelayKey: m.keys.relay.Public().(ed25519.PublicKey),

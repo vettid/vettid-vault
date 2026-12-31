@@ -710,8 +710,10 @@ func (m *Manager) keptLine(p *Peer, meta *EpochMeta, in *envelope.Inner) bool {
 }
 
 // newKeptCut adds c to p's cut-offs, each kept once, and returns its
-// number. They are not bounded: past the flat upkeep they are content
-// (§7.5), as long as an epoch names them.
+// number: one past the highest held, so a number is not used again while
+// an epoch may still name it. No bound of their own: an epoch record
+// names at most one, so the epoch records bound them (maxEpochRecords),
+// and past the flat upkeep they are content (§7.5).
 func (m *Manager) newKeptCut(p *Peer, c KeptCut) uint32 {
 	for _, k := range p.KeptCuts {
 		c.N = max(c.N, k.N)

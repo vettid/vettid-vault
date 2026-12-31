@@ -282,20 +282,39 @@ func TestTheShareCountsContentOnly(t *testing.T) {
 		d.m.measureState(pt)
 		return d.m.size.conn[c1.ID], d.m.size.share[c1.ID]
 	}
-	// Its record alone, within its reservation: in its part, not its share.
-	if part, share := measure(); part == 0 || share != 0 {
-		t.Fatalf("its record alone: part %d, share %d, want a part and no share", part, share)
+	// Its record alone, within its reservation: in its part; of its share
+	// only what it supplies (its name).
+	part0, share0 := measure()
+	if part0 == 0 || share0 > 100 {
+		t.Fatalf("its record alone: part %d, share %d, want a part and next to no share", part0, share0)
 	}
+	// Its kept ids are content outside its reservation: they count in full.
+	d.m.st.Connections[c1.ID].DedupeKept = map[string]*KeptID{}
+	for i := range 300 {
+		d.m.st.Connections[c1.ID].DedupeKept[fmt.Sprintf("01KEPTID%018d", i)] = &KeptID{At: d.m.now()}
+	}
+	part1, share1 := measure()
+	if grew, counted := part1-part0, share1-share0; grew < 10_000 || counted < grew-100 {
+		t.Fatalf("300 kept ids: part grew %d, share %d: want them counted in full", grew, counted)
+	}
+	d.m.st.Connections[c1.ID].DedupeKept = nil
+	// A queued answer (an hs.resp) or hs.confirm is in its reservation: not
+	// its share.
+	d.m.st.Outbox = append(d.m.st.Outbox, &OutboxEntry{ID: "ans", Op: OpDeposit, PeerID: c1.ID, Payload: make([]byte, 4000), Acct: AcctContent, Handshake: true})
+	if _, share := measure(); share > share0 {
+		t.Fatalf("a queued answer counted for its share: %d", share)
+	}
+	d.m.st.Outbox = nil
 	// Its audit rows: in its part, not its share.
 	for i := range 1000 {
 		d.m.st.Audit = append(d.m.st.Audit, AuditEntry{At: d.m.now(), Event: "drop.full", PeerID: c1.ID, Ref: fmt.Sprintf("01REFUSED%016d", i)})
 	}
-	if part, share := measure(); part < 100_000 || share != 0 {
-		t.Fatalf("with 1,000 audit rows: part %d, share %d, want no share", part, share)
+	if part, share := measure(); part < 100_000 || share != share0 {
+		t.Fatalf("with 1,000 audit rows: part %d, share %d, want no more share", part, share)
 	}
 	// The vault's own work on its way to it: not its share; content is.
 	d.m.st.Outbox = append(d.m.st.Outbox, &OutboxEntry{ID: "own1", Op: OpDeposit, PeerID: c1.ID, Payload: make([]byte, 20_000), Acct: AcctOwn})
-	if _, share := measure(); share != 0 {
+	if _, share := measure(); share != share0 {
 		t.Fatalf("own work counted for its share: %d", share)
 	}
 	d.m.st.Outbox = append(d.m.st.Outbox, &OutboxEntry{ID: "c1", Op: OpDeposit, PeerID: c1.ID, Payload: make([]byte, 20_000), Acct: AcctContent})

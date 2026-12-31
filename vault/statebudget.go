@@ -164,7 +164,9 @@ func (m *Manager) measureState(pt []byte) {
 		// desktop's copies: a device's part is bookkeeping.
 		if p := m.peer(e.PeerID); !e.Done && p != nil && (p.Kind == KindConnection || p.Kind == KindAgent) {
 			conn[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
-			if e.Acct == AcctContent || e.Acct == "" {
+			if (e.Acct == AcctContent || e.Acct == "") && !e.Handshake && !e.Confirm {
+				// Not a queued answer or hs.confirm: those are in its
+				// reservation (reservedPart).
 				share[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
 			}
 		}
@@ -172,11 +174,10 @@ func (m *Manager) measureState(pt []byte) {
 	// The records' sizes as encoded in pt (stateRecordSizes), else each
 	// encoded again.
 	residue := 0
-	recs := map[string]int{}
 	if rs, ok := m.stateRecordSizes(pt); ok {
 		for id, n := range rs.conns {
 			conn[id] += n
-			recs[id] += n
+			share[id] += rs.content[id] // of a contact's record, what its reservation does not hold
 		}
 		for id, n := range rs.agents {
 			conn[id] += n // an agent's record in its part (§7.5)
@@ -185,19 +186,17 @@ func (m *Manager) measureState(pt []byte) {
 		residue = rs.residue
 	} else {
 		before := maps.Clone(conn)
-		residue = m.stateRecordSizesMarshal(conn)
+		content := map[string]int{}
+		residue = m.stateRecordSizesMarshal(conn, content)
 		for id, n := range conn {
 			if d := n - before[id]; d != 0 {
 				if _, ok := m.st.Connections[id]; ok {
-					recs[id] += d
+					share[id] += content[id]
 				} else {
 					share[id] += d // an agent's record
 				}
 			}
 		}
-	}
-	for id, n := range recs {
-		share[id] += max(0, n-contactReservation) // of a contact's record, what passes its reservation
 	}
 	m.size = stateSize{used: len(pt), conn: conn, share: share, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark,
 		residue: residue}
@@ -883,10 +882,11 @@ var stateReadOnly = map[string]bool{
 // stateRecordSizesMarshal adds each contact's and agent's record, encoded,
 // to conn and returns the standing upkeep's residue (§7.5): the contacts'
 // retired epochs and their issued tokens, as encoded.
-func (m *Manager) stateRecordSizesMarshal(conn map[string]int) int {
+func (m *Manager) stateRecordSizesMarshal(conn, content map[string]int) int {
 	for id, p := range m.st.Connections {
 		if b, err := json.Marshal(p); err == nil {
 			conn[id] += len(b)
+			content[id] += len(b) - reservedPart("connections", AcctContent, id, b)
 			suite.Wipe(b) // a record holds its epochs' keys
 		}
 	}
@@ -921,13 +921,16 @@ func (m *Manager) stateRecordSizesMarshal(conn map[string]int) int {
 // encoding.
 type recordSizes struct {
 	conns, agents map[string]int
-	residue       int
+	// content: of each contact's record, what its reservation does not
+	// hold (reservedPart): the share's part of it (0.101.15).
+	content map[string]int
+	residue int
 }
 
 // stateRecordSizes reads the records' sizes from pt, the state's encoding
 // just made: each record is there as json.Marshal encodes it alone.
 func (m *Manager) stateRecordSizes(pt []byte) (recordSizes, bool) {
-	rs := recordSizes{conns: map[string]int{}, agents: map[string]int{}}
+	rs := recordSizes{conns: map[string]int{}, agents: map[string]int{}, content: map[string]int{}}
 	top, err := rawFields(pt, "connections", "devices", "issued")
 	if err != nil {
 		return rs, false
@@ -943,6 +946,7 @@ func (m *Manager) stateRecordSizes(pt []byte) (recordSizes, bool) {
 			return rs, false
 		}
 		rs.conns[id] += len(kv.val)
+		rs.content[id] += len(kv.val) - reservedPart("connections", AcctContent, id, kv.val)
 		f, err := rawFields(kv.val, "sessions")
 		if err != nil {
 			return rs, false

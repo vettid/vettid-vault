@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -62,6 +63,9 @@ type stateSize struct {
 	// counted as the flat stateStandingCost a peer instead (stateUsed).
 	residue   int
 	connGrown map[string]int
+	// share: of conn, what counts for a sender's share of the shared
+	// reserve (0.101.15, measureState).
+	share     map[string]int
 	estimated int // every estimate taken, summed across measures (tests)
 	selfMark  int // the current message's own msg_id mark, in grown
 }
@@ -79,11 +83,17 @@ func (m *Manager) stateLimit() int {
 // record.
 func (m *Manager) measureState(pt []byte) {
 	conn := map[string]int{}
+	// share: of conn, the content that counts for the sender's share of
+	// the shared reserve (0.101.15): not its audit rows, not the vault's
+	// own work or withdrawals on their way to it, and of a contact's
+	// record only what passes its reservation.
+	share := map[string]int{}
 	growth, grows := map[string]int{}, 0
 	for _, f := range m.features {
 		if cs, ok := f.(ConnSizer); ok {
 			for c, n := range cs.ConnSizes() {
 				conn[c] += n
+				share[c] += n
 			}
 		}
 		if cg, ok := f.(ConnGrower); ok {
@@ -92,6 +102,7 @@ func (m *Manager) measureState(pt []byte) {
 					continue // a removed connection's part gains nothing more
 				}
 				conn[c] += n
+				share[c] += n
 				growth[c] += n
 				grows += n
 			}
@@ -104,6 +115,7 @@ func (m *Manager) measureState(pt []byte) {
 	for c, p := range m.st.Connections {
 		if n := keptGrowth(p, mbs); n > 0 {
 			conn[c] += n
+			share[c] += n
 			growth[c] += n
 			grows += n
 		}
@@ -119,22 +131,26 @@ func (m *Manager) measureState(pt []byte) {
 	for k := range m.st.SeenInner {
 		if c, _, ok := strings.Cut(k, "|"); ok && owned(c) {
 			conn[c] += seenEntrySize(k)
+			share[c] += seenEntrySize(k)
 		}
 	}
 	for k, r := range m.st.Responses {
 		if c, _, ok := strings.Cut(k, "|"); ok && owned(c) {
 			conn[c] += responseEntrySize(k, r)
+			share[c] += responseEntrySize(k, r)
 		}
 	}
 	// (§7.5) A device's held requests and every sender's audit rows.
 	for _, h := range m.st.Held {
 		if h != nil && owned(h.DeviceID) {
 			conn[h.DeviceID] += base64.StdEncoding.EncodedLen(len(h.Inner)) + 256
+			share[h.DeviceID] += base64.StdEncoding.EncodedLen(len(h.Inner)) + 256
 		}
 	}
 	for k, id := range m.st.MsgIDPeer {
 		if owned(id) {
 			conn[id] += 2*len(k) + len(id) + 64 // the relay mark and its sender's entry
+			share[id] += 2*len(k) + len(id) + 64
 		}
 	}
 	for _, a := range m.st.Audit {
@@ -148,23 +164,42 @@ func (m *Manager) measureState(pt []byte) {
 		// desktop's copies: a device's part is bookkeeping.
 		if p := m.peer(e.PeerID); !e.Done && p != nil && (p.Kind == KindConnection || p.Kind == KindAgent) {
 			conn[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
+			if e.Acct == AcctContent || e.Acct == "" {
+				share[e.PeerID] += m.outboxCost(len(e.Payload) + len(e.Held))
+			}
 		}
 	}
 	// The records' sizes as encoded in pt (stateRecordSizes), else each
 	// encoded again.
 	residue := 0
+	recs := map[string]int{}
 	if rs, ok := m.stateRecordSizes(pt); ok {
 		for id, n := range rs.conns {
 			conn[id] += n
+			recs[id] += n
 		}
 		for id, n := range rs.agents {
 			conn[id] += n // an agent's record in its part (§7.5)
+			share[id] += n
 		}
 		residue = rs.residue
 	} else {
+		before := maps.Clone(conn)
 		residue = m.stateRecordSizesMarshal(conn)
+		for id, n := range conn {
+			if d := n - before[id]; d != 0 {
+				if _, ok := m.st.Connections[id]; ok {
+					recs[id] += d
+				} else {
+					share[id] += d // an agent's record
+				}
+			}
+		}
 	}
-	m.size = stateSize{used: len(pt), conn: conn, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark,
+	for id, n := range recs {
+		share[id] += max(0, n-contactReservation) // of a contact's record, what passes its reservation
+	}
+	m.size = stateSize{used: len(pt), conn: conn, share: share, estimated: m.size.estimated + m.size.grown, selfMark: m.size.selfMark,
 		residue: residue}
 	// §7.5: the accounts, from the encoding itself; what the door took since
 	// the last write is in it now.
@@ -564,7 +599,7 @@ func (m *Manager) stateRoomReserve(peer string, n int) (ok, convFull, later bool
 			}
 			// Its part as measured: what this batch took before is in its
 			// share (an estimate there could only set the mark too high).
-			m.st.ReserveMarks[peer] = m.size.conn[peer]
+			m.st.ReserveMarks[peer] = m.sharePart(peer)
 			m.dirty = true
 		}
 	}
@@ -602,13 +637,28 @@ func (m *Manager) stateRoomReservePeek(peer string, n int) (ok, convFull, later 
 		// reserve whatever its size (a reserve message's estimate can be
 		// past the share by itself); it sets the mark (stateRoomReserve).
 		if mark, marked := m.st.ReserveMarks[peer]; marked {
-			part := m.size.conn[peer] + m.size.connGrown[peer]
-			if part+n-mark > stateShareReserve {
-				return false, false, m.size.conn[peer]+n-mark <= stateShareReserve
+			measured := m.sharePart(peer) - mark // its growth as measured
+			if measured+m.size.connGrown[peer]+n > stateShareReserve {
+				// One message, though its estimate alone passes what is left,
+				// is admitted while nothing of the sender's was taken since
+				// the last write and its measured growth is below the share:
+				// it passes the share by one message at most.
+				if m.size.connGrown[peer] > 0 || measured >= stateShareReserve {
+					return false, false, measured < stateShareReserve
+				}
 			}
 		}
 	}
 	return true, false, false
+}
+
+// sharePart is peer's part as it counts for its share (size.share; the
+// part itself before any measure).
+func (m *Manager) sharePart(peer string) int {
+	if m.size.share != nil {
+		return m.size.share[peer]
+	}
+	return m.size.conn[peer]
 }
 
 // shareLimited reports whether peer's use of the shared reserve is limited
@@ -634,8 +684,10 @@ func (m *Manager) pastLimit(n int) bool {
 // afresh. At a measure.
 func (m *Manager) dropReserveMarks() {
 	if len(m.st.ReserveMarks) > 0 && m.stateUsed() <= m.stateLimit() {
+		// Not marked dirty: the write that measured is done, and the stored
+		// state keeps the marks until the next one; a load measures again
+		// and drops them there too.
 		m.st.ReserveMarks = nil
-		m.dirty = true
 	}
 }
 

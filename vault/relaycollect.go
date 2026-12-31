@@ -377,8 +377,13 @@ type heldMsg struct {
 	// got is the start, by the vault's clock, of the collect that brought
 	// it (kept when adopted, the earliest of two copies): every message
 	// collected by an earlier start has been given to a batch (horizon), and
-	// its exp is judged at it (§3.4.1, releasedGot).
+	// its exp is judged at it (§3.4.1, releasedGot). Its HoldForOrderMax
+	// counts from it.
 	got time.Time
+	// kept: kept back (§3.4.1 "Kept back"): released, and taken under a
+	// key the vault knows for no one before the proof came. It has no
+	// limit of its own any more and counts for no other release.
+	kept bool
 }
 
 // multiCollector collects the current mailbox (long-poll) and old ones
@@ -391,11 +396,18 @@ type multiCollector struct {
 	parts []*collectPart
 	held  []heldMsg
 	// lastGot: each message of the latest batch released, the start of
-	// the collect that brought it (releasedGot).
-	lastGot map[string]time.Time
-	from    map[string]*collectPart
-	now     func() time.Time
-	idle    time.Duration // the wait of a round with no long-poll
+	// the collect that brought it (releasedGot); lastHeld: each as it was
+	// held, for keepBack and for the messages takeEarlier gives.
+	lastGot  map[string]time.Time
+	lastHeld map[string]heldMsg
+	// senderOf names the sender a relay key belongs to (§3.4.1 "Per
+	// sender": the contact, device or agent it is on record for); known
+	// false for a key the vault knows for no one, a sender of its own. It
+	// takes the vault's lock; nil: every key is a known sender of its own.
+	senderOf func(key string) (id string, known bool)
+	from     map[string]*collectPart
+	now      func() time.Time
+	idle     time.Duration // the wait of a round with no long-poll
 	// vault, if set, waits it (idleWait: the held neutral answers' bound
 	// within it); nil: a plain sleep.
 	vault *Manager
@@ -427,6 +439,10 @@ type multiCollector struct {
 	// ended by a collect since the last batch that took it (takeGap). With
 	// mu held.
 	gap time.Duration
+	// idleEnd: when an idle pause that a held message's limit ended early
+	// would have ended (system clock); zero: none. Only Next reads and
+	// writes it.
+	idleEnd time.Time
 	// currentFirst: the latest round let messages go before the current
 	// mailbox's long poll, so the next one polls the current mailbox first
 	// (roundOrder): an old mailbox's backlog does not put it off round
@@ -485,11 +501,24 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 	if out := c.release(); len(out) > 0 {
 		return out, nil
 	}
+	if !c.idleEnd.IsZero() {
+		// An idle pause the limit ended early: the next collect waits for
+		// its end.
+		return c.pauseIdle(ctx)
+	}
 	c.setPart(nil, func() { c.drainedRound = false })
 	allShort := true // every mailbox in the set collected with fewer than max
 	for _, p := range c.roundOrder() {
 		if p.gone {
 			continue
+		}
+		if c.limitDue(c.clock()) {
+			// §3.4.1 "When the limit acts": before each mailbox's collect.
+			// What goes is no collect's: the round is no drained one.
+			if out := c.release(); len(out) > 0 {
+				c.setPart(nil, func() { c.drainedRound = false })
+				return out, nil
+			}
 		}
 		if !p.main && c.stopped(p.mailbox) {
 			// A stop recorded while an earlier mailbox was polled: no
@@ -632,11 +661,31 @@ func (c *multiCollector) Next(ctx context.Context) ([]Message, error) {
 		// collected): wait as one would, so that the loop does not spin;
 		// not when the vault dropped this collector (a stop of the
 		// current mailbox comes with it), so the next one starts at once.
-		if err := idlePause(ctx, c.vault, c.idle); err != nil {
+		c.idleEnd = time.Now().Add(c.idle)
+		return c.pauseIdle(ctx)
+	}
+	return out, nil
+}
+
+// pauseIdle waits out the idle pause to idleEnd (by the system's clock), or
+// until a held message's limit passes before it (§3.4.1 "When the limit
+// acts": every wait between collects ends at the earliest limit); then
+// what the limit lets go is returned without a collect, and the next
+// collect still waits until the pause would have ended (Next).
+func (c *multiCollector) pauseIdle(ctx context.Context) ([]Message, error) {
+	d := time.Until(c.idleEnd)
+	if at, ok := c.nextLimit(); ok {
+		d = min(d, at.Sub(c.clock()))
+	}
+	if d > 0 {
+		if err := idlePause(ctx, c.vault, d); err != nil {
 			return nil, err
 		}
 	}
-	return out, nil
+	if !time.Now().Before(c.idleEnd) {
+		c.idleEnd = time.Time{}
+	}
+	return c.release(), nil
 }
 
 // roundOrder is the order a round polls the mailboxes in: the old ones,
@@ -1033,45 +1082,19 @@ func (c *multiCollector) hasMain() bool {
 	return false
 }
 
-// release returns, in order and at most a batch, the held messages the
-// mailboxes still in the set are collected past (§3.4.1 "Order of
-// processing"), up to the first one they are not, behind which every later
-// one waits:
-//   - one collected here waits for every mailbox in the set, its own
-//     included, unless the set is its mailbox alone (as a lone collector,
-//     nothing holds it back);
-//   - one a dropped collector held (handOff) waits for every mailbox in the
-//     set other than its own: its own gave it in order, and was collected
-//     past it by then.
-//
-// Nothing bounds what waits: behind a message waiting for a mailbox's
-// first short collect, that mailbox's later messages are kept as they
-// come, a backlog of more than a batch included (its relay gives each
-// again, unacked, after its lease, and a copy is not kept twice). The
-// short collect comes once every one of them is leased to the vault at
-// the same time; a backlog the vault cannot collect within one lease
-// (60 s, some thousands of messages) would never give one, and what is
-// behind the wait would not go (a reading of this release).
+// release returns, in order and at most a batch, what the hold for order
+// lets go now (§3.4.1 "Order of processing", "Per sender, and a limit of 8
+// minutes"; selectRelease). The rest waits: behind a message waiting for
+// a mailbox's first short collect, that mailbox's later messages are kept
+// as they come, a backlog of more than a batch included (its relay gives
+// each again, unacked, after its lease, and a copy is not kept twice).
 func (c *multiCollector) release() []Message {
-	live := 0
-	for _, p := range c.parts {
-		if !p.gone {
-			live++
-		}
-	}
-	return c.releaseBy(func(h heldMsg) (time.Time, bool) {
-		var limit time.Time
-		bounded := false
-		for _, p := range c.parts {
-			if p.gone || p.mailbox == h.part.mailbox && (h.handed || live == 1) {
-				continue
-			}
-			if !bounded || p.to.Before(limit) {
-				limit, bounded = p.to, true
-			}
-		}
-		return limit, bounded
-	})
+	snd := c.resolveSenders()
+	now := c.clock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sortHeld()
+	return c.takeSelected(c.selectRelease(now, snd))
 }
 
 // releaseBy returns, in order and at most a batch, the held messages up to
@@ -1080,29 +1103,19 @@ func (c *multiCollector) release() []Message {
 func (c *multiCollector) releaseBy(limitFor func(h heldMsg) (time.Time, bool)) []Message {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	sort.SliceStable(c.held, func(i, j int) bool {
-		a, b := c.held[i], c.held[j]
-		if !a.at.Equal(b.at) {
-			return a.at.Before(b.at)
-		}
-		return msgIDBefore(a.msg.MsgID, b.msg.MsgID)
-	})
-	n := 0
-	for n < len(c.held) && n < MaxBatch {
+	c.sortHeld()
+	sel := make([]bool, len(c.held))
+	for n := range c.held {
 		h := c.held[n]
+		if h.kept && !c.proven(h) {
+			break // kept back: only its key or the proof ends it, no exception (§3.4.1 "Kept back")
+		}
 		if limit, bounded := limitFor(h); bounded && h.at.After(limit) {
 			break
 		}
-		n++
+		sel[n] = true
 	}
-	out := make([]Message, n)
-	c.lastGot = make(map[string]time.Time, n)
-	for i := range n {
-		out[i] = c.held[i].msg
-		c.lastGot[c.held[i].msg.MsgID] = c.held[i].got
-	}
-	c.held = append(c.held[:0], c.held[n:]...)
-	return out
+	return c.takeSelected(sel)
 }
 
 // partTo is the collected-to time of mailbox mb's part (zero: none, or
@@ -1235,6 +1248,11 @@ func (m *Manager) rotationCollector(ctx context.Context, main Collector) Collect
 	sort.SliceStable(parts, func(i, j int) bool { return !parts[i].main && parts[j].main })
 	mc := &multiCollector{parts: parts, from: map[string]*collectPart{}, now: m.now, idle: wait, vault: m,
 		drainAfter: m.openedAt.Add(DrainPointAfter),
+		senderOf: func(key string) (string, bool) {
+			m.mu.Lock()
+			defer m.unlockOnPanic()
+			return m.holdSenderOf(key)
+		},
 		gone: func(mb string) {
 			m.mu.Lock()
 			defer m.unlockOnPanic()

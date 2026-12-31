@@ -226,6 +226,16 @@ type Feature struct {
 	// of answer, so a test can answer a value op without a cached copy
 	// and see request's backstop cache {}.
 	answerFor func(*vault.Session, *Request) (json.RawMessage, error)
+	// gitTransfers: git transfers are on (§10.11 "Git transfers",
+	// 0.101.16). Off in every build until the owner switches them on.
+	gitTransfers bool
+}
+
+// SetGitTransfers switches git transfers on or off (0.101.16).
+func (f *Feature) SetGitTransfers(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gitTransfers = on
 }
 
 // New returns the feature; keys is the credential feature, items the
@@ -606,6 +616,16 @@ func (f *Feature) matching(agent, scope, conn, item string, now time.Time) []*Gr
 // the agent in force that matches the item, its inclusion pending or
 // declined: an ask rule that covers an item wins over an auto one
 // (§10.12 Overlapping rules).
+// judgeRun judges an agent's item.run with git transfers as they are set
+// (0.101.16): off, a transfer is bad_request and every other run is judged
+// as before; on, whether every run asks (an ask rule) is part of it.
+func (f *Feature) judgeRun(w *itemspec.ItemWays, r *itemspec.Run, agent, scope, item string, gs []*Grant, now time.Time) itemspec.RunJudgement {
+	if !f.gitTransfers {
+		return itemspec.JudgeRun(w, r) // a transfer is bad_request there
+	}
+	return itemspec.JudgeRunGit(w, r, itemspec.GitOpts{On: true, EveryAsks: f.askCovers(agent, scope, item, gs, now)})
+}
+
 func (f *Feature) askCovers(agent, scope, item string, gs []*Grant, now time.Time) bool {
 	if scope != ScopeItems || item == "" {
 		return false
@@ -820,7 +840,7 @@ func (f *Feature) AgentDecision(s *vault.Session, typ string, body json.RawMessa
 			reveal = true
 		} else if err == nil && r.Op == "item.run" {
 			w, _ := f.items.AgentWays(agent, rulesOf(gs), item)
-			j := itemspec.JudgeRun(w, r.Run)
+			j := f.judgeRun(w, r.Run, agent, scope, item, gs, now)
 			if j.Refusal != "" {
 				coolDown(st, scope, now)
 				s.RefuseAgentWith(runRefusal(j, w))
@@ -1546,7 +1566,7 @@ func (f *Feature) answer(s *vault.Session, r *Request) (json.RawMessage, error) 
 		if unapprovedAsk() {
 			return nil, errForbidden
 		}
-		return f.itemRun(s, agent, rules, r)
+		return f.itemRun(s, agent, gs, rules, r)
 	case "item.proxy":
 		return f.itemProxy(s, agent, rules, r)
 	case "item.use":

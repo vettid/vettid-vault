@@ -36,6 +36,11 @@ const (
 	// (0.93.0) a run with a cwd, and one with inputs or output.
 	FlagMemberFolder = "member_folder"
 	FlagMemberFiles  = "member_files"
+	// (0.101.0) git transfers (§10.11 "Git transfers").
+	FlagGitTransfer   = "git_transfer"
+	FlagGitUnrecorded = "git_unrecorded"
+	FlagGitPinsFull   = "git_pins_full"
+	FlagGitPins       = "git_pins"
 )
 
 // Run is a parsed item.run request, without its item_id.
@@ -54,7 +59,13 @@ type Run struct {
 	// and nil when absent.
 	Inputs []RunInput
 	Output *RunOutput
+	// Git is a git transfer (0.101.0 §10.11 "Git transfers"); nil: none.
+	Git *RunGit
 }
+
+// RunGit is a run's git transfer: fetch or push, a canonical https URL
+// and an exact branch.
+type RunGit struct{ Op, URL, Branch string }
 
 // EnvVar is one of a run's further variables.
 type EnvVar struct{ Name, Value string }
@@ -110,6 +121,23 @@ func ParseRun(o strictjson.Object) (*Run, error) {
 	if r.How, err = o.String("how"); err != nil || r.How != HowEnv && r.How != HowStdin && r.How != HowFile {
 		return nil, ErrRun
 	}
+	// (0.101.0) git: a transfer, with argv only the program, how env with
+	// no name, and no cwd, env, inputs or output.
+	if raw, present, err := o.OptObjectRaw("git"); err != nil {
+		return nil, ErrRun
+	} else if present {
+		if r.Git, err = parseRunGit(raw); err != nil {
+			return nil, err
+		}
+		_, hasEnv := o["env"]
+		_, hasIn := o["inputs"]
+		_, hasOut := o["output"]
+		_, hasName := o["name"]
+		if len(r.Argv) != 1 || r.How != HowEnv || hasName || hasCwd || hasEnv || hasIn || hasOut {
+			return nil, ErrRun
+		}
+		return r, nil
+	}
 	name, hasName, err := o.OptString("name")
 	if err != nil || hasName != (r.How != HowStdin) || hasName && !ValidEnvName(name) {
 		return nil, ErrRun
@@ -141,6 +169,26 @@ func ParseRun(o strictjson.Object) (*Run, error) {
 		if r.Output, err = parseOutput(raw); err != nil {
 			return nil, err
 		}
+	}
+	return r, nil
+}
+
+// parseRunGit parses a run's git member: {op, url, branch}, each present,
+// op fetch or push, url canonical (ValidGitURL), branch an exact name.
+func parseRunGit(raw []byte) (*RunGit, error) {
+	g, err := strictjson.AsObject(raw)
+	if err != nil {
+		return nil, ErrRun
+	}
+	r := &RunGit{}
+	if r.Op, err = g.String("op"); err != nil || r.Op != GitFetch && r.Op != GitPush {
+		return nil, ErrRun
+	}
+	if r.URL, err = g.String("url"); err != nil || !ValidGitURL(r.URL) {
+		return nil, ErrRun
+	}
+	if r.Branch, err = g.String("branch"); err != nil || !ValidBranch(r.Branch) {
+		return nil, ErrRun
 	}
 	return r, nil
 }
@@ -371,6 +419,20 @@ type RunJudgement struct {
 	// Folders: the run has a cwd, inputs or an output (member_folder or
 	// member_files), so its approval carries folders.
 	Folders bool
+	// (0.101.0) Git is the run's transfer and User the entry's user for it
+	// (DefaultGitUser when the entry sets none): approval.pending{git}.
+	// GitPins are the entry's transfer pins, with git_pins.
+	Git     *RunGit
+	User    string
+	GitPins []GitPin
+}
+
+// GitOpts are what judging a run needs beyond its settings (0.101.0):
+// whether git transfers are on, and whether every run of the agent asks
+// for another reason than each (an ask rule, 0.100.0).
+type GitOpts struct {
+	On        bool
+	EveryAsks bool
 }
 
 // RecordsPin reports whether approving the run records its pin: it is
@@ -398,6 +460,19 @@ func (j RunJudgement) RecordsPin() bool {
 //     interpreter, or (0.93.0) the run has a cwd, inputs or an output,
 //     with its flags.
 func JudgeRun(w *ItemWays, r *Run) RunJudgement {
+	if r.Git != nil {
+		return RunJudgement{Refusal: "bad_request"} // transfers off: a transfer is never judged as a plain run
+	}
+	return JudgeRunGit(w, r, GitOpts{})
+}
+
+// JudgeRunGit is JudgeRun with git transfers (§10.11 "Git transfers",
+// 0.101.16): on, a run of a git entry (GitAsksEntry) without a transfer
+// is always referred; a transfer (on a GitTransferEntry, else
+// bad_request) is not referred only when its program pin and a transfer
+// pin match and every run does not ask. Off, a run is judged as before
+// and a transfer never gets here (the caller refuses it).
+func JudgeRunGit(w *ItemWays, r *Run, opts GitOpts) RunJudgement {
 	var j RunJudgement
 	if !w.Has(WayRun) || w.Run == nil {
 		j.Refusal = "way_not_allowed"
@@ -470,7 +545,88 @@ func JudgeRun(w *ItemWays, r *Run) RunJudgement {
 	}
 	j.Folders = r.Cwd != "" || len(r.Inputs) > 0 || r.Output != nil
 	j.Refer = w.Run.Each || !j.Bound || !j.PinMatch || shell || interp || j.Folders
+	if opts.On {
+		return judgeGit(w, r, j, opts)
+	}
 	return j
+}
+
+// judgeGit adds what a git transfer, or a run of a git entry, changes to
+// j (0.101.0, 0.101.16).
+func judgeGit(w *ItemWays, r *Run, j RunJudgement, opts GitOpts) RunJudgement {
+	everyAsks := w.Run.Each || opts.EveryAsks
+	gitEntry := j.Bound && GitTransferEntry(j.Entry.Program)
+	if r.Git != nil && !gitEntry {
+		return RunJudgement{Refusal: "bad_request"} // a transfer only on a git entry
+	}
+	if r.Git == nil {
+		if j.Bound && GitAsksEntry(j.Entry.Program) {
+			j.Refer = true // a run of git without a transfer always asks
+		}
+	} else {
+		j.Git, j.User = r.Git, j.Entry.User
+		if j.User == "" {
+			j.User = DefaultGitUser
+		}
+		matched := false // a pin, active or resting (it rests on the program pin)
+		for _, g := range j.Entry.Git {
+			if g.Op == r.Git.Op && g.URL == r.Git.URL && BranchMatches(g.Branch, r.Git.Branch) {
+				matched = true
+			}
+		}
+		j.Flags = append(j.Flags, FlagGitTransfer)
+		switch {
+		case matched || everyAsks:
+		case len(j.Entry.Git) >= MaxGitPins:
+			j.Flags = append(j.Flags, FlagGitPinsFull) // runs once, records no pin
+		default:
+			j.Flags = append(j.Flags, FlagGitUnrecorded)
+		}
+		j.Refer = j.Refer || !matched || opts.EveryAsks
+	}
+	if gitEntry && len(j.Entry.Git) > 0 && j.RecordsPin() && !everyAsks {
+		j.Flags = append(j.Flags, FlagGitPins)
+		j.GitPins = append([]GitPin(nil), j.Entry.Git...)
+	}
+	return j
+}
+
+// RecordsGitPin reports whether approving the run records its transfer
+// pin: it is flagged git_unrecorded (0.101.16: only what the note showed).
+func (j RunJudgement) RecordsGitPin() bool {
+	for _, f := range j.Flags {
+		if f == FlagGitUnrecorded {
+			return true
+		}
+	}
+	return false
+}
+
+// WithGitPin returns a copy of w whose entry for program holds the transfer
+// pin g (exact branch), and false if w has no such entry. A pin equal to one
+// there is not added twice (false, unchanged: nothing to record).
+func WithGitPin(w *ItemWays, entry string, g GitPin) (*ItemWays, bool) {
+	if w == nil || w.Run == nil {
+		return nil, false
+	}
+	n := w.Clone()
+	for i := range n.Run.Programs {
+		p := &n.Run.Programs[i]
+		if p.Program != entry {
+			continue
+		}
+		for _, q := range p.Git {
+			if q == g {
+				return nil, false
+			}
+		}
+		if len(p.Git) >= MaxGitPins {
+			return nil, false
+		}
+		p.Git = append(p.Git, g)
+		return n, true
+	}
+	return nil, false
 }
 
 // WithPin returns a copy of w whose entry for program (an entry's own

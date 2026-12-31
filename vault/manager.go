@@ -1872,6 +1872,7 @@ func (st *State) wipe() {
 		if h != nil {
 			suite.Wipe(h.Note)
 			h.Proxy, h.Folders = nil, nil
+			h.Git, h.GitPins = nil, nil // a transfer's url and branch
 		}
 	}
 	for _, p := range st.peers() {

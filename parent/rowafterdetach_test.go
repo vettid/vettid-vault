@@ -23,6 +23,8 @@ type gatedTables struct {
 	mu               sync.Mutex
 	holdPut, holdDel bool
 	hang             bool
+	holdStart        bool // the next row write waits at its start, before it is counted
+	startIn, startGo chan struct{}
 	putIn, delIn     chan struct{}
 	release          chan struct{}
 	puts, dels       atomic.Int64
@@ -31,10 +33,19 @@ type gatedTables struct {
 }
 
 func newGatedTables(t *parenttest.Tables) *gatedTables {
-	return &gatedTables{Tables: t, putIn: make(chan struct{}, 1), delIn: make(chan struct{}, 1), release: make(chan struct{})}
+	return &gatedTables{Tables: t, putIn: make(chan struct{}, 1), delIn: make(chan struct{}, 1), release: make(chan struct{}),
+		startIn: make(chan struct{}, 1), startGo: make(chan struct{})}
 }
 
 func (g *gatedTables) PutInstance(ctx context.Context, r parent.InstanceRow) error {
+	g.mu.Lock()
+	start := g.holdStart
+	g.holdStart = false
+	g.mu.Unlock()
+	if start {
+		g.startIn <- struct{}{}
+		<-g.startGo
+	}
 	g.puts.Add(1)
 	if g.dels.Load() > 0 {
 		g.putsAfterDel.Add(1)
@@ -104,6 +115,13 @@ func (q *gatedQueues) Create(ctx context.Context, name string) (string, error) {
 
 func connectRaw(t *testing.T, h *harness, boot string) *rawEnclave {
 	t.Helper()
+	return connectRawLoad(t, h, boot, "1")
+}
+
+// connectRawLoad is connectRaw whose enclave answers each Ping with this
+// load, so that its row can be told from another session's.
+func connectRawLoad(t *testing.T, h *harness, boot, load string) *rawEnclave {
+	t.Helper()
 	c, err := net.Dial("tcp", h.ctl)
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +130,7 @@ func connectRaw(t *testing.T, h *harness, boot string) *rawEnclave {
 	e.conn = hostproto.NewConn(c, func(ctx context.Context, f *hostproto.Frame) [][]byte {
 		switch f.Kind {
 		case hostproto.KindPing:
-			return hostproto.Strings(hostproto.StatusOK, "1")
+			return hostproto.Strings(hostproto.StatusOK, load)
 		case hostproto.KindStats:
 			return hostproto.Strings(hostproto.StatusOK)
 		case hostproto.KindShutdown:
@@ -150,11 +168,16 @@ func gatedHarness(t *testing.T) (*harness, *gatedTables, *gatedQueues) {
 func (g *gatedTables) open() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.holdPut, g.holdDel, g.hang = false, false, false
+	g.holdPut, g.holdDel, g.hang, g.holdStart = false, false, false, false
 	select {
 	case <-g.release:
 	default:
 		close(g.release)
+	}
+	select {
+	case <-g.startGo:
+	default:
+		close(g.startGo)
 	}
 }
 
@@ -328,7 +351,9 @@ func TestShutdownDeleteComesAfterARowWriteUnderWay(t *testing.T) {
 
 // The enclave comes back at once, and the new session's heartbeat
 // writes its row before the old disconnection's delete gets the row's
-// lock: that delete leaves the new row alone.
+// lock: that delete leaves the new row alone. The old session's last
+// write is still under way at the disconnection (held at its start), so
+// the row it puts back is not taken for the new session's.
 func TestEnclaveBackBeforeTheDeleteKeepsItsRow(t *testing.T) {
 	in, goOn := make(chan struct{}, 1), make(chan struct{})
 	var once atomic.Bool
@@ -348,6 +373,14 @@ func TestEnclaveBackBeforeTheDeleteKeepsItsRow(t *testing.T) {
 	})
 	e := connectRaw(t, h, "boot-1")
 	waitFor(t, "registry row", func() bool { return hasRow(h) })
+	g.mu.Lock()
+	g.holdStart = true
+	g.mu.Unlock()
+	select {
+	case <-g.startIn:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no heartbeat wrote the row")
+	}
 	e.conn.Close()
 	select {
 	case <-in:
@@ -355,8 +388,17 @@ func TestEnclaveBackBeforeTheDeleteKeepsItsRow(t *testing.T) {
 		t.Fatal("no disconnection seen")
 	}
 	puts := g.puts.Load()
-	connectRaw(t, h, "boot-2")
-	waitFor(t, "the new session's row", func() bool { return g.puts.Load() > puts && hasRow(h) })
+	g.mu.Lock()
+	close(g.startGo)
+	g.mu.Unlock()
+	connectRawLoad(t, h, "boot-2", "2")
+	// The row the old session's write (held at its start above, counted
+	// only now) puts back is not the new session's: wait for the row the
+	// new session wrote, with its own load.
+	waitFor(t, "the new session's row", func() bool {
+		r, ok := h.tables.Instance("i-test")
+		return g.puts.Load() > puts && ok && r.Load == 2
+	})
 	close(goOn)
 	time.Sleep(200 * time.Millisecond)
 	if n := g.dels.Load(); n != 0 {

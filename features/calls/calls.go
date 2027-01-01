@@ -135,6 +135,9 @@ type Feature struct {
 	ringMu    sync.Mutex
 	ringingIn map[string]time.Time
 	calls     map[string]*Call
+	// sizes (not stored): each contact's incoming calls as stored, as of
+	// the last Save (ConnSizes, §7.5).
+	sizes map[string]int
 	// alive is when each watched active call's device last showed it was
 	// alive (liveness.go): memory only, never in the state.
 	alive map[string]time.Time
@@ -300,8 +303,33 @@ func (f *Feature) Load(data json.RawMessage) error {
 func (f *Feature) Save() (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// (VAULT-MESSAGING 0.101.15, §7.5) A contact's incoming calls count in
+	// its part, as stored: what it can make the vault keep past the limit
+	// counts for its share of the reserve. Not the member's own calls.
+	sizes := map[string]int{}
+	for _, c := range f.calls {
+		if c.Dir != DirIn {
+			continue
+		}
+		if b, err := json.Marshal(c); err == nil {
+			sizes[c.Conn] += len(b) + len(c.ID) + 4 // "id":{...},
+		}
+	}
+	f.sizes = sizes
 	return json.Marshal(&state{V: stateVersion, Calls: f.calls, Off: f.off, Unanswered: f.unanswered, Limited: f.limitedSent,
 		Withdrawn: f.withdrawn})
+}
+
+// ConnSizes implements vault.ConnSizer: each contact's incoming calls as
+// stored at the last Save (§7.5).
+func (f *Feature) ConnSizes() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.sizes))
+	for k, n := range f.sizes {
+		out[k] = n
+	}
+	return out
 }
 
 func orEmpty(m map[string]bool) map[string]bool {

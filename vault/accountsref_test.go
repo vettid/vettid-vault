@@ -272,7 +272,7 @@ func compareRaw(t *testing.T, m *Manager, pt []byte, err error, w int64) {
 	}
 	rs, ok := m.stateRecordSizes(pt)
 	conn := map[string]int{}
-	residue := m.stateRecordSizesMarshal(conn)
+	residue := m.stateRecordSizesMarshal(conn, map[string]int{})
 	agents := map[string]int{}
 	for id, n := range conn {
 		if _, c := m.st.Connections[id]; !c {

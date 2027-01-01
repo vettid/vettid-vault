@@ -112,7 +112,11 @@ type Config struct {
 	// caller calls Save. In both modes a deposit to the vault's mailbox
 	// answered token_revoked opens a round (§8.6, round.go), which either
 	// goes on with a newer token or makes the device refused (ErrRefused,
-	// Refused): it then sends nothing more to that mailbox.
+	// Refused): it then sends nothing more to that mailbox. Without
+	// Persist, the vault's request whose answer opened the round (the
+	// answer deposited while handling it) is acked all the same and its
+	// answer lost. Use Persist where that matters (the agent connector
+	// does).
 	Persist func(state []byte) error
 	// PersistBatch, if set, is used instead of Persist, with everything
 	// Persist's contract says, and is also given batch: the responses
@@ -391,10 +395,11 @@ type Device struct {
 	// that opened the round. roundTry: the jti of the round's one more
 	// try. collectN numbers the collects; roundN is collectN when the
 	// round opened. openedAt: this Device's start; unsureAt: its last
-	// collect that failed or brought a batch not stored. roundReadAt: the
-	// last read of an open round. heldRefresh: the vault's
-	// relay.token.refresh requests held back in the batch being handled.
-	// unlinked: device.unlinked came.
+	// collect that failed, was sent more than once or brought a batch not
+	// stored. roundReadAt: the last read of an open round. heldRefresh:
+	// the vault's relay.token.refresh requests held back, the newest kept
+	// across batches. stateGen counts changes to the round's stored state
+	// (saveLocked). unlinked: device.unlinked came.
 	refusedErr       error
 	roundTry         string
 	collectN, roundN uint64
@@ -402,6 +407,7 @@ type Device struct {
 	unsureAt         time.Time
 	roundReadAt      time.Time
 	heldRefresh      []string
+	stateGen         uint64
 	unlinked         bool
 }
 
@@ -700,15 +706,35 @@ func (d *Device) vaultPeerAddr() (url, mailbox string, pk ed25519.PublicKey) {
 	return v.RelayURL, v.Mailbox, v.RelayPK
 }
 
-// mintForVault issues a standing token for the vault (sub = vault relay key).
+// vaultTokenTTL is the life of a standing token this device gives the
+// vault.
+const vaultTokenTTL = 30 * 24 * time.Hour
+
+// mintForVault issues a standing token for the vault (sub = vault relay
+// key), carried in a handshake; IssuedExp follows it.
 func (d *Device) mintForVault() (string, error) {
 	_, _, pk := d.vaultPeerAddr()
-	ttl := 30 * 24 * time.Hour
-	tok, err := d.own.MintToken(relayauth.EncodeKey(pk), d.st.RelayURL, relayclient.TokenOptions{TTL: ttl})
+	tok, err := d.own.MintToken(relayauth.EncodeKey(pk), d.st.RelayURL, relayclient.TokenOptions{TTL: vaultTokenTTL})
 	if err == nil {
-		d.st.IssuedExp = d.cfg.Now().Add(ttl - time.Minute)
+		d.st.IssuedExp = d.cfg.Now().Add(vaultTokenTTL - time.Minute)
 	}
 	return tok, err
+}
+
+// issueToVault mints a standing token for the vault and sends it (typ,
+// re, status as sendToken). IssuedExp moves on only when the send is
+// taken or queued: a token lost to a refusal (§8.6) is minted again.
+func (d *Device) issueToVault(ctx context.Context, typ, re, status string) error {
+	_, _, pk := d.vaultPeerAddr()
+	tok, err := d.own.MintToken(relayauth.EncodeKey(pk), d.st.RelayURL, relayclient.TokenOptions{TTL: vaultTokenTTL})
+	if err != nil {
+		return err
+	}
+	if _, err := d.sendToken(ctx, typ, tok, re, status); err != nil {
+		return err
+	}
+	d.st.IssuedExp = d.cfg.Now().Add(vaultTokenTTL - time.Minute)
+	return nil
 }
 
 // heldFromVault validates a token the vault issued to this device.
@@ -1813,7 +1839,7 @@ func (d *Device) poll(ctx context.Context, skip func() bool) error {
 	// one more try under a newer token (step 3) goes at the next Poll's
 	// start.
 	for reads := 1; ; reads++ {
-		msgs, n, err := d.collect(ctx)
+		msgs, r, err := d.collect(ctx, reads)
 		if err != nil {
 			return errors.Join(ferr, &collectError{err})
 		}
@@ -1833,7 +1859,7 @@ func (d *Device) poll(ctx context.Context, skip func() bool) error {
 		}
 		d.mu.Lock()
 		extra := d.takeHeldRefreshes()
-		again := d.afterReadLocked(n, len(msgs), reads)
+		again := d.afterReadLocked(r, len(msgs), reads)
 		d.mu.Unlock()
 		for _, id := range extra {
 			_ = d.own.Ack(ctx, id)
@@ -1890,7 +1916,7 @@ func (d *Device) pollPersist(ctx context.Context) error {
 	// brings a newer token is saved, and the outbox's one more try under
 	// it (step 3) goes right after.
 	for reads := 1; ; reads++ {
-		msgs, n, err := d.collect(ctx)
+		msgs, r, err := d.collect(ctx, reads)
 		if err != nil {
 			return errors.Join(ferr, &collectError{err})
 		}
@@ -1914,10 +1940,15 @@ func (d *Device) pollPersist(ctx context.Context) error {
 			}
 		}
 		d.mu.Lock()
-		for _, id := range d.takeHeldRefreshes() {
-			delete(unacked, id) // acked: only the newest stays
-		}
+		extra := d.takeHeldRefreshes()
 		d.mu.Unlock()
+		for _, id := range extra {
+			if _, ok := unacked[id]; ok {
+				delete(unacked, id) // acked below: only the newest stays
+			} else {
+				_ = d.own.Ack(ctx, id) // held back in an earlier batch
+			}
+		}
 		for _, m := range msgs {
 			if unacked[m.MsgID] {
 				continue // §6.5: redelivered once the epoch is established; §8.6: held back
@@ -1927,7 +1958,7 @@ func (d *Device) pollPersist(ctx context.Context) error {
 			_ = d.own.Ack(ctx, m.MsgID)
 		}
 		d.mu.Lock()
-		again := d.afterReadLocked(n, len(msgs), reads)
+		again := d.afterReadLocked(r, len(msgs), reads)
 		d.mu.Unlock()
 		if !again {
 			break
@@ -2006,7 +2037,7 @@ func (d *Device) saveLocked() error {
 	}
 	d.export()
 	state, err := json.Marshal(d.st)
-	queued := d.nextSeq
+	queued, gen := d.nextSeq, d.stateGen
 	batch := append([]*envelope.Inner(nil), d.held...)
 	d.mu.Unlock()
 	if err != nil {
@@ -2025,7 +2056,8 @@ func (d *Device) saveLocked() error {
 		d.persistErr = fmt.Errorf("client: persist: %w", err)
 		return d.persistErr
 	}
-	d.dirty, d.persistErr = false, nil
+	// A mark, refusal or token set while Persist ran isn't in this save.
+	d.dirty, d.persistErr = d.stateGen != gen, nil
 	d.savedSeq = queued
 	d.events = append(d.events, d.held...)
 	d.held = nil
@@ -2507,14 +2539,14 @@ func (d *Device) handle(ctx context.Context, m relayclient.Message) (unacked boo
 		// §8.6, as an hs.init above; of several, only the one delivered
 		// last stays unacked (takeHeldRefreshes).
 		delete(d.st.Seen, m.MsgID)
-		d.heldRefresh = append(d.heldRefresh, m.MsgID)
+		d.holdRefreshLocked(m.MsgID)
 		return true
 	}
 	// Recorded only once the time check has passed, so that a message
 	// refused for the clock is handled when delivered again.
 	d.recordInner(in, now)
 	if in.Type == "device.unlinked" && in.Re == "" {
-		d.unlinked = true // ends a round at once (§8.6)
+		d.unlinkedLocked() // ends a round at once (§8.6)
 	}
 	if in.Re != "" {
 		delete(d.asked, in.Re)
@@ -2579,10 +2611,7 @@ func (d *Device) handle(ctx context.Context, m relayclient.Message) (unacked boo
 		d.storeVaultToken(in.Body)
 	case "relay.token.refresh":
 		if in.Re == "" {
-			tok, err := d.mintForVault()
-			if err == nil {
-				_, _ = d.sendToken(ctx, in.Type, tok, in.ID, envelope.StatusOK)
-			}
+			_ = d.issueToVault(ctx, in.Type, in.ID, envelope.StatusOK)
 			return false
 		}
 		d.storeVaultToken(in.Body)
@@ -3046,12 +3075,7 @@ func (d *Device) RenewVaultToken(ctx context.Context) error {
 	if d.st.Vault == nil || d.keyring.Current() == nil {
 		return d.notPairedLocked()
 	}
-	tok, err := d.mintForVault()
-	if err != nil {
-		return err
-	}
-	_, err = d.sendToken(ctx, "relay.token.issued", tok, "", "")
-	return err
+	return d.issueToVault(ctx, "relay.token.issued", "", "")
 }
 
 // maintain refreshes tokens in both directions (§7.2).
@@ -3061,9 +3085,7 @@ func (d *Device) maintain(ctx context.Context, now time.Time) {
 		return
 	}
 	if !d.st.IssuedExp.IsZero() && d.st.IssuedExp.Sub(now) < 10*24*time.Hour {
-		if tok, err := d.mintForVault(); err == nil {
-			_, _ = d.sendToken(ctx, "relay.token.issued", tok, "", "")
-		}
+		_ = d.issueToVault(ctx, "relay.token.issued", "", "")
 	}
 	if v.TokenExp.Sub(now) < 3*24*time.Hour && now.Before(v.TokenExp) {
 		_, _ = d.sendLocked(ctx, "", "relay.token.refresh", json.RawMessage(`{}`), "", "")

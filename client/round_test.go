@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -329,6 +330,70 @@ func TestRefusedReadsOnPastAFullBatch(t *testing.T) {
 	}
 }
 
+// A refused device reads on past a full batch at once: the long poll's
+// wait only for the first collect of the Poll.
+func TestRefusedReadsOnWithoutWaiting(t *testing.T) {
+	r, v, d := pair(t)
+	refuse(t, r, d)
+	for range 40 {
+		v.send("test.event", []byte(`{}`))
+	}
+	r.mu.Lock()
+	r.waits = nil
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	waits := append([]int(nil), r.waits...)
+	r.mu.Unlock()
+	if len(waits) != 2 || waits[0] != 1 || waits[1] != 0 {
+		t.Fatalf("waits %v, want [1 0]", waits)
+	}
+}
+
+// A round reads up to four batches in one Poll: the token behind three
+// full ones is found in it.
+func TestRoundReadsFourBatches(t *testing.T) {
+	r, v, d := pair(t)
+	for range 3 * collectMax {
+		v.send("test.event", []byte(`{}`))
+	}
+	tok2 := issue(v, 60*24*time.Hour)
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.waits = nil
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	n := len(r.waits)
+	r.mu.Unlock()
+	if held(d) != tok2 || n != 4 {
+		t.Fatalf("token found %v after %d collects", held(d) == tok2, n)
+	}
+}
+
+// A short fourth batch that proves the mailbox read to its end settles
+// the round in that Poll.
+func TestRoundShortFourthBatchSettles(t *testing.T) {
+	r, v, d := pair(t)
+	for range 3 * collectMax {
+		v.send("test.event", []byte(`{}`))
+	}
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatal(err)
+	}
+	if err := d.Poll(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Poll: %v, want ErrRefused after a short fourth batch", err)
+	}
+}
+
 // Marks and the held token survive a restart, and a round left open goes
 // on after it: nothing is sent under the marked token. A refusal settled
 // before the restart holds at once.
@@ -339,10 +404,6 @@ func TestRoundSurvivesARestart(t *testing.T) {
 	fresh(d)
 	revokeHeld(r, d)
 	v.startRekey()
-	if err := d.Poll(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	// A Poll saves the mark (the batch's save came before the refusal).
 	if err := d.Poll(context.Background()); err != nil || !d.RoundOpen() {
 		t.Fatalf("Poll: %v, open %v", err, d.RoundOpen())
 	}
@@ -363,9 +424,6 @@ func TestRoundSurvivesARestart(t *testing.T) {
 	elapse(d2, DrainAfter)
 	if err := d2.Poll(context.Background()); !errors.Is(err, ErrRefused) {
 		t.Fatalf("Poll: %v, want ErrRefused", err)
-	}
-	if err := d2.Poll(context.Background()); err != nil { // saves the refusal
-		t.Fatal(err)
 	}
 	d2.Close()
 	d3, err := Load(cfg, saved)
@@ -516,8 +574,8 @@ func TestRoundEndsAtDeviceUnlinked(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.send("device.unlinked", []byte(`{}`))
-	if err := d.Poll(context.Background()); err != nil {
-		t.Fatal(err)
+	if err := d.Poll(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Poll: %v, want ErrRefused (the held token is marked)", err)
 	}
 	if d.RoundOpen() {
 		t.Fatal("round still open after device.unlinked")
@@ -530,6 +588,38 @@ func TestRoundEndsAtDeviceUnlinked(t *testing.T) {
 	d.mu.Unlock()
 	if hb {
 		t.Fatal("still holding the vault's requests back after device.unlinked")
+	}
+	mark := len(r.entries())
+	if err := send(d); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Send after device.unlinked: %v, want ErrRefused", err)
+	}
+	if deposits(r, v, mark) != 0 {
+		t.Fatal("deposited after device.unlinked")
+	}
+	// No token is taken after it.
+	before := held(d)
+	issue(v, 60*24*time.Hour)
+	_ = d.Poll(context.Background())
+	if held(d) != before || d.Refused() == nil {
+		t.Fatal("a token was taken after device.unlinked")
+	}
+}
+
+// device.unlinked first, then a deposit refused under the held token: the
+// device is refused at once, not a round.
+func TestRoundUnlinkedThenRefused(t *testing.T) {
+	r, v, d := pair(t)
+	fresh(d)
+	v.send("device.unlinked", []byte(`{}`))
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Send: %v, want ErrRefused", err)
+	}
+	if d.RoundOpen() {
+		t.Fatal("a round after device.unlinked")
 	}
 }
 
@@ -660,10 +750,222 @@ func TestPollInARoundIsNoError(t *testing.T) {
 		t.Fatal("no round")
 	}
 	// Two reads of the round in separate Polls, a pause apart.
-	if el := time.Since(start); el < 2*roundPause-100*time.Millisecond {
+	if el := time.Since(start); el < 1900*time.Millisecond {
 		t.Fatalf("three Polls in a round took %v: no pause", el)
 	}
 }
 
 var _ = handshake.TypeInit
 var _ relayclient.Message
+
+// A collect whose answer is lost after the relay handed out its messages,
+// and that the relay client tries again (a 503), gets a short batch
+// without an error: the token is hidden by its lease, so that batch
+// proves nothing (it was sent twice), and the token, handed out again
+// after the lease, ends the round.
+func TestRoundAnswerLostToARetry(t *testing.T) {
+	testRoundAnswerLost(t, func(r *fakeRelay) { r.loseCollect = 1 })
+}
+
+// The same through a connection that dies before the answer: net/http
+// (or the relay client) sends the collect again.
+func TestRoundAnswerLostToADeadConnection(t *testing.T) {
+	testRoundAnswerLost(t, func(r *fakeRelay) { r.dropCollect = 1 })
+}
+
+func testRoundAnswerLost(t *testing.T, lose func(*fakeRelay)) {
+	r, v, d := pair(t)
+	r.mu.Lock()
+	r.lease = true
+	r.mu.Unlock()
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatal(err)
+	}
+	tok2 := issue(v, 60*24*time.Hour)
+	r.mu.Lock()
+	lose(r)
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if !d.RoundOpen() || d.Refused() != nil {
+		t.Fatal("settled on a collect whose earlier answer was lost")
+	}
+	elapse(d, DrainAfter)
+	r.mu.Lock()
+	r.leased = nil // the lease ended
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if d.RoundOpen() || d.Refused() != nil || held(d) != tok2 {
+		t.Fatal("the token handed out again didn't end the round")
+	}
+}
+
+// What counts is when the collect started: one started inside DrainAfter
+// after the start and answered after it proves nothing.
+func TestRoundCollectStartedInsideDrainAfter(t *testing.T) {
+	r, _, d := pair(t)
+	var skew atomic.Int64
+	d.cfg.Now = func() time.Time { return time.Now().Add(time.Duration(skew.Load())) }
+	fresh(d)
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.onCollect = func() { skew.Add(int64(DrainAfter + time.Second)) }
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); err != nil || !d.RoundOpen() {
+		t.Fatalf("Poll: %v, open %v: settled by a collect started inside DrainAfter", err, d.RoundOpen())
+	}
+	r.mu.Lock()
+	r.onCollect = nil
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Poll: %v, want ErrRefused", err)
+	}
+}
+
+// While the held token is marked, an expired token isn't taken.
+func TestRoundExpiredTokenNotTaken(t *testing.T) {
+	r, v, d := pair(t)
+	short := v.token(time.Hour)
+	d.cfg.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	fresh(d)
+	revokeHeld(r, d)
+	_ = send(d)
+	v.send("relay.token.issued", strictjson.NewBuilder().String("token", short).Bytes())
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if held(d) == short || !d.RoundOpen() {
+		t.Fatal("an expired token was taken")
+	}
+}
+
+// The vault's newest relay.token.refresh request held back stays
+// unacked when it is delivered again, and when the batch that brought it
+// couldn't be saved; one held back in an earlier batch is acked once a
+// newer one comes.
+func TestRoundHeldRefreshAcrossBatches(t *testing.T) {
+	r, v, d := pair(t)
+	fail := false
+	d.cfg.Persist = func([]byte) error {
+		if fail {
+			fail = false
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	r.mu.Lock()
+	r.lease = true
+	r.mu.Unlock()
+	refuse(t, r, d)
+	first := v.send("relay.token.refresh", []byte(`{}`))
+	v.send("test.event", []byte(`{}`)) // a batch with something to save
+	fail = true
+	if err := d.Poll(context.Background()); err == nil {
+		t.Fatal("save didn't fail")
+	}
+	for range 2 {
+		r.mu.Lock()
+		r.leased = nil // delivered again
+		r.mu.Unlock()
+		if err := d.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if p := strings.Join(r.pending(v.dev.Mailbox), " "); p != first {
+			t.Fatalf("unacked %q, want %q", p, first)
+		}
+	}
+	second := v.send("relay.token.refresh", []byte(`{}`))
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if p := strings.Join(r.pending(v.dev.Mailbox), " "); p != second {
+		t.Fatalf("unacked %q, want only the newest %q", p, second)
+	}
+}
+
+// A token for the vault minted while the device is refused isn't sent,
+// so IssuedExp doesn't move on: it is minted again later.
+func TestRefusedIssuedExpStays(t *testing.T) {
+	r, v, d := pair(t)
+	d.cfg.Persist = keep(new([]byte), nil)
+	refuse(t, r, d)
+	d.mu.Lock()
+	d.st.IssuedExp = d.cfg.Now().Add(5 * 24 * time.Hour)
+	want := d.st.IssuedExp
+	d.mu.Unlock()
+	v.send("test.event", []byte(`{}`))
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	d.mu.Lock()
+	got := d.st.IssuedExp
+	d.mu.Unlock()
+	if !got.Equal(want) {
+		t.Fatalf("IssuedExp moved to %v while the token couldn't go", got)
+	}
+}
+
+// A mark set while a save runs isn't counted as saved by it: the Poll
+// saves again before it returns.
+func TestRoundMarkDuringASave(t *testing.T) {
+	r, v, d := pair(t)
+	var saved []byte
+	once := true
+	d.cfg.Persist = func(b []byte) error {
+		saved = append([]byte(nil), b...)
+		if once {
+			once = false
+			revokeHeld(r, d)
+			if err := send(d); !errors.Is(err, ErrRoundOpen) {
+				t.Errorf("Send during the save: %v", err)
+			}
+		}
+		return nil
+	}
+	fresh(d)
+	v.send("test.event", []byte(`{}`))
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := Load(d.cfg, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	if !d2.RoundOpen() {
+		t.Fatal("the mark set during the save wasn't saved")
+	}
+}
+
+// The round's one more try that took a deposit from the outbox (Persist's
+// flush): a later refusal of it opens a round of its own.
+func TestRoundTryThatTookAnOutboxDeposit(t *testing.T) {
+	r, v, d := pair(t)
+	d.cfg.Persist = keep(new([]byte), nil)
+	fresh(d)
+	tok2 := issue(v, 60*24*time.Hour)
+	revokeHeld(r, d)
+	_ = send(d)
+	if err := d.Poll(context.Background()); err != nil || held(d) != tok2 {
+		t.Fatal(err)
+	}
+	v.startRekey()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	v.process()
+	if v.rekeyResps != 1 {
+		t.Fatal("hs.resp not deposited from the outbox")
+	}
+	revokeTok(r, tok2)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatalf("%v, want ErrRoundOpen", err)
+	}
+}

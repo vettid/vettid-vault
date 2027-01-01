@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptrace"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/vettid/vettid-relay/relayauth"
@@ -134,7 +136,18 @@ func (d *Device) markLocked(jti string, exp time.Time) {
 		}
 		d.st.RefusedTokens = slices.Delete(d.st.RefusedTokens, i, i+1)
 	}
-	d.dirty = d.dirty || d.persists() // saved before the next collect
+	d.touchLocked()
+}
+
+// touchLocked: the round's stored state (marks, the settled refusal, the
+// held token) changed. It is saved at the end of the Poll, or at the
+// next one's start: a mark made by a send outside a batch in a process
+// that ends before then costs one more refused deposit at the next
+// start, nothing else. A save already running doesn't count it as saved
+// (saveLocked compares stateGen). d.mu is held.
+func (d *Device) touchLocked() {
+	d.stateGen++
+	d.dirty = d.dirty || d.persists()
 }
 
 // revokedLocked handles a token_revoked answer to a deposit of kind (an
@@ -149,9 +162,10 @@ func (d *Device) revokedLocked(kind, tok string, err error) error {
 		// vault: refused as before this rule.
 		return d.settleLocked(err)
 	}
-	if jti == d.roundTry {
+	if jti == d.roundTry || d.unlinked {
 		// The round's one more try was refused before it took a deposit:
-		// refused at once, without another read (step 3).
+		// refused at once, without another read (step 3). Or the vault
+		// unlinked this device: no token can come.
 		d.markLocked(jti, exp)
 		return d.settleLocked(err)
 	}
@@ -190,7 +204,7 @@ func (d *Device) settleLocked(cause error) error {
 	}
 	d.roundTry = ""
 	d.loseOutboxButUpkeep()
-	d.dirty = d.dirty || d.persists()
+	d.touchLocked()
 	return d.refused
 }
 
@@ -219,16 +233,20 @@ func (d *Device) loseOutboxButUpkeep() {
 
 // takeTokenLocked decides whether a standing token from the vault is
 // taken (§7.2, §8.6 step 3): while the held token is marked, any valid
-// token not marked, also one with an earlier exp; otherwise only a later
-// exp. A token taken while a round is open is its one more try; one taken
-// while the device is refused clears the refusal. d.mu is held.
+// token not marked and not expired, also one with an earlier exp;
+// otherwise only a later exp. A token taken while a round is open is its
+// one more try; one taken while the device is refused clears the
+// refusal. After device.unlinked none is taken. d.mu is held.
 func (d *Device) takeTokenLocked(tok string, exp time.Time) bool {
 	jti, _, ok := d.tokenClaims(tok)
-	if !ok || d.markedJTI(jti) {
+	if !ok || d.markedJTI(jti) || d.unlinked {
 		return false
 	}
 	switch {
 	case d.heldMarked():
+		if !exp.After(d.cfg.Now()) {
+			return false
+		}
 		if d.inRound() {
 			d.roundTry = jti
 		}
@@ -237,7 +255,18 @@ func (d *Device) takeTokenLocked(tok string, exp time.Time) bool {
 		return false
 	}
 	d.st.Vault.Token, d.st.Vault.TokenExp = tok, exp
+	d.touchLocked()
 	return true
+}
+
+// unlinkedLocked: device.unlinked came (§8.6): a round ends at once, and
+// with the held token marked the device is refused; no token is taken
+// after it. d.mu is held.
+func (d *Device) unlinkedLocked() {
+	d.unlinked = true
+	if d.heldMarked() && d.refused == nil {
+		_ = d.settleLocked(nil)
+	}
 }
 
 // tookDepositLocked: the relay took a deposit under tok: if it was the
@@ -251,45 +280,53 @@ func (d *Device) tookDepositLocked(tok string) {
 	}
 }
 
-// drainedLocked: a batch from collect number n with got messages proves
-// the mailbox read to its end (step 4): not full, from a collect that
-// started after the refusal and was answered, and DrainAfter past the
-// device's start and its last collect that failed, got no answer or
-// brought a batch not stored. d.mu is held.
-func (d *Device) drainedLocked(n uint64, got int) bool {
-	now := d.cfg.Now()
-	return got < collectMax && n > d.roundN &&
-		!now.Before(d.openedAt.Add(DrainAfter)) &&
-		(d.unsureAt.IsZero() || !now.Before(d.unsureAt.Add(DrainAfter)))
+// read is one collect of a Poll: its number and the time it started.
+type read struct {
+	n     uint64
+	start time.Time
 }
 
-// afterReadLocked is called after each batch a Poll collected (number n,
-// got messages, reads batches so far in this Poll, this one included): it
+// drainedLocked: a batch from collect r with got messages proves the
+// mailbox read to its end (step 4): not full, from a collect that started
+// after the refusal and was answered once, and started DrainAfter past the
+// device's start and past the end of its last collect that failed, got no
+// answer (or was sent more than once) or brought a batch not stored.
+// d.mu is held.
+func (d *Device) drainedLocked(r read, got int) bool {
+	return got < collectMax && r.n > d.roundN &&
+		!r.start.Before(d.openedAt.Add(DrainAfter)) &&
+		(d.unsureAt.IsZero() || !r.start.Before(d.unsureAt.Add(DrainAfter)))
+}
+
+// afterReadLocked is called after each batch a Poll collected (r, got
+// messages, reads batches so far in this Poll, this one included): it
 // settles the round when the batch proves the mailbox read to its end and
-// says whether to read on at once (wait=0). d.mu is held.
-func (d *Device) afterReadLocked(n uint64, got, reads int) bool {
+// says whether to read on at once (wait=0), up to roundBatches reads.
+// d.mu is held.
+func (d *Device) afterReadLocked(r read, got, reads int) bool {
 	full := got >= collectMax
 	switch {
-	case d.unlinked || reads >= roundBatches:
+	case d.unlinked:
 		return false
 	case d.inRound():
-		if d.drainedLocked(n, got) {
+		if d.drainedLocked(r, got) {
 			_ = d.settleLocked(nil)
 			return false
 		}
-		return full || got > 0
+		return (full || got > 0) && reads < roundBatches
 	case d.refused != nil:
 		// A refused device whose batch comes back full reads on, so that
 		// what is kept doesn't hide a token behind it.
-		return full
+		return full && reads < roundBatches
 	}
 	return false
 }
 
-// collectWait is the wait of the next collect: 0 while a round is open,
-// and the long poll otherwise. d.mu is held.
-func (d *Device) collectWait() time.Duration {
-	if d.inRound() {
+// collectWait is the wait of a Poll's collect number reads: 0 while a
+// round is open and for reading on within a Poll, and the long poll
+// otherwise. d.mu is held.
+func (d *Device) collectWait(reads int) time.Duration {
+	if d.inRound() || reads > 1 {
 		return 0
 	}
 	return d.cfg.PollWait
@@ -318,36 +355,54 @@ func (d *Device) roundPauseLocked(ctx context.Context) error {
 	}
 }
 
-// collect collects once from the device's own mailbox, numbered, with the
-// wait collectWait gives; a failed collect (or one with no answer) makes
-// short batches prove nothing for DrainAfter. sem is held, d.mu is not.
-func (d *Device) collect(ctx context.Context) ([]relayclient.Message, uint64, error) {
+// collect collects once from the device's own mailbox (the Poll's read
+// number reads), numbered, with the wait collectWait gives. A collect that
+// failed, or whose request was written more than once (the relay client's
+// retry, or net/http's resend on a connection that died: an earlier
+// answer may be lost, its messages hidden by their lease), makes short
+// batches prove nothing for DrainAfter from its end. sem is held, d.mu is
+// not.
+func (d *Device) collect(ctx context.Context, reads int) ([]relayclient.Message, read, error) {
 	d.mu.Lock()
-	wait := d.collectWait()
+	wait := d.collectWait(reads)
 	d.collectN++
-	n := d.collectN
+	r := read{n: d.collectN, start: d.cfg.Now()}
 	d.mu.Unlock()
-	msgs, err := d.own.Collect(ctx, wait, collectMax)
+	var writes atomic.Int32
+	tctx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteRequest: func(httptrace.WroteRequestInfo) { writes.Add(1) },
+	})
+	msgs, err := d.own.Collect(tctx, wait, collectMax)
 	d.mu.Lock()
-	if err != nil {
+	if err != nil || writes.Load() > 1 {
 		d.unsureAt = d.cfg.Now()
 	}
 	if wait == 0 {
 		d.roundReadAt = time.Now()
 	}
 	d.mu.Unlock()
-	return msgs, n, err
+	return msgs, r, err
+}
+
+// holdRefreshLocked records a relay.token.refresh request held back
+// (§8.6), by msg_id; one delivered again is not recorded twice. d.mu is
+// held.
+func (d *Device) holdRefreshLocked(msgID string) {
+	if !slices.Contains(d.heldRefresh, msgID) {
+		d.heldRefresh = append(d.heldRefresh, msgID)
+	}
 }
 
 // takeHeldRefreshes returns the ids of the vault's relay.token.refresh
-// requests held back in the batch just handled, but the last one: those
-// are acked, only the one delivered last stays (§8.6). d.mu is held.
+// requests held back, also in earlier batches, but the one delivered last:
+// those are acked, only the newest stays (§8.6), and is kept across
+// batches. d.mu is held.
 func (d *Device) takeHeldRefreshes() []string {
 	ids := d.heldRefresh
-	d.heldRefresh = nil
 	if len(ids) <= 1 {
 		return nil
 	}
+	d.heldRefresh = []string{ids[len(ids)-1]}
 	return ids[:len(ids)-1]
 }
 

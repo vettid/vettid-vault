@@ -67,6 +67,13 @@ type fakeRelay struct {
 	// "refused <mailbox>". waits records each collect's wait parameter.
 	revoked map[string]bool
 	waits   []int
+	// A collect's answer lost after its messages were handed out (leased):
+	// loseCollect answers the next ones 503 (the relay client tries
+	// again), dropCollect closes their connection without an answer
+	// (net/http or the relay client sends it again). onCollect, if set,
+	// runs (without r.mu) while a collect is answered.
+	loseCollect, dropCollect int
+	onCollect                func()
 }
 
 func newFakeRelay(t *testing.T) *fakeRelay {
@@ -224,6 +231,25 @@ func (r *fakeRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if req.Context().Err() == nil {
 				goto collect
 			}
+		}
+		if f := r.onCollect; f != nil {
+			r.mu.Unlock()
+			f()
+			r.mu.Lock()
+		}
+		if r.loseCollect > 0 {
+			r.loseCollect--
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"unavailable","message":"x"}`))
+			return
+		}
+		if r.dropCollect > 0 {
+			r.dropCollect--
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close()
+			}
+			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"messages": append([]relayclient.Message{}, msgs...)})
 	case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/v1/mailbox/"):

@@ -383,6 +383,46 @@ func TestRoundSurvivesARestart(t *testing.T) {
 	}
 }
 
+// A mark, and a settled refusal, are saved before Poll returns: a caller
+// that stops right after the Poll (a refused connector) finds them at its
+// next start.
+func TestRoundSavedBeforePollReturns(t *testing.T) {
+	r, v, d := pair(t)
+	var saved []byte
+	d.cfg.Persist = keep(&saved, nil)
+	fresh(d)
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatal(err)
+	}
+	if err := d.Poll(context.Background()); err != nil || !d.RoundOpen() {
+		t.Fatalf("Poll: %v, open %v", err, d.RoundOpen())
+	}
+	cfg := d.cfg
+	d2, err := Load(cfg, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := d2.RoundOpen()
+	d2.Close()
+	if !open {
+		t.Fatal("the mark wasn't saved by the Poll")
+	}
+	elapse(d, DrainAfter)
+	if err := d.Poll(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Poll: %v, want ErrRefused", err)
+	}
+	d3, err := Load(cfg, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d3.Close()
+	if !errors.Is(d3.Refused(), ErrRefused) {
+		t.Fatal("the settled refusal wasn't saved by the Poll that settled it")
+	}
+	_ = v
+}
+
 // While the held token is marked, or the device refused, the vault's rekey
 // hs.init and its newest relay.token.refresh request stay unacked and
 // unseen (the others are acked); a later token clears the refusal and both

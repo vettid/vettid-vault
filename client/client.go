@@ -1937,7 +1937,16 @@ func (d *Device) pollPersist(ctx context.Context) error {
 	if before == nil && d.refused != nil {
 		ferr = errors.Join(ferr, d.refused) // the round settled in this Poll
 	}
+	dirty = d.dirty
 	d.mu.Unlock()
+	if dirty {
+		// A mark or a settled refusal (§8.6) made outside a batch's save
+		// is saved before Poll returns: a caller that stops now (a
+		// refused connector) finds it at its next start.
+		if err := d.saveLocked(); err != nil {
+			ferr = errors.Join(ferr, err)
+		}
+	}
 	return ferr
 }
 

@@ -429,9 +429,11 @@ func (d *Device) takeHeldRefreshes() []string {
 // recovery): the round and the refusal of the one it replaces don't
 // carry over. d.mu is held.
 func (d *Device) newVaultRecordLocked() {
-	d.unlinked, d.roundTry, d.refusedErr, d.heldRefresh = false, "", nil, nil
-	d.refused, d.st.RefusedJTI, d.st.RefusedTokens = nil, "", nil
-	d.touchLocked()
+	d.unlinked, d.roundTry, d.refusedErr, d.heldRefresh, d.refused = false, "", nil, nil, nil
+	if d.st.RefusedJTI != "" || len(d.st.RefusedTokens) > 0 {
+		d.st.RefusedJTI, d.st.RefusedTokens = "", nil
+		d.touchLocked() // only then is there anything to save
+	}
 }
 
 // RoundOpen reports whether a round is open (§8.6): the vault's mailbox

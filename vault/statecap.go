@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/vettid/vettid-vault/vms/peerwire"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -332,8 +333,14 @@ func (m *Manager) noteRetiredCapped(now time.Time) {
 // often as it may can make the vault keep.
 const MaxIssuedPerKind = 4
 
+// SentSpared is the most tokens of one kind sent to a peer that the cap
+// spares while the peer may hold them (Peer.Sent, §7.5): the last ones
+// sent whose records are live.
+const SentSpared = 3
+
 // errIssuedFull: a peer's records of a kind are all still needed; no new
-// token is minted (a refresh is answered too_soon).
+// token is minted (a connection's refresh is answered too_soon, a device's
+// own refresh is not answered).
 var errIssuedFull = errors.New("vault: token records full")
 
 // issuedRoom makes room for a token of kind for p (with acc, minted in the
@@ -343,7 +350,8 @@ var errIssuedFull = errors.New("vault: token records full")
 // dropped; past the cap the oldest live one is denied, never one §6.3.1
 // protects (of an open handshake, of the newest handshake, the newest
 // re-mint), nor the one the peer last deposited under (DepositJTI), which
-// it holds; the next oldest goes instead. Only a peer's own refresh
+// it holds, nor one the vault sent it that it may hold (Peer.Sent); the
+// next oldest goes instead. Only a peer's own refresh
 // (mintStrict) is refused when nothing can be denied. With m.mu held.
 func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.Time) bool {
 	pending := map[string]bool{}
@@ -398,6 +406,7 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 	// Oldest first by the cap's order: the last it would call newest goes
 	// first.
 	sort.SliceStable(live, func(a, b int) bool { return m.capNewer(live[b], live[a]) })
+	spared := m.sparedSent(p, kind, now)
 	for _, i := range live {
 		if n < MaxIssuedPerKind {
 			return true
@@ -409,11 +418,64 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 		if t.JTI == p.DepositJTI {
 			continue // the one the peer holds: its next deposit would be refused token_revoked
 		}
+		if spared[t.JTI] {
+			continue // sent to the peer, which may hold it
+		}
 		m.denyJTI(t.JTI, now)
 		n--
 	}
 	if n < MaxIssuedPerKind {
 		return true
+	}
+	if m.mintStrict && (p.Kind == KindDesktop || p.Kind == KindAgent) {
+		// A desktop's or an agent's own refresh with nothing else to drop
+		// (§7.5): its answers may be lost, not only uncollected, and it
+		// must not reach its held token's end without one. The oldest
+		// listed token goes, never the newest listed nor what §6.3.1
+		// protects; the held one is never listed (a deposit under a listed
+		// token releases it). One still in its mailbox costs it a §8.6
+		// round, which goes on to the newest. A phone gets a token at
+		// each unlock and has no need of it.
+		newest := ""
+		for k := len(p.Sent) - 1; k >= 0; k-- {
+			if p.Sent[k].Kind == kind && spared[p.Sent[k].JTI] {
+				newest = p.Sent[k].JTI
+				break
+			}
+		}
+		// Nor the standing token an address update carries while the
+		// update is still out (§3.4.1): a copy of it may wait uncollected.
+		carried := ""
+		if rec := m.st.Relay.Recipients[p.ID]; rec != nil && !rec.Ended {
+			if c, ok := unverifiedClaims(rec.Standing); ok {
+				carried = c.Jti
+			}
+		}
+		droppable := func(i int) bool {
+			t := m.st.Issued[i]
+			return !t.Denied && spared[t.JTI] && t.JTI != newest && t.JTI != p.DepositJTI &&
+				t.JTI != carried && i != newestHS && i != newestRemint && !open[t.JTI]
+		}
+		// Counted first: it drops nothing unless that makes room, so a
+		// refresh that is refused anyway denies no token (§7.5).
+		can := 0
+		for _, i := range live {
+			if droppable(i) {
+				can++
+			}
+		}
+		if n-can < MaxIssuedPerKind {
+			for _, i := range live {
+				if n < MaxIssuedPerKind {
+					break
+				}
+				if droppable(i) {
+					m.denyJTI(m.st.Issued[i].JTI, now)
+					n--
+				}
+			}
+			return true
+		}
 	}
 	if !m.mintStrict {
 		// Every record left is protected (§6.3.1's three and the one the
@@ -426,39 +488,54 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 	return !m.mintStrict
 }
 
-// capNewer reports whether registry record a is newer than b for the cap
-// (§7.2, 0.101.14): one issued by the vault's current mailbox before one
-// of an earlier key, then a later exp, then for the same exp the earlier
-// place: a device keeps the first of two tokens with the same exp, so
-// that one is the newer it may hold (heldNewer keeps the later place for
-// the mark of a deposit already seen).
-func (m *Manager) capNewer(a, b int) bool {
-	x, y := m.st.Issued[a], m.st.Issued[b]
-	cur := m.issuingMailbox()
-	if xc, yc := x.Iss == "" || x.Iss == cur, y.Iss == "" || y.Iss == cur; xc != yc {
-		return xc
+// mailboxRank is the age order of the vault's mailbox iss, which issued a
+// record: its key's rotation number (RelayState.Seq, OldRelayKey.Seq); ""
+// is the current mailbox. One no longer held ranks below every held one.
+func (st *State) mailboxRank(iss string) int {
+	st.Relay.seqs()
+	if iss == "" || iss == st.Relay.Mailbox {
+		return st.Relay.Seq
+	}
+	for i := range st.Relay.Old {
+		if st.Relay.Old[i].Mailbox == iss {
+			return st.Relay.Old[i].Seq
+		}
+	}
+	return -1
+}
+
+// newerRecord orders registry records a and b: one issued by a later
+// mailbox of the vault's before one of an earlier key (mailboxRank), then
+// a later exp; for the same exp, laterPlace says whether the later place
+// in the registry is the newer.
+func (st *State) newerRecord(a, b int, laterPlace bool) bool {
+	x, y := st.Issued[a], st.Issued[b]
+	if rx, ry := st.mailboxRank(x.Iss), st.mailboxRank(y.Iss); rx != ry {
+		return rx > ry
 	}
 	if !x.Exp.Equal(y.Exp) {
 		return x.Exp.After(y.Exp)
+	}
+	if laterPlace {
+		return a > b
 	}
 	return a < b
 }
 
+// capNewer reports whether registry record a is newer than b for the cap
+// (§7.2, 0.101.14): one issued by a later mailbox of the vault's before
+// one of an earlier key (mailboxRank), then a later exp, then for the same
+// exp the earlier place: a device keeps the first of two tokens with the
+// same exp, so that one is the newer it may hold (heldNewer keeps the
+// later place for the mark of a deposit already seen).
+func (m *Manager) capNewer(a, b int) bool { return m.st.newerRecord(a, b, false) }
+
 // heldNewer reports whether registry record a is newer than b for the held
-// token (§7.2, 0.101.14): one issued by the vault's current mailbox before
-// one of an earlier key (after a relay-key change the peer follows the
-// newer key, §3.4.2 RK17), then a later exp, then a later place.
-func (m *Manager) heldNewer(a, b int) bool {
-	x, y := m.st.Issued[a], m.st.Issued[b]
-	cur := m.issuingMailbox()
-	if xc, yc := x.Iss == "" || x.Iss == cur, y.Iss == "" || y.Iss == cur; xc != yc {
-		return xc
-	}
-	if !x.Exp.Equal(y.Exp) {
-		return x.Exp.After(y.Exp)
-	}
-	return a > b
-}
+// token (§7.2, 0.101.14): one issued by a later mailbox of the vault's
+// before one of an earlier key (mailboxRank; after a relay-key change the
+// peer follows the newer key, §3.4.2 RK17), then a later exp, then a later
+// place.
+func (m *Manager) heldNewer(a, b int) bool { return m.st.newerRecord(a, b, true) }
 
 // noteDepositJTI records jti as the standing token p holds (DepositJTI)
 // when it is a standing token the vault issued p, and newer than the one
@@ -497,6 +574,241 @@ func (m *Manager) noteDepositJTI(p *Peer, jti string, now time.Time) {
 	}
 	p.DepositJTI = jti
 	m.dirty = true
+	m.releaseSent(p, cur)
+}
+
+// releaseSent is a deposit under p's standing token, registry record i
+// (Peer.Sent): p holds it, so the standing tokens sent that are older
+// (heldNewer) are no longer spared (records denied or dropped leave the
+// list at its next note, noteSentTo). p cannot go back to an older one: it ignores an update whose
+// relay links it has all followed (§3.4.1 rule U, a duplicate), and takes a
+// standing token from relay.token.issued only with a later exp (§7.2).
+// Reconnect tokens are not released by a deposit: one that came without a
+// standing token may still be the one p holds. With m.mu held.
+func (m *Manager) releaseSent(p *Peer, i int) {
+	kept := p.Sent[:0]
+	for _, s := range p.Sent {
+		j := m.issuedIndex(p.ID, s.JTI)
+		if s.Kind == TokStanding && j >= 0 && (j == i || !m.heldNewer(j, i)) {
+			continue
+		}
+		kept = append(kept, s)
+	}
+	if len(kept) != len(p.Sent) {
+		p.Sent, m.dirty = kept, true
+	}
+}
+
+// releaseEarlierSent is p following the vault's current relay key (S2 at
+// it): p took an update carrying tokens for that key, and by rule U it does
+// not go back to an earlier one, so the tokens sent on earlier mailboxes
+// are no longer spared. It only releases: nothing is denied. With m.mu
+// held.
+func (m *Manager) releaseEarlierSent(p *Peer) {
+	cur := m.issuingMailbox()
+	kept := p.Sent[:0]
+	for _, s := range p.Sent {
+		if j := m.issuedIndex(p.ID, s.JTI); j >= 0 {
+			if iss := m.st.Issued[j].Iss; iss != "" && iss != cur {
+				continue
+			}
+		}
+		kept = append(kept, s)
+	}
+	if len(kept) != len(p.Sent) {
+		p.Sent, m.dirty = kept, true
+	}
+}
+
+// issuedIndex is the registry index of p's live record jti; -1 when it is
+// denied, gone or not p's.
+func (m *Manager) issuedIndex(peer, jti string) int {
+	for j := range m.st.Issued {
+		if t := &m.st.Issued[j]; t.JTI == jti && t.PeerID == peer && !t.Denied {
+			return j
+		}
+	}
+	return -1
+}
+
+// sparedSent is the jtis of kind the cap spares for p as sent (Peer.Sent):
+// of those whose records are live, the last SentSpared sent. With m.mu
+// held.
+func (m *Manager) sparedSent(p *Peer, kind string, now time.Time) map[string]bool {
+	out := map[string]bool{}
+	for k := len(p.Sent) - 1; k >= 0 && len(out) < SentSpared; k-- {
+		s := p.Sent[k]
+		if s.Kind != kind {
+			continue
+		}
+		if j := m.issuedIndex(p.ID, s.JTI); j >= 0 && now.Before(m.st.Issued[j].Exp) {
+			out[s.JTI] = true
+		}
+	}
+	return out
+}
+
+// sentHolds reports whether jti is among the tokens sent p (Peer.Sent).
+func (p *Peer) sentHolds(jti string) bool {
+	for _, s := range p.Sent {
+		if s.JTI == jti {
+			return true
+		}
+	}
+	return false
+}
+
+// carry records on the message id to p, in the outbox, the vault's own
+// tokens it carries (OutboxEntry.Carries), stored with the entry before
+// any deposit of it; they join Peer.Sent when it is Tried (at load too, for
+// one a crash left untold). A copy sent from memory (volatile, never
+// stored) has nothing stored to be marked by, so its tokens join Peer.Sent
+// at once. A token without a jti is left out. With m.mu held.
+func (m *Manager) carry(p *Peer, id string, toks ...string) {
+	var jtis []string
+	for _, tok := range toks {
+		if c, ok := unverifiedClaims(tok); ok && c.Jti != "" {
+			jtis = append(jtis, c.Jti)
+		}
+	}
+	m.carryJTIs(p, id, jtis)
+}
+
+// carryJTIs is carry with the tokens' jtis.
+func (m *Manager) carryJTIs(p *Peer, id string, jtis []string) {
+	if len(jtis) == 0 {
+		return
+	}
+	for _, e := range m.st.Outbox {
+		if e != nil && !e.Done && e.PeerID == p.ID && e.InnerID == id {
+			e.Carries, m.dirty = append(e.Carries, jtis...), true
+			return
+		}
+	}
+	for _, e := range m.volatile {
+		if e != nil && e.PeerID == p.ID && e.ID == id {
+			m.noteSent(p, jtis...)
+			return
+		}
+	}
+}
+
+// noteSent adds the tokens jtis, brought to p now, to p's sent list.
+// With m.mu held.
+func (m *Manager) noteSent(p *Peer, jtis ...string) {
+	if m.st.noteSentTo(p, jtis, m.now()) {
+		m.dirty = true
+	}
+}
+
+// noteSentTok is noteSent for the token tok (its jti).
+func (m *Manager) noteSentTok(p *Peer, tok string) {
+	if c, ok := unverifiedClaims(tok); ok && c.Jti != "" {
+		m.noteSent(p, c.Jti)
+	}
+}
+
+// tried is e's deposit having possibly reached the relay (Tried): the
+// tokens it carries are among those sent its peer (noteCarried).
+func (m *Manager) tried(e *OutboxEntry) {
+	if m.st.noteCarried(e, m.now()) {
+		m.dirty = true
+	}
+}
+
+// noteCarried adds the tokens e carries to those sent e's peer
+// (noteSentTo). It reports whether the list changed.
+func (st *State) noteCarried(e *OutboxEntry, now time.Time) bool {
+	if len(e.Carries) == 0 {
+		return false
+	}
+	p := st.Devices[e.PeerID]
+	if p == nil {
+		p = st.Connections[e.PeerID]
+	}
+	if p == nil {
+		return false
+	}
+	return st.noteSentTo(p, e.Carries, now)
+}
+
+// noteSentTo adds jtis, the tokens of records in the registry, to p's
+// sent list (Peer.Sent), last in the order. One already listed keeps its
+// place (a message's retry does not move it); one already released is not
+// listed again: a standing token no newer than the held one (DepositJTI,
+// the held order), or a token of an earlier mailbox once p follows the
+// vault's current relay key (its recipient record at the current key). The
+// list keeps of each kind the last SentSpared with live records; records
+// denied, ended or gone leave it. With a zero now (at load, where no time
+// is known) nothing is judged ended and nothing leaves: the next note
+// trims. It reports whether the list changed.
+func (st *State) noteSentTo(p *Peer, jtis []string, now time.Time) bool {
+	index := func(jti string) int {
+		for i := range st.Issued {
+			if t := &st.Issued[i]; t.JTI == jti && t.PeerID == p.ID {
+				return i
+			}
+		}
+		return -1
+	}
+	live := func(i int) bool {
+		return i >= 0 && !st.Issued[i].Denied && (now.IsZero() || now.Before(st.Issued[i].Exp))
+	}
+	held := index(p.DepositJTI)
+	if !live(held) {
+		held = -1
+	}
+	followsCurrent := false
+	if rec := st.Relay.Recipients[p.ID]; rec != nil && rec.KeyForSeq == st.Relay.Seq && st.Relay.Seq > 0 {
+		followsCurrent = true
+	}
+	released := func(i int) bool {
+		t := &st.Issued[i]
+		if t.Kind == TokStanding && held >= 0 && !st.newerRecord(i, held, true) {
+			return true
+		}
+		return followsCurrent && st.mailboxRank(t.Iss) < st.Relay.Seq
+	}
+	next := append([]SentToken(nil), p.Sent...)
+	for _, j := range jtis {
+		if p.sentHolds(j) {
+			continue
+		}
+		i := index(j)
+		if !live(i) || released(i) {
+			continue
+		}
+		if k := st.Issued[i].Kind; k == TokStanding || k == TokReconnect {
+			next = append(next, SentToken{JTI: j, Kind: k})
+		}
+	}
+	if !now.IsZero() {
+		// From the newest: of each kind SentSpared live ones stay; the
+		// rest, and the dead, go.
+		var count [2]int
+		kept := make([]SentToken, 0, len(next))
+		for k := len(next) - 1; k >= 0; k-- {
+			s := next[k]
+			if !live(index(s.JTI)) {
+				continue
+			}
+			c := &count[0]
+			if s.Kind == TokReconnect {
+				c = &count[1]
+			}
+			if *c++; *c > SentSpared {
+				continue
+			}
+			kept = append(kept, s)
+		}
+		slices.Reverse(kept)
+		next = kept
+	}
+	if slices.Equal(next, p.Sent) {
+		return false
+	}
+	p.Sent = next
+	return true
 }
 
 // withdrawTypes are the member's withdrawals and a deletion's removal

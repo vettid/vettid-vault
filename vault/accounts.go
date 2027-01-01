@@ -72,7 +72,7 @@ const stateAuditTerm = 256 << 10
 // stateDeviceRecord is a device's record at its largest with its token
 // records (its bookkeeping is set without a door): the copies' term holds
 // the member's devices' records as well as the copies to them.
-const stateDeviceRecord = 5 << 10
+const stateDeviceRecord = 6 << 10
 
 // stateSpareTerm is the spare answer's bound: a reconnect answer with a
 // chain of 8 rotations.
@@ -489,7 +489,7 @@ const (
 	reserveRekey     = 4608             // 4,324 measured with its hs.resp queued (TestStateReserveMeasured)
 	reserveReconnect = 10240            // 9,968 measured with its hs.resp queued
 	reservePerRot    = 2 * (1968 + 325) // a rotation statement and a relay link, in both answers
-	stateFlatUpkeep  = 23 << 10         // a floor: a contact's upkeep at the caps with realistic records, its newest identity link, the reserveCompactLinks compact ones before it and its newest seen link is 24,712 (TestStateStandingFlat), and what goes past the floor is content
+	stateFlatUpkeep  = 23 << 10         // a floor: a contact's upkeep at the caps with realistic records, its newest identity link, the reserveCompactLinks compact ones before it and its newest seen link is 26,324 (TestStateStandingFlat), and what goes past the floor is content
 	// reserveMarks: the replay marks of the contact's answered hs.inits
 	// (16 days and 5 minutes each) beyond the two in the answers above: an
 	// epoch between vaults is rekeyed daily (PolicyVaultToVault), so 17 at

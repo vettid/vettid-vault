@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -378,10 +379,10 @@ func pinSizeClock(m *Manager) {
 // realisticUpkeep is a contact's standing upkeep at the caps as
 // TestStateStandingFlat measures it, held so that its growth is noticed.
 // It is past the flat amount: the flat amount is a floor, and what goes
-// past it is content (§7.5); without this change's fields it is 23,778.
-// Measured with pinSizeClock, so it is the same at every moment and in
-// every zone.
-const realisticUpkeep = 24712
+// past it is content (§7.5). It counts MaxIssuedPerKind + SentSpared token
+// records of each kind, a full sent list and the held token. Measured with
+// pinSizeClock, so it is the same at every moment and in every zone.
+const realisticUpkeep = 26324
 
 // A contact's standing upkeep (§7.5) at the caps, with realistic records:
 // MaxRetired retired epochs and MaxIssuedPerKind token records of each
@@ -418,13 +419,24 @@ func TestStateStandingFlat(t *testing.T) {
 		d.m.sessions[p.ID].Activate(ep, now)
 	}
 	epochs := upkeep() - record
+	// At most MaxIssuedPerKind + SentSpared token records of each kind,
+	// the last SentSpared of each on its sent list, and the held one
+	// (§7.5, issuedRoom).
 	for _, kind := range []string{TokStanding, TokReconnect} {
-		for range MaxIssuedPerKind {
+		var jtis []string
+		for range MaxIssuedPerKind + SentSpared {
 			if _, issued, err := d.m.mint(p, kind, 30*24*time.Hour, nil, now, nil); err != nil {
 				t.Fatal(err)
 			} else {
 				d.m.st.Issued = append(d.m.st.Issued, issued...)
+				jtis = append(jtis, issued[0].JTI)
 			}
+		}
+		if kind == TokStanding {
+			p.DepositJTI = jtis[0]
+		}
+		for _, j := range jtis[len(jtis)-SentSpared:] {
+			p.Sent = append(p.Sent, SentToken{JTI: j, Kind: kind})
 		}
 	}
 	tokens := upkeep() - record - epochs
@@ -854,10 +866,17 @@ func TestStateDeviceRecord(t *testing.T) {
 	for _, p := range d.m.st.Devices {
 		p.HeardAt, p.LastActiveAt, p.OwedAt, p.ConfirmAt, p.AccessRequestedAt = now, now, now, now, now
 		p.Owed, p.Heard = owedReconnect|owedRekey|owedTokens|owedRefresh, true
+		// With the held token and a full sent list (§7.5): the list's
+		// entries are as long as the longest jti.
+		jti := strings.Repeat("0", 26)
+		p.DepositJTI = jti
+		for range SentSpared {
+			p.Sent = append(p.Sent, SentToken{JTI: jti, Kind: TokStanding}, SentToken{JTI: jti, Kind: TokReconnect})
+		}
 		raw, _ := json.Marshal(p)
 		n := len(raw) + len(p.ID) + 4
 		for _, kind := range []string{TokStanding, TokReconnect} {
-			for range MaxIssuedPerKind {
+			for range MaxIssuedPerKind + SentSpared {
 				if _, issued, err := d.m.mint(p, kind, 30*24*time.Hour, nil, now, nil); err == nil {
 					for _, it := range issued {
 						b, _ := json.Marshal(it)

@@ -275,6 +275,8 @@ func TestHourlyRefreshesUncollectedSpareTheHeldToken(t *testing.T) {
 	if !held {
 		t.Fatal("the cap revoked the token the desktop still deposits under")
 	}
+	// Each is answered: past the cap's places a desktop's own refresh drops
+	// its oldest listed answer (an answer may be lost, not only uncollected).
 	if minted < 3 {
 		t.Fatalf("setup: %d refreshes minted, want an hour apart each", minted)
 	}

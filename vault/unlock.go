@@ -1015,6 +1015,9 @@ func (m *Manager) unlockTokens(k *UnlockKey, deviceToken string, now time.Time) 
 	}
 	m.st.Issued = append(m.st.Issued, issued...)
 	m.dirty = true
+	if p.ID != enrollDeviceID {
+		m.noteSentTok(p, tok) // §7.5: the unlock brings it to the app
+	}
 	return tok
 }
 

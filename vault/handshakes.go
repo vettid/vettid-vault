@@ -1744,6 +1744,7 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 		t.PeerID = p.ID
 		t.Handshake = true // 0.88.2 §7.2: the quota refresh spares the newest
 		m.st.Issued = append(m.st.Issued, t)
+		m.noteSent(p, t.JTI) // §7.5: brought by the handshake, confirmed now
 	}
 	if isNew && p.Kind == KindConnection {
 		m.replaceOlderConnections(p, now)
@@ -1765,6 +1766,7 @@ func (m *Manager) activate(p *Peer, ep *handshake.Epoch, purpose handshake.Purpo
 		if tok, iss, err := m.mintStanding(p, now, nil); err == nil {
 			m.st.Issued = append(m.st.Issued, iss...)
 			pb.String("token", tok)
+			m.noteSentTok(p, tok)
 		}
 		if p.Access != nil {
 			pb.String("session_expires_at", envelope.FormatTS(p.Access.Expires))

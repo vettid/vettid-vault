@@ -54,12 +54,13 @@ func (m *Manager) addressUpdateBody(p *Peer, now time.Time) []byte {
 // tokens made again for the recipient's current relay key", S3), or are
 // nearly spent as the second write judges it (§7.2 "On unlock": a standing
 // token with less than StandingRemintBelow left, a reconnect token
-// ReconnectRemintDue); the new ones enter the registry. A token that cannot
-// be minted is left as it is.
+// ReconnectRemintDue), or its record was denied (the cap, §7.5: a resend
+// must not carry a token the peer would have refused); the new ones enter
+// the registry. A token that cannot be minted is left as it is.
 func (m *Manager) recipientTokens(p *Peer, rec *RelayRecipient, now time.Time) {
 	sub := relayauth.EncodeKey(p.Relay.PK)
 	remint := func(tok *string, kind string) {
-		if c, ok := unverifiedClaims(*tok); ok && c.Sub == sub {
+		if c, ok := unverifiedClaims(*tok); ok && c.Sub == sub && !m.st.deniedJTI(c.Jti) {
 			spent := false
 			if kind == TokStanding {
 				spent = c.Exp.Sub(now) < StandingRemintBelow && m.standingTTL(p.Kind) > StandingRemintBelow
@@ -178,7 +179,13 @@ func (m *Manager) depositAddressUpdate(p *Peer, rec *RelayRecipient, now time.Ti
 	}
 	id := m.sendTo(p, peerwire.TypeRelayAddressUpdate, json.RawMessage(body), now)
 	suite.Wipe(body) // sealed or held as a copy: the plaintext goes
-	if id == "" || !m.inOutbox(p.ID, id) {
+	if id == "" {
+		return false
+	}
+	// §7.5: its tokens, whether it is stored (joining the list when
+	// tried) or a copy sent from memory (at once).
+	m.carryJTIs(p, id, m.updateCarries(p))
+	if !m.inOutbox(p.ID, id) {
 		return false
 	}
 	rec.Sent = now.UTC()
@@ -248,12 +255,60 @@ func (m *Manager) addressUpdateRefused(e *OutboxEntry, tok string) {
 // again (RK5 "Sealed afresh": at a key change, and at a restamp), wiping the
 // old one. It reports false when no update is owed to p any more: the
 // entry is then not sent.
-func (m *Manager) remakeUpdate(p *Peer, in *envelope.Inner, now time.Time) bool {
+func (m *Manager) remakeUpdate(p *Peer, in *envelope.Inner, now time.Time) ([]string, bool) {
 	body := m.addressUpdateBody(p, now)
 	if body == nil {
-		return false
+		return nil, false
 	}
 	suite.Wipe(in.Body)
 	in.Body = body
-	return true
+	// The body may carry tokens minted again (recipientTokens): these are
+	// the ones it now carries (§7.5), for the entry once it is sealed
+	// (remadeCarries).
+	return m.updateCarries(p), true
+}
+
+// remadeCarries records on e, whose payload was just sealed from an update
+// made again, the tokens it now carries (remakeUpdate). One already Tried
+// gets them on the list at once: its next deposit goes with them, and a
+// load after a crash notes only entries not yet Tried. With m.mu held.
+func (m *Manager) remadeCarries(e *OutboxEntry, carries []string, remade bool) {
+	if !remade {
+		return
+	}
+	e.Carries, m.dirty = carries, true
+	if e.Tried {
+		m.tried(e)
+	}
+}
+
+// updateCarries is the jtis of the tokens p's relay.address.update carries
+// (addressUpdateBody): its standing token, and a connection's reconnect
+// token.
+func (m *Manager) updateCarries(p *Peer) []string {
+	rec := m.st.Relay.Recipients[p.ID]
+	if rec == nil {
+		return nil
+	}
+	toks := []string{rec.Standing}
+	if p.Kind == KindConnection && rec.Reconnect != "" {
+		toks = append(toks, rec.Reconnect)
+	}
+	var out []string
+	for _, tok := range toks {
+		if c, ok := unverifiedClaims(tok); ok && c.Jti != "" {
+			out = append(out, c.Jti)
+		}
+	}
+	return out
+}
+
+// deniedJTI reports whether the registry's record of jti is denied.
+func (st *State) deniedJTI(jti string) bool {
+	for _, t := range st.Issued {
+		if t.JTI == jti {
+			return t.Denied
+		}
+	}
+	return false
 }

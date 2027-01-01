@@ -1168,6 +1168,12 @@ func (st *State) init() {
 				continue
 			}
 			if env, err := envelope.Parse(e.Payload); err == nil && env.Mode() == envelope.ModeSession {
+				if !e.Tried {
+					// Its tokens join the sent list now (a crash may have
+					// come between its deposit and the write that recorded
+					// it); one already Tried was added then, in its order.
+					st.noteCarried(e, time.Time{})
+				}
 				e.Tried = true
 			}
 		}

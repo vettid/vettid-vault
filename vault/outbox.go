@@ -444,7 +444,15 @@ func (m *Manager) ageCheck(e *OutboxEntry, now time.Time) bool {
 		m.unconfirmedLate(e, now) // goes as it is
 		return false
 	case !e.Tried && age > RestampAfter:
-		if in.Type == peerwire.TypeRelayAddressUpdate && !m.remakeUpdate(p, in, now) {
+		var carries []string
+		remade := in.Type == peerwire.TypeRelayAddressUpdate
+		if remade {
+			var ok bool
+			if carries, ok = m.remakeUpdate(p, in, now); !ok {
+				remade = false
+			}
+		}
+		if in.Type == peerwire.TypeRelayAddressUpdate && !remade {
 			// RK5 "Sealed afresh": an update no longer owed is not sent.
 			if e.InnerID == "" {
 				e.InnerID = in.ID
@@ -484,6 +492,7 @@ func (m *Manager) ageCheck(e *OutboxEntry, now time.Time) bool {
 			e.InnerID = in.ID
 		}
 		e.Payload = raw
+		m.remadeCarries(e, carries, remade)
 		if e.Resend {
 			e.ResendTS = in.TS // (0.100.4 §8.3) case 2 is judged from the ts it goes with
 		}
@@ -1109,8 +1118,9 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 	// Signed with the key the token was issued to: an old relay key while
 	// the recipient holds none for the current one (§3.4 (a)).
 	msgID, err := m.relayFor(tok).Deposit(ctx, e.RelayURL, e.Mailbox, tok, payload)
-	if mayHaveStored(err) {
+	if mayHaveStored(err) && !e.Tried {
 		e.Tried = true // 0.88.7 §8.3: it may have reached the relay
+		m.tried(e)     // §7.5: listed once; a retry moves nothing
 	}
 	m.outcomeDeposit(e, err, now)                               // 0.101.4 §8.3: the message's fact, and a 201's deadline
 	m.tellingAttempt(p, e, err == nil, mayHaveStored(err), now) // §3.4.2 RK14 step 2: the dedupe's 76 days
@@ -1248,7 +1258,10 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		// clock the relay keeps refusing is noted once per entry, at its
 		// relayClockStaleAfter-th refusal, so that it is visible.
 		if RelayCode(err) == CodeReplayDetected {
-			e.Tried = true
+			if !e.Tried {
+				e.Tried = true
+				m.tried(e) // §7.5: listed once; a retry moves nothing
+			}
 		} else if e.Attempts+1 == relayClockStaleAfter {
 			m.note(now, "relay_clock_stale", e.PeerID)
 		}

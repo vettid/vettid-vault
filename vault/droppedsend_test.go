@@ -41,7 +41,6 @@ var droppedSends = map[string]string{
 	"./push.go pushOutcome TypePushTokenNeeded":                  "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
 	"./push.go rotateWakeKey TypePushTokenNeeded":                "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
 	"./statecap.go tellRotation identity.rotate":                 "the vault's rotation: every later rekey and reconnect hs.init carries the chain since the epoch's signer (S8), so the contact learns it there",
-	"./tokens.go issueToMarked tokenIssuedType":                  "to an owner device: a device's copy is never refused for room, it goes from memory (sendWith)",
 	"actions/actions.go sendOffered action.offered":              "the offers list, sent whole at each change: the next change sends it again, and an action no longer offered is refused when asked",
 	"actions/actions.go sendResult action.result":                "an answer to a contact's request: not queued, the contact's request times out and it asks again",
 	"calls/calls.go answerFromPeer call.end":                     "a call's signal: the peer's call ends by its own liveness and ring timeouts (§10.10)",

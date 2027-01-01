@@ -72,8 +72,15 @@ type Config struct {
 	Role     string // "app", "desktop" or "agent"
 	Name     string
 	RelayURL string // the device's own relay
-	HTTP     *http.Client
-	Now      func() time.Time
+	// HTTP is the client for the relays. A resend the Device can't see
+	// (a proxy's, or a transport's that doesn't report its writes through
+	// net/http/httptrace) isn't counted, so a collect whose earlier answer
+	// was lost there still counts as answered once (§8.6).
+	HTTP *http.Client
+	// Now is the clock (time.Now when nil). It must not run backwards
+	// while the Device runs, as time.Now doesn't: §8.6's DrainAfter is
+	// measured on it.
+	Now func() time.Time
 	// PollWait is the long-poll wait used while waiting (default 2 s).
 	PollWait time.Duration
 	// Trust pins the Nitro root and manifest keys for the alternate
@@ -406,7 +413,7 @@ type Device struct {
 	openedAt         time.Time
 	unsureAt         time.Time
 	roundReadAt      time.Time
-	heldRefresh      []string
+	heldRefresh      []heldReq
 	stateGen         uint64
 	unlinked         bool
 }
@@ -761,6 +768,7 @@ func (d *Device) setVaultFromPrincipal(pr handshake.Principal) {
 	d.exportAwaiting()
 	d.removeOutbox(func(o OutboxEntry) bool { return o.Kind == "hs.resp" })
 	d.dropVaultLocked()
+	d.newVaultRecordLocked()
 	d.st.Vault = &VaultRecord{IK: pr.IK, KEM: pr.KEM.Bytes(), RelayURL: pr.Relay.URL, Mailbox: pr.Relay.Mailbox, RelayPK: pr.Relay.PK}
 }
 
@@ -1907,7 +1915,7 @@ func (d *Device) pollPersist(ctx context.Context) error {
 	}
 	ferr := d.flushOutboxLocked(ctx)
 	if err := d.roundPauseLocked(ctx); err != nil {
-		return errors.Join(ferr, err)
+		return d.saveDirty(errors.Join(ferr, err))
 	}
 	d.mu.Lock()
 	before := d.refused
@@ -1918,7 +1926,7 @@ func (d *Device) pollPersist(ctx context.Context) error {
 	for reads := 1; ; reads++ {
 		msgs, r, err := d.collect(ctx, reads)
 		if err != nil {
-			return errors.Join(ferr, &collectError{err})
+			return d.saveDirty(errors.Join(ferr, &collectError{err}))
 		}
 		var unacked map[string]bool
 		if len(msgs) > 0 {
@@ -1968,12 +1976,20 @@ func (d *Device) pollPersist(ctx context.Context) error {
 	if before == nil && d.refused != nil {
 		ferr = errors.Join(ferr, d.refused) // the round settled in this Poll
 	}
-	dirty = d.dirty
+	d.mu.Unlock()
+	return d.saveDirty(ferr)
+}
+
+// saveDirty saves a dirty state before Poll returns ferr: a mark or a
+// settled refusal (§8.6) made outside a batch's save (by the flush at
+// the Poll's start, or a read), so that a caller that stops now (a
+// refused connector) finds it at its next start. sem is held, d.mu is
+// not.
+func (d *Device) saveDirty(ferr error) error {
+	d.mu.Lock()
+	dirty := d.dirty
 	d.mu.Unlock()
 	if dirty {
-		// A mark or a settled refusal (§8.6) made outside a batch's save
-		// is saved before Poll returns: a caller that stops now (a
-		// refused connector) finds it at its next start.
 		if err := d.saveLocked(); err != nil {
 			ferr = errors.Join(ferr, err)
 		}
@@ -2539,7 +2555,7 @@ func (d *Device) handle(ctx context.Context, m relayclient.Message) (unacked boo
 		// §8.6, as an hs.init above; of several, only the one delivered
 		// last stays unacked (takeHeldRefreshes).
 		delete(d.st.Seen, m.MsgID)
-		d.holdRefreshLocked(m.MsgID)
+		d.holdRefreshLocked(m.MsgID, in.ID)
 		return true
 	}
 	// Recorded only once the time check has passed, so that a message

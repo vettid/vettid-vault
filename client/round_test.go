@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -375,6 +377,35 @@ func TestRoundReadsFourBatches(t *testing.T) {
 	r.mu.Unlock()
 	if held(d) != tok2 || n != 4 {
 		t.Fatalf("token found %v after %d collects", held(d) == tok2, n)
+	}
+}
+
+// No more than four batches in one Poll: the token behind four full ones
+// waits for the next Poll.
+func TestRoundReadsNoMoreThanFourBatches(t *testing.T) {
+	r, v, d := pair(t)
+	for range 4 * collectMax {
+		v.send("test.event", []byte(`{}`))
+	}
+	tok2 := issue(v, 60*24*time.Hour)
+	revokeHeld(r, d)
+	if err := send(d); !errors.Is(err, ErrRoundOpen) {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.waits = nil
+	r.mu.Unlock()
+	if err := d.Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	n := len(r.waits)
+	r.mu.Unlock()
+	if n != 4 || held(d) == tok2 || !d.RoundOpen() {
+		t.Fatalf("%d collects, token taken %v", n, held(d) == tok2)
+	}
+	if err := d.Poll(context.Background()); err != nil || held(d) != tok2 {
+		t.Fatalf("the next Poll: %v", err)
 	}
 }
 
@@ -881,12 +912,31 @@ func TestRoundHeldRefreshAcrossBatches(t *testing.T) {
 			t.Fatalf("unacked %q, want %q", p, first)
 		}
 	}
-	second := v.send("relay.token.refresh", []byte(`{}`))
-	if err := d.Poll(context.Background()); err != nil {
-		t.Fatal(err)
+	newest := ""
+	for range 2 { // three requests in three batches: exactly one stays
+		newest = v.send("relay.token.refresh", []byte(`{}`))
+		if err := d.Poll(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if p := strings.Join(r.pending(v.dev.Mailbox), " "); p != second {
-		t.Fatalf("unacked %q, want only the newest %q", p, second)
+	if p := strings.Join(r.pending(v.dev.Mailbox), " "); p != newest {
+		t.Fatalf("unacked %q, want only the newest %q", p, newest)
+	}
+}
+
+// The held refresh request kept is the newest by inner id, not the one
+// seen last: B held, then an older A delivered again: A is acked.
+func TestHeldRefreshKeepsTheNewest(t *testing.T) {
+	_, _, d := pair(t)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.holdRefreshLocked("mB", "01MB8Z0000000000000000000B")
+	d.holdRefreshLocked("mA", "01MB8Y0000000000000000000A")
+	if ack := d.takeHeldRefreshes(); len(ack) != 1 || ack[0] != "mA" {
+		t.Fatalf("acked %v, want [mA]", ack)
+	}
+	if len(d.heldRefresh) != 1 || d.heldRefresh[0].msgID != "mB" {
+		t.Fatalf("kept %v, want mB", d.heldRefresh)
 	}
 }
 
@@ -967,5 +1017,74 @@ func TestRoundTryThatTookAnOutboxDeposit(t *testing.T) {
 	revokeTok(r, tok2)
 	if err := send(d); !errors.Is(err, ErrRoundOpen) {
 		t.Fatalf("%v, want ErrRoundOpen", err)
+	}
+}
+
+// A new vault record (pairing again after device.unlinked) starts clean:
+// a later token is taken, and a refusal opens a round.
+func TestNewVaultRecordResetsTheRound(t *testing.T) {
+	r, v, d := pair(t)
+	revokeHeld(r, d)
+	_ = send(d)
+	v.send("device.unlinked", []byte(`{}`))
+	if err := d.Poll(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Poll: %v", err)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.setVaultFromPrincipal(handshake.Principal{IK: v.ik.Public().(ed25519.PublicKey), KEM: v.kem.Public(),
+		Relay: handshake.RelayAddr{URL: r.url(), Mailbox: v.mailbox(), PK: v.relayPK()}})
+	tok := v.token(20 * 24 * time.Hour)
+	exp, err := d.heldFromVault(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.st.Vault.Token, d.st.Vault.TokenExp = tok, exp
+	if d.refused != nil || d.unlinked {
+		t.Fatal("the old pairing's refusal carried over")
+	}
+	later := v.token(30 * 24 * time.Hour)
+	lexp, _ := d.heldFromVault(later)
+	if !d.takeTokenLocked(later, lexp) {
+		t.Fatal("a later token not taken")
+	}
+	if err := d.revokedLocked("", later, &relayclient.Error{Status: 403, Code: "token_revoked"}); !errors.Is(err, ErrRoundOpen) {
+		t.Fatalf("refusal: %v, want ErrRoundOpen", err)
+	}
+}
+
+// A mark from the flush at a Poll's start is saved when that Poll's
+// collect then fails.
+func TestRoundMarkSavedWhenTheCollectFails(t *testing.T) {
+	r, v, d := pair(t)
+	var saved []byte
+	d.cfg.Persist = keep(&saved, nil)
+	fresh(d)
+	r.mu.Lock()
+	r.failDeposit, r.depositStatus, r.depositCode = 100, http.StatusServiceUnavailable, "unavailable"
+	r.mu.Unlock()
+	v.startRekey()
+	_ = d.Poll(context.Background()) // the hs.resp waits in the outbox
+	d.mu.Lock()
+	queued := len(d.st.Outbox)
+	d.mu.Unlock()
+	if queued == 0 {
+		t.Fatal("nothing waits in the outbox")
+	}
+	r.mu.Lock()
+	r.failDeposit = 0
+	r.failCollect = true
+	r.mu.Unlock()
+	revokeHeld(r, d)
+	if err := d.Poll(context.Background()); err == nil {
+		t.Fatal("collect didn't fail")
+	}
+	d2, err := Load(d.cfg, saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d2.Close()
+	if !d2.RoundOpen() {
+		t.Fatal("the mark from the flush wasn't saved")
 	}
 }

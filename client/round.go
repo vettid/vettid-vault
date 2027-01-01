@@ -384,26 +384,54 @@ func (d *Device) collect(ctx context.Context, reads int) ([]relayclient.Message,
 	return msgs, r, err
 }
 
-// holdRefreshLocked records a relay.token.refresh request held back
-// (§8.6), by msg_id; one delivered again is not recorded twice. d.mu is
-// held.
-func (d *Device) holdRefreshLocked(msgID string) {
-	if !slices.Contains(d.heldRefresh, msgID) {
-		d.heldRefresh = append(d.heldRefresh, msgID)
+// heldReq is a relay.token.refresh request held back (§8.6): its msg_id
+// and its inner id (a ULID, whose first 10 characters are its time in
+// milliseconds).
+type heldReq struct{ msgID, innerID string }
+
+// ulidTime is the time part of a ULID, comparable as a string.
+func ulidTime(id string) string { return id[:min(len(id), 10)] }
+
+// holdRefreshLocked records a relay.token.refresh request held back; one
+// delivered again is not recorded twice. d.mu is held.
+func (d *Device) holdRefreshLocked(msgID, innerID string) {
+	if !slices.ContainsFunc(d.heldRefresh, func(h heldReq) bool { return h.msgID == msgID }) {
+		d.heldRefresh = append(d.heldRefresh, heldReq{msgID, innerID})
 	}
 }
 
-// takeHeldRefreshes returns the ids of the vault's relay.token.refresh
-// requests held back, also in earlier batches, but the one delivered last:
-// those are acked, only the newest stays (§8.6), and is kept across
+// takeHeldRefreshes returns the msg_ids of the vault's relay.token.refresh
+// requests held back, also in earlier batches, but the newest (by the
+// time in its inner id; of two in the same millisecond, the one seen
+// later): those are acked, only the newest stays (§8.6), and is kept across
 // batches. d.mu is held.
 func (d *Device) takeHeldRefreshes() []string {
-	ids := d.heldRefresh
-	if len(ids) <= 1 {
+	if len(d.heldRefresh) <= 1 {
 		return nil
 	}
-	d.heldRefresh = []string{ids[len(ids)-1]}
-	return ids[:len(ids)-1]
+	newest := d.heldRefresh[0]
+	for _, h := range d.heldRefresh[1:] {
+		if ulidTime(h.innerID) >= ulidTime(newest.innerID) {
+			newest = h
+		}
+	}
+	var ack []string
+	for _, h := range d.heldRefresh {
+		if h != newest {
+			ack = append(ack, h.msgID)
+		}
+	}
+	d.heldRefresh = []heldReq{newest}
+	return ack
+}
+
+// newVaultRecordLocked: a new vault record is set (a pairing, a
+// recovery): the round and the refusal of the one it replaces don't
+// carry over. d.mu is held.
+func (d *Device) newVaultRecordLocked() {
+	d.unlinked, d.roundTry, d.refusedErr, d.heldRefresh = false, "", nil, nil
+	d.refused, d.st.RefusedJTI, d.st.RefusedTokens = nil, "", nil
+	d.touchLocked()
 }
 
 // RoundOpen reports whether a round is open (§8.6): the vault's mailbox

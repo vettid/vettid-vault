@@ -62,6 +62,18 @@ type fakeRelay struct {
 	collects, maxCollects, collectCalls int
 	failCollect                         bool
 	collectRetryAfter, retryAfterCalls  int
+	// revoked answers a deposit made with one of these tokens 403
+	// token_revoked (the vault's cap or denylist, §7.2), logged as
+	// "refused <mailbox>". waits records each collect's wait parameter.
+	revoked map[string]bool
+	waits   []int
+	// A collect's answer lost after its messages were handed out (leased):
+	// loseCollect answers the next ones 503 (the relay client tries
+	// again), dropCollect closes their connection without an answer
+	// (net/http or the relay client sends it again). onCollect, if set,
+	// runs (without r.mu) while a collect is answered.
+	loseCollect, dropCollect int
+	onCollect                func()
 }
 
 func newFakeRelay(t *testing.T) *fakeRelay {
@@ -147,6 +159,12 @@ func (r *fakeRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			_, _ = w.Write([]byte(`{"code":"` + code + `"}`))
 			return
 		}
+		if r.revoked[strings.TrimPrefix(req.Header.Get("Authorization"), "VettID-Deposit ")] {
+			r.log = append(r.log, "refused "+strings.TrimPrefix(req.URL.Path, "/v1/mailbox/"))
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"code":"token_revoked"}`))
+			return
+		}
 		var body struct {
 			Payload []byte `json:"payload"`
 		}
@@ -177,6 +195,7 @@ func (r *fakeRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.maxCollects = max(r.maxCollects, r.collects)
 		defer func() { r.collects-- }()
 		wait, _ := strconv.Atoi(req.URL.Query().Get("wait"))
+		r.waits = append(r.waits, wait)
 		deadline := time.Now().Add(time.Duration(wait) * time.Second)
 		var msgs []relayclient.Message
 	collect:
@@ -212,6 +231,25 @@ func (r *fakeRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if req.Context().Err() == nil {
 				goto collect
 			}
+		}
+		if f := r.onCollect; f != nil {
+			r.mu.Unlock()
+			f()
+			r.mu.Lock()
+		}
+		if r.loseCollect > 0 {
+			r.loseCollect--
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"code":"unavailable","message":"x"}`))
+			return
+		}
+		if r.dropCollect > 0 {
+			r.dropCollect--
+			if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+				_ = c.Close()
+			}
+			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"messages": append([]relayclient.Message{}, msgs...)})
 	case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/v1/mailbox/"):
@@ -403,6 +441,10 @@ func startPair(t *testing.T) (*fakeRelay, *fakeVault, *Device) {
 		t.Fatal(err)
 	}
 	d.st.Vault.Token = tok
+	// A device that has been running: a short batch proves the mailbox
+	// read to its end at once (§8.6 step 4). Tests of the first
+	// DrainAfter after a start set openedAt back to now.
+	d.openedAt = d.openedAt.Add(-DrainAfter)
 	err = d.startInit(handshake.PurposeApp, testVaultID, tok, nil)
 	d.mu.Unlock()
 	if err != nil {

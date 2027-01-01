@@ -48,11 +48,13 @@ var (
 	// ErrPairRejected: the owner rejected this pairing or transfer on the
 	// phone (device.pair.rejected, VAULT-MESSAGING §6.7, 0.10.5).
 	ErrPairRejected = errors.New("client: pairing rejected on the phone")
-	// ErrRefused: the vault's mailbox answered a deposit of this device
-	// token_revoked, the refused relay key of §6.7.1. Terminal (§8.6):
-	// the device sends nothing more to that mailbox, keeps collecting
-	// its own (a device.unlinked may be waiting) and does not erase its
-	// state on this answer alone; it counts toward offering an erase.
+	// ErrRefused: the vault's mailbox refused this device, the refused
+	// relay key of §6.7.1: it answered a deposit token_revoked, and the
+	// round that followed found no newer token (§8.6, round.go). The
+	// device sends nothing more to that mailbox, keeps collecting its own
+	// (a device.unlinked may be waiting) and does not erase its state on
+	// this answer alone; it counts toward offering an erase. A later
+	// valid token from the vault clears it.
 	ErrRefused = errors.New("client: refused by the vault's mailbox (token_revoked)")
 	// ErrOutboxDropped wraps a relay error that made Poll drop an
 	// outbox entry for good (a client error other than 429).
@@ -70,8 +72,15 @@ type Config struct {
 	Role     string // "app", "desktop" or "agent"
 	Name     string
 	RelayURL string // the device's own relay
-	HTTP     *http.Client
-	Now      func() time.Time
+	// HTTP is the client for the relays. A resend the Device can't see
+	// (a proxy's, or a transport's that doesn't report its writes through
+	// net/http/httptrace) isn't counted, so a collect whose earlier answer
+	// was lost there still counts as answered once (§8.6).
+	HTTP *http.Client
+	// Now is the clock (time.Now when nil). It must not run backwards
+	// while the Device runs, as time.Now doesn't: §8.6's DrainAfter is
+	// measured on it.
+	Now func() time.Time
 	// PollWait is the long-poll wait used while waiting (default 2 s).
 	PollWait time.Duration
 	// Trust pins the Nitro root and manifest keys for the alternate
@@ -108,8 +117,13 @@ type Config struct {
 	// Nil: each message is acknowledged right after it is handled, its
 	// deposits are made at once, and the state is saved only when the
 	// caller calls Save. In both modes a deposit to the vault's mailbox
-	// answered token_revoked makes the device refused (ErrRefused,
-	// Refused): it sends nothing more to that mailbox (§8.6).
+	// answered token_revoked opens a round (§8.6, round.go), which either
+	// goes on with a newer token or makes the device refused (ErrRefused,
+	// Refused): it then sends nothing more to that mailbox. Without
+	// Persist, the vault's request whose answer opened the round (the
+	// answer deposited while handling it) is acked all the same and its
+	// answer lost. Use Persist where that matters (the agent connector
+	// does).
 	Persist func(state []byte) error
 	// PersistBatch, if set, is used instead of Persist, with everything
 	// Persist's contract says, and is also given batch: the responses
@@ -199,6 +213,11 @@ type State struct {
 	Outbox []OutboxEntry `json:"outbox,omitempty"`
 	// Paired is what device.paired told this device (Paired).
 	Paired *Paired `json:"paired,omitempty"`
+	// RefusedTokens are the tokens for the vault's mailbox that it
+	// refused (token_revoked), RefusedJTI the held token's jti once the
+	// device is refused under it (§8.6, round.go).
+	RefusedTokens []RefusedMark `json:"refused_tokens,omitempty"`
+	RefusedJTI    string        `json:"refused_jti,omitempty"`
 	// PairingPending: this device started a handshake (pairing,
 	// enrollment, recovery) and has not had its device.paired or
 	// device.pair.rejected yet. A device.paired arriving otherwise, once
@@ -237,8 +256,10 @@ type Paired struct {
 // is sent.
 type OutboxEntry struct {
 	// Kind: "hs.fin", "hs.resp", "token" (a standing token for the
-	// vault: relay.token.issued or a relay.token.refresh reply),
-	// "refresh" (a relay.token.refresh request) or "".
+	// vault: relay.token.issued; in a state saved before "token.re", also
+	// a relay.token.refresh reply), "token.re" (a relay.token.refresh
+	// reply), "refresh" (a relay.token.refresh request), "hs.confirm" or
+	// "".
 	Kind     string    `json:"kind,omitempty"`
 	RelayURL string    `json:"relay_url"`
 	Mailbox  string    `json:"mailbox"`
@@ -376,6 +397,25 @@ type Device struct {
 	refused error
 	// persistErr is the last Persist error while the device is dirty.
 	persistErr error
+
+	// §8.6 round (round.go), memory only. refusedErr: the relay's refusal
+	// that opened the round. roundTry: the jti of the round's one more
+	// try. collectN numbers the collects; roundN is collectN when the
+	// round opened. openedAt: this Device's start; unsureAt: its last
+	// collect that failed, was sent more than once or brought a batch not
+	// stored. roundReadAt: the last read of an open round. heldRefresh:
+	// the vault's relay.token.refresh requests held back, the newest kept
+	// across batches. stateGen counts changes to the round's stored state
+	// (saveLocked). unlinked: device.unlinked came.
+	refusedErr       error
+	roundTry         string
+	collectN, roundN uint64
+	openedAt         time.Time
+	unsureAt         time.Time
+	roundReadAt      time.Time
+	heldRefresh      []heldReq
+	stateGen         uint64
+	unlinked         bool
 }
 
 func (c *Config) defaults() {
@@ -487,6 +527,11 @@ func open(cfg Config, st *State) (*Device, error) {
 	}
 	if stale {
 		d.exportAwaiting()
+	}
+	d.openedAt = cfg.Now()
+	if d.settledLocked() {
+		// Refused under the token held, in an earlier run (§8.6).
+		d.refused = fmt.Errorf("%w: %w", ErrRefused, &relayclient.Error{Status: 403, Code: "token_revoked"})
 	}
 	return d, nil
 }
@@ -668,15 +713,35 @@ func (d *Device) vaultPeerAddr() (url, mailbox string, pk ed25519.PublicKey) {
 	return v.RelayURL, v.Mailbox, v.RelayPK
 }
 
-// mintForVault issues a standing token for the vault (sub = vault relay key).
+// vaultTokenTTL is the life of a standing token this device gives the
+// vault.
+const vaultTokenTTL = 30 * 24 * time.Hour
+
+// mintForVault issues a standing token for the vault (sub = vault relay
+// key), carried in a handshake; IssuedExp follows it.
 func (d *Device) mintForVault() (string, error) {
 	_, _, pk := d.vaultPeerAddr()
-	ttl := 30 * 24 * time.Hour
-	tok, err := d.own.MintToken(relayauth.EncodeKey(pk), d.st.RelayURL, relayclient.TokenOptions{TTL: ttl})
+	tok, err := d.own.MintToken(relayauth.EncodeKey(pk), d.st.RelayURL, relayclient.TokenOptions{TTL: vaultTokenTTL})
 	if err == nil {
-		d.st.IssuedExp = d.cfg.Now().Add(ttl - time.Minute)
+		d.st.IssuedExp = d.cfg.Now().Add(vaultTokenTTL - time.Minute)
 	}
 	return tok, err
+}
+
+// issueToVault mints a standing token for the vault and sends it (typ,
+// re, status as sendToken). IssuedExp moves on only when the send is
+// taken or queued: a token lost to a refusal (§8.6) is minted again.
+func (d *Device) issueToVault(ctx context.Context, typ, re, status string) error {
+	_, _, pk := d.vaultPeerAddr()
+	tok, err := d.own.MintToken(relayauth.EncodeKey(pk), d.st.RelayURL, relayclient.TokenOptions{TTL: vaultTokenTTL})
+	if err != nil {
+		return err
+	}
+	if _, err := d.sendToken(ctx, typ, tok, re, status); err != nil {
+		return err
+	}
+	d.st.IssuedExp = d.cfg.Now().Add(vaultTokenTTL - time.Minute)
+	return nil
 }
 
 // heldFromVault validates a token the vault issued to this device.
@@ -703,6 +768,7 @@ func (d *Device) setVaultFromPrincipal(pr handshake.Principal) {
 	d.exportAwaiting()
 	d.removeOutbox(func(o OutboxEntry) bool { return o.Kind == "hs.resp" })
 	d.dropVaultLocked()
+	d.newVaultRecordLocked()
 	d.st.Vault = &VaultRecord{IK: pr.IK, KEM: pr.KEM.Bytes(), RelayURL: pr.Relay.URL, Mailbox: pr.Relay.Mailbox, RelayPK: pr.Relay.PK}
 }
 
@@ -1771,26 +1837,44 @@ func (d *Device) poll(ctx context.Context, skip func() bool) error {
 	d.tickConfirmLocked(ctx)
 	d.mu.Unlock()
 	ferr := d.flushOutboxLocked(ctx) // a state saved under Persist may still hold some
-	msgs, err := d.own.Collect(ctx, d.cfg.PollWait, 32)
-	if err != nil {
-		return errors.Join(ferr, &collectError{err})
+	if err := d.roundPauseLocked(ctx); err != nil {
+		return errors.Join(ferr, err)
 	}
 	d.mu.Lock()
 	before := d.refused
 	d.mu.Unlock()
-	for _, m := range msgs {
-		// Unlocked by defer, so that a panic in handle unwinds through
-		// poll's deferred wake and release instead of deadlocking.
-		unacked := false
-		func() {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			unacked = d.handle(ctx, m)
-		}()
-		if unacked {
-			continue // §6.5: redelivered once the epoch is established
+	// In a round (§8.6), up to roundBatches reads at once. The outbox's
+	// one more try under a newer token (step 3) goes at the next Poll's
+	// start.
+	for reads := 1; ; reads++ {
+		msgs, r, err := d.collect(ctx, reads)
+		if err != nil {
+			return errors.Join(ferr, &collectError{err})
 		}
-		_ = d.own.Ack(ctx, m.MsgID)
+		for _, m := range msgs {
+			// Unlocked by defer, so that a panic in handle unwinds through
+			// poll's deferred wake and release instead of deadlocking.
+			unacked := false
+			func() {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				unacked = d.handle(ctx, m)
+			}()
+			if unacked {
+				continue // §6.5: redelivered once the epoch is established; §8.6: held back
+			}
+			_ = d.own.Ack(ctx, m.MsgID)
+		}
+		d.mu.Lock()
+		extra := d.takeHeldRefreshes()
+		again := d.afterReadLocked(r, len(msgs), reads)
+		d.mu.Unlock()
+		for _, id := range extra {
+			_ = d.own.Ack(ctx, id)
+		}
+		if !again {
+			break
+		}
 	}
 	d.mu.Lock()
 	if before == nil && d.refused != nil {
@@ -1830,29 +1914,85 @@ func (d *Device) pollPersist(ctx context.Context) error {
 		}
 	}
 	ferr := d.flushOutboxLocked(ctx)
-	msgs, err := d.own.Collect(ctx, d.cfg.PollWait, 32)
-	if err != nil {
-		return errors.Join(ferr, &collectError{err})
+	if err := d.roundPauseLocked(ctx); err != nil {
+		return d.saveDirty(errors.Join(ferr, err))
 	}
-	if len(msgs) == 0 {
-		return ferr
+	d.mu.Lock()
+	before := d.refused
+	d.mu.Unlock()
+	// In a round (§8.6), up to roundBatches reads at once. A batch that
+	// brings a newer token is saved, and the outbox's one more try under
+	// it (step 3) goes right after.
+	for reads := 1; ; reads++ {
+		msgs, r, err := d.collect(ctx, reads)
+		if err != nil {
+			return d.saveDirty(errors.Join(ferr, &collectError{err}))
+		}
+		var unacked map[string]bool
+		if len(msgs) > 0 {
+			var fresh bool
+			fresh, unacked = d.handleBatch(ctx, msgs)
+			// A batch of messages already handled and saved (a redelivery
+			// after a crash between Persist and the acks) changes nothing
+			// to save.
+			if fresh {
+				if err := d.saveLocked(); err != nil {
+					// Not acked: its lease hides the batch, a newer token
+					// in it too, as after a collect with no answer.
+					d.mu.Lock()
+					d.unsureAt = d.cfg.Now()
+					d.mu.Unlock()
+					return errors.Join(ferr, err)
+				}
+				ferr = errors.Join(ferr, d.flushOutboxLocked(ctx))
+			}
+		}
+		d.mu.Lock()
+		extra := d.takeHeldRefreshes()
+		d.mu.Unlock()
+		for _, id := range extra {
+			if _, ok := unacked[id]; ok {
+				delete(unacked, id) // acked below: only the newest stays
+			} else {
+				_ = d.own.Ack(ctx, id) // held back in an earlier batch
+			}
+		}
+		for _, m := range msgs {
+			if unacked[m.MsgID] {
+				continue // §6.5: redelivered once the epoch is established; §8.6: held back
+			}
+			// Acked also when its answer was refused (§8.6 "A refused answer
+			// does not block the mailbox").
+			_ = d.own.Ack(ctx, m.MsgID)
+		}
+		d.mu.Lock()
+		again := d.afterReadLocked(r, len(msgs), reads)
+		d.mu.Unlock()
+		if !again {
+			break
+		}
 	}
-	fresh, unacked := d.handleBatch(ctx, msgs)
-	// A batch of messages already handled and saved (a redelivery after
-	// a crash between Persist and the acks) changes nothing to save.
-	if fresh {
+	d.mu.Lock()
+	if before == nil && d.refused != nil {
+		ferr = errors.Join(ferr, d.refused) // the round settled in this Poll
+	}
+	d.mu.Unlock()
+	return d.saveDirty(ferr)
+}
+
+// saveDirty saves a dirty state before Poll returns ferr: a mark or a
+// settled refusal (§8.6) made outside a batch's save (by the flush at
+// the Poll's start, or a read), so that a caller that stops now (a
+// refused connector) finds it at its next start. sem is held, d.mu is
+// not.
+func (d *Device) saveDirty(ferr error) error {
+	d.mu.Lock()
+	dirty := d.dirty
+	d.mu.Unlock()
+	if dirty {
 		if err := d.saveLocked(); err != nil {
-			return errors.Join(ferr, err)
+			ferr = errors.Join(ferr, err)
 		}
-		ferr = errors.Join(ferr, d.flushOutboxLocked(ctx))
-	}
-	for _, m := range msgs {
-		if unacked[m.MsgID] {
-			continue // §6.5: redelivered once the epoch is established
-		}
-		// Acked also when its answer was refused (§8.6 "A refused answer
-		// does not block the mailbox").
-		_ = d.own.Ack(ctx, m.MsgID)
 	}
 	return ferr
 }
@@ -1913,7 +2053,7 @@ func (d *Device) saveLocked() error {
 	}
 	d.export()
 	state, err := json.Marshal(d.st)
-	queued := d.nextSeq
+	queued, gen := d.nextSeq, d.stateGen
 	batch := append([]*envelope.Inner(nil), d.held...)
 	d.mu.Unlock()
 	if err != nil {
@@ -1932,7 +2072,8 @@ func (d *Device) saveLocked() error {
 		d.persistErr = fmt.Errorf("client: persist: %w", err)
 		return d.persistErr
 	}
-	d.dirty, d.persistErr = false, nil
+	// A mark, refusal or token set while Persist ran isn't in this save.
+	d.dirty, d.persistErr = d.stateGen != gen, nil
 	d.savedSeq = queued
 	d.events = append(d.events, d.held...)
 	d.held = nil
@@ -1974,8 +2115,10 @@ func (d *Device) ctxErr(ctx context.Context) error {
 }
 
 // Refused returns the ErrRefused error once the vault's mailbox has
-// answered a deposit of this device token_revoked (nil before). It stays
-// set for the life of this Device.
+// refused this device (§8.6: a token_revoked, and a round that found no
+// newer token), nil before. It is kept in the state, so a Device loaded
+// from it is refused at once; a later valid token from the vault clears
+// it (nil again).
 func (d *Device) Refused() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1985,8 +2128,10 @@ func (d *Device) Refused() error {
 // outboxKind classifies a message for the outbox (OutboxEntry.Kind).
 func outboxKind(typ, re string) string {
 	switch {
-	case typ == "relay.token.issued", typ == "relay.token.refresh" && re != "":
+	case typ == "relay.token.issued":
 		return "token"
+	case typ == "relay.token.refresh" && re != "":
+		return "token.re"
 	case typ == "relay.token.refresh":
 		return "refresh"
 	case typ == handshake.TypeConfirm:
@@ -1996,15 +2141,19 @@ func outboxKind(typ, re string) string {
 }
 
 // depositVault deposits an envelope into the vault's mailbox, or, while
-// a batch is handled for Persist, puts it in the outbox. After the
-// mailbox answered token_revoked it sends nothing and returns that
-// refusal (§8.6). d.mu is held.
+// a batch is handled for Persist, puts it in the outbox. A token_revoked
+// answer opens a round (§8.6, round.go): while it is open nothing goes
+// and ErrRoundOpen is returned; once the device is refused it sends
+// nothing and returns that refusal. d.mu is held.
 func (d *Device) depositVault(ctx context.Context, kind, relayURL, mailbox, token string, payload []byte) error {
 	if d.closed { // d.mu is held
 		return ErrClosed
 	}
 	if d.refused != nil {
 		return d.refused
+	}
+	if d.inRound() && !d.batching {
+		return ErrRoundOpen
 	}
 	if d.batching {
 		d.queueLocked(OutboxEntry{Kind: kind, RelayURL: relayURL, Mailbox: mailbox,
@@ -2013,18 +2162,21 @@ func (d *Device) depositVault(ctx context.Context, kind, relayURL, mailbox, toke
 	}
 	_, err := d.relayClient(relayURL).Deposit(ctx, mailbox, token, payload)
 	if relayclient.IsCode(err, "token_revoked") {
-		d.refused = fmt.Errorf("%w: %w", ErrRefused, err)
-		return d.refused
+		return d.revokedLocked(kind, token, err)
+	}
+	if err == nil {
+		d.tookDepositLocked(token)
 	}
 	return err
 }
 
-// queueLocked appends an entry to the outbox. A "token" or "refresh"
-// entry replaces the waiting ones of its kind: only the newest standing
-// token for the vault, and one refresh request, are worth sending. Past
+// queueLocked appends an entry to the outbox. A "token", "token.re" or
+// "refresh" entry replaces the waiting ones of its kind: only the newest
+// standing token for the vault of each kind, and one refresh request, are
+// worth sending. Past
 // outboxCap entries the oldest is dropped. d.mu is held.
 func (d *Device) queueLocked(e OutboxEntry) {
-	if e.Kind == "token" || e.Kind == "refresh" {
+	if e.Kind == "token" || e.Kind == "token.re" || e.Kind == "refresh" {
 		d.removeOutbox(func(o OutboxEntry) bool { return o.Kind == e.Kind })
 	}
 	d.nextSeq++
@@ -2069,8 +2221,10 @@ func (d *Device) queued(kind string) bool {
 // the vault token held now, and returns the terminal errors.
 //
 //   - Accepted: the entry leaves the outbox.
-//   - Refused with token_revoked: the device is refused (ErrRefused,
-//     Refused) and every entry is dropped; nothing more is sent (§8.6).
+//   - Refused with token_revoked: a round opens (§8.6, round.go); the
+//     entry and the rest wait, and nothing goes while it is open. When
+//     the device is refused, each hs.resp and the newest token of each
+//     kind stay, every other entry is dropped, and nothing more is sent.
 //   - Refused with another client error than 429: the entry is dropped,
 //     the error returned wrapped in ErrOutboxDropped.
 //   - 429, 5xx or a transport error: it and the rest stay, and the
@@ -2095,7 +2249,7 @@ func (d *Device) flushOutboxLocked(ctx context.Context) error {
 			out = append(out, e)
 		}
 	}
-	if len(out) == 0 || now.Before(d.outboxNext) {
+	if len(out) == 0 || now.Before(d.outboxNext) || d.refused != nil || d.inRound() {
 		d.mu.Unlock()
 		return nil
 	}
@@ -2103,9 +2257,10 @@ func (d *Device) flushOutboxLocked(ctx context.Context) error {
 	if v := d.st.Vault; v != nil {
 		url, mailbox, tok = v.RelayURL, v.Mailbox, v.Token
 	}
-	refused := d.refused
 	d.mu.Unlock()
 	var errs []error
+	var revoked error
+	revokedKind := ""
 	// finErrs: why a tried hs.fin was dropped, by entry number.
 	finErrs := map[uint64]error{}
 	drop := func(e OutboxEntry, err error) {
@@ -2122,8 +2277,8 @@ func (d *Device) flushOutboxLocked(ctx context.Context) error {
 loop:
 	for ; i < len(out); i++ {
 		e := out[i]
-		if refused != nil || tok == "" || e.RelayURL != url || e.Mailbox != mailbox || now.Sub(e.Created) > outboxMaxAge {
-			drop(e, refused)
+		if tok == "" || e.RelayURL != url || e.Mailbox != mailbox || now.Sub(e.Created) > outboxMaxAge {
+			drop(e, nil)
 			continue
 		}
 		_, err := d.relayClient(e.RelayURL).Deposit(ctx, e.Mailbox, tok, e.Payload)
@@ -2132,9 +2287,8 @@ loop:
 		case err == nil:
 			sent = true
 		case relayclient.IsCode(err, "token_revoked"):
-			refused = fmt.Errorf("%w: %w", ErrRefused, err)
-			errs = append(errs, refused)
-			drop(e, refused)
+			revoked, revokedKind = err, e.Kind
+			break loop
 		case errors.As(err, &re) && re.Status >= 400 && re.Status < 500 && re.Status != http.StatusTooManyRequests:
 			errs = append(errs, fmt.Errorf("%w (%s): %w", ErrOutboxDropped, e.Kind, err))
 			drop(e, err)
@@ -2158,11 +2312,16 @@ loop:
 		}
 	}
 	d.removeOutbox(func(o OutboxEntry) bool { return tried[o.seq] })
-	if refused != nil {
-		if d.refused == nil {
-			d.refused = refused
+	if sent {
+		d.tookDepositLocked(tok)
+	}
+	if revoked != nil {
+		// The entry refused and the rest wait: for the round, or kept
+		// or dropped by the refusal.
+		if err := d.revokedLocked(revokedKind, tok, revoked); errors.Is(err, ErrRefused) {
+			errs = append(errs, err)
 		}
-		d.dropOutboxLocked()
+		return errors.Join(errs...)
 	}
 	switch {
 	case i < len(out): // a transient failure
@@ -2375,6 +2534,13 @@ func (d *Device) handle(ctx context.Context, m relayclient.Message) (unacked boo
 		d.noteConfirmed(ctx, ep, now)
 	}
 	if in.Type == handshake.TypeInit {
+		if d.holdsBack() {
+			// §8.6: its hs.resp couldn't go out, and the vault doesn't
+			// send the same hs.init again: unacked, not seen; the relay
+			// hands it out again after its lease.
+			delete(d.st.Seen, m.MsgID)
+			return true
+		}
 		handed = true
 		d.handleRekey(ctx, m.Payload, in, ep, sender, now)
 		return false
@@ -2385,9 +2551,19 @@ func (d *Device) handle(ctx context.Context, m relayclient.Message) (unacked boo
 	if err := in.CheckTime(now, in.Exp.IsZero()); err != nil {
 		return false
 	}
+	if in.Type == "relay.token.refresh" && in.Re == "" && d.holdsBack() {
+		// §8.6, as an hs.init above; of several, only the one delivered
+		// last stays unacked (takeHeldRefreshes).
+		delete(d.st.Seen, m.MsgID)
+		d.holdRefreshLocked(m.MsgID, in.ID)
+		return true
+	}
 	// Recorded only once the time check has passed, so that a message
 	// refused for the clock is handled when delivered again.
 	d.recordInner(in, now)
+	if in.Type == "device.unlinked" && in.Re == "" {
+		d.unlinkedLocked() // ends a round at once (§8.6)
+	}
 	if in.Re != "" {
 		delete(d.asked, in.Re)
 	}
@@ -2451,10 +2627,7 @@ func (d *Device) handle(ctx context.Context, m relayclient.Message) (unacked boo
 		d.storeVaultToken(in.Body)
 	case "relay.token.refresh":
 		if in.Re == "" {
-			tok, err := d.mintForVault()
-			if err == nil {
-				_, _ = d.sendToken(ctx, in.Type, tok, in.ID, envelope.StatusOK)
-			}
+			_ = d.issueToVault(ctx, in.Type, in.ID, envelope.StatusOK)
 			return false
 		}
 		d.storeVaultToken(in.Body)
@@ -2768,8 +2941,8 @@ func (d *Device) storeVaultToken(body json.RawMessage) {
 	if kind, _, _ := o.OptString("kind"); kind != "" && kind != "standing" {
 		return
 	}
-	if exp, err := d.heldFromVault(tok); err == nil && exp.After(d.st.Vault.TokenExp) {
-		d.st.Vault.Token, d.st.Vault.TokenExp = tok, exp
+	if exp, err := d.heldFromVault(tok); err == nil {
+		d.takeTokenLocked(tok, exp)
 	}
 }
 
@@ -2918,12 +3091,7 @@ func (d *Device) RenewVaultToken(ctx context.Context) error {
 	if d.st.Vault == nil || d.keyring.Current() == nil {
 		return d.notPairedLocked()
 	}
-	tok, err := d.mintForVault()
-	if err != nil {
-		return err
-	}
-	_, err = d.sendToken(ctx, "relay.token.issued", tok, "", "")
-	return err
+	return d.issueToVault(ctx, "relay.token.issued", "", "")
 }
 
 // maintain refreshes tokens in both directions (§7.2).
@@ -2933,9 +3101,7 @@ func (d *Device) maintain(ctx context.Context, now time.Time) {
 		return
 	}
 	if !d.st.IssuedExp.IsZero() && d.st.IssuedExp.Sub(now) < 10*24*time.Hour {
-		if tok, err := d.mintForVault(); err == nil {
-			_, _ = d.sendToken(ctx, "relay.token.issued", tok, "", "")
-		}
+		_ = d.issueToVault(ctx, "relay.token.issued", "", "")
 	}
 	if v.TokenExp.Sub(now) < 3*24*time.Hour && now.Before(v.TokenExp) {
 		_, _ = d.sendLocked(ctx, "", "relay.token.refresh", json.RawMessage(`{}`), "", "")

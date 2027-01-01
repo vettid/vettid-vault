@@ -45,12 +45,7 @@ func TestRefusedPairFetchesNoClaim(t *testing.T) {
 	if _, err := d.Pair(context.Background(), link); err == nil || requests() != 1 {
 		t.Fatalf("control: %v, %d requests", err, requests())
 	}
-	r.mu.Lock()
-	r.failDeposit, r.depositStatus, r.depositCode = 1, http.StatusForbidden, "token_revoked"
-	r.mu.Unlock()
-	if _, err := d.Send(context.Background(), "vault.status", []byte(`{}`)); !errors.Is(err, ErrRefused) {
-		t.Fatal(err)
-	}
+	refuse(t, r, d)
 	d.mu.Lock()
 	before := *d.st.Vault
 	d.mu.Unlock()

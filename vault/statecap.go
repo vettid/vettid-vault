@@ -342,8 +342,9 @@ var errIssuedFull = errors.New("vault: token records full")
 // denied ones whose denial the relay has (none queued or owed), are
 // dropped; past the cap the oldest live one is denied, never one §6.3.1
 // protects (of an open handshake, of the newest handshake, the newest
-// re-mint). Only a peer's own refresh (mintStrict) is refused when nothing
-// can be denied. With m.mu held.
+// re-mint), nor the one the peer last deposited under (DepositJTI), which
+// it holds; the next oldest goes instead. Only a peer's own refresh
+// (mintStrict) is refused when nothing can be denied. With m.mu held.
 func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.Time) bool {
 	pending := map[string]bool{}
 	for _, e := range m.st.Outbox {
@@ -379,11 +380,12 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 			continue
 		}
 		live = append(live, i)
+		// Newest by the cap's order (capNewer, 0.101.14).
 		if t.Handshake {
-			if newestHS < 0 || t.Exp.After(m.st.Issued[newestHS].Exp) {
+			if newestHS < 0 || m.capNewer(i, newestHS) {
 				newestHS = i
 			}
-		} else if newestRemint < 0 || t.Exp.After(m.st.Issued[newestRemint].Exp) {
+		} else if newestRemint < 0 || m.capNewer(i, newestRemint) {
 			newestRemint = i
 		}
 	}
@@ -393,7 +395,9 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 			n++
 		}
 	}
-	sort.Slice(live, func(a, b int) bool { return m.st.Issued[live[a]].Exp.Before(m.st.Issued[live[b]].Exp) })
+	// Oldest first by the cap's order: the last it would call newest goes
+	// first.
+	sort.SliceStable(live, func(a, b int) bool { return m.capNewer(live[b], live[a]) })
 	for _, i := range live {
 		if n < MaxIssuedPerKind {
 			return true
@@ -402,10 +406,97 @@ func (m *Manager) issuedRoom(p *Peer, kind string, acc []IssuedToken, now time.T
 		if i == newestHS || i == newestRemint || open[t.JTI] {
 			continue // §6.3.1 protects it
 		}
+		if t.JTI == p.DepositJTI {
+			continue // the one the peer holds: its next deposit would be refused token_revoked
+		}
 		m.denyJTI(t.JTI, now)
 		n--
 	}
-	return n < MaxIssuedPerKind || !m.mintStrict
+	if n < MaxIssuedPerKind {
+		return true
+	}
+	if !m.mintStrict {
+		// Every record left is protected (§6.3.1's three and the one the
+		// peer holds): a path that must mint (a re-mint, a handshake's
+		// token, rule U's answer) goes over the cap, told by an audit. It
+		// ends by itself: the next mint finds an unprotected one once the
+		// open handshake ends or the peer deposits under a newer token.
+		m.audit(now, "issued_over_cap", p.ID)
+	}
+	return !m.mintStrict
+}
+
+// capNewer reports whether registry record a is newer than b for the cap
+// (§7.2, 0.101.14): one issued by the vault's current mailbox before one
+// of an earlier key, then a later exp, then for the same exp the earlier
+// place: a device keeps the first of two tokens with the same exp, so
+// that one is the newer it may hold (heldNewer keeps the later place for
+// the mark of a deposit already seen).
+func (m *Manager) capNewer(a, b int) bool {
+	x, y := m.st.Issued[a], m.st.Issued[b]
+	cur := m.issuingMailbox()
+	if xc, yc := x.Iss == "" || x.Iss == cur, y.Iss == "" || y.Iss == cur; xc != yc {
+		return xc
+	}
+	if !x.Exp.Equal(y.Exp) {
+		return x.Exp.After(y.Exp)
+	}
+	return a < b
+}
+
+// heldNewer reports whether registry record a is newer than b for the held
+// token (§7.2, 0.101.14): one issued by the vault's current mailbox before
+// one of an earlier key (after a relay-key change the peer follows the
+// newer key, §3.4.2 RK17), then a later exp, then a later place.
+func (m *Manager) heldNewer(a, b int) bool {
+	x, y := m.st.Issued[a], m.st.Issued[b]
+	cur := m.issuingMailbox()
+	if xc, yc := x.Iss == "" || x.Iss == cur, y.Iss == "" || y.Iss == cur; xc != yc {
+		return xc
+	}
+	if !x.Exp.Equal(y.Exp) {
+		return x.Exp.After(y.Exp)
+	}
+	return a > b
+}
+
+// noteDepositJTI records jti as the standing token p holds (DepositJTI)
+// when it is a standing token the vault issued p, and newer than the one
+// recorded (heldNewer: the current mailbox's first, then a later exp, then
+// a later place in the registry): a late deposit under an older token does
+// not move it back.
+// A recorded one that was denied, ended or is gone holds nothing, and any
+// deposit under one of p's standing tokens replaces it. With m.mu held.
+func (m *Manager) noteDepositJTI(p *Peer, jti string, now time.Time) {
+	if p == nil || jti == "" || jti == p.DepositJTI {
+		return
+	}
+	cur, prev := -1, -1
+	for i := range m.st.Issued {
+		t := &m.st.Issued[i]
+		if t.PeerID != p.ID || t.Kind != TokStanding {
+			continue
+		}
+		switch t.JTI {
+		case jti:
+			if t.Denied || !now.Before(t.Exp) {
+				return // a deposit the relay took under a token since denied or ended holds nothing
+			}
+			cur = i
+		case p.DepositJTI:
+			if !t.Denied && now.Before(t.Exp) {
+				prev = i
+			}
+		}
+	}
+	if cur < 0 {
+		return
+	}
+	if prev >= 0 && !m.heldNewer(cur, prev) {
+		return // older than the one it holds
+	}
+	p.DepositJTI = jti
+	m.dirty = true
 }
 
 // withdrawTypes are the member's withdrawals and a deletion's removal

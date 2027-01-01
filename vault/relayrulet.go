@@ -130,9 +130,14 @@ type DeferredMsg struct {
 // and unprocessed, so that the relay delivers it again, for at most two
 // visibility timeouts after it was first seen and for at most 8 such
 // messages of p's at once. Past either bound it is processed, and rule T
-// ignores its token (bad_issued_token). The vault collects one mailbox,
-// so "while another mailbox has not been collected past it" does not
-// arise. It reports whether the message is deferred now.
+// ignores its token (bad_issued_token) if its mailbox is still unknown
+// then; one that became known meanwhile makes the normal rule run. During
+// the vault's own rotation the hold for order keeps such a message back
+// first (§3.4.1 "Order of processing", 0.101.12): rule T judges it only
+// once the hold has released it, so its two visibility timeouts count from
+// that first judgment, and "while another mailbox has not been collected
+// past it" is the hold's, not a deferral of its own. It reports whether
+// the message is deferred now.
 func (m *Manager) ruleTDefers(p *Peer, in *envelope.Inner, now time.Time) bool {
 	if !m.opt.RelayKeyRotation || in.Type != tokenIssuedType || m.msgID == "" {
 		return false

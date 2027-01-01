@@ -257,7 +257,7 @@ func (f *Feature) Types() []vault.TypeSpec {
 	return []vault.TypeSpec{
 		{Type: "call.start", Request: true, From: owners},
 		{Type: "call.list", Request: true, From: owners},
-		{Type: "call.offer", From: conns},
+		{Type: "call.offer", From: conns, ExpAtCollect: true}, // held for order: judged at its first collect (§10.10)
 		{Type: "call.answer", From: both},
 		{Type: "call.end", From: both},
 		{Type: "call.ice", Ephemeral: true, From: both},
@@ -950,18 +950,23 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	}
 	now := s.Now()
 	conn := s.From().ID
-	if in.Exp.IsZero() || in.Exp.Sub(now) > 2*OfferTTL {
+	// The longest lifetime is judged where its exp is: at the first collect
+	// for one held for order (§10.10, ExpAtCollect), else at its handling.
+	// A collect starts up to a long poll's wait before the offer reaches
+	// the relay, so one judged at its collect may be ahead by that too.
+	at, longest := now, 2*OfferTTL
+	if h := s.HeldFrom(); !h.IsZero() {
+		at, longest = h, 2*OfferTTL+vault.LongPollWait
+	}
+	if in.Exp.IsZero() || in.Exp.Sub(at) > longest {
 		return errBad // offers carry exp (45 s by default)
 	}
-	if !s.HeldFrom().IsZero() && !s.HandledAt().Before(in.Exp) {
-		// Held back for its order during a relay-key rotation (§3.4.1) and
-		// handled after its exp (the vault judged it at its batch's start;
-		// the handler runs later): the caller has given up. It arrives dead:
-		// no ringing, no glare, no ICE, no missed call (its §7.3 rate is
-		// charged as for any message).
-		f.dropOffer(conn, of.CallID)
-		return nil
-	}
+	// Held back for its order during a relay-key rotation (§3.4.1), alive at
+	// the start of its first collect (the vault judged its exp there) and
+	// expired when handled: the caller has given up (§10.10 "Ring timer",
+	// 0.101.12). It is judged as an offer that would ring, and recorded
+	// below as a missed call that rings nothing.
+	expiredHeld := !s.HeldFrom().IsZero() && !s.HandledAt().Before(in.Exp)
 	if _, dup := f.calls[of.CallID]; dup {
 		return nil // idempotent by call_id
 	}
@@ -994,6 +999,10 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	// own path below (it rings nothing of its own).
 	held := s.OwnerHeld()
 	taken := !held && s.TakenBack("call.end", of.CallID)
+	if expiredHeld {
+		f.expiredHeldOffer(s, conn, of.CallID, of.Media, in.Exp, held, taken, now)
+		return nil
+	}
 	// Glare comes before the held check: a held vault has no ringing call
 	// of its own (the hold's start ends them, and call.start is refused
 	// while held), so the order changes nothing there.
@@ -1062,6 +1071,42 @@ func (f *Feature) offer(ctx context.Context, s *vault.Session, in *envelope.Inne
 	suite.Wipe(ev) // each device's copy is sealed or held (copied) by now
 	suite.Wipe(cfg)
 	return nil
+}
+
+// expiredHeldOffer records an offer held for order that expired in the
+// hold (§10.10 "Ring timer", 0.101.12), once it has passed every check an
+// offer that would ring passes: ended and one missed call, not counted
+// toward the unanswered-call limits (as the vault hold's are not, §3.6.3),
+// ended hangup when a take-back mark names it, timeout otherwise,
+// unavailable in a held vault. Past the unanswered-call limit it is recorded
+// as any offer then (unavailable, drop.call_rate), still not counted. It
+// ends and wins against no call of the member's: glare is judged as for a
+// dead offer (§8.4), with no effect (the member's own ringing call with the
+// lower call_id drops it, drop.call_glare, no record; otherwise that call
+// keeps ringing). It rings nothing, allocates nothing, causes no call wake
+// (its feed item wakes as any missed call's does) and sends the caller
+// nothing: the caller times out as with a locked callee.
+func (f *Feature) expiredHeldOffer(s *vault.Session, conn, id, media string, exp time.Time, held, taken bool, now time.Time) {
+	if f.glareDrops(s, conn, id, now) {
+		f.dropOffer(conn, id)
+		return
+	}
+	c := &Call{ID: id, Conn: conn, Dir: DirIn, Media: media, State: StateRinging, Created: now, Exp: exp}
+	f.calls[id] = c
+	f.prune(now)
+	s.Record(vault.Activity{Kind: "call.incoming", ConnectionID: conn, Ref: id, Direction: DirIn, Audit: true})
+	reason := "timeout"
+	switch {
+	case held:
+		reason = "unavailable"
+	case taken:
+		reason = "hangup"
+	case f.limited(conn, now):
+		s.Record(vault.Activity{Kind: "drop.call_rate", ConnectionID: conn, Ref: id, Audit: true})
+		reason = "unavailable"
+	}
+	f.finish(s, c, reason)
+	recordMissed(s, c)
 }
 
 // CallHeld implements vault.CallKeeper (0.97.0 §10.10): a call's message carrying its TURN credential may still

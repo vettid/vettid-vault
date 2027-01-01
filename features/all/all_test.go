@@ -203,3 +203,21 @@ func TestTheEphemeralTypes(t *testing.T) {
 		}
 	}
 }
+
+// The types whose held messages are judged by their exp at the start of
+// their first collect (TypeSpec.ExpAtCollect, §3.4.1, §10.10): call.offer
+// alone. What the flag does is tested in the vault with a type of its own
+// (vault.TestExpAtCollectJudgesAHeldMessageAtItsCollect).
+func TestTheExpAtCollectTypes(t *testing.T) {
+	var got []string
+	for _, f := range all.New(all.DevOptions()) {
+		for _, ts := range f.Types() {
+			if ts.ExpAtCollect {
+				got = append(got, ts.Type)
+			}
+		}
+	}
+	if !reflect.DeepEqual(got, []string{"call.offer"}) {
+		t.Fatalf("ExpAtCollect types %v, want call.offer alone", got)
+	}
+}

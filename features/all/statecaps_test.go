@@ -1403,7 +1403,7 @@ func capConnAuth(conns, devices int) json.RawMessage {
 		// (connauth.go:646,885). Bound: (b).
 		shown[conn] = caBytes(32, 2)
 		delivered[conn] = caBytes(32, 3)
-		// Ended: received challenges that ended, kept 13 min
+		// Ended: received challenges that ended, kept 15 min
 		// (vault.TakenBackMargin), ≤ endedMax 32 per connection, the
 		// soonest forgotten dropped past it; id is the peer's request_id
 		// (a ULID). Bound: (b) 32 per connection.

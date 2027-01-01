@@ -85,19 +85,19 @@ func TestTakeBackWithdrawnTwiceLeavesNoMark(t *testing.T) {
 	if ref, _, match := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); match || ref != "" {
 		t.Fatalf("answered: %q %v", ref, match)
 	}
-	// It is known for 13 minutes after it ended, and forgotten past them.
-	b.f.expire(t0.Add(time.Minute + 13*time.Minute - time.Second))
-	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute+13*time.Minute-time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != "" {
-		t.Fatalf("an ended challenge forgotten within its 13 minutes: %q", ref)
+	// It is known for 15 minutes after it ended, and forgotten past them.
+	b.f.expire(t0.Add(time.Minute + 15*time.Minute - time.Second))
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute+15*time.Minute-time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != "" {
+		t.Fatalf("an ended challenge forgotten within its 15 minutes: %q", ref)
 	}
-	b.f.expire(t0.Add(time.Minute + 13*time.Minute + time.Second))
-	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute+13*time.Minute+time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != id {
-		t.Fatalf("an ended challenge still known past its 13 minutes: %q", ref)
+	b.f.expire(t0.Add(time.Minute + 15*time.Minute + time.Second))
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(time.Minute+15*time.Minute+time.Second)), "connection.authenticate.withdraw", []byte(`{"request_id":"`+id+`"}`)); ref != id {
+		t.Fatalf("an ended challenge still known past its 15 minutes: %q", ref)
 	}
 }
 
 // §8.4: "known" is judged by the time, not by the last sweep: an ended
-// challenge past its 13 minutes is forgotten though expire has not run. A
+// challenge past its 15 minutes is forgotten though expire has not run. A
 // challenge held back and handled after its exp (it arrives dead) stays
 // known as ended: its withdraw leaves no mark.
 func TestTakeBackKnownByTheTime(t *testing.T) {
@@ -105,8 +105,8 @@ func TestTakeBackKnownByTheTime(t *testing.T) {
 	id := challengeTo(t, a, b, t0)
 	featuretest.Call(b.f, b.h, t0, "connection:cA", "connection.authenticate.withdraw", `{"request_id":"`+id+`"}`)
 	body := []byte(`{"request_id":"` + id + `"}`)
-	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(13*time.Minute+time.Second)), "connection.authenticate.withdraw", body); ref != id {
-		t.Fatalf("an ended challenge past its 13 minutes, before a sweep: %q", ref)
+	if ref, _, _ := b.f.Withdraws(wdSessionAt("cA", t0.Add(15*time.Minute+time.Second)), "connection.authenticate.withdraw", body); ref != id {
+		t.Fatalf("an ended challenge past its 15 minutes, before a sweep: %q", ref)
 	}
 
 	a, b = pair()
@@ -191,7 +191,7 @@ func TestTakeBackEndedAtEachEnd(t *testing.T) {
 	if b.f.d.In[ids[MaxPendingIn]] != nil || !known(b.f, ids[MaxPendingIn]) {
 		t.Error("past the pending limit: not known")
 	}
-	// Expired (10 minutes): known 13 minutes past its exp.
+	// Expired (10 minutes): known 15 minutes past its exp.
 	b.f.expire(t0.Add(11 * time.Minute))
 	if !known(b.f, ids[0]) {
 		t.Error("expired: not known")

@@ -74,6 +74,10 @@ const (
 	openHoldRoom     // a device's or agent's request with no room to be held, until the next write
 	openRuleT        // §3.4.1 rule T: a relay.token.issued deferred (processed for the unlock's drain)
 	openEnd          // not a disposition: the end of the reasons (a new one goes above it)
+	// keptBack is no reason of its own: the message goes back to the hold
+	// for order, kept back (§3.4.1 "Kept back"; §8.2's "held for order"),
+	// and ProcessBatch neither acks it nor notes it as left open.
+	keptBack
 )
 
 // leftOpen reports whether d leaves the message unacked for redelivery:
@@ -261,6 +265,7 @@ func (m *Manager) Run(ctx context.Context) (err error) {
 func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}, d time.Duration, pace *hkPace) (bool, error) {
 	deadline := time.Now().Add(d)
 	every := m.housekeepEvery()
+	limitWoke := false // the latest wait ended for a held message's limit
 	for {
 		m.mu.Lock()
 		locked, last := m.locked, m.batchedAt
@@ -276,6 +281,19 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 			end = pace.end // no batch since
 		}
 		act, w := hkNext(time.Now(), deadline, last, end, every)
+		if act != hkDone {
+			// §3.4.1 "When the limit acts": a held message whose limit has
+			// passed goes now, without a collect, before a housekeeping
+			// round; the wait goes on to the relay's deadline after it.
+			done, err := m.releaseByLimit(ctx)
+			if err := m.roundErr(err); err != nil {
+				return false, err
+			}
+			limitWoke = !done && limitWoke // a wake for the limit that released nothing
+			if done {
+				continue
+			}
+		}
 		switch act {
 		case hkDone:
 			return true, nil
@@ -288,6 +306,17 @@ func (m *Manager) waitWithHousekeeping(ctx context.Context, wake <-chan struct{}
 			m.mu.Unlock()
 			pace.end = time.Now()
 			continue
+		}
+		if lw, ok := m.holdLimitWait(); ok && lw < w {
+			// The wait ends at the earliest limit; at least heldPollFloor
+			// after a wake for it that released nothing, so that a clock
+			// read before the limit is not polled hard.
+			if limitWoke {
+				lw = max(lw, heldPollFloor)
+			}
+			w, limitWoke = lw, true
+		} else {
+			limitWoke = false
 		}
 		if ok, err := m.waitWithoutBatch(ctx, wake, w); err != nil || !ok {
 			return ok, err
@@ -372,7 +401,14 @@ func (m *Manager) housekeepRound(ctx context.Context) error {
 		rctx, cancel = context.WithTimeout(ctx, hkRoundBound)
 		defer cancel()
 	}
-	err := m.ProcessBatch(rctx, idleCollector{vault: m}, nil)
+	return m.roundErr(m.ProcessBatch(rctx, idleCollector{vault: m}, nil))
+}
+
+// roundErr is what a batch processed during Run's wait (a housekeeping
+// round, a release by the hold's limit) returns to it: another writer, a
+// crash, or a failure that left the vault locked; anything else (a write
+// refused, which keeps its backoff) lets the wait go on.
+func (m *Manager) roundErr(err error) error {
 	if err == nil || errors.Is(err, ErrLocked) {
 		return nil
 	}
@@ -470,6 +506,11 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // Step collects one batch (blocking up to the long-poll wait) and processes
 // it. It returns the number of messages collected.
 func (m *Manager) Step(ctx context.Context) (int, error) {
+	// §3.4.1 "When the limit acts": before the work done ahead of a
+	// collect (the relay key's step, the outbox, a hand-off).
+	if done, err := m.releaseByLimit(ctx); done || err != nil {
+		return 0, err
+	}
 	if err := m.beforeCollect(ctx); err != nil {
 		return 0, err
 	}
@@ -521,7 +562,12 @@ func (m *Manager) Step(ctx context.Context) (int, error) {
 	}
 	m.mu.Unlock()
 	if closeAfter != nil {
-		defer func() { _ = closeAfter.Close() }()
+		defer func() {
+			if mc, ok := closeAfter.(*multiCollector); ok && mc.holds() {
+				return // its batch kept a message back: handed off (ProcessBatch), closed by handOff
+			}
+			_ = closeAfter.Close()
+		}()
 	}
 	if err != nil {
 		return 0, err
@@ -748,6 +794,8 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	if isIdle(c) && len(msgs) == 0 && ctx.Err() != nil {
 		return ctx.Err() // a round whose wait ended meanwhile (Run's end): nothing of it is owed
 	}
+	m.batchC = c
+	defer func() { m.batchC = nil }()
 	m.batchedAt = time.Now() // a batch or a housekeeping round (waitWithHousekeeping)
 	m.refusedSent = nil      // 0.101.4 §8.3: at most RefusedPerBatch a batch and connection
 	now := m.now()
@@ -788,7 +836,35 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 	m.notifyUnlocked(now)
 	var durable, ephemeral []string
 	processed := make([]bool, len(msgs))
-	for i, msg := range msgs {
+	mc, _ := c.(*multiCollector)
+	keys := m.holdKeys() // each relay key judged once until a message is handled
+	for i := 0; i < len(msgs); i++ {
+		msg := msgs[i]
+		if mc != nil {
+			// §3.4.1 "Taken one at a time": whose message it is, and whether
+			// an earlier one of that sender is still held, is judged now; that
+			// one goes first, as far as the batch has room (MaxBatch); if it
+			// has none, the message is held again behind it.
+			earlier, full := mc.takeEarlier(msg.MsgID, MaxBatch-len(msgs), keys.same(msg.Sender), keys.known)
+			if len(earlier) == 0 && full {
+				m.holdAgainIn(mc, msg.MsgID, false)
+				continue
+			}
+			if len(earlier) > 0 {
+				msgs = append(append(append(make([]Message, 0, len(msgs)+len(earlier)), msgs[:i]...), earlier...), msgs[i:]...)
+				processed = append(append(append(make([]bool, 0, len(processed)+len(earlier)), processed[:i]...), make([]bool, len(earlier))...), processed[i:]...)
+				if got == nil {
+					got = map[string]time.Time{}
+				}
+				for _, e := range earlier {
+					if h, ok := mc.takenMeta(e.MsgID); ok {
+						got[e.MsgID] = h.got
+					}
+				}
+				i--
+				continue
+			}
+		}
 		m.msgGot = got[msg.MsgID]
 		m.msgMailbox = collectMailbox(c, msg.MsgID, m.st.Relay.Mailbox)
 		m.msgPolled = collectMailbox(c, msg.MsgID, m.polledMailbox())
@@ -796,8 +872,24 @@ func (m *Manager) ProcessBatch(ctx context.Context, c Collector, msgs []Message)
 		// taken before the handler may change the current one.
 		mb := m.collectedFrom()
 		m.keptFixed = false
+		if mc != nil && !keys.known(msg.Sender) && mc.keptBefore(msg.MsgID) {
+			// A later message under the same unknown key waits behind one kept
+			// back, whatever it is (§3.4.1 "Kept back").
+			m.keepBackIn(mc, msg.MsgID)
+			continue
+		}
+		m.mayKeepBack = mc != nil && !mc.provenFor(msg.MsgID)
 		d := m.handleMessage(ctx, msg, now)
+		keys.reset() // its handler may have made a key known
+		m.mayKeepBack = false
 		m.size.selfMark = 0 // §7.5: its own mark, only while it is judged
+		if d == keptBack {
+			// Back to the hold, kept back: neither acked nor processed, and
+			// owed to the drain as any held message is.
+			delete(m.st.SeenMsgIDs, msg.MsgID)
+			m.keepBackIn(mc, msg.MsgID)
+			continue
+		}
 		if d == ackNow && m.keptFixed {
 			d = ackAfterFlush // the cut-off it fixed is recorded in the write that accepts it
 		}
@@ -994,6 +1086,10 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	// §7.1 (0.10.3): a request token covers only the rest of a handshake
 	// that awaits approval and connection.approved.
 	if m.issuedKind(msg.JTI) == TokRequest {
+		// Never kept back (§3.4.1 "Kept back"): the relay takes a deposit on
+		// a request token only from the key the vault minted it for (its
+		// sub), a pending request's, so its key is never one the vault knows
+		// for no one.
 		return m.handleOnRequestToken(ctx, env, msg.Payload, sender, p, now)
 	}
 	// §6.6 permitted use, decided by the collect jti (RELAY-PROTOCOL 0.4.0):
@@ -1017,6 +1113,7 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 			in, ep, err := kr.Open(env, now)
 			if err == nil {
 				defer wipeInner(in) // handled: nothing keeps its body (dispatch copies what it keeps)
+				m.noteDepositJTI(p, msg.JTI, now)
 				return m.dispatch(ctx, p, in, ep, msg.Payload, sender, now)
 			}
 			if !errors.Is(err, envelope.ErrKid) {
@@ -1032,6 +1129,9 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 	}
 	if id := m.requestByKids(env, sender); id != "" {
 		return m.handleRequestMessage(id, env, now)
+	}
+	if p == nil && m.mayKeepBack {
+		return keptBack // §3.4.1 "Kept back": refused only for its key, before the proof
 	}
 	m.oweUnopened(p, sender, now) // 0.100.4 §8.3 "Told when it cannot be opened"
 	m.audit(now, "unknown_kid", peerID(p))
@@ -1307,8 +1407,8 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 	// request still unhandled at its exp never applies (§11.14.9: a PIN or
 	// password change, a reset, a deletion, a lock; GC #30845).
 	expAt := now
-	if eph && !m.msgGot.IsZero() {
-		expAt = m.msgGot
+	if (eph || te != nil && te.spec.ExpAtCollect) && !m.msgGot.IsZero() {
+		expAt = m.msgGot // (0.101.12) a held call.offer too, §10.10
 	}
 	// An ephemeral message held longer than its dedupe is kept
 	// (EphemeralDedupe, from a copy's handling) is refused: another copy
@@ -1650,7 +1750,7 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 		keepMark = false      // §7.5: refused for room (a contact at its quarter): a retry under the same id runs
 		m.stateNoCache = true // and its answer is not kept
 	}
-	if herr != nil && !errors.Is(herr, ErrDeferred) {
+	if herr != nil && !errors.Is(herr, ErrDeferred) && !errors.Is(herr, ErrUnanswered) {
 		// Release R (§11.14.2): a handler that failed after step 1 of a
 		// DEK replacement changes nothing more: the `next` part is dropped
 		// (a generation it closed stays closed), and a transfer it
@@ -1678,6 +1778,8 @@ func (m *Manager) dispatch(ctx context.Context, p *Peer, in *envelope.Inner, ep 
 			// Answered later: from memory for a volatile request
 			// (message.attachment.get, §10.5.1), or when a blob call has run
 			// (BlobHost, vote.site.sync).
+		case errors.Is(herr, ErrUnanswered):
+			// No answer at all (a device's refresh inside its bound, §7.2).
 		case herr == nil:
 			m.respondCached(p, in, rkey, body, s.cacheBody, s.sentOnce, s.holdCall, now)
 		case errors.As(herr, &he):

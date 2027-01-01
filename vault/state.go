@@ -600,6 +600,11 @@ type Peer struct {
 	// rejected too. Kept apart from Rejected, the dropped statements
 	// themselves: only those take rule C's "dropped at a resolution" path.
 	RejectedLine []RejectedSuccessor `json:"rejected_line,omitempty"`
+	// DepositJTI is the standing token the peer last deposited under, of
+	// those the vault issued it (the latest by expiry when deposits under
+	// several arrive out of order): the one it holds. The cap on token
+	// records never revokes it (§7.5, issuedRoom).
+	DepositJTI string `json:"deposit_jti,omitempty"`
 	// Fallback is 0.100.4 §6.3.1 "The rekey fallback"'s record: the epoch
 	// a fallback reconnect was started (or counted, or deferred) for. No
 	// second fallback and no rekey under that epoch while it is current.

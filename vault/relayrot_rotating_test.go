@@ -67,6 +67,7 @@ type rotWorld struct {
 	openErr    error // every Collector call's answer (nil: a collector; drain10_test.go)
 	collects   []string
 	acks       []string
+	closes     map[string]int // each mailbox's collectors closed
 }
 
 func newRotWorld() *rotWorld {
@@ -124,7 +125,15 @@ func (c *rotCollector) Ack(_ context.Context, id string) error {
 	return nil
 }
 
-func (c *rotCollector) Close() error { return nil }
+func (c *rotCollector) Close() error {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	if c.w.closes == nil {
+		c.w.closes = map[string]int{}
+	}
+	c.w.closes[c.mb]++
+	return nil
+}
 
 func (w *rotWorld) pop(q *[]error) error {
 	if len(*q) == 0 {

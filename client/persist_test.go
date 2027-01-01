@@ -841,3 +841,32 @@ func TestPersistOutboxRetry(t *testing.T) {
 		t.Fatal("a refused entry was kept")
 	}
 }
+
+// Two standing tokens from the vault with the same exp (minted in one
+// second): the device keeps the first, as the vault's cap protects the
+// later one only by its place (VAULT-MESSAGING §7.2, 0.101.14). A later exp
+// is taken.
+func TestEqualExpKeepsTheFirstToken(t *testing.T) {
+	ctx := context.Background()
+	_, v, d := pair(t)
+	fixed := time.Now().Truncate(time.Second)
+	v.rc.Now = func() time.Time { return fixed }
+	a, b := v.token(40*24*time.Hour), v.token(40*24*time.Hour)
+	v.send("relay.token.issued", []byte(`{"token":"`+a+`","kind":"standing"}`))
+	v.send("relay.token.issued", []byte(`{"token":"`+b+`","kind":"standing"}`))
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d.st.Vault.Token != a {
+		t.Fatal("the device took the second token of the same exp")
+	}
+	v.rc.Now = func() time.Time { return fixed.Add(time.Minute) }
+	c := v.token(40 * 24 * time.Hour)
+	v.send("relay.token.issued", []byte(`{"token":"`+c+`","kind":"standing"}`))
+	if err := d.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if d.st.Vault.Token != c {
+		t.Fatal("a later exp not taken")
+	}
+}

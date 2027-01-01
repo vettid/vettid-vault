@@ -42,6 +42,13 @@ func (m *Manager) standingTTL(kind string) time.Duration {
 
 func i64(v int64) *int64 { return &v }
 
+func absDur(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
 // mintStanding issues a standing token for p (sub = p's relay key), with
 // the peer quota for connections and none for owner devices (§7.1).
 func (m *Manager) mintStanding(p *Peer, now time.Time, acc []IssuedToken) (string, []IssuedToken, error) {
@@ -78,7 +85,13 @@ func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth
 		return "", acc, err
 	}
 	// relayclient backdates iat by 60 s (RELAY-PROTOCOL §5.2); exp = iat + ttl.
+	// The record takes the token's own exp, dated at its minting, so that
+	// the vault ranks its tokens as the peer does (§7.5); the batch's time
+	// only if it cannot be read.
 	exp := now.UTC().Truncate(time.Second).Add(-tokenBackdate).Add(ttl)
+	if c, err := relayauth.ParseToken(tok, pubOf(m.keys.relay)); err == nil && c.Jti == jti && absDur(c.Exp.Sub(exp)) <= time.Hour {
+		exp = c.Exp // a relay client on another clock (not a long batch's minting) keeps the batch's
+	}
 	// The issuing mailbox, with relay key rotation off too (issuingMailbox).
 	it := IssuedToken{JTI: jti, Kind: kind, Sub: relayauth.EncodeKey(p.Relay.PK), PeerID: p.ID, Exp: exp, Iss: m.issuingMailbox()}
 	return tok, append(acc, it), nil

@@ -441,8 +441,9 @@ func (m *Manager) removePeerWith(p *Peer, notice string, body json.RawMessage, n
 		kr.Destroy()
 	}
 	delete(m.sessions, p.ID)
-	delete(m.buckets, p.ID) // §7.3: its buckets go with it
-	m.forgetPeerMarks(p.ID) // §7.5: a removed peer's dedupe marks and kept answers go with it
+	delete(m.buckets, p.ID)                             // §7.3: its buckets go with it
+	m.forgetPeerMarks(p.ID)                             // §7.5: a removed peer's dedupe marks and kept answers go with it
+	delete(m.st.attach().Renewed, deviceRenewKey(p.ID)) // a device's refresh bound (§7.2, 0.101.14)
 	for _, id := range sortedKeys(m.st.Outgoing) {
 		og, sortedOK := m.st.Outgoing[id]
 		if !sortedOK {
@@ -632,6 +633,62 @@ func (m *Manager) hTokenIssued(_ context.Context, s *Session, in *envelope.Inner
 // RenewEvery bounds a connection's refreshes near its token's end (§7.2).
 const RenewEvery = peerwire.RenewEvery
 
+// DeviceRenewLate is how often a device's refresh is answered in its
+// token's last hour and after its end (§7.2, 0.101.14).
+const DeviceRenewLate = 10 * time.Minute
+
+// deviceRenewKey is a device's entry in Renewed for its refreshes, apart
+// from the one rule U's answer to its update uses (its id).
+func deviceRenewKey(id string) string { return "refresh/" + id }
+
+// deviceRefreshEvery is how often a device's (or agent's) refresh is
+// answered (§7.2, 0.101.14), judged by the standing token it came under
+// (its collect jti), so that a fresh one it has not collected does not lift
+// the bound; a jti the vault no longer has (pruned once ended) as one past
+// its end; with no jti, or a jti of another kind or peer, by the one it
+// holds (DepositJTI), else the latest issued. RenewEvery while more than
+// RenewEvery is left, whatever is left (an honest device asks near the end,
+// or at a launch); DeviceRenewLate in its last hour and after its end. Not
+// bounded (false) with none issued. With m.mu held.
+func (m *Manager) deviceRefreshEvery(p *Peer, now time.Time) (time.Duration, bool) {
+	var t *IssuedToken
+	known := false
+	for i := range m.st.Issued {
+		x := &m.st.Issued[i]
+		if m.msgJTI == "" || x.JTI != m.msgJTI {
+			continue
+		}
+		known = true
+		if x.PeerID == p.ID && x.Kind == TokStanding {
+			t = x
+		}
+		break
+	}
+	if m.msgJTI != "" && !known {
+		// A jti the vault no longer has: a token of its it pruned, once
+		// ended (or denied and confirmed). Judged as one past its end.
+		return DeviceRenewLate, true
+	}
+	if t == nil && p.DepositJTI != "" {
+		for i := range m.st.Issued {
+			if x := &m.st.Issued[i]; x.JTI == p.DepositJTI && x.PeerID == p.ID && x.Kind == TokStanding && !x.Denied {
+				t = x
+				break
+			}
+		}
+	}
+	if t == nil {
+		t = m.latestIssued(p.ID, TokStanding)
+	}
+	if t == nil {
+		return 0, false // none issued: nothing to judge by
+	}
+	if t.Exp.Sub(now) > RenewEvery {
+		return RenewEvery, true
+	}
+	return DeviceRenewLate, true
+}
+
 func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner) (json.RawMessage, error) {
 	// §7.2 (0.32.0, release A): a connection whose standing token still
 	// has HolderRefreshBelow or more left asks after quota_exceeded. It is
@@ -661,11 +718,30 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 		}
 		m.st.attach().Renewed[s.peer.ID] = s.now
 		m.dirty = true
+	} else if every, ok := m.deviceRefreshEvery(s.peer, s.now); ok {
+		// A device's (or agent's) refresh (§7.2, 0.101.14): one an hour,
+		// one in 10 minutes in the token's last hour and after its end,
+		// counted when the vault handles them, so
+		// that refreshes piled up while it was locked bring one fresh
+		// token, and a lost answer is answered again in time. Its own
+		// entry, apart from rule U's answer (ruleUDuplicate).
+		key := deviceRenewKey(s.peer.ID)
+		if t, ok := m.st.attach().Renewed[key]; ok && s.now.Sub(t) < every {
+			// Inside its bound: no answer at all, as if its answer were lost
+			// (a device asks again after its next handled message, and a
+			// too_soon would be one).
+			return nil, ErrUnanswered
+		}
+		m.st.attach().Renewed[key] = s.now
+		m.dirty = true
 	}
 	m.mintStrict = true
 	tok, issued, err := m.mintStanding(s.peer, s.now, nil)
 	m.mintStrict = false
 	if errors.Is(err, errIssuedFull) {
+		if s.peer.Kind != KindConnection {
+			return nil, ErrUnanswered // a device's: as above, no answer
+		}
 		return nil, tooSoon(s.now.Add(RenewEvery)) // §7.5: every record still needed (the relay not reached)
 	}
 	if err != nil {

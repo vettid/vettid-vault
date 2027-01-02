@@ -1,8 +1,8 @@
 package vault
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -38,7 +38,7 @@ type timeStore struct {
 	mu                         sync.Mutex
 	putDelay, getDelay, delDel time.Duration
 	putFail, delFail           bool
-	headerFail                 bool // the header's writes fail
+	headerFail                 bool   // the header's writes fail
 	failDel                    string // a key whose delete always fails
 	puts, gets, dels           int
 }
@@ -210,7 +210,7 @@ func TestPiecesSuccessEndsTheRun(t *testing.T) {
 	ts.putFail = false
 	ts.mu.Unlock()
 	// Until the waiting put lands (its back-off, at most a minute and a
-	// quarter): the next failures then begin well within 3 minutes of the
+	// quarter): the next failures then begin well within the gap (pieceFailGap) of the
 	// last one, so only the success can end the run.
 	for i := 0; ; i++ {
 		r.m.mu.Lock()
@@ -692,5 +692,84 @@ func TestPiecesBoundTakesADirtyPiece(t *testing.T) {
 	}
 	if err := r.m.pieceAppend(pieceTestConn, "01JMSG00000000000000000077", "in", json.RawMessage(`{"t":"x"}`), r.m.now()); err != nil {
 		t.Fatalf("an append to the dirty piece at the bound: %v", err)
+	}
+}
+
+// A full list at an unlock (§7.6.2): nothing is taken, and the host hears
+// of it, with and without a leftover under a stored pool name (the probe
+// waits for room too, so its gate mustn't hide the bound).
+func TestPiecesFullListAtUnlockAlarms(t *testing.T) {
+	for _, leftover := range []bool{false, true} {
+		r := rigReady(t)
+		r.m.mu.Lock()
+		ps := r.m.st.Pieces
+		for range 3 { // a write's own pass may shorten it: top up until the stored list is full
+			for len(ps.Drop) < pieceDropMax {
+				ps.Drop = append(ps.Drop, PieceDrop{Name: mustName(t), Seq: r.m.writtenSeq, At: r.m.now()})
+			}
+			r.write()
+		}
+		if leftover {
+			_, _ = r.mem.Put(context.Background(), pieceKey(r, ps.Pool[0].Name), []byte("a leftover"), "")
+		}
+		r.m.mu.Unlock()
+		r.crash()
+		alarms := 0
+		r.m.mu.Lock()
+		r.m.opt.Lifecycle = func(ev LifecycleEvent) {
+			if ev.Event == "alarm.state_unsaved" {
+				alarms++
+			}
+		}
+		r.write() // the unlock's own write
+		r.write()
+		r.m.mu.Unlock()
+		for i := range 3 {
+			if _, err := r.send(i); !errors.Is(err, errPieceNoName) {
+				t.Fatalf("leftover %v: send %d with a full list: %v, want no name", leftover, i, err)
+			}
+		}
+		if alarms != 1 {
+			t.Fatalf("leftover %v: %d alarms with the list full after the unlock, want 1", leftover, alarms)
+		}
+	}
+}
+
+// A drop whose delete always needs more than the pass's budget (a slow
+// conflict) holds back no other: the next pass starts behind it.
+func TestPiecesSlowConflictHoldsBackNoOther(t *testing.T) {
+	r, ts, clk := timeRig(t)
+	r.m.mu.Lock()
+	ps := r.m.st.Pieces
+	ctx := context.Background()
+	slow := mustName(t)
+	v0, _ := r.mem.Put(ctx, pieceKey(r, slow), []byte("old"), "")
+	_, _ = r.mem.Put(ctx, pieceKey(r, slow), []byte("moved"), v0) // its version moved: a conflict, a read, a delete
+	ps.Drop = append(ps.Drop, PieceDrop{Name: slow, Ver: v0, Seq: r.m.writtenSeq, At: clk.now()})
+	var others [][]byte
+	for range 20 {
+		name := mustName(t)
+		v, _ := r.mem.Put(ctx, pieceKey(r, name), []byte("old"), "")
+		ps.Drop = append(ps.Drop, PieceDrop{Name: name, Ver: v, Seq: r.m.writtenSeq, At: clk.now()})
+		others = append(others, name)
+	}
+	ts.mu.Lock()
+	ts.delDel, ts.getDelay = 3*time.Second, 3*time.Second // the conflict's three calls need 9 s, past the pass's 5
+	ts.mu.Unlock()
+	for range 30 {
+		r.write()
+		clk.add(time.Minute)
+	}
+	left := 0
+	for _, d := range ps.Drop {
+		for _, n := range others {
+			if string(d.Name) == string(n) {
+				left++
+			}
+		}
+	}
+	r.m.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d of %d drops left behind the slow conflict after 30 passes", left, len(others))
 	}
 }

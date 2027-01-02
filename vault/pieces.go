@@ -48,7 +48,7 @@ const (
 	// pieceRefusedTries and pieceFailGap: the ten minutes count only with
 	// this many failed tries, none more than pieceFailGap apart.
 	pieceRefusedTries = 5
-	pieceFailGap      = 3 * time.Minute
+	pieceFailGap      = 5 * time.Minute
 	// pieceFilterBits is the id filter's bits a message, and pieceHashes
 	// its hashes (§7.6.1).
 	pieceFilterBits = 10
@@ -243,19 +243,21 @@ func (m *Manager) pieceAppend(conn, id, dir string, body json.RawMessage, now ti
 		open.Closed = true // closed as it is (§7.6.4); a new open piece starts
 		open = nil
 	}
-	if !m.pc.probed {
-		return errPieceNoName // the probe goes first after each unlock (§7.6.2)
-	}
 	if (open == nil || !open.dirty) && len(ps.Drop)+m.pc.promised+pieceDropRoom >= pieceDropMax {
 		// The drop list at its bound: no change that would add to it (a
-		// piece already dirty adds nothing more) until deletes shorten it, with room kept for what else may add
-		// to it (pieceDropRoom). The host hears of it once, and again only
-		// after the list has moved.
+		// piece already dirty adds nothing more) until deletes shorten it,
+		// with room kept for what else may add to it (pieceDropRoom). The
+		// host hears of it once, and again only after the list has moved;
+		// also right after an unlock, before the probe (which waits for
+		// room too).
 		if !m.pc.bound {
 			m.pc.bound = true
 			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
 		}
 		return errPieceNoName
+	}
+	if !m.pc.probed {
+		return errPieceNoName // the probe goes first after each unlock (§7.6.2)
 	}
 	if open == nil || !open.dirty {
 		if m.usableNames(ps) < 1 || m.pc.newUsed >= PieceNewMax || m.pc.perConn[conn] >= PiecePerConn {
@@ -721,6 +723,7 @@ func (m *Manager) pieceDeletes(ctx context.Context, ps *PieceState, now time.Tim
 			}
 		}
 	}
+	prev := ""
 	for j := 0; j < n; j++ {
 		d := &ps.Drop[(first+j)%n]
 		if d.Seq == 0 || d.Seq > m.pieceListedSeq() || m.pc.deleted[string(d.Name)] {
@@ -733,8 +736,16 @@ func (m *Manager) pieceDeletes(ctx context.Context, ps *PieceState, now time.Tim
 			continue // waiting its day: no call, no count
 		}
 		if !b.more() {
+			if prev != "" {
+				// The budget is spent (by a slow call, or a conflict's
+				// three): the next pass starts behind the last entry
+				// tried, so that one that always needs more than the
+				// budget holds back no other.
+				m.pc.delAfter = prev
+			}
 			return
 		}
+		prev = string(d.Name)
 		done, err := m.deletePiece(b, d)
 		if done {
 			if m.pc.deleted == nil {
@@ -769,11 +780,16 @@ type pieceCalls struct {
 
 // more reports whether another store call may be made, and counts it.
 func (b *pieceCalls) more() bool {
-	if b.calls >= pieceDeletesPerWrite || b.ctx.Err() != nil || !b.m.now().Before(b.end) {
+	if b.spent() {
 		return false
 	}
 	b.calls++
 	return true
+}
+
+// spent reports whether the pass's budget is used up.
+func (b *pieceCalls) spent() bool {
+	return b.calls >= pieceDeletesPerWrite || b.ctx.Err() != nil || !b.m.now().Before(b.end)
 }
 
 // deletePiece deletes a dropped object at its version (a missing one

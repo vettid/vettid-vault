@@ -1595,8 +1595,8 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 	m.dirty = false
 	m.unstored = nil
 	m.stateWritten = true
-	m.piecesStored() // §7.6.2: this write's promises settled
-	m.st.loadedClean = false           // a write since the load: the store no longer says clean
+	m.piecesStored()         // §7.6.2: this write's promises settled
+	m.st.loadedClean = false // a write since the load: the store no longer says clean
 	// §3.4: step 2 follows the write that stored the pending key.
 	m.rk.stored = m.pendingMailbox()
 	// The header is behind until its write below succeeds.

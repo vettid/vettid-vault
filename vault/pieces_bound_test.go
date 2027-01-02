@@ -12,9 +12,9 @@ import (
 
 type stickyFail struct {
 	store.Store
-	mu    sync.Mutex
-	arm   bool
-	bad   map[string]bool
+	mu  sync.Mutex
+	arm bool
+	bad map[string]bool
 }
 
 func (s *stickyFail) Put(ctx context.Context, key string, data []byte, ifMatch store.Version) (store.Version, error) {

@@ -171,8 +171,8 @@ type randRun struct {
 	m      *Manager // nil while locked
 	clk    time.Time
 	next   int
-	unsent []string // appended since the last stored write
-	acked  []string // stored by a write
+	unsent []string   // appended since the last stored write
+	acked  []string   // stored by a write
 	maybe  []string   // pending at a state write whose outcome was lost or late
 	groups [][]string // the same, one group per such write: stored whole or not at all
 }

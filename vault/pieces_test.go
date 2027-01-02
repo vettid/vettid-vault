@@ -187,15 +187,15 @@ func (f *pieceFaults) Delete(ctx context.Context, key string, ifMatch store.Vers
 
 // pieceRig is a vault with pieces on for pieceTestConn, over a fault store.
 type pieceRig struct {
-	t     *testing.T
-	f     *fixture
-	mem   *store.Memory
-	fs    *pieceFaults
-	m     *Manager
+	t       *testing.T
+	f       *fixture
+	mem     *store.Memory
+	fs      *pieceFaults
+	m       *Manager
 	sent    []string // message ids appended and then stored by a write
 	maybe   []string // ids pending at a state write whose outcome was lost
 	pending []string // ids appended since the last stored write (script)
-	body  []byte
+	body    []byte
 }
 
 func newPieceRig(t *testing.T) *pieceRig {

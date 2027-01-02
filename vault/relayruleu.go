@@ -325,7 +325,7 @@ func (m *Manager) rk5(s *Session, rots []*handshake.Rotation) bool {
 	// R29-K9 is judged on them first, before the ik requirement (evidence
 	// first, as for an identity.rotate Table A ignores), whatever the
 	// update's fate.
-	known := len(rots) > 0 && handshake.KnownPrefix(parseRotations(p.Chain), rots) == len(rots)
+	known := len(rots) > 0 && handshake.KnownPrefix(p.chainRotations(), rots) == len(rots)
 	if known {
 		if !m.applyIDLinks(p, rots, ep, now) || m.rk5Stops(p, ep) {
 			return false
@@ -385,7 +385,7 @@ func (p *Peer) rotsOutcome(rots []*handshake.Rotation) (ik []byte, reason string
 	if len(rots) == 0 {
 		return p.IK, ""
 	}
-	i := handshake.KnownPrefix(parseRotations(p.Chain), rots)
+	i := handshake.KnownPrefix(p.chainRotations(), rots)
 	if i == len(rots) {
 		return p.IK, ""
 	}

@@ -115,7 +115,7 @@ func rk8IKOK(p *Peer, ik []byte, rots []*handshake.Rotation) bool {
 	if bytes.Equal(ik, p.IK) {
 		return true
 	}
-	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), rots)
+	final, _, _, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), rots)
 	return err == nil && bytes.Equal(final, ik)
 }
 

@@ -647,7 +647,7 @@ func (m *Manager) respondReconnect(pi *handshake.PendingInit, p *Peer, sender ed
 	cfg := handshake.ResponderConfig{
 		Identity: m.keys.ik, Policy: policyFor(p.Kind), PinnedSuite: p.Suite,
 		CollectSender: sender, RecordRelayKey: record, KnownInitiatorIK: p.IK,
-		KnownInitiatorChain: parseRotations(p.Chain),
+		KnownInitiatorChain: p.chainRotations(),
 		ExpectedCtx:         body.Ctx, Now: now, LinkedSender: rk8,
 		Rotations: m.ownRotationsSince(ownChain), Features: m.featuresFor(p),
 	}
@@ -783,7 +783,7 @@ func (m *Manager) refusedReconnectLinks(p *Peer, body *handshake.Init, now time.
 	if pe == nil || pe.Purpose != handshake.PurposeReconnect || len(body.Rotations) == 0 {
 		return
 	}
-	final, kem, n, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
+	final, kem, n, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), body.Rotations)
 	if err != nil || !suite.EqualPublic(final, body.From.IK) || kem == nil || body.From.KEM == nil || !kem.Equal(body.From.KEM) ||
 		n >= len(body.Rotations) {
 		return
@@ -1105,7 +1105,7 @@ func (m *Manager) handleRekeyInit(ctx context.Context, p *Peer, in *envelope.Inn
 	cfg := handshake.ResponderConfig{
 		Identity: m.keys.ik, Policy: policyFor(p.Kind), PinnedSuite: p.Suite,
 		CollectSender: sender, RecordRelayKey: m.recordRelayKey(p, sender), KnownInitiatorIK: p.IK,
-		KnownInitiatorChain: parseRotations(p.Chain), Now: now, Features: m.featuresFor(p),
+		KnownInitiatorChain: p.chainRotations(), Now: now, Features: m.featuresFor(p),
 	}
 	// S8: the vault's links since the signer of the epoch rekeyed.
 	chain := p.OwnChainAtEpoch
@@ -1291,7 +1291,7 @@ func (m *Manager) handleFin(ctx context.Context, id string, raw []byte, sender e
 	// Nor from an answer whose fresh links the backstops below refuse
 	// (rejected_ik, ik_rollback); the links already followed are not
 	// judged.
-	finFresh := finLinks[handshake.KnownPrefix(parseRotations(p.Chain), finLinks):]
+	finFresh := finLinks[handshake.KnownPrefix(p.chainRotations(), finLinks):]
 	if !p.suspended() && finRefused == "" && p.linksRefused(aw.Resp.VerifyIK, finFresh) == "" {
 		m.noteFeatures(p, fr.Inner.Features) // 0.86.0, §10.8; not an old copy's (refused below, ancestor_ik, rejected_ik)
 	}
@@ -1354,7 +1354,7 @@ func (m *Manager) responderEstablish(p *Peer, aw *AwaitingHS, fr *handshake.FinR
 		// Table B "Reached" (S8): the rekey's links, applied at hs.fin, then
 		// H5. They are worked out again against what was followed since.
 		all := parseRotations(aw.Links)
-		final, _, n, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), all)
+		final, _, n, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), all)
 		if err != nil || len(all) != len(aw.Links) || !bytes.Equal(final, aw.Signer) {
 			fr.Epoch.Destroy()
 			m.audit(now, "hs_fin_dropped", p.ID)
@@ -1474,7 +1474,7 @@ func (m *Manager) finishReconnect(p *Peer, aw *AwaitingHS, fr *handshake.FinResu
 			m.audit(now, "reconnect_refused", p.ID)
 			return
 		}
-		final, k, n, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), all)
+		final, k, n, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), all)
 		if err != nil || !suite.EqualPublic(final, pend.IK) {
 			fr.Epoch.Destroy()
 			denyIssued()
@@ -1935,7 +1935,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		res.Epoch.Destroy()
 		return ackAfterFlush
 	}
-	freshLinks := res.Resp.Rotations[handshake.KnownPrefix(parseRotations(p.Chain), res.Resp.Rotations):]
+	freshLinks := res.Resp.Rotations[handshake.KnownPrefix(p.chainRotations(), res.Resp.Rotations):]
 	// The refusal's own condition (below): fresh links are judged only for
 	// an answer from another key than the current one.
 	linksOK := suite.EqualPublic(res.ResponderIK, p.IK) || p.linksRefused(res.ResponderIK, freshLinks) == ""
@@ -2056,7 +2056,7 @@ func (m *Manager) handleResp(ctx context.Context, id string, raw []byte, sender 
 		return ackAfterFlush
 	}
 	if !suite.EqualPublic(res.ResponderIK, p.IK) {
-		known := parseRotations(p.Chain)
+		known := p.chainRotations()
 		fresh := res.Resp.Rotations[handshake.KnownPrefix(known, res.Resp.Rotations):]
 		if reason := p.linksRefused(res.ResponderIK, fresh); reason != "" {
 			// Table B: links that pass through a rejected key
@@ -2323,7 +2323,7 @@ func (m *Manager) startRekey(p *Peer, now time.Time) {
 	defer m.admitted(p)()
 	cfg := handshake.InitiatorConfig{
 		Purpose: handshake.PurposeRekey, Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.rekeyAddr(p),
-		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderRelayKey: p.Relay.PK, Current: kr.Current(),
+		ResponderIK: p.IK, KnownResponderChain: p.chainRotations(), ResponderRelayKey: p.Relay.PK, Current: kr.Current(),
 		PinnedSuite: p.Suite, Policy: policyFor(p.Kind), Now: now, Features: m.featuresFor(p),
 		Rotations: m.ownRotationsSince(p.OwnChainAtEpoch),
 	}
@@ -2430,7 +2430,7 @@ func (m *Manager) startReconnectCtx(p *Peer, ctx []byte, now time.Time) *Outgoin
 		Purpose: handshake.PurposeReconnect, Ctx: handshake.EpochCtx(epochIDOf(ctx)),
 		Identity: m.keys.ik, StaticKEM: m.keys.kem.Public(), Relay: m.ownAddr(),
 		Rotations:   m.ownRotationsSince(chain),
-		ResponderIK: p.IK, KnownResponderChain: parseRotations(p.Chain), ResponderEK: kem, ResponderRelayKey: p.Relay.PK, PinnedSuite: p.Suite,
+		ResponderIK: p.IK, KnownResponderChain: p.chainRotations(), ResponderEK: kem, ResponderRelayKey: p.Relay.PK, PinnedSuite: p.Suite,
 		Policy: policyFor(p.Kind), Now: now, Features: m.featuresFor(p),
 	}
 	cfg.RelayLinks = links

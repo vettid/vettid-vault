@@ -1756,6 +1756,7 @@ func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, [
 	rng := rand.New(rand.NewPCG(rs, 7))
 	for _, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
+		w.checkLinkMemo(a.String())
 		w.epochSnap(a.String())
 	}
 	w.quiesce()

@@ -31,7 +31,7 @@ func (m *Manager) idLinksAllowed(p *Peer, sender ed25519.PublicKey, rots []*hand
 	if !m.opt.RelayKeyRotation || p == nil || len(rots) == 0 || m.relayStateOf(p, sender) != relayEarlierAfter {
 		return true, ""
 	}
-	if handshake.KnownPrefix(parseRotations(p.Chain), rots) == len(rots) {
+	if handshake.KnownPrefix(p.chainRotations(), rots) == len(rots) {
 		return true, "" // every link already followed: nothing applied
 	}
 	return false, "superseded_relay"

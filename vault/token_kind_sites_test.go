@@ -30,10 +30,12 @@ func stretchKind(d *devFixture, kind string, life time.Duration) {
 	d.relay.mu.Lock()
 	defer d.relay.mu.Unlock()
 	d.relay.stretch = func(ttl time.Duration, q *relayauth.Quota) time.Duration {
-		if q == nil || q.Msgs == nil {
+		if q == nil || q.Msgs == nil || q.Bytes == nil {
 			return ttl
 		}
-		if kind == TokStanding && (*q.Msgs == PeerQuotaMsgs || *q.Msgs == RequestTokenQuotaMsgs) || kind == TokReconnect && *q.Msgs == handshake.ReconnectTokenQuotaMsgs {
+		// Told apart by their byte quota: since 0.102.4 a request token and a
+		// reconnect token both allow 8 messages.
+		if kind == TokStanding && (*q.Bytes == PeerQuotaBytes || *q.Bytes == RequestTokenQuotaBytes) || kind == TokReconnect && *q.Bytes == handshake.ReconnectTokenQuotaBytes {
 			return life
 		}
 		return ttl

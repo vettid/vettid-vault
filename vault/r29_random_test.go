@@ -278,6 +278,7 @@ type rpWorld struct {
 	q       [2][]rpMsg // q[s]: what waits in side s's mailbox
 	n       int
 	quota   map[string]int64 // deposits per jti under a quota
+	qbytes  map[string]int64 // payload bytes per jti under a byte quota (as the relay's chargeToken)
 	spentJ  map[string]bool  // R29RP_SPENT: the standing tokens whose quota is spent (every deposit refused)
 	rot     [2][]time.Time   // when each side rotated
 	fail    [2]int           // injected deposit failures left, by depositing side
@@ -488,7 +489,7 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 	if err != nil {
 		return nil // not a token this relay judges (an open token, a placeholder)
 	}
-	if w.md.spent && c.Quota != nil && c.Quota.Msgs != nil && *c.Quota.Msgs == handshake.ReconnectTokenQuotaMsgs {
+	if w.md.spent && c.Quota != nil && c.Quota.Bytes != nil && *c.Quota.Bytes == handshake.ReconnectTokenQuotaBytes { // by bytes: a request token allows 8 messages too
 		// A reconnect's deposit after a refused quota refresh: decision a's
 		// path reached (counted once per refusal).
 		if n := w.f.auditCount(s, "quota_refresh_refused"); n > w.qrrSeen[s] {
@@ -555,6 +556,13 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 				limit = rpStandingQuota
 			}
 		}
+		if q.Bytes != nil && w.qbytes[c.Jti]+int64(len(payload)) > *q.Bytes {
+			// The token's byte quota, as the relay enforces it
+			// (chargeToken: used bytes plus this payload over quota_bytes).
+			w.logf("relay: %d's deposit refused %s (bytes %d+%d > %d)", s, CodeQuotaExceeded, w.qbytes[c.Jti], len(payload), *q.Bytes)
+			w.refused[CodeQuotaExceeded]++
+			return &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: relayclient.QuotaToken} // the token's own quota, named as the relay names it
+		}
 		if w.quota[c.Jti] >= limit {
 			if standing {
 				// Counted apart: a reconnect token's quota_exceeded is what the
@@ -579,6 +587,7 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 			return &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: relayclient.QuotaToken}
 		}
 		w.quota[c.Jti]++
+		w.qbytes[c.Jti] += int64(len(payload))
 	}
 	return nil
 }
@@ -1737,7 +1746,7 @@ func rpNewWorld(t *testing.T, rs uint64, verbose bool, md rpModes) *rpWorld {
 	f.notesInState = true
 	f.d[0].liveDrain, f.d[1].liveDrain = false, false // the random pair's batches give their own collects (pollOf)
 	fx = f
-	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: md,
+	w := &rpWorld{t: t, f: f, quota: map[string]int64{}, qbytes: map[string]int64{}, spentJ: map[string]bool{}, refused: map[string]int{}, verbose: verbose, md: md,
 		noteBytes: map[string]string{}, noteAhead: map[string]string{},
 		ttlNote: map[string]bool{}, ttlAt: map[string][]rpDropped{}, rcvCovered: map[string]time.Time{}, sndCovered: map[string]bool{}, quotaNote: map[string]bool{}, staleNote: map[string]bool{}, fiveNote: map[string]bool{},
 		crashNote: map[string]bool{},

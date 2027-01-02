@@ -52,10 +52,22 @@ var r30NoteSeeds = []struct {
 	lost           bool // R29RP_LOSTANS
 	want           string
 }{
-	{9545559820980032774, true, true, false, ""}, {8594494249170355390, true, true, false, "residual:rapid-rotation"},
+	{9545559820980032774, true, true, false, ""},
+	// Converges since the random pair's relay counts bytes (card GC #34736):
+	// that moved its timing, at the old quota too. It was the rapid-rotation
+	// residual when bytes weren't counted.
+	{8594494249170355390, true, true, false, ""},
 	{8579791540454706926, true, true, false, ""}, {17172539816259494157, true, true, false, ""},
 	{2741807807086018555, true, true, false, ""}, {16785278149167989050, true, true, false, ""},
-	{15093282355162425551, true, true, false, "residual:rapid-rotation"}, {6650889704533313486, true, true, false, ""},
+	// Converges since 0.102.4's reconnect quota (8 messages, 768 KiB): the
+	// rapid-rotation residual at the old quota, with or without bytes counted.
+	{15093282355162425551, true, true, false, ""}, {6650889704533313486, true, true, false, ""},
+	// The rapid-rotation residual that stays at 0.102.4's quota (§3.4.1): a
+	// burst of recoveries and transfers on both sides outlasts any quota. It
+	// ends this way at the old quota too once the relay's bytes are counted,
+	// with or without Start at each unlock (it converged only when the
+	// random pair's relay didn't count bytes, a matter of timing).
+	{11599328823967656323, true, true, false, "residual:rapid-rotation"},
 	{3269441301900938, true, false, false, ""}, {16236571777707351782, true, false, false, ""},
 	// R29RP_REFRESH and R29RP_LOSTANS (the lead's re-check Low 1): a
 	// re-sealed copy known by its bytes as the relay saw it, and the

@@ -654,7 +654,7 @@ func TestTokenQuotas(t *testing.T) {
 	}
 	tok, _, _ = d.m.mintReconnect(conn, now, nil)
 	c = claims(tok)
-	if c.Quota == nil || *c.Quota.Msgs != 4 || *c.Quota.Bytes != 65536 || c.Exp.Sub(c.Iat) > 365*24*time.Hour {
+	if c.Quota == nil || *c.Quota.Msgs != 8 || *c.Quota.Bytes != 786432 || c.Exp.Sub(c.Iat) > 365*24*time.Hour {
 		t.Fatalf("reconnect token: %+v", c)
 	}
 }

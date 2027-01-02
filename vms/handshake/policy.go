@@ -39,11 +39,21 @@ func SimultaneousRekeyWinner(ourTh1, theirTh1 [32]byte) bool {
 	return bytes.Compare(ourTh1[:], theirTh1[:]) < 0
 }
 
-// Reconnect token parameters (§6.6).
+// ReconnectInitMaxBytes is room for the largest reconnect hs.init as
+// deposited: MaxRotations identity links (each with its new kem, about
+// 2 KB) in an envelope padded in 16 KiB steps, 83,076 bytes at 32 links,
+// with room to spare (§6.6, owner decision of 2027-01-02, GC #40295). With
+// relay-key links as well (relay-key rotation on) the largest may pass it
+// by one padding step; then 7 tries fit, not 8.
+const ReconnectInitMaxBytes = 96 << 10
+
+// Reconnect token parameters (§6.6): 8 messages of up to
+// ReconnectInitMaxBytes each (768 KiB), so that a reconnect restarted by
+// key changes on both sides keeps its tries, whatever the chain's length.
 const (
 	ReconnectTokenMaxLifetime = 365 * 24 * time.Hour
-	ReconnectTokenQuotaMsgs   = 4
-	ReconnectTokenQuotaBytes  = 65536
+	ReconnectTokenQuotaMsgs   = 8
+	ReconnectTokenQuotaBytes  = ReconnectTokenQuotaMsgs * ReconnectInitMaxBytes
 	ReconnectRemintBelow      = 60 * 24 * time.Hour
 	RetiredKEMRetention       = 400 * 24 * time.Hour
 )

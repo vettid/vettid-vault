@@ -60,7 +60,7 @@ func (m *Manager) mintStanding(p *Peer, now time.Time, acc []IssuedToken) (strin
 }
 
 // mintReconnect issues a reconnect token (§6.6): ≤ 365 days and the relay
-// cap, quota 4 messages / 64 KiB.
+// cap, quota 8 messages / 768 KiB (0.102.4).
 func (m *Manager) mintReconnect(p *Peer, now time.Time, acc []IssuedToken) (string, []IssuedToken, error) {
 	ttl := handshake.ReconnectTokenLifetime(time.Duration(m.limits.MaxTokenLifetimeSeconds) * time.Second)
 	quota := &relayauth.Quota{Msgs: i64(handshake.ReconnectTokenQuotaMsgs), Bytes: i64(handshake.ReconnectTokenQuotaBytes)}

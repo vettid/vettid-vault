@@ -39,12 +39,15 @@ type pieceFaults struct {
 	// puts counts the puts (pieces' and the state's); putAt, if set, is the
 	// put that gets kind's fault instead of the at-th operation.
 	puts, putAt int
-	// lostState: a state write landed with its outcome lost.
+	// lostState: a state write landed with its outcome lost (or late).
 	lostState bool
+	// lateIDs: the messages pending at the state write that is late.
+	lateIDs []string
 	// delFail fails every piece delete while set, counting them in
 	// delCalls; getFail fails every piece read.
 	delFail, getFail bool
 	delCalls         int
+	getCalls         int // the pieces' reads
 	// late holds a "late" operation: reported failed now, arriving later.
 	late    *lateOp
 	deleted map[string]bool // piece keys the vault deleted
@@ -107,9 +110,8 @@ func (f *pieceFaults) Put(ctx context.Context, key string, data []byte, ifMatch 
 			_, _ = f.Store.Put(ctx, key, []byte("someone else's object"), "")
 		}
 	case "late":
-		if strings.HasSuffix(key, "/state") {
-			return "", errors.New("pieceFaults: put failed") // a state write's late outcome is §12.3's
-		}
+		// A late state write too: reported failed now, it may land later
+		// (§12.3), before or after the vault's retry.
 		f.mu.Lock()
 		f.late = &lateOp{key: key, data: append([]byte(nil), data...), ver: ifMatch}
 		f.mu.Unlock()
@@ -137,6 +139,9 @@ func (f *pieceFaults) landLate(ctx context.Context) {
 	}
 	if _, err := f.Store.Put(ctx, op.key, op.data, op.ver); err == nil {
 		f.mu.Lock()
+		if strings.HasSuffix(op.key, "/state") {
+			f.lostState = true // the late state write landed: its messages are stored
+		}
 		if f.deleted[op.key] {
 			f.exempt[op.key] = true
 		}
@@ -187,8 +192,9 @@ type pieceRig struct {
 	mem   *store.Memory
 	fs    *pieceFaults
 	m     *Manager
-	sent  []string // message ids appended and then stored by a write
-	maybe []string // ids pending at a state write whose outcome was lost
+	sent    []string // message ids appended and then stored by a write
+	maybe   []string // ids pending at a state write whose outcome was lost
+	pending []string // ids appended since the last stored write (script)
 	body  []byte
 }
 
@@ -207,7 +213,21 @@ func newPieceRig(t *testing.T) *pieceRig {
 // the vault locks).
 func (r *pieceRig) write() bool {
 	r.m.dirty = true
-	return r.m.persist(context.Background(), false) == nil
+	r.fs.mu.Lock()
+	lost0, late0 := r.fs.lostState, r.fs.late
+	r.fs.mu.Unlock()
+	ok := r.m.persist(context.Background(), false) == nil
+	r.fs.mu.Lock()
+	defer r.fs.mu.Unlock()
+	switch {
+	case ok:
+		r.sent, r.pending = append(r.sent, r.pending...), nil // what the store took
+	case !lost0 && r.fs.lostState:
+		r.maybe, r.pending = append(r.maybe, r.pending...), nil // stored unseen; the vault zeroizes at its next write
+	case r.fs.late != late0 && r.fs.late != nil && strings.HasSuffix(r.fs.late.key, "/state"):
+		r.fs.lateIDs = append([]string(nil), r.pending...) // stored if it lands
+	}
+	return ok
 }
 
 // send appends one message to the test connection, making the writes it
@@ -252,35 +272,27 @@ func (r *pieceRig) crash() {
 // script runs the same sends and writes each time; onFault runs once, right
 // after the faulting operation's write.
 func (r *pieceRig) script(crashAtFault bool) {
-	var pending []string
 	r.m.mu.Lock()
-	r.write() // the unlock's own write: the stored pool dropped, a new one drawn
+	r.write() // the unlock's own write: the stored pool read, a new pool drawn
 	r.m.mu.Unlock()
 	for i := 0; i < 12; i++ {
 		id, err := r.send(i)
 		if err != nil {
 			continue // not taken: a real batch leaves it unacked at the relay
 		}
-		pending = append(pending, id)
+		r.pending = append(r.pending, id)
 		if i%3 == 2 {
 			r.m.mu.Lock()
-			ok := r.write()
+			r.write()
 			locked := r.m.locked || r.m.lockPending || r.m.st == nil
 			r.m.mu.Unlock()
-			if ok {
-				r.sent = append(r.sent, pending...)
-				pending = nil
-			} else if r.fs.lostState {
-				r.maybe = append(r.maybe, pending...)
-				pending = nil
-			}
 			if locked {
 				return
 			}
 		}
 		if crashAtFault && r.fs.hit && !r.fs.crashed() {
 			r.crash()
-			pending = nil                       // never acked: the relay would bring them again
+			r.pending = nil                     // never acked: the relay would bring them again
 			r.fs.landLate(context.Background()) // a late operation arrives after the crash and the unlock
 		} else if !crashAtFault && r.fs.hit && i%3 == 2 {
 			r.fs.landLate(context.Background()) // after its retry
@@ -288,16 +300,17 @@ func (r *pieceRig) script(crashAtFault bool) {
 	}
 	for try := 0; try < 3; try++ {
 		r.m.mu.Lock()
-		ok := r.write()
+		ok := r.m.st != nil && r.write()
 		r.m.mu.Unlock()
 		if ok {
-			r.sent = append(r.sent, pending...)
 			break
 		}
 	}
 	// One more write, so the drops the last write listed are deleted.
 	r.m.mu.Lock()
-	r.write()
+	if r.m.st != nil {
+		r.write()
+	}
 	r.m.mu.Unlock()
 }
 
@@ -550,12 +563,11 @@ func TestPiecesSwitchOffInReleaseBuilds(t *testing.T) {
 	}
 }
 
-// A crash after a piece was written but before the state write that would
-// name it leaves an object under a name of the stored pool. The unlock's
-// own write drops every stored pool name and draws a new pool, before any
-// piece is written: the old names are never used again, so nothing
-// conflicts, and the leftover is deleted (§7.6.2).
-func TestPiecesUnlockDropsTheStoredPool(t *testing.T) {
+// After a crash the unlock reads the stored pool (§7.6.2): a name with an
+// object left by the write that wasn't stored goes on piece_drop at the
+// object's version; a name with none stays in the pool. No old object is
+// ever named, and a healthy unlock adds nothing to piece_drop.
+func TestPiecesUnlockReadsTheStoredPool(t *testing.T) {
 	r := newPieceRig(t)
 	r.m.mu.Lock()
 	if _, err := r.m.pieces(); err != nil {
@@ -579,14 +591,15 @@ func TestPiecesUnlockDropsTheStoredPool(t *testing.T) {
 	if !r.fs.hit {
 		t.Fatalf("setup: the state write wasn't reached (ops %v)", r.fs.ops)
 	}
-	left := 0
+	left := map[string]store.Version{}
 	for _, k := range r.mem.Keys("vaults/" + r.f.vid + "/att/p") {
 		name, _ := hex.DecodeString(strings.TrimPrefix(k, "vaults/"+r.f.vid+"/att/p"))
 		if old[string(name)] {
-			left++
+			_, v, _ := r.mem.Get(context.Background(), k)
+			left[string(name)] = v
 		}
 	}
-	if left == 0 {
+	if len(left) == 0 {
 		t.Fatal("setup: no object left under a stored pool name")
 	}
 	r.crash()
@@ -597,24 +610,46 @@ func TestPiecesUnlockDropsTheStoredPool(t *testing.T) {
 		r.m.mu.Unlock()
 		t.Fatalf("append before the unlock's write: %v, want no name", err)
 	}
-	r.write() // the unlock's own write
-	dropped := map[string]bool{}
+	before := map[string]bool{} // what the stored state already listed
 	for _, d := range r.m.st.Pieces.Drop {
-		dropped[string(d.Name)] = true
+		before[string(d.Name)] = true
+	}
+	r.write() // the unlock's own write
+	dropped := map[string]store.Version{}
+	added := 0
+	for _, d := range r.m.st.Pieces.Drop {
+		if !before[string(d.Name)] {
+			dropped[string(d.Name)] = d.Ver
+			added++
+		}
+	}
+	pool := map[string]bool{}
+	for _, p := range r.m.st.Pieces.Pool {
+		pool[string(p.Name)] = true
 	}
 	for n := range old {
-		if !dropped[n] {
+		v, isLeft := left[n]
+		switch {
+		case isLeft && (dropped[n] != v || pool[n]):
 			r.m.mu.Unlock()
-			t.Fatalf("stored pool name %x not dropped by the unlock's write", n)
+			t.Fatalf("a leftover under %x: dropped at %q (want %q), in the pool %v", n, dropped[n], v, pool[n])
+		case !isLeft && (!pool[n] || dropped[n] != "" || func() bool { _, ok := dropped[n]; return ok }()):
+			r.m.mu.Unlock()
+			t.Fatalf("an empty stored pool name %x: in the pool %v, dropped %v", n, pool[n], dropped[n])
 		}
 	}
-	for _, p := range r.m.st.Pieces.Pool {
-		if old[string(p.Name)] {
+	if added != len(left) {
+		r.m.mu.Unlock()
+		t.Fatalf("the unlock dropped %d names, want the %d leftovers", added, len(left))
+	}
+	r.write() // the new pool stored; the leftovers deleted at their versions
+	r.write()
+	for n := range left {
+		if _, _, err := r.mem.Get(context.Background(), piecewire.ObjectKey(r.f.vid, []byte(n))); !errors.Is(err, store.ErrNotFound) {
 			r.m.mu.Unlock()
-			t.Fatalf("stored pool name %x kept in the new pool", p.Name)
+			t.Fatalf("leftover %x not deleted: %v", n, err)
 		}
 	}
-	r.write() // the new pool stored
 	r.m.mu.Unlock()
 	if _, err := r.send(2); err != nil {
 		t.Fatal(err)
@@ -623,8 +658,67 @@ func TestPiecesUnlockDropsTheStoredPool(t *testing.T) {
 	ok := r.write()
 	obj := r.m.st.Pieces.Conns[pieceTestConn].Pieces[0].Obj
 	r.m.mu.Unlock()
-	if !ok || old[string(obj)] {
-		t.Fatalf("after the unlock: written %v, object %x (an old pool name: %v)", ok, obj, old[string(obj)])
+	if _, was := left[string(obj)]; !ok || was {
+		t.Fatalf("after the unlock: written %v, object %x (a leftover's name: %v)", ok, obj, was)
+	}
+	// A clean lock and unlock add nothing to piece_drop.
+	r.m.mu.Lock()
+	r.write()
+	drops := len(r.m.st.Pieces.Drop)
+	r.m.mu.Unlock()
+	if err := r.m.Lock(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	m, _, err := r.f.unlock(testPIN, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.m = m
+	r.m.mu.Lock()
+	r.write()
+	got := len(r.m.st.Pieces.Drop)
+	r.m.mu.Unlock()
+	if got > drops {
+		t.Fatalf("a clean unlock added %d drops", got-drops)
+	}
+}
+
+// A put of an earlier session that lands on a kept pool name after the
+// unlock read it empty is never used: the vault's create-only put meets it,
+// finds it foreign, drops the name and takes the next (§7.6.2).
+func TestPiecesLatePutOnAKeptName(t *testing.T) {
+	r := rigReady(t)
+	r.m.mu.Lock()
+	ps := r.m.st.Pieces
+	var first []byte
+	for _, p := range ps.Pool {
+		if p.Seq != 0 && p.Seq <= r.m.writtenSeq {
+			first = p.Name
+			break
+		}
+	}
+	r.m.mu.Unlock()
+	// The late put: someone else's bytes under the name the next piece takes.
+	if _, err := r.mem.Put(context.Background(), piecewire.ObjectKey(r.f.vid, first), []byte("an earlier session's object"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.send(1); err != nil {
+		t.Fatal(err)
+	}
+	r.m.mu.Lock()
+	ok := r.write()
+	p := r.m.st.Pieces.Conns[pieceTestConn].Pieces[0]
+	dropped := false
+	for _, d := range r.m.st.Pieces.Drop {
+		dropped = dropped || bytes.Equal(d.Name, first)
+	}
+	r.m.mu.Unlock()
+	if !ok || bytes.Equal(p.Obj, first) || !dropped {
+		t.Fatalf("written %v, object %x (the late put's name %x), name dropped %v", ok, p.Obj, first, dropped)
+	}
+	got, _, _ := r.mem.Get(context.Background(), piecewire.ObjectKey(r.f.vid, first))
+	if string(got) != "an earlier session's object" {
+		t.Fatal("the late put's object was overwritten")
 	}
 }
 
@@ -706,6 +800,9 @@ func TestPiecesProbeAndRefusedForGood(t *testing.T) {
 func (f *pieceFaults) Get(ctx context.Context, key string) ([]byte, store.Version, error) {
 	f.mu.Lock()
 	gf := f.getFail
+	if strings.Contains(key, "/att/p") {
+		f.getCalls++
+	}
 	f.mu.Unlock()
 	if gf && strings.Contains(key, "/att/p") {
 		return nil, "", errors.New("pieceFaults: read failed")
@@ -729,6 +826,10 @@ func (r *pieceRig) checkStored(label string) {
 	r.fs.at = 0
 	r.fs.mu.Unlock()
 	r.fs.landLate(context.Background())
+	if r.fs.lostState && len(r.fs.lateIDs) > 0 {
+		r.maybe = append(r.maybe, r.fs.lateIDs...)
+		r.fs.lateIDs = nil
+	}
 	r.crash()
 	r.m.mu.Lock()
 	defer r.m.mu.Unlock()
@@ -779,6 +880,24 @@ func (r *pieceRig) checkStored(label string) {
 		if !slices.Contains(r.sent, id) && !maybe[id] {
 			r.t.Fatalf("%s: %s is stored but no write that stored it was seen", label, id)
 		}
+	}
+	// What the store really took: a state write that landed unseen stored
+	// all of its messages; none landed, none of them.
+	want := append([]string(nil), r.sent...)
+	for _, id := range r.maybe {
+		if !slices.Contains(want, id) {
+			want = append(want, id)
+		}
+	}
+	if !r.fs.lostState {
+		want = r.sent
+	}
+	var gotSet, wantSet []string
+	gotSet, wantSet = append(gotSet, got...), append(wantSet, want...)
+	slices.Sort(gotSet)
+	slices.Sort(wantSet)
+	if !slices.Equal(gotSet, wantSet) {
+		r.t.Fatalf("%s: stored pieces hold %v, want exactly %v (the store took the lost write: %v)", label, got, want, r.fs.lostState)
 	}
 }
 

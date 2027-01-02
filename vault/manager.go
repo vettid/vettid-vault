@@ -419,6 +419,9 @@ type Manager struct {
 	// writtenSeq is the state seq the last successful write stored: an
 	// AfterWrite volatile entry waits for it (0.101.4 §8.3).
 	writtenSeq uint64
+	// headerSeq is the state seq the last header write stored named
+	// (§7.6.2: piece drops are deleted only up to it).
+	headerSeq uint64
 	// seenPrunes counts the full prunes of seen links (pruneSeen), for
 	// the tests that check a message's links cost one, not one each.
 	seenPrunes int
@@ -1456,10 +1459,11 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		// answers from memory).
 		m.dropVolatile()
 		m.stateBehind = true
-		if !m.unsavedAlarmed && m.st != nil && !errors.Is(err, errPiecesWait) {
+		if !m.unsavedAlarmed && m.st != nil && (!errors.Is(err, errPiecesWait) || m.pieceWaitedLong()) {
 			// §7.5: the host hears of a refused write at once (a piece put
-			// that merely waits is not a refusal), once until a write is
-			// stored, whatever waited before it.
+			// that merely waits is not a refusal, until it has waited ten
+			// minutes, whatever the count of tries says, §7.6.2), once
+			// until a write is stored, whatever waited before it.
 			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
 			m.unsavedAlarmed = true
 		}
@@ -1591,7 +1595,7 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 	m.dirty = false
 	m.unstored = nil
 	m.stateWritten = true
-	m.piecesStored(ctx, m.st.StateSeq) // §7.6.2: the drops this write listed
+	m.piecesStored() // §7.6.2: this write's promises settled
 	m.st.loadedClean = false           // a write since the load: the store no longer says clean
 	// §3.4: step 2 follows the write that stored the pending key.
 	m.rk.stored = m.pendingMailbox()
@@ -1666,6 +1670,7 @@ func (m *Manager) writeHeaderWith(ctx context.Context, features bool) error {
 		return err
 	}
 	m.headerVer = v
+	m.headerSeq = m.hdr.StateSeq // §7.6.2: drops a write listed are deleted only once a header names it
 	m.storedHeaderSeq = m.hdr.HeaderSeq
 	m.storedView = viewOf(m.hdr)
 	if len(m.hdr.AppKey) > 0 {

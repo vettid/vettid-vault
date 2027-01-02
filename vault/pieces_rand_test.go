@@ -173,7 +173,8 @@ type randRun struct {
 	next   int
 	unsent []string // appended since the last stored write
 	acked  []string // stored by a write
-	maybe  []string // pending at a state write whose outcome was lost or late
+	maybe  []string   // pending at a state write whose outcome was lost or late
+	groups [][]string // the same, one group per such write: stored whole or not at all
 }
 
 func (x *randRun) fail(format string, a ...any) {
@@ -244,6 +245,9 @@ func (x *randRun) step() {
 			x.unsent = nil
 		} else if unc {
 			x.maybe = append(x.maybe, x.unsent...)
+			if len(x.unsent) > 0 {
+				x.groups = append(x.groups, append([]string(nil), x.unsent...))
+			}
 			x.unsent = nil
 		}
 		if zeroized {
@@ -282,6 +286,13 @@ func (x *randRun) step() {
 // store is named, dropped, in the pool, on its way (a pending put) or
 // §7.6.10's residual.
 func (x *randRun) checkMemory() {
+	x.m.mu.Lock()
+	if ps := x.m.st.Pieces; ps != nil && len(ps.Drop) > pieceDropMax {
+		n := len(ps.Drop)
+		x.m.mu.Unlock()
+		x.fail("piece_drop holds %d entries, past its bound %d", n, pieceDropMax)
+	}
+	x.m.mu.Unlock()
 	x.t.Helper()
 	x.m.mu.Lock()
 	defer x.m.mu.Unlock()
@@ -377,6 +388,20 @@ func (x *randRun) checkStored() {
 	for _, id := range got {
 		if !slices.Contains(x.acked, id) && !slices.Contains(x.maybe, id) {
 			x.fail("%s is stored, but no write that stored it was seen", id)
+		}
+	}
+	// What the store really took: a write stores all of its messages or
+	// none, so each uncertain write's messages are there together or not
+	// at all (those also stored by a later write are there anyway).
+	for _, g := range x.groups {
+		in := 0
+		for _, id := range g {
+			if _, ok := idx[id]; ok {
+				in++
+			}
+		}
+		if in != 0 && in != len(g) {
+			x.fail("%d of the %d messages of one uncertain state write are stored: %v of %v", in, len(g), got, g)
 		}
 	}
 	x.checkMemory()

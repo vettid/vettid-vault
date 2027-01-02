@@ -55,6 +55,10 @@ const (
 	// pieceDropMax bounds piece_drop (§7.6.2): past it no piece changes
 	// until deletes shorten it; an unlock's 16 always have room.
 	pieceDropMax = 1024
+	// pieceDropRoom is kept free on piece_drop when a change is taken: an
+	// unlock's leftovers (at most the pool), one probe, and one write's
+	// foreign objects (at most the pool).
+	pieceDropRoom = 2*PieceBurst + 1
 	// pieceConflictSpare names are kept back from new messages, for the
 	// second names a foreign object makes a piece take (§7.6.2).
 	pieceConflictSpare = 2
@@ -95,6 +99,8 @@ type PieceState struct {
 type PoolName struct {
 	Name []byte `json:"n"`
 	Seq  uint64 `json:"s"`
+	// Checked: read at this unlock and found empty (memory only).
+	Checked bool `json:"-"`
 }
 
 // PieceDrop is an object to delete. At is when the write that listed it
@@ -240,9 +246,15 @@ func (m *Manager) pieceAppend(conn, id, dir string, body json.RawMessage, now ti
 	if !m.pc.probed {
 		return errPieceNoName // the probe goes first after each unlock (§7.6.2)
 	}
-	if len(ps.Drop)+m.pc.promised+PieceBurst+1 >= pieceDropMax {
-		// The drop list at its bound: no change that would add to it
-		// until deletes shorten it, with room kept for an unlock's pool.
+	if (open == nil || !open.dirty) && len(ps.Drop)+m.pc.promised+pieceDropRoom >= pieceDropMax {
+		// The drop list at its bound: no change that would add to it (a
+		// piece already dirty adds nothing more) until deletes shorten it, with room kept for what else may add
+		// to it (pieceDropRoom). The host hears of it once, and again only
+		// after the list has moved.
+		if !m.pc.bound {
+			m.pc.bound = true
+			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
+		}
 		return errPieceNoName
 	}
 	if open == nil || !open.dirty {
@@ -309,8 +321,9 @@ func (m *Manager) pieceSummarize(ps *PieceState, p *Piece) {
 		}
 	}
 	p.IDs = pieceFilter(ps.IDsKey, p.msgs)
-	if b, err := json.Marshal(p.msgs); err == nil && len(b) > PieceTarget {
-		p.Closed = true
+	if b, err := json.Marshal(p.msgs); err == nil {
+		p.Closed = len(b) > PieceTarget || p.Closed
+		suite.Wipe(b) // a copy of the messages
 	}
 }
 
@@ -377,6 +390,13 @@ func (m *Manager) pieceRead(p *Piece) ([]PieceMsg, error) {
 				if err = json.Unmarshal(pt, &c); err == nil && c.V != pieceContentV {
 					err = errPieceUnavailable // a form this build doesn't know
 				}
+				suite.Wipe(pt) // the opened plaintext: the messages are kept as parsed
+				if err != nil {
+					for _, x := range c.Msgs {
+						suite.Wipe(x.Body)
+					}
+					c.Msgs = nil
+				}
 				msgs = c.Msgs
 			}
 		}
@@ -404,12 +424,16 @@ type pieceCycle struct {
 	newUsed   int             // of them, by new messages
 	perConn   map[string]int  // of them, per connection
 	poolDone  bool            // the unlock's own write has dropped the old pool
-	failing   time.Time       // since when puts fail
+	failing   time.Time       // since when puts fail: the start of the run's first failed try
 	probed    bool            // a put succeeded since the unlock (the probe, or a piece)
 	probeNext time.Time       // the next probe, while it fails
-	lastFail  time.Time       // the last failed put
-	fails     int             // failed puts in the run since failing
+	probeFail int             // the probe's failed tries since the unlock (its own back-off)
+	probeFill []byte          // the probe's bytes, the same at every try of one name
+	lastFail  time.Time       // the end of the last failed try
+	fails     int             // failed tries in the run since failing
 	deleted   map[string]bool // drops deleted, by name: leave the list at the next write
+	delAfter  string          // the drop a pass failed on: the next pass starts behind it
+	bound     bool            // the drop bound stopped the intake; alarmed once, until the list moves
 }
 
 // piecesBeforeWrite runs in the state write, before the state is sealed
@@ -418,20 +442,33 @@ type pieceCycle struct {
 // means the state write is not made. With m.mu held.
 func (m *Manager) piecesBeforeWrite(ctx context.Context, seq uint64) error {
 	ps := m.st.Pieces
-	if ps == nil {
+	if ps == nil || m.opt.PiecesTestConn == "" {
+		// A build without pieces writes the section back as it was loaded
+		// (an approved move, §3.3): no pool drawn, no probe, no delete.
 		return nil
 	}
 	now := m.now()
-	// The drops a stored write listed (after that write's acks, §7.6.2).
+	// The drops a stored write listed (after that write's acks, §7.6.2);
+	// those deleted leave the list in this write, whatever else it does.
 	m.pieceDeletes(ctx, ps, now)
-	// A crash, a lock or a restore (§7.6.2): every object no stored index
-	// names is under a name of the stored pool; the unlock's own write
-	// drops them all and draws a new pool, before any piece is written.
-	if !m.pc.poolDone {
-		for _, p := range ps.Pool {
-			ps.Drop = append(ps.Drop, PieceDrop{Name: p.Name, Seq: seq})
+	kept := ps.Drop[:0]
+	for _, d := range ps.Drop {
+		if !m.pc.deleted[string(d.Name)] {
+			kept = append(kept, d)
 		}
-		ps.Pool = nil
+	}
+	ps.Drop, m.pc.deleted = kept, nil
+	// A crash, a lock or a restore (§7.6.2): every object no stored index
+	// names is under a name of the stored pool. The unlock reads each of
+	// those names once: an object found there is dropped at its version; a
+	// name with none stays in the pool. A put of an earlier session that
+	// lands later can't replace anything: both are create-only, so the
+	// second fails, and this vault's then reads the object, finds it
+	// foreign and never uses the name.
+	if !m.pc.poolDone {
+		if !m.pieceUnlockCheck(ctx, ps, seq, now) {
+			return nil // a read failed or the drop list is full: tried again at the next write; nothing is written into a piece before
+		}
 		m.pc.poolDone = true
 		m.pc.promised = 0
 	} else {
@@ -455,15 +492,7 @@ func (m *Manager) piecesBeforeWrite(ctx context.Context, seq uint64) error {
 			}
 		}
 	}
-	// Done drops leave the list; the pool is refilled for this write.
-	kept := ps.Drop[:0]
-	for _, d := range ps.Drop {
-		if !m.pc.deleted[string(d.Name)] {
-			kept = append(kept, d)
-		}
-	}
-	ps.Drop, m.pc.deleted = kept, nil
-	// The per-write caps start again: this write's pieces are written (the
+	// The pool is refilled for this write. The per-write caps start again: this write's pieces are written (the
 	// pool's own count guards against drawing on names not stored).
 	m.pc.newUsed, m.pc.perConn = 0, nil
 	for len(ps.Pool) < PieceBurst {
@@ -474,6 +503,52 @@ func (m *Manager) piecesBeforeWrite(ctx context.Context, seq uint64) error {
 		ps.Pool = append(ps.Pool, PoolName{Name: n, Seq: seq})
 	}
 	return nil
+}
+
+// pieceUnlockCheck reads the stored pool's names (the unlock, §7.6.2):
+// a name with an object goes on the drop list at the object's version, a
+// name with none stays. It reports whether every name was read. Names read
+// are settled, so a later try reads only the rest; a failure stops it, and
+// so does an object found with no room on the drop list (a name with none
+// needs no room).
+func (m *Manager) pieceUnlockCheck(ctx context.Context, ps *PieceState, seq uint64, now time.Time) bool {
+	kept := ps.Pool[:0]
+	ok := true
+	for _, p := range ps.Pool {
+		if !ok || p.Checked {
+			kept = append(kept, p)
+			continue
+		}
+		if ctx.Err() != nil {
+			ok = false
+			kept = append(kept, p)
+			continue
+		}
+		start := m.now()
+		_, v, err := m.opt.Store.Get(ctx, piecewire.ObjectKey(m.st.VaultID, p.Name))
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			p.Checked = true
+			kept = append(kept, p)
+		case err != nil:
+			m.pieceFailure(start, m.now())
+			ok = false
+			kept = append(kept, p)
+		case len(ps.Drop) >= pieceDropMax:
+			ok = false // an object found, no room to list it: read again once deletes shorten the list
+			kept = append(kept, p)
+		default:
+			ps.Drop = append(ps.Drop, PieceDrop{Name: p.Name, Ver: v, Seq: seq}) // a leftover: deleted at its version
+		}
+	}
+	ps.Pool = kept
+	m.dirty = true
+	if ok {
+		for i := range ps.Pool {
+			ps.Pool[i].Checked = false // a later unlock reads them again
+		}
+	}
+	return ok
 }
 
 // takeName takes a usable name from the pool (stored by a confirmed
@@ -524,11 +599,12 @@ func (m *Manager) pieceWrite(ctx context.Context, ps *PieceState, p *Piece, seq 
 			p.pending = put
 		}
 		k := piecewire.ObjectKey(m.st.VaultID, put.name)
+		start := m.now()
 		v, err := m.opt.Store.Put(ctx, k, put.obj, "")
 		if errors.Is(err, store.ErrConflict) {
 			got, gv, gerr := m.opt.Store.Get(ctx, k)
 			if gerr != nil {
-				return m.piecePutFailed(put, gerr, now)
+				return m.piecePutFailed(gerr, start)
 			}
 			if subtle.ConstantTimeCompare(piecewire.Sum(got), put.sum) == 1 {
 				v, err = gv, nil // this write's own earlier attempt, which landed
@@ -536,62 +612,90 @@ func (m *Manager) pieceWrite(ctx context.Context, ps *PieceState, p *Piece, seq 
 				// Foreign: never overwritten, never used; its name is dropped
 				// (no version: read before its delete, a day later).
 				ps.Drop = append(ps.Drop, PieceDrop{Name: put.name, Seq: seq})
+				suite.Wipe(put.key)
 				p.pending = nil
 				continue
 			}
 		}
 		if err != nil {
-			return m.piecePutFailed(put, err, now)
+			return m.piecePutFailed(err, start)
 		}
 		if p.Obj != nil {
 			ps.Drop = append(ps.Drop, PieceDrop{Name: p.Obj, Ver: p.Ver, Seq: seq})
+			suite.Wipe(p.Key) // the replaced object's key: it is only deleted now
 		}
 		p.Obj, p.Key, p.Sum, p.Ver, p.Size = put.name, put.key, put.sum, v, put.size
 		p.pending, p.dirty = nil, false
-		m.pc.failing, m.pc.probed = time.Time{}, true
+		m.pc.probed = true
+		if !m.piecesPending() {
+			m.pc.failing = time.Time{} // the run ends once no put waits: another piece's success doesn't end it
+		}
 		return nil
 	}
 }
 
 // piecePutFailed keeps the put for a retry with the same bytes, and says
-// whether the state write waits or the puts count as refused for good.
-func (m *Manager) piecePutFailed(put *piecePut, err error, now time.Time) error {
-	m.pieceFailure(now)
-	if m.pc.probed && m.pc.fails >= pieceRefusedTries && now.Sub(m.pc.failing) >= pieceRefusedAfter {
+// whether the state write waits or the puts count as refused for good. The
+// try began at start; it ends now (a store that hangs ends it late).
+func (m *Manager) piecePutFailed(err error, start time.Time) error {
+	end := m.now()
+	m.pieceFailure(start, end)
+	if m.pc.probed && m.pc.fails >= pieceRefusedTries && end.Sub(m.pc.failing) >= pieceRefusedAfter {
 		return errPiecesRefused
 	}
 	return errPiecesWait
 }
 
-// pieceFailure counts a failed put. Puts count as refused for good only
-// when the failures go on (§7.6.2): several tries, none more than
-// pieceFailGap after the one before, over ten minutes. A gap, or a clock
-// that steps back, starts the count again.
-func (m *Manager) pieceFailure(now time.Time) {
-	if m.pc.failing.IsZero() || now.Before(m.pc.lastFail) || now.Sub(m.pc.lastFail) > pieceFailGap {
-		m.pc.failing, m.pc.fails = now, 0
+// pieceFailure counts a failed try that began at start and ended at end.
+// Puts count as refused for good only when the failures go on (§7.6.2):
+// several tries, none beginning more than pieceFailGap after the end of
+// the one before, over ten minutes from the first one's start. A gap, or a
+// clock that steps back, starts the count again; so does the end of every
+// waiting put (a success while another put still waits doesn't).
+func (m *Manager) pieceFailure(start, end time.Time) {
+	if m.pc.failing.IsZero() || start.Before(m.pc.lastFail) || start.Sub(m.pc.lastFail) > pieceFailGap {
+		m.pc.failing, m.pc.fails = start, 0
 	}
-	m.pc.lastFail = now
+	m.pc.lastFail = end
 	m.pc.fails++
 }
 
-// piecesStored runs once the state write at seq is stored: the pieces'
-// promised names are settled, and the drops that write listed are
-// deleted (§7.6.2). With m.mu held.
-func (m *Manager) piecesStored(ctx context.Context, stored uint64) {
-	m.pc.promised, m.pc.newUsed, m.pc.perConn = 0, 0, nil
-	for _, cp := range piecesConns(m.st.Pieces) {
+// piecesPending reports whether any piece's put waits for a retry.
+func (m *Manager) piecesPending() bool {
+	for _, cp := range m.st.Pieces.Conns {
 		for _, p := range cp.Pieces {
-			p.promised = false
+			if p.pending != nil {
+				return true
+			}
 		}
 	}
+	return false
 }
 
-func piecesConns(ps *PieceState) map[string]*ConnPieces {
-	if ps == nil {
-		return nil
+// pieceWaitedLong reports whether a waiting put was made pieceRefusedAfter
+// ago or more, whatever the count says (§7.6.2: the alarm). Each put keeps
+// its own time, so another piece's success doesn't reset it.
+func (m *Manager) pieceWaitedLong() bool {
+	if m.st == nil || m.st.Pieces == nil {
+		return false
 	}
-	return ps.Conns
+	for _, cp := range m.st.Pieces.Conns {
+		for _, p := range cp.Pieces {
+			if p.pending != nil && m.now().Sub(p.pending.since) >= pieceRefusedAfter {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// piecesStored runs once a state write is stored: the write's promises
+// are settled (§7.6.2; its drops are deleted by a later write's pass). A
+// piece's own promised flag is left: it is read only while this write's
+// count is above zero, and only a new promise (pieceAppend, which sets the
+// flag again) raises it. With m.mu held.
+func (m *Manager) piecesStored() {
+	m.pc.promised, m.pc.newUsed, m.pc.perConn = 0, 0, nil
 }
 
 // pieceDeletes deletes the drops that a stored write listed (§7.6.2). It
@@ -602,10 +706,24 @@ func piecesConns(ps *PieceState) map[string]*ConnPieces {
 func (m *Manager) pieceDeletes(ctx context.Context, ps *PieceState, now time.Time) {
 	ctx, cancel := context.WithTimeout(ctx, pieceDeletePass)
 	defer cancel()
-	calls := 0
-	for i := range ps.Drop {
-		d := &ps.Drop[i]
-		if d.Seq == 0 || d.Seq > m.writtenSeq || m.pc.deleted[string(d.Name)] {
+	// The store adapters don't stop a call at the context's end, so the
+	// pass looks before each call: 5 seconds and the call under way.
+	b := &pieceCalls{ctx: ctx, end: now.Add(pieceDeletePass), m: m}
+	n := len(ps.Drop)
+	first := 0
+	if m.pc.delAfter != "" {
+		// The next pass starts behind the entry the last one failed on, so
+		// one that always fails doesn't hold back the others.
+		for i := range ps.Drop {
+			if string(ps.Drop[i].Name) == m.pc.delAfter {
+				first = i + 1
+				break
+			}
+		}
+	}
+	for j := 0; j < n; j++ {
+		d := &ps.Drop[(first+j)%n]
+		if d.Seq == 0 || d.Seq > m.pieceListedSeq() || m.pc.deleted[string(d.Name)] {
 			continue
 		}
 		if d.At.IsZero() {
@@ -614,30 +732,71 @@ func (m *Manager) pieceDeletes(ctx context.Context, ps *PieceState, now time.Tim
 		if d.Ver == "" && now.Sub(d.At) < pieceNoVersionWait {
 			continue // waiting its day: no call, no count
 		}
-		if calls >= pieceDeletesPerWrite {
+		if !b.more() {
 			return
 		}
-		calls++
-		done, err := m.deletePiece(ctx, d)
+		done, err := m.deletePiece(b, d)
 		if done {
 			if m.pc.deleted == nil {
 				m.pc.deleted = map[string]bool{}
 			}
 			m.pc.deleted[string(d.Name)], m.dirty = true, true
+			m.pc.bound = false // the list moves: a later stop is told again
 		}
 		if err != nil {
-			return // a failure that isn't a conflict: the rest at a later write
+			m.pc.delAfter = string(d.Name) // a failure that isn't a conflict: the rest at a later write, from behind it
+			return
 		}
 	}
+	m.pc.delAfter = ""
+}
+
+// pieceListedSeq is the newest write whose drops may be deleted: stored,
+// and named by a stored header too, so that the vault never deletes what a
+// state one write ahead of its header listed (§7.6.2).
+func (m *Manager) pieceListedSeq() uint64 {
+	return min(m.writtenSeq, m.headerSeq)
+}
+
+// pieceCalls bounds one delete pass: pieceDeletesPerWrite store calls,
+// and pieceDeletePass of time on the vault's clock and the context's.
+type pieceCalls struct {
+	ctx   context.Context
+	end   time.Time
+	m     *Manager
+	calls int
+}
+
+// more reports whether another store call may be made, and counts it.
+func (b *pieceCalls) more() bool {
+	if b.calls >= pieceDeletesPerWrite || b.ctx.Err() != nil || !b.m.now().Before(b.end) {
+		return false
+	}
+	b.calls++
+	return true
 }
 
 // deletePiece deletes a dropped object at its version (a missing one
 // counts as deleted; one with no version, or a conflict, is read first).
-func (m *Manager) deletePiece(ctx context.Context, d *PieceDrop) (bool, error) {
+// Each store call counts towards the pass's bound; the first was counted
+// by the caller.
+func (m *Manager) deletePiece(b *pieceCalls, d *PieceDrop) (bool, error) {
+	ctx := b.ctx
 	k := piecewire.ObjectKey(m.st.VaultID, d.Name)
 	ver := d.Ver
+	first := true
+	call := func() bool {
+		if first {
+			first = false
+			return true
+		}
+		return b.more()
+	}
 	for try := 0; try < 2; try++ {
 		if ver == "" {
+			if !call() {
+				return false, nil
+			}
 			_, v, err := m.opt.Store.Get(ctx, k)
 			if errors.Is(err, store.ErrNotFound) {
 				return true, nil
@@ -646,6 +805,9 @@ func (m *Manager) deletePiece(ctx context.Context, d *PieceDrop) (bool, error) {
 				return false, err
 			}
 			ver = v
+		}
+		if !call() {
+			return false, nil
 		}
 		err := m.opt.Store.Delete(ctx, k, ver)
 		switch {
@@ -677,25 +839,63 @@ func pieceBackoff(since, now time.Time, probed bool) time.Duration {
 // pieceProbe puts a small object under a pool name (§7.6.2). On success
 // pieces may be written, and its name is dropped with its version; on a
 // failure the next probe backs off from a minute to an hour.
+//
+// The probe's name stays in the pool until a try succeeds, and every try
+// puts the same bytes under it: a try that landed unseen is found by the
+// next one (a conflict with the same bytes), and one that never does is
+// found by the next unlock's read. So a failing probe adds nothing to the
+// drop list; only a probe that succeeded puts its name there, at its
+// version.
 func (m *Manager) pieceProbe(ctx context.Context, ps *PieceState, seq uint64, now time.Time) {
-	name := m.takeName(ps)
-	if name == nil {
+	i := slices.IndexFunc(ps.Pool, func(p PoolName) bool { return p.Seq != 0 && p.Seq <= m.writtenSeq })
+	if i < 0 || len(ps.Drop) >= pieceDropMax {
 		return
 	}
+	name := ps.Pool[i].Name
 	k := piecewire.ObjectKey(m.st.VaultID, name)
-	filler, err := suite.RandomBytes(32)
+	if m.pc.probeFill == nil {
+		filler, err := suite.RandomBytes(32)
+		if err != nil {
+			return
+		}
+		m.pc.probeFill = filler
+	}
+	start := m.now()
+	v, err := m.opt.Store.Put(ctx, k, m.pc.probeFill, "")
+	if errors.Is(err, store.ErrConflict) {
+		got, gv, gerr := m.opt.Store.Get(ctx, k)
+		switch {
+		case gerr != nil:
+			err = gerr
+		case subtle.ConstantTimeCompare(got, m.pc.probeFill) == 1:
+			v, err = gv, nil // an earlier try, which landed
+		default:
+			// Foreign: the name is dropped (no version), the next try takes another.
+			ps.Pool = slices.Delete(ps.Pool, i, i+1)
+			ps.Drop = append(ps.Drop, PieceDrop{Name: name, Seq: seq})
+			m.pc.probeNext = now
+			return
+		}
+	}
 	if err != nil {
+		m.pieceFailure(start, m.now())
+		m.pc.probeFail++
+		m.pc.probeNext = now.Add(pieceProbeBackoff(m.pc.probeFail))
 		return
 	}
-	v, err := m.opt.Store.Put(ctx, k, filler, "")
-	if err != nil {
-		ps.Drop = append(ps.Drop, PieceDrop{Name: name, Seq: seq}) // whatever landed, if anything
-		m.pieceFailure(now)
-		m.pc.probeNext = now.Add(pieceBackoff(m.pc.failing, now, false))
-		return
-	}
+	ps.Pool = slices.Delete(ps.Pool, i, i+1)
 	ps.Drop = append(ps.Drop, PieceDrop{Name: name, Ver: v, Seq: seq})
-	m.pc.probed, m.pc.failing, m.pc.probeNext = true, time.Time{}, time.Time{}
+	m.pc.probed, m.pc.failing, m.pc.probeNext, m.pc.probeFill = true, time.Time{}, time.Time{}, nil
+}
+
+// pieceProbeBackoff is the probe's back-off after its n-th failed try
+// (§7.6.2): a minute, doubling to an hour.
+func pieceProbeBackoff(n int) time.Duration {
+	d := time.Minute
+	for i := 1; i < n && d < time.Hour; i++ {
+		d *= 2
+	}
+	return min(d, time.Hour)
 }
 
 // wipe clears the pieces' secrets at a lock: each object's key, the filter

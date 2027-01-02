@@ -127,9 +127,13 @@ func TestPiecesDeletePass(t *testing.T) {
 	k0 := piecewire.ObjectKey(r.f.vid, moved)
 	_, v0, _ := r.mem.Get(ctx, k0)
 	_, _ = r.mem.Put(ctx, k0, []byte("moved"), v0)
+	d0, g0 := r.fs.delCalls, r.fs.getCalls
 	r.m.pieceDeletes(ctx, ps, r.m.now())
-	if n := len(r.m.pc.deleted); n != pieceDeletesPerWrite {
-		t.Fatalf("one pass deleted %d, want %d", n, pieceDeletesPerWrite)
+	// The bound is on store calls, not entries: the conflict costs three
+	// (the delete, the read, the delete at the version read).
+	calls := r.fs.delCalls - d0 + r.fs.getCalls - g0
+	if calls != pieceDeletesPerWrite || len(r.m.pc.deleted) != pieceDeletesPerWrite-2 {
+		t.Fatalf("one pass made %d store calls and deleted %d, want %d and %d", calls, len(r.m.pc.deleted), pieceDeletesPerWrite, pieceDeletesPerWrite-2)
 	}
 	if !r.m.pc.deleted[string(moved)] {
 		t.Fatal("the moved object wasn't deleted after its conflict")
@@ -158,7 +162,7 @@ func TestPiecesDeletePass(t *testing.T) {
 	r.m.pc.deleted = nil
 	r.m.pieceDeletes(ctx, ps, r.m.now())
 	r.fs.mu.Lock()
-	calls := r.fs.delCalls - before
+	calls = r.fs.delCalls - before
 	r.fs.delFail = false
 	r.fs.mu.Unlock()
 	if calls != 1 {
@@ -220,7 +224,8 @@ func TestPiecesRefusedOnlyWhileFailuresGoOn(t *testing.T) {
 	t0 := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 	m.pc.probed = true
 	refused := func(now time.Time) bool {
-		return errors.Is(m.piecePutFailed(nil, errors.New("x"), now), errPiecesRefused)
+		m.now = func() time.Time { return now } // a try that ends as it starts
+		return errors.Is(m.piecePutFailed(errors.New("x"), now), errPiecesRefused)
 	}
 	if refused(t0) || refused(t0.Add(11*time.Minute)) {
 		t.Fatal("two failures eleven minutes apart counted as going on")
@@ -244,6 +249,18 @@ stepBack:
 	if refused(at.Add(-time.Hour)) {
 		t.Fatal("a clock that stepped back kept the count")
 	}
+	// The count starts again at the step back: failures going on from
+	// there are refused after ten minutes of their own.
+	back := at.Add(-time.Hour)
+	for i := 1; i <= 12; i++ {
+		if refused(back.Add(time.Duration(i) * time.Minute)) {
+			if i < 10 {
+				t.Fatalf("refused %d minutes after the step back", i)
+			}
+			return
+		}
+	}
+	t.Fatal("failures going on after a step back weren't refused after ten minutes")
 }
 
 // A name with no version waits its day from the stored write that listed
@@ -329,13 +346,8 @@ func TestPiecesStateRefusedWithTheSwitchOff(t *testing.T) {
 	r.m.mu.Unlock()
 	r.m.Crash()
 	r.f.opts.PiecesTestConn = ""
-	if m, _, err := r.f.unlock(testPIN, 0, 0); err == nil {
-		m.mu.Lock()
-		unreadable := m.requiredUnreadable
-		m.mu.Unlock()
-		if !unreadable {
-			t.Fatal("a build without pieces opened a state that has them")
-		}
+	if m, _, err := r.f.unlock(testPIN, 0, 0); m != nil || !errors.Is(err, ErrStateUnreadable) {
+		t.Fatalf("a build without pieces: %v, want the unlock refused %v", err, ErrStateUnreadable)
 	}
 }
 

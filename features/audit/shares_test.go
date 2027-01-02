@@ -219,7 +219,7 @@ func TestShareReplayMatchesLive(t *testing.T) {
 			if err := g.Load(raw); err != nil {
 				t.Fatal(err)
 			}
-			if fmt.Sprint(f.sh.bySender, f.sh.all, f.sh.heldDay, f.sh.fullDay) != fmt.Sprint(g.sh.bySender, g.sh.all, g.sh.heldDay, g.sh.fullDay) {
+			if fmt.Sprint(f.sh.bySender, f.sh.lines, f.sh.all, f.sh.heldDay, f.sh.fullDay) != fmt.Sprint(g.sh.bySender, g.sh.lines, g.sh.all, g.sh.heldDay, g.sh.fullDay) {
 				t.Fatalf("seed %d, step %d: live %v %d %v %q, rebuilt %v %d %v %q", seed, i,
 					f.sh.bySender, f.sh.all, f.sh.heldDay, f.sh.fullDay, g.sh.bySender, g.sh.all, g.sh.heldDay, g.sh.fullDay)
 			}
@@ -405,13 +405,13 @@ func TestShareOneSenderOverTwoYears(t *testing.T) {
 		}
 	}
 	by, _, all := countDrops(f)
-	if by["c:c1"] > SenderPerKind+731 {
-		t.Fatalf("c1 has %d drop entries, want at most about %d", by["c:c1"], SenderPerKind+731)
+	if by["c:c1"] > 400+731 {
+		t.Fatalf("c1 has %d drop entries, want at most about %d", by["c:c1"], 400+731)
 	}
 	if all >= AllDrops {
 		t.Fatalf("one sender filled the quarter (%d)", all)
 	}
-	if by["c:c1"] < SenderPerKind+680 {
+	if by["c:c1"] < 400+680 {
 		t.Fatalf("c1 has %d drop entries: the daily line for all kinds went missing", by["c:c1"])
 	}
 }
@@ -486,5 +486,74 @@ func TestShareYesterdayKept(t *testing.T) {
 	rec(f, h, late.Add(5*time.Minute), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true}) // set back: Oct 1
 	if len(f.Entries()) != n {
 		t.Fatal("a second line for Oct 1 after the clock went back")
+	}
+}
+
+// After a jump ahead and back, several refused messages the same day give
+// one line, not one each: the day stored is the new one.
+func TestShareOneLineAfterJumpAndBack(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops+1, t0)
+	rec(f, h, at.Add(30*24*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	n := len(f.Entries())
+	next := t0.Add(24 * time.Hour)
+	for i := 0; i < 5; i++ {
+		rec(f, h, next.Add(time.Duration(i)*time.Minute), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	}
+	if got := len(f.Entries()) - n; got != 1 {
+		t.Fatalf("%d lines the day after the clock came back, want 1", got)
+	}
+}
+
+// At exactly 400 the line is stored under the key it was judged by, even
+// when the append cuts one of the sender's own lines at the front: one line
+// a day, not one per message.
+func TestShareAtFourHundred(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	put := func(e *Entry, line bool) {
+		e.Seq = f.st.Seq + 1
+		e.ID = fmt.Sprintf("e%d", e.Seq)
+		prev := f.st.Head
+		if len(prev) == 0 {
+			prev = make([]byte, 32)
+		}
+		e.Prev, e.Hash = prev, Hash(prev, e)
+		f.st.Seq, f.st.Head = e.Seq, e.Hash
+		f.st.Entries = append(f.st.Entries, e)
+		if line {
+			f.st.Lines = append(f.st.Lines, LineMark{Seq: e.Seq})
+		}
+	}
+	at := t0
+	for i := 0; i < SenderDrops; i++ { // c1's 200 lines at the front, from earlier days
+		put(&Entry{At: at.Add(time.Duration(i) * time.Minute), Kind: heldKind, ConnectionID: "c1", Ref: fmt.Sprintf("drop.k%03d", i)}, true)
+	}
+	at = at.Add(24 * time.Hour)
+	for i := 0; i < SenderDrops; i++ { // then its 200 rows
+		put(&Entry{At: at.Add(time.Duration(i) * time.Minute), Kind: "drop.rate_limited", ConnectionID: "c1"}, false)
+	}
+	for len(f.st.Entries) < MaxEntries {
+		put(&Entry{At: at.Add(5 * time.Hour), Kind: "item.viewed", DeviceID: "app1"}, false)
+	}
+	raw, _ := f.Save()
+	g := New()
+	if err := g.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	if g.sh.bySender["c:c1"] != SenderDrops || g.sh.lines["c:c1"] != SenderDrops {
+		t.Fatalf("setup: c1 at %d rows and %d lines", g.sh.bySender["c:c1"], g.sh.lines["c:c1"])
+	}
+	d1 := at.Add(48 * time.Hour)
+	for i := 0; i < 30; i++ { // each append cuts one of c1's lines at the front
+		rec(g, h, d1.Add(time.Duration(i)*time.Second), vault.Activity{Kind: fmt.Sprintf("drop.x%02d", i), ConnectionID: "c1", Audit: true})
+	}
+	got := 0
+	for _, e := range g.Entries() {
+		if e.Kind == heldKind && e.ConnectionID == "c1" && !e.At.Before(d1) {
+			got++
+		}
+	}
+	if got != 1 {
+		t.Fatalf("%d lines for c1 that day at the 400, want 1", got)
 	}
 }

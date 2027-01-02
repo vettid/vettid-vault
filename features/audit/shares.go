@@ -52,6 +52,7 @@ type shares struct {
 	all      int
 	class    map[uint64]rowClass
 	heldDay  map[string]string // sender|held kind → the UTC day of its last daily line
+	nextKey  string            // the key admit chose for the held line add stores next
 	fullDay  string            // the UTC day of the last full line
 }
 
@@ -127,6 +128,7 @@ func (s *shares) admit(a vault.Activity, now time.Time) (vault.Activity, rowClas
 		if written(s.heldDay[hk], d) {
 			return a, rowNone, false
 		}
+		s.nextKey = hk // stored under the key it was judged by, whatever append cuts
 		return vault.Activity{Kind: heldKind, ConnectionID: a.ConnectionID, DeviceID: a.DeviceID, Ref: kind, Audit: true}, rowHeldLine, true
 	}
 	return a, rowCounted, true
@@ -145,10 +147,14 @@ func (s *shares) add(e *Entry, c rowClass) {
 		s.all++
 	case rowHeldLine:
 		s.all++
-		k := heldKey(key, e.Ref)
-		if s.bySender[key]+s.lines[key] >= SenderPerKind {
-			k = heldKey(key, allKinds)
+		k := s.nextKey
+		if k == "" { // replayed at load: judged by the counts as they are
+			k = heldKey(key, e.Ref)
+			if s.bySender[key]+s.lines[key] >= SenderPerKind {
+				k = heldKey(key, allKinds)
+			}
 		}
+		s.nextKey = ""
 		s.lines[key]++
 		d := day(e.At)
 		s.trimDays(d)

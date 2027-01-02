@@ -429,7 +429,7 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 	r, ep := m.st.Requests[id], m.reqEpochs[id]
 	in, err := ep.Open(env)
 	if err != nil {
-		m.audit(now, "decrypt_failed", "")
+		m.auditPeer(now, "decrypt_failed", r.Peer.ID, "", r.Peer.Kind == KindConnection)
 		return ackAfterFlush
 	}
 	defer wipeInner(in)
@@ -438,7 +438,7 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 	}
 	if r.Peer.Kind == KindConnection && in.Type == connectionApprovedType && in.Re == "" {
 		if err := in.CheckTime(now, true); err != nil {
-			m.audit(now, "stale_or_future", "")
+			m.auditPeer(now, "stale_or_future", r.Peer.ID, "", r.Peer.Kind == KindConnection)
 			return ackAfterFlush
 		}
 		m.peerApproved(r, in, now)
@@ -447,7 +447,7 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 	if r.Peer.Kind == KindConnection && in.Type == connectionDeclinedType && in.Re == "" {
 		// Whether or not our member approved (§6.4, 0.10.5).
 		if err := in.CheckTime(now, true); err != nil {
-			m.audit(now, "stale_or_future", "")
+			m.auditPeer(now, "stale_or_future", r.Peer.ID, "", r.Peer.Kind == KindConnection)
 			return ackAfterFlush
 		}
 		m.peerDeclined(r, now)
@@ -462,7 +462,7 @@ func (m *Manager) handleRequestMessage(id string, env *envelope.Envelope, now ti
 		}
 		return openApproved
 	}
-	m.audit(now, "unapproved_peer", "")
+	m.auditPeer(now, "unapproved_peer", r.Peer.ID, "", r.Peer.Kind == KindConnection)
 	return ackAfterFlush
 }
 

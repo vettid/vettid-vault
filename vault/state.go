@@ -180,6 +180,10 @@ type State struct {
 	// 0.32.0, release A); nil until the first attachment.
 	Attach *AttachState `json:"attach,omitempty"`
 
+	// Pieces is the conversation pieces' index (VAULT-MESSAGING 0.102
+	// §7.6.1, card GC #39889); nil unless Options.PiecesTestConn is set.
+	Pieces *PieceState `json:"pieces,omitempty"`
+
 	// Release R (§11.14.11): the counter's attempts the vault has recorded
 	// in the audit log ("<generation>/<n>" → "success" | "not_success"),
 	// the used count audited per generation, the generation of the last

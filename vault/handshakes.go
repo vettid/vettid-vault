@@ -141,49 +141,56 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 			return ackAfterFlush
 		}
 	}
+	// Past here p, if any, is a contact that may be made afresh (stale, or
+	// suspended on fork evidence): its refusals count in its own share of
+	// History (§10.9).
+	who := ""
+	if p != nil {
+		who = p.ID
+	}
 	if body.Purpose == handshake.PurposeConnection && m.blockedIdentity(body.From.IK, sender) {
-		m.audit(now, "blocked", "") // §7.4: a block entry refuses the identity in any later handshake
+		m.audit(now, "blocked", who) // §7.4: a block entry refuses the identity in any later handshake
 		return ackAfterFlush
 	}
 	// §6.7: a re-paired device MUST use a new relay key; a relay key whose
 	// sub we denylisted (unlinked device, removed connection) is refused.
 	if m.subDenied(sender) {
-		m.audit(now, "hs_init_from_revoked_key", "")
+		m.audit(now, "hs_init_from_revoked_key", who)
 		return ackAfterFlush
 	}
 	inv := m.st.Invites[body.Ctx]
 	if inv == nil || inv.Used || !now.Before(inv.Exp) || inv.Kind != string(body.Purpose) {
-		m.audit(now, "invite_invalid", "")
+		m.audit(now, "invite_invalid", who)
 		return ackAfterFlush // single use; expired, used or revoked invites are rejected (§6.4)
 	}
 	if inv.IntroIK != nil && !suite.EqualPublic(body.From.IK, inv.IntroIK) {
 		// §10.15: an introduction's invitation is for one identity only;
 		// it stays usable by that one.
-		m.audit(now, "intro_mismatch", "")
+		m.audit(now, "intro_mismatch", who)
 		return ackAfterFlush
 	}
 	if inv.Kind == KindApp && inv.EnrollIK == nil && !inv.Transfer {
 		// One app per vault (§6.7, 0.9.0): only enrollment, recovery and a
 		// direct transfer bring an app.
-		m.audit(now, "one_app", "")
+		m.audit(now, "one_app", who)
 		return ackAfterFlush
 	}
 	if inv.EnrollIK != nil {
 		// The first app (§11.3): its identity was bound at enrollment.
 		if !suite.EqualPublic(body.From.IK, inv.EnrollIK) || !suite.EqualPublic(sender, inv.EnrollRelayPK) {
-			m.audit(now, "enroll_identity_mismatch", "")
+			m.audit(now, "enroll_identity_mismatch", who)
 			return ackAfterFlush
 		}
 	}
 	// §6.2 (0.15.0): api_key is REQUIRED in a transfer's hs.init (its
 	// absence drops it like a failed attestation) and absent otherwise.
 	if inv.Transfer && body.APIKey == nil {
-		m.audit(now, "transfer_api_key_missing", "")
+		m.audit(now, "transfer_api_key_missing", who)
 		m.record(Activity{Kind: "device.transfer.attestation_failed", Ref: inv.ID, Audit: true}, now)
 		return ackAfterFlush
 	}
 	if !inv.Transfer && body.APIKey != nil {
-		m.audit(now, "api_key_unexpected", "")
+		m.audit(now, "api_key_unexpected", who)
 		return ackAfterFlush
 	}
 	var binding json.RawMessage
@@ -197,11 +204,11 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		da := body.DeviceAttest
 		ch, cerr := altchan.DevattChallenge(pi.Inner().ID, "", envelope.FormatTS(pi.Inner().TS))
 		if da == nil || cerr != nil {
-			m.audit(now, "pairing_attestation_missing", "")
+			m.audit(now, "pairing_attestation_missing", who)
 			return ackAfterFlush
 		}
 		if binding, err = m.opt.DeviceAttest(da, ch, now); err != nil {
-			m.audit(now, "pairing_attestation_failed", "")
+			m.audit(now, "pairing_attestation_failed", who)
 			if inv.Transfer {
 				m.record(Activity{Kind: "device.transfer.attestation_failed", Ref: inv.ID, Audit: true}, now)
 			}
@@ -220,17 +227,17 @@ func (m *Manager) handleInit(ctx context.Context, raw []byte, sender ed25519.Pub
 		// as no names are.)
 		// §6.2 (0.18.0): a vault's connection hs.init carries the
 		// account's first and last name.
-		m.audit(now, "profile_malformed", "")
+		m.audit(now, "profile_malformed", who)
 		return ackAfterFlush
 	}
 	if inv.Kind == KindConnection && m.countRequests(ReqIn) >= MaxRequests {
-		m.audit(now, "request_limit", "") // §10.4: at most MaxRequests (128) incoming requests; the invitation stays unused
+		m.audit(now, "request_limit", who) // §10.4: at most MaxRequests (128) incoming requests; the invitation stays unused
 		return ackAfterFlush
 	}
 	if inv.Kind == KindConnection && !m.roomForContact() {
 		// §7.5: the room went between the invitation and its use. Not
 		// answered; the invitation stays unused, and the member is told.
-		m.audit(now, "connection_refused_storage", "")
+		m.audit(now, "connection_refused_storage", who)
 		m.record(Activity{Kind: "storage.connection_refused", Ref: "vault", Feed: true}, now)
 		return ackAfterFlush
 	}

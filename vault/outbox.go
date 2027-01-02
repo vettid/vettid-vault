@@ -1182,22 +1182,30 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		e.Done = true
 	case CodeQuotaExceeded:
 		// §3.4.1 "The reconnect bound": a relay refusing a reconnect's
-		// hs.init with quota_exceeded (the reconnect token's quota) makes
-		// the connection stale, whatever started the reconnect. (A
-		// reconnect's hs.init carries its own token and no peer id.)
-		for _, sortedK := range sortedKeys(m.st.Outgoing) {
-			og, sortedOK := m.st.Outgoing[sortedK]
-			if !sortedOK {
-				continue // removed earlier in this loop
-			}
-			if og.InitOutbox == e.ID && og.New == nil && og.Purpose == handshake.PurposeReconnect {
-				if op := m.peer(og.PeerID); op != nil {
-					m.markStale(op, now)
+		// hs.init for the reconnect token's own quota (`quota` = `token`,
+		// RELAY-PROTOCOL §7.1) makes the connection stale, whatever started
+		// the reconnect. (A reconnect's hs.init carries its own token and no
+		// peer id.) A refusal that names no quota is read as the token's,
+		// as §8.6 reads it the first time (a reconnect token never gets a
+		// fresh one). Another quota (the mailbox's, filled by anyone who may
+		// deposit there) is no proof the token is spent: the hs.init is
+		// tried again with the back-off below, and the reconnect bound's
+		// other rules decide.
+		if q := RelayQuota(err); q == relayclient.QuotaToken || q == "" {
+			for _, sortedK := range sortedKeys(m.st.Outgoing) {
+				og, sortedOK := m.st.Outgoing[sortedK]
+				if !sortedOK {
+					continue // removed earlier in this loop
 				}
-				e.Done = true
-				return err
+				if og.InitOutbox == e.ID && og.New == nil && og.Purpose == handshake.PurposeReconnect {
+					if op := m.peer(og.PeerID); op != nil {
+						m.markStale(op, now)
+					}
+					e.Done = true
+					return err
+				}
 			}
-		}
+		} // not the token's own quota: retried below
 		if p != nil && e.Token == "" && p.Kind == KindConnection && m.tokenQuota(err, e, p) {
 			tag := tokenTag(p.Standing.Token)
 			if e.QuotaRefresh {

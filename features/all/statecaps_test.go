@@ -9,6 +9,7 @@ import (
 
 	"github.com/vettid/vettid-vault/features/actions"
 	"github.com/vettid/vettid-vault/features/all"
+	"github.com/vettid/vettid-vault/features/audit"
 	"github.com/vettid/vettid-vault/features/calls"
 	"github.com/vettid/vettid-vault/features/connauth"
 	"github.com/vettid/vettid-vault/features/credential"
@@ -262,7 +263,19 @@ func capAudit(int) json.RawMessage {
 			"prev": h, "hash": h,
 		})
 	}
-	b, _ := json.Marshal(map[string]any{"seq": uint64(9007199254740991), "head": h, "entries": es})
+	// The drop shares (§10.9, shares.go): a mark for each daily line kept in
+	// the log (the quarter's 2,500 and 731 shared ones at most) and a day
+	// for each held sender's kind (at most one a held line, so 2,500).
+	lines := make([]map[string]any, 0, audit.AllDrops+731)
+	for i := 0; i < audit.AllDrops+731; i++ {
+		lines = append(lines, map[string]any{"s": uint64(9007199254740991 - i), "f": true})
+	}
+	days := make(map[string]string, audit.AllDrops)
+	for i := 0; i < audit.AllDrops; i++ {
+		days["c:"+ulid(i)+"|"+safe(64)[:60]+fmt.Sprint(i)] = "2026-12-31"
+	}
+	b, _ := json.Marshal(map[string]any{"seq": uint64(9007199254740991), "head": h, "entries": es,
+		"lines": lines, "line_days": days, "full_day": "2026-12-31"})
 	return b
 }
 

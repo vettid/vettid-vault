@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +91,7 @@ type Feature struct {
 	st    state
 	drops map[string]*dropWindow // memory only
 	sh    shares                 // the drop rows' shares, memory only, built from the rows
+	swept time.Time              // when finished drop windows were last evicted
 	items ItemNames
 	cred  Credential
 	// exportMax overrides ExportMax (tests); 0 means ExportMax.
@@ -145,6 +147,11 @@ func (f *Feature) Load(data json.RawMessage) error {
 	if err := json.Unmarshal(data, &st); err != nil {
 		return err
 	}
+	for _, e := range st.Entries {
+		if e == nil {
+			return errors.New("audit: a null entry in the stored log")
+		}
+	}
 	f.st = st
 	f.sh = replay(st.Entries, st.Lines)
 	f.sh.heldDay, f.sh.fullDay = map[string]string{}, st.FullDay
@@ -189,6 +196,17 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 	defer f.mu.Unlock()
 	now := s.Now().UTC().Truncate(time.Millisecond)
 	if strings.HasPrefix(a.Kind, "drop.") {
+		// Entries past their retention leave first, so the shares below
+		// judge the log as it will be (§10.9).
+		f.prune(now, Retention)
+		if now.Sub(f.swept) >= time.Hour {
+			for k, w := range f.drops {
+				if now.Sub(w.start) >= time.Hour {
+					delete(f.drops, k) // a finished window
+				}
+			}
+			f.swept = now
+		}
 		key := a.Kind + "|" + a.ConnectionID + "|" + a.DeviceID
 		w := f.drops[key]
 		if w == nil || now.Sub(w.start) >= time.Hour {

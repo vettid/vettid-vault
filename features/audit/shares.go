@@ -43,7 +43,7 @@ type shares struct {
 	bySender map[string]int
 	all      int
 	class    map[uint64]rowClass
-	heldDay  map[string]string // sender → the UTC day of its last daily line
+	heldDay  map[string]string // sender|held kind → the UTC day of its last daily line
 	fullDay  string            // the UTC day of the last full line
 }
 
@@ -65,29 +65,40 @@ func senderKey(conn, dev string) string {
 
 func day(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
+// heldKey is a daily line's key: its sender and the held kind, so that
+// each kind a held sender sends leaves a trace each day.
+func heldKey(sender, kind string) string { return sender + "|" + kind }
+
+// trimDays forgets the days before d: only the current day's lines are
+// compared with (a clock that steps back keeps the later ones).
+func (s *shares) trimDays(d string) {
+	for k, v := range s.heldDay {
+		if v < d {
+			delete(s.heldDay, k)
+		}
+	}
+}
+
 // admit decides a new drop row (the caller holds f.mu): counted; held,
 // with the daily line to write instead if one is due; or held silently.
 // It returns the activity to append, or ok false.
 func (s *shares) admit(a vault.Activity, now time.Time) (vault.Activity, rowClass, bool) {
 	key := senderKey(a.ConnectionID, a.DeviceID)
 	d := day(now)
+	s.trimDays(d)
+	kind := a.Kind
+	if kind == heldKind {
+		kind = a.Ref
+	}
 	switch {
 	case s.all >= AllDrops:
-		if s.fullDay == d {
+		if d <= s.fullDay { // never again the same day, nor a day the clock stepped back to
 			return a, rowNone, false
-		}
-		kind := a.Kind
-		if kind == heldKind {
-			kind = a.Ref
 		}
 		return vault.Activity{Kind: heldKind, Ref: kind, Audit: true}, rowFullLine, true
 	case s.bySender[key] >= SenderDrops:
-		if s.heldDay[key] == d {
+		if d <= s.heldDay[heldKey(key, kind)] {
 			return a, rowNone, false
-		}
-		kind := a.Kind
-		if kind == heldKind {
-			kind = a.Ref
 		}
 		return vault.Activity{Kind: heldKind, ConnectionID: a.ConnectionID, DeviceID: a.DeviceID, Ref: kind, Audit: true}, rowHeldLine, true
 	}
@@ -108,14 +119,14 @@ func (s *shares) add(e *Entry, c rowClass) {
 	case rowHeldLine:
 		s.all++
 		d := day(e.At)
-		for k, v := range s.heldDay {
-			if v != d {
-				delete(s.heldDay, k) // only the current day's are needed
-			}
+		s.trimDays(d)
+		if k := heldKey(key, e.Ref); d > s.heldDay[k] {
+			s.heldDay[k] = d
 		}
-		s.heldDay[key] = d
 	case rowFullLine:
-		s.fullDay = day(e.At)
+		if d := day(e.At); d > s.fullDay {
+			s.fullDay = d
+		}
 	}
 }
 

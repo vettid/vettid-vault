@@ -1055,12 +1055,18 @@ func (m *Manager) handleMessage(ctx context.Context, msg Message, now time.Time)
 		m.audit(now, "bad_sender", "")
 		return ackAfterFlush
 	}
+	// The sender first: a known one's refusals count in its own share of the
+	// audit log (§10.9), not the shared one of senders that can't be told.
+	p := m.peerByRelayKey(sender)
 	env, err := envelope.Parse(msg.Payload)
 	if err != nil {
-		m.audit(now, "bad_envelope", "")
+		who := ""
+		if p != nil {
+			who = p.ID
+		}
+		m.audit(now, "bad_envelope", who)
 		return ackAfterFlush
 	}
-	p := m.peerByRelayKey(sender)
 	if _, marked := m.st.SeenMsgIDs[msg.MsgID]; marked && p != nil && p.Kind != KindConnection {
 		// §7.5: a device's or an agent's relay mark stays only with an
 		// inner mark of the message (whatever path it took: an early

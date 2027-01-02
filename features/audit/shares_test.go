@@ -67,10 +67,10 @@ func TestShareOneSenderFlood(t *testing.T) {
 	if n := by["c:c1"] - held["c:c1"]; n != SenderDrops {
 		t.Fatalf("c1 keeps %d counted drop rows, want %d", n, SenderDrops)
 	}
-	// Held from its first hour (Oct 2, 12:00 UTC) to Oct 5, 12:01: a line on
-	// each of four UTC days.
-	if held["c:c1"] != 4 {
-		t.Fatalf("c1 has %d daily lines over four UTC days, want 4", held["c:c1"])
+	// Held from its first hour (Oct 2, 12:00 UTC) to Oct 5, 12:01: a line for
+	// each of its four held kinds on each of four UTC days.
+	if want := 4 * len(floodKinds); held["c:c1"] != want {
+		t.Fatalf("c1 has %d daily lines over four UTC days, want %d", held["c:c1"], want)
 	}
 	if by["c:c2"] != 1 {
 		t.Fatalf("c2's drop row: %d, want it written", by["c:c2"])
@@ -123,8 +123,8 @@ func TestShareRestartWhileHeld(t *testing.T) {
 		t.Fatalf("daily lines %d before the restart, %d after, the same day", held["c:c1"], held2["c:c1"])
 	}
 	flood(g, h, "c1", t0.Add(25*time.Hour), time.Hour)
-	if _, held3, _ := countDrops(g); held3["c:c1"] != held["c:c1"]+1 {
-		t.Fatalf("daily lines %d the next day, want %d", held3["c:c1"], held["c:c1"]+1)
+	if _, held3, _ := countDrops(g); held3["c:c1"] != held["c:c1"]+len(floodKinds) {
+		t.Fatalf("daily lines %d the next day, want %d (one per held kind)", held3["c:c1"], held["c:c1"]+len(floodKinds))
 	}
 }
 
@@ -228,5 +228,166 @@ func TestShareReplayMatchesLive(t *testing.T) {
 			t.Fatalf("seed %d: the log never filled (%d entries): no cut was tried", seed, len(f.Entries()))
 		}
 		checkChain(t, f.Entries())
+	}
+}
+
+// sendSpread has conn send n refused messages of one kind, one every 61 s
+// (inside the hourly bound), from at; it returns the time after the last.
+func sendSpread(f *Feature, h *featuretest.Host, conn, dev, kind string, n int, at time.Time) time.Time {
+	for i := 0; i < n; i++ {
+		rec(f, h, at, vault.Activity{Kind: kind, ConnectionID: conn, DeviceID: dev, Audit: true})
+		at = at.Add(61 * time.Second)
+	}
+	return at
+}
+
+func lastEntry(f *Feature) Entry { es := f.Entries(); return es[len(es)-1] }
+
+// Exactly 200 rows are kept for a sender; the 201st is held with one line
+// naming the held kind, and the 202nd the same day leaves nothing.
+func TestShareExactlyTwoHundred(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops, t0)
+	if by, held, _ := countDrops(f); by["c:c1"] != SenderDrops || held["c:c1"] != 0 {
+		t.Fatalf("after 200: %d rows, %d lines", by["c:c1"], held["c:c1"])
+	}
+	rec(f, h, at, vault.Activity{Kind: "drop.stale_or_future", ConnectionID: "c1", Audit: true})
+	if e := lastEntry(f); e.Kind != heldKind || e.Ref != "drop.stale_or_future" || e.ConnectionID != "c1" {
+		t.Fatalf("the 201st: %+v, want a daily line for c1 naming drop.stale_or_future", e)
+	}
+	n := len(f.Entries())
+	rec(f, h, at.Add(time.Minute), vault.Activity{Kind: "drop.stale_or_future", ConnectionID: "c1", Audit: true})
+	if len(f.Entries()) != n {
+		t.Fatal("a second line for the same kind the same day")
+	}
+	rec(f, h, at.Add(2*time.Minute), vault.Activity{Kind: "drop.peer_key", ConnectionID: "c1", Audit: true})
+	if e := lastEntry(f); e.Kind != heldKind || e.Ref != "drop.peer_key" {
+		t.Fatalf("another held kind: %+v, want its own line", e)
+	}
+	if got := f.sh.bySender["c:c1"]; got != SenderDrops {
+		t.Fatalf("c1 counts %d, want %d: daily lines are outside its share", got, SenderDrops)
+	}
+}
+
+// Exactly 2,500 rows for all senders together; the 2,501st gives one shared
+// line with no sender, outside the quarter; a held sender's line before the
+// quarter filled counts in it.
+func TestShareExactlyTheQuarter(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := t0
+	// c00 is held first: its line is inside the quarter.
+	at = sendSpread(f, h, "c00", "", "drop.rate_limited", SenderDrops+1, at)
+	if f.sh.all != SenderDrops+1 {
+		t.Fatalf("all %d, want %d (c00's line counts in the quarter)", f.sh.all, SenderDrops+1)
+	}
+	for i := 1; f.sh.all < AllDrops; i++ {
+		n := min(SenderDrops, AllDrops-f.sh.all)
+		at = sendSpread(f, h, fmt.Sprintf("c%02d", i), "", "drop.rate_limited", n, at)
+	}
+	if f.sh.all != AllDrops {
+		t.Fatalf("all %d, want exactly %d", f.sh.all, AllDrops)
+	}
+	rec(f, h, at, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c99", Audit: true})
+	if e := lastEntry(f); e.Kind != heldKind || e.ConnectionID != "" || e.DeviceID != "" || e.Ref != "drop.rate_limited" {
+		t.Fatalf("the 2,501st: %+v, want one shared line naming the held kind", e)
+	}
+	if f.sh.all != AllDrops {
+		t.Fatalf("all %d after the shared line, want %d: it is outside the quarter", f.sh.all, AllDrops)
+	}
+	n := len(f.Entries())
+	rec(f, h, at.Add(time.Minute), vault.Activity{Kind: "drop.peer_key", ConnectionID: "c98", Audit: true})
+	if len(f.Entries()) != n {
+		t.Fatal("a second shared line the same day")
+	}
+}
+
+// A row with both a connection and a device counts for the connection.
+func TestShareRowWithBothIDs(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	sendSpread(f, h, "c1", "d1", "drop.rate_limited", 3, t0)
+	if f.sh.bySender["c:c1"] != 3 || f.sh.bySender["d:d1"] != 0 {
+		t.Fatalf("counts %v, want c1's", f.sh.bySender)
+	}
+}
+
+// A clock that steps back over midnight writes no second line; the next
+// day after the last line's writes one.
+func TestShareClockBack(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops+1, t0) // the line, on Oct 2
+	n := len(f.Entries())
+	rec(f, h, t0.Add(-24*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	rec(f, h, at.Add(time.Minute), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	if len(f.Entries()) != n {
+		t.Fatal("a line after the clock stepped back, or twice the same day")
+	}
+	rec(f, h, t0.Add(24*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	if e := lastEntry(f); e.Kind != heldKind {
+		t.Fatalf("the next day: %q, want a line", e.Kind)
+	}
+}
+
+// The marks of lines that left the front go with them.
+func TestShareLinesTrimmedAfterCuts(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops+1, t0)
+	if len(f.st.Lines) != 1 {
+		t.Fatalf("%d marks, want 1", len(f.st.Lines))
+	}
+	for k := len(f.Entries()); k <= MaxEntries; k++ {
+		rec(f, h, at, vault.Activity{Kind: "item.viewed", DeviceID: "app1", Audit: true})
+	}
+	first := f.Entries()[0].Seq
+	for _, l := range f.st.Lines {
+		if l.Seq < first {
+			t.Fatalf("mark %d kept for an entry that left (first %d)", l.Seq, first)
+		}
+	}
+}
+
+// A log from before the shares, over the quarter: nothing is taken out, new
+// drop rows are held, with one shared line.
+func TestShareOldLogOverTheQuarter(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for i := 0; i < AllDrops+300; i++ {
+		e := &Entry{ID: fmt.Sprintf("e%d", i), Seq: uint64(i + 1), At: t0.Add(time.Duration(i) * time.Second), Kind: "drop.rate_limited", ConnectionID: fmt.Sprintf("o%d", i%40)}
+		prev := f.st.Head
+		if len(prev) == 0 {
+			prev = make([]byte, 32)
+		}
+		e.Prev, e.Hash = prev, Hash(prev, e)
+		f.st.Seq, f.st.Head = e.Seq, e.Hash
+		f.st.Entries = append(f.st.Entries, e)
+	}
+	raw, _ := f.Save()
+	g := New()
+	if err := g.Load(raw); err != nil {
+		t.Fatal(err)
+	}
+	rec(g, h, t0.Add(3*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "new", Audit: true})
+	rec(g, h, t0.Add(3*time.Hour+time.Second), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "new2", Audit: true})
+	es := g.Entries()
+	if len(es) != AllDrops+300+1 || es[len(es)-1].Kind != heldKind || es[len(es)-1].ConnectionID != "" {
+		t.Fatalf("%d entries, last %q: want the old ones kept and one shared line", len(es), es[len(es)-1].Kind)
+	}
+	checkChain(t, es)
+}
+
+// Entries past their retention leave before a new one is judged: a sender
+// held by rows that have expired gets its new row written.
+func TestShareExpiredLeaveFirst(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops, t0)
+	later := t0.Add(Retention + time.Hour)
+	rec(f, h, later, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	if e := lastEntry(f); e.Kind != "drop.rate_limited" {
+		t.Fatalf("after its rows expired, c1's row is %q: want it written", e.Kind)
+	}
+}
+
+// A null entry in the stored log is a load error, not a crash.
+func TestShareNullEntryRefused(t *testing.T) {
+	if err := New().Load([]byte(`{"seq":1,"entries":[null]}`)); err == nil {
+		t.Fatal("a null entry loaded")
 	}
 }

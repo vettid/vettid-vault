@@ -334,14 +334,11 @@ func TestShareLinesTrimmedAfterCuts(t *testing.T) {
 	if len(f.st.Lines) != 1 {
 		t.Fatalf("%d marks, want 1", len(f.st.Lines))
 	}
-	for k := len(f.Entries()); k <= MaxEntries; k++ {
+	for k := 0; k < MaxEntries; k++ { // everything before, the line included, leaves the front
 		rec(f, h, at, vault.Activity{Kind: "item.viewed", DeviceID: "app1", Audit: true})
 	}
-	first := f.Entries()[0].Seq
-	for _, l := range f.st.Lines {
-		if l.Seq < first {
-			t.Fatalf("mark %d kept for an entry that left (first %d)", l.Seq, first)
-		}
+	if len(f.st.Lines) != 0 {
+		t.Fatalf("%d marks kept after their lines left the front", len(f.st.Lines))
 	}
 }
 
@@ -389,5 +386,105 @@ func TestShareExpiredLeaveFirst(t *testing.T) {
 func TestShareNullEntryRefused(t *testing.T) {
 	if err := New().Load([]byte(`{"seq":1,"entries":[null]}`)); err == nil {
 		t.Fatal("a null entry loaded")
+	}
+}
+
+// One sender alone can't fill the quarter (§10.9): with 20 held kinds
+// over 700 days (inside the retention) it gets a line per kind only until it has 400 drop
+// entries, then one a day: about 1,130 places at most.
+func TestShareOneSenderOverTwoYears(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops, t0)
+	kinds := make([]string, 20)
+	for i := range kinds {
+		kinds[i] = fmt.Sprintf("drop.kind%02d", i)
+	}
+	for d := 0; d < 700; d++ { // within the retention, so nothing leaves the front
+		for _, k := range kinds {
+			rec(f, h, at.Add(time.Duration(d)*24*time.Hour), vault.Activity{Kind: k, ConnectionID: "c1", Audit: true})
+		}
+	}
+	by, _, all := countDrops(f)
+	if by["c:c1"] > SenderPerKind+731 {
+		t.Fatalf("c1 has %d drop entries, want at most about %d", by["c:c1"], SenderPerKind+731)
+	}
+	if all >= AllDrops {
+		t.Fatalf("one sender filled the quarter (%d)", all)
+	}
+	if by["c:c1"] < SenderPerKind+680 {
+		t.Fatalf("c1 has %d drop entries: the daily line for all kinds went missing", by["c:c1"])
+	}
+}
+
+// A clock set back across midnight writes no second line for the day, even
+// after another sender's entry; a jump far ahead and back doesn't silence
+// the lines until that date (§10.9).
+func TestShareClockBackAcrossMidnight(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops+1, t0) // a line on Oct 2
+	dayStart := time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)
+	back := dayStart.Add(-time.Minute) // Oct 1, 23:59
+	rec(f, h, back, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c2", Audit: true})
+	n := len(f.Entries())
+	rec(f, h, back, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true})
+	if len(f.Entries()) != n {
+		t.Fatal("a second line after the clock went back across midnight")
+	}
+	far := at.Add(30 * 24 * time.Hour)
+	rec(f, h, far, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true}) // a line far ahead
+	n = len(f.Entries())
+	rec(f, h, t0.Add(24*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true}) // set back: Oct 3
+	if len(f.Entries()) != n+1 || lastEntry(f).Kind != heldKind {
+		t.Fatal("after a jump ahead and back, no line the next day")
+	}
+}
+
+// The full line, with the clock set back across midnight, isn't written
+// twice for the day.
+func TestShareFullLineClockBack(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	at := t0
+	for i := 0; f.sh.all < AllDrops; i++ {
+		at = sendSpread(f, h, fmt.Sprintf("c%02d", i), "", "drop.rate_limited", min(SenderDrops, AllDrops-f.sh.all), at)
+	}
+	rec(f, h, at, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c99", Audit: true}) // the full line
+	day := time.Date(at.Year(), at.Month(), at.Day(), 0, 0, 0, 0, time.UTC)
+	n := len(f.Entries())
+	rec(f, h, day.Add(-time.Minute), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c98", Audit: true})
+	if len(f.Entries()) != n {
+		t.Fatal("a second full line after the clock went back across midnight")
+	}
+	rec(f, h, day.Add(48*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c98", Audit: true})
+	if len(f.Entries()) != n+1 {
+		t.Fatal("no full line two days later")
+	}
+}
+
+// Finished hourly windows are evicted.
+func TestShareWindowsEvicted(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	for i := 0; i < 50; i++ {
+		rec(f, h, t0, vault.Activity{Kind: "drop.rate_limited", ConnectionID: fmt.Sprintf("c%02d", i), Audit: true})
+	}
+	rec(f, h, t0.Add(2*time.Hour), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c99", Audit: true})
+	if n := len(f.drops); n > 1 {
+		t.Fatalf("%d windows kept after two hours, want only the new one", n)
+	}
+}
+
+// Yesterday's day is kept: a line late on one day, another sender's entry
+// after midnight, and the clock set back before midnight write no second
+// line for that day.
+func TestShareYesterdayKept(t *testing.T) {
+	f, h := New(), featuretest.NewHost()
+	late := time.Date(2026, 10, 1, 23, 50, 0, 0, time.UTC)
+	start := late.Add(-SenderDrops * 61 * time.Second)
+	sendSpread(f, h, "c1", "", "drop.rate_limited", SenderDrops, start)
+	rec(f, h, late, vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true}) // the line, Oct 1
+	rec(f, h, late.Add(20*time.Minute), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c2", Audit: true})
+	n := len(f.Entries())
+	rec(f, h, late.Add(5*time.Minute), vault.Activity{Kind: "drop.rate_limited", ConnectionID: "c1", Audit: true}) // set back: Oct 1
+	if len(f.Entries()) != n {
+		t.Fatal("a second line for Oct 1 after the clock went back")
 	}
 }

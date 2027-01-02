@@ -138,8 +138,10 @@ func TestPersistTokenRevoked(t *testing.T) {
 	if got := r.pending(v.dev.Mailbox); len(got) != 0 {
 		t.Fatalf("batch not acknowledged after the refusal: %v", got)
 	}
-	if !errors.Is(d.Refused(), ErrRefused) || d.st.Outbox != nil {
-		t.Fatal("refusal not recorded, or outbox kept")
+	// §8.6: the rekey's hs.resp stays for a later token; the vault's
+	// hs.init was acked before the refusal.
+	if !errors.Is(d.Refused(), ErrRefused) || len(d.st.Outbox) != 1 || d.st.Outbox[0].Kind != "hs.resp" {
+		t.Fatalf("refusal not recorded, or outbox %+v", d.st.Outbox)
 	}
 	mark := len(r.entries())
 	if _, err := d.Send(context.Background(), "vault.status", []byte(`{}`)); !errors.Is(err, ErrRefused) {
@@ -161,15 +163,10 @@ func TestPersistTokenRevoked(t *testing.T) {
 }
 
 // Without Persist, a direct deposit answered token_revoked is ErrRefused
-// too, and nothing more is sent.
+// too once the round settles, and nothing more is sent.
 func TestNoPersistTokenRevoked(t *testing.T) {
 	r, _, d := pair(t)
-	r.mu.Lock()
-	r.failDeposit, r.depositStatus, r.depositCode = 1, http.StatusForbidden, "token_revoked"
-	r.mu.Unlock()
-	if _, err := d.Send(context.Background(), "vault.status", []byte(`{}`)); !errors.Is(err, ErrRefused) {
-		t.Fatalf("Send: %v, want ErrRefused", err)
-	}
+	refuse(t, r, d)
 	mark := len(r.entries())
 	if _, err := d.Send(context.Background(), "vault.status", []byte(`{}`)); !errors.Is(err, ErrRefused) {
 		t.Fatalf("second Send: %v", err)
@@ -274,4 +271,20 @@ func (d *Device) flushOutbox(ctx context.Context) error {
 	}
 	defer d.release()
 	return d.flushOutboxLocked(ctx)
+}
+
+// refuse makes d refused by its vault's mailbox (§8.6): a Send answered
+// token_revoked opens a round (ErrRoundOpen), and the next Poll, which
+// finds no newer token, settles it (ErrRefused).
+func refuse(t *testing.T, r *fakeRelay, d *Device) {
+	t.Helper()
+	r.mu.Lock()
+	r.failDeposit, r.depositStatus, r.depositCode = 1, http.StatusForbidden, "token_revoked"
+	r.mu.Unlock()
+	if _, err := d.Send(context.Background(), "vault.status", []byte(`{}`)); !errors.Is(err, ErrRoundOpen) {
+		t.Fatalf("Send: %v, want ErrRoundOpen", err)
+	}
+	if err := d.Poll(context.Background()); !errors.Is(err, ErrRefused) {
+		t.Fatalf("Poll: %v, want ErrRefused", err)
+	}
 }

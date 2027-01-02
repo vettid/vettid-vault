@@ -16,12 +16,7 @@ import (
 // re-pairing needs a new one (§6.7).
 func TestRefusedDeviceCannotPair(t *testing.T) {
 	r, _, d := pair(t)
-	r.mu.Lock()
-	r.failDeposit, r.depositStatus, r.depositCode = 1, http.StatusForbidden, "token_revoked"
-	r.mu.Unlock()
-	if _, err := d.Send(context.Background(), "vault.status", []byte(`{}`)); !errors.Is(err, ErrRefused) {
-		t.Fatal(err)
-	}
+	refuse(t, r, d)
 	d.mu.Lock()
 	err := d.startInit(handshake.PurposeApp, testVaultID, d.st.Vault.Token, nil)
 	d.mu.Unlock()

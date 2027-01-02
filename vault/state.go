@@ -702,6 +702,9 @@ type Peer struct {
 	// links caches the parses of this contact's stored links (chain, seen
 	// links, pending answers), memory only (card GC #35603): see linkmemo.go.
 	links linkMemo
+	// answers is the links of p's pending answers as answerLinks last
+	// gathered them (memory only): the memo keeps their entries at a trim.
+	answers []json.RawMessage
 	// ConfirmAt is when the vault last queued hs.confirm to the peer
 	// (§6.3.1 "Responder": again ConfirmResend after it while the epoch
 	// is unconfirmed).

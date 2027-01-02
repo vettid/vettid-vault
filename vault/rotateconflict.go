@@ -194,6 +194,7 @@ func (m *Manager) answerLinks(p *Peer) []json.RawMessage {
 			out = append(out, aw.Reconnect.Rotations...)
 		}
 	}
+	p.answers = out // the memo keeps their entries (linkmemo.go)
 	return out
 }
 

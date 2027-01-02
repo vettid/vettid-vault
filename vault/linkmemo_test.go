@@ -3,6 +3,7 @@ package vault
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -17,6 +18,15 @@ func sameRotation(a, b *handshake.Rotation) bool {
 	}
 	return reflect.DeepEqual(a, b) // every field, the compact link's digest and the kem included
 }
+
+// linkMemoCheckEvery: the random pair checks the memo after every such
+// step and at the end (LINKMEMO_EVERY=1: after every step).
+var linkMemoCheckEvery = func() int {
+	if os.Getenv("LINKMEMO_EVERY") != "" {
+		return 1
+	}
+	return 8
+}()
 
 // checkLinkMemo holds the memo to the state after a step (card GC #35603):
 // every entry is what a fresh parse of its bytes gives, so the memo is
@@ -52,6 +62,9 @@ func (w *rpWorld) checkLinkMemo(step string) {
 // is parsed each time, the order of evidence included (the fingerprint
 // covers the audits and the epochs).
 func TestLinkMemoSameVerdicts(t *testing.T) {
+	if raceOn {
+		t.Skip("verdicts, not data races: the plain jobs run it (it takes minutes under -race)")
+	}
 	saved := rpRunModes
 	t.Cleanup(func() { rpRunModes = saved; linkMemoOff.Store(false) })
 	type seed struct {
@@ -59,14 +72,25 @@ func TestLinkMemoSameVerdicts(t *testing.T) {
 		burst bool
 		md    rpModes
 	}
+	// By default four of the note-loss seeds, three of the split ones and
+	// three others (LINKMEMO_SEEDS=all: every kept seed and 24 others).
+	all := os.Getenv("LINKMEMO_SEEDS") == "all"
 	var seeds []seed
-	for _, c := range r30NoteSeeds {
-		seeds = append(seeds, seed{c.seed, c.burst, rpModes{refresh: c.refresh, lost: c.lost}})
+	for i, c := range r30NoteSeeds {
+		if all || i < 4 {
+			seeds = append(seeds, seed{c.seed, c.burst, rpModes{refresh: c.refresh, lost: c.lost}})
+		}
 	}
-	for _, c := range rf1Seeds {
-		seeds = append(seeds, seed{c.seed, c.burst, rpModes{}})
+	for i, c := range rf1Seeds {
+		if all || i < 3 {
+			seeds = append(seeds, seed{c.seed, c.burst, rpModes{}})
+		}
 	}
-	for i := range 24 {
+	n := 3
+	if all {
+		n = 24
+	}
+	for i := range n {
 		seeds = append(seeds, seed{uint64(0x51ED5) + uint64(i)*0x9E3779B97F4A7C15, i%2 == 0, rpModes{refresh: i%3 == 0}})
 	}
 	for _, c := range seeds {
@@ -86,35 +110,57 @@ func TestLinkMemoSameVerdicts(t *testing.T) {
 	}
 }
 
-// The memo follows the stored links (card GC #35603): once it holds twice
-// what the contact stores, the entries of links no longer stored go, and
-// those still stored stay.
+// The memo holds at most its live entries plus linkMemoSlack (card GC
+// #35603), at every step, whatever was dropped: a chain rebuilt link by link
+// (the old slices dead) never makes it grow past that, and after a trim
+// every stored link's entry is still there.
 func TestLinkMemoTrimsDeadEntries(t *testing.T) {
 	mk := func(i int) json.RawMessage {
 		return json.RawMessage(fmt.Sprintf(`"%s"`, strings.Repeat(string(rune('A'+i%26)), 4+i%7)))
 	}
 	var p Peer
-	for i := range 300 {
-		p.Chain = append(p.Chain, mk(i))
-	}
-	for _, x := range p.Chain {
-		_, _ = p.knownLink(x)
-	}
-	old := p.Chain
-	p.Chain = nil
-	for i := range 300 {
-		p.Chain = append(p.Chain, mk(i)) // the same bytes, new slices: the old ones are dead
-	}
-	for _, x := range p.Chain {
-		_, _ = p.knownLink(x)
-	}
-	if n := len(p.links.m); n > 2*len(p.Chain) {
-		t.Fatalf("%d entries for %d stored links: the dead ones weren't dropped", n, len(p.Chain))
-	}
-	for _, x := range p.Chain {
-		if _, ok := p.links.m[linkKey{p: &x[0], n: len(x), known: true}]; !ok {
-			t.Fatal("a stored link's entry was dropped")
+	trims := 0
+	for round := range 20 {
+		p.Chain = nil
+		for i := range 100 {
+			p.Chain = append(p.Chain, mk(round*100+i)) // new slices: the last round's are dead
+		}
+		for _, x := range p.Chain {
+			before := len(p.links.m)
+			_, _ = p.knownLink(x)
+			if len(p.links.m) < before {
+				trims++
+			}
+			if n, most := len(p.links.m), p.storedLinks()+linkMemoSlack; n > most {
+				t.Fatalf("round %d: %d entries, past %d (live %d + slack)", round, n, most, p.storedLinks())
+			}
+		}
+		for _, x := range p.Chain {
+			if _, ok := p.links.m[linkKey{p: &x[0], n: len(x), known: true}]; !ok {
+				t.Fatalf("round %d: a stored link's entry was dropped", round)
+			}
 		}
 	}
-	_ = old
+	if trims == 0 {
+		t.Fatal("no trim in 2,000 parses with the chain replaced 20 times")
+	}
+}
+
+// A stored link that doesn't parse keeps its error on every hit (card GC
+// #35603): it is never taken as a parsed link the second time.
+func TestLinkMemoKeepsAParseError(t *testing.T) {
+	var p Peer
+	bad := json.RawMessage(`{"not":"a link"}`)
+	p.Chain = []json.RawMessage{bad}
+	for i := range 3 {
+		if r, err := p.knownLink(bad); err == nil || r != nil {
+			t.Fatalf("try %d: parsed %v, %v; want the parse error", i, r, err)
+		}
+		if r, err := p.storedRotation(bad); err == nil || r != nil {
+			t.Fatalf("try %d: parsed %v, %v; want the parse error", i, r, err)
+		}
+	}
+	if n := len(p.chainRotations()); n != 0 {
+		t.Fatalf("%d rotations from a chain that doesn't parse", n)
+	}
 }

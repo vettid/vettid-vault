@@ -1754,11 +1754,14 @@ func rpNewWorld(t *testing.T, rs uint64, verbose bool, md rpModes) *rpWorld {
 func rpRunFP(t *testing.T, rs uint64, steps int, burst, verbose bool) (string, []string, string) {
 	w := rpNewWorld(t, rs, verbose, rpRunModes)
 	rng := rand.New(rand.NewPCG(rs, 7))
-	for _, a := range rpGen(rs, steps, burst, w.md) {
+	for i, a := range rpGen(rs, steps, burst, w.md) {
 		w.exec(a, rng)
-		w.checkLinkMemo(a.String())
+		if i%linkMemoCheckEvery == 0 {
+			w.checkLinkMemo(a.String())
+		}
 		w.epochSnap(a.String())
 	}
+	w.checkLinkMemo("the last step")
 	w.quiesce()
 	v := w.verdict()
 	if w.rr != nil {

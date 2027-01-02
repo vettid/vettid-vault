@@ -356,6 +356,7 @@ func (m *Manager) respondFirst(pi *handshake.PendingInit, inv *Invite, sender ed
 		// first contact refused for room.
 		delete(m.st.Awaiting, id)
 		delete(m.awaiting, id)
+		m.letGoOfAnswers(p) // the link memo lets go of its links (linkmemo.go)
 		rs.Wipe()
 		resp.Abort()
 		m.denyPeerTokens(p, now)
@@ -2231,12 +2232,18 @@ func (m *Manager) forgetOutgoing(id string) {
 // forgetAwaiting deletes an awaiting handshake's record, its responder
 // snapshot wiped first.
 func (m *Manager) forgetAwaiting(id string) {
-	if aw := m.st.Awaiting[id]; aw != nil {
+	aw := m.st.Awaiting[id]
+	if aw != nil {
 		m.keepAnswerLinks(aw) // §7.5: its links are kept as seen when it ends without its hs.fin
 		aw.Resp.Wipe()
 		m.dropTermMark(aw) // §7.5: a mark in the evidence or spare term goes with its answer, however it ends
 	}
 	delete(m.st.Awaiting, id)
+	if aw != nil {
+		if p := m.peer(aw.PeerID); p != nil {
+			m.letGoOfAnswers(p) // the link memo lets go of its links (linkmemo.go)
+		}
+	}
 }
 
 // forgetRequestRecord deletes a request's record, its epoch snapshot wiped

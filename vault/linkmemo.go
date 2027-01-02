@@ -22,13 +22,17 @@ import (
 // never changed in place. It is memory only: a load starts empty, and a
 // lock drops it with the state.
 type linkMemo struct {
-	m map[linkKey]linkParse
+	m      map[linkKey]linkParse
+	misses int // parses since the last trim
 }
 
+// linkKey is a stored link's slice. One entry serves both parsers: a full
+// link parses the same by ParseKnown and ParseRotation; only a compact
+// known link (a JSON string) differs, and ParseRotation refuses it, so
+// that is never taken from the memo.
 type linkKey struct {
-	p     *byte
-	n     int
-	known bool // ParseKnown (else ParseRotation)
+	p *byte
+	n int
 }
 
 type linkParse struct {
@@ -38,11 +42,11 @@ type linkParse struct {
 }
 
 // linkMemoSlack bounds a contact's dead entries (links no longer stored:
-// compacted, pruned, a pending answer that ended): once the memo holds this
-// many more than its live entries, the dead ones are dropped (trim). The
-// live entries are at most one a chain link and two (one of each kind) a
-// seen link or a pending answer's link, so the memo never holds more than
-// that plus linkMemoSlack, however long the chain and however it grew.
+// compacted, pruned, a pending answer that ended): after this many parses
+// since the last trim, the memo drops every entry whose link isn't stored
+// (trim). Every entry was a parse, so it never holds more than one entry a
+// stored link plus linkMemoSlack, however long the chain and however it
+// grew.
 const linkMemoSlack = 64
 
 var (
@@ -54,14 +58,17 @@ var (
 	linkMemoOff atomic.Bool
 )
 
-func (lm *linkMemo) parse(raw json.RawMessage, known bool, live func() int, stored func() map[*byte]int) (*handshake.Rotation, error) {
+func (lm *linkMemo) parse(raw json.RawMessage, known bool, stored func() map[*byte]int) (*handshake.Rotation, error) {
 	if len(raw) == 0 {
 		if known {
 			return handshake.ParseKnown(raw)
 		}
 		return handshake.ParseRotation(raw)
 	}
-	k := linkKey{p: &raw[0], n: len(raw), known: known}
+	if !known && raw[0] == '"' {
+		return handshake.ParseRotation(raw) // a compact known link: refused as a rotation, never from the memo
+	}
+	k := linkKey{p: &raw[0], n: len(raw)}
 	if linkMemoOff.Load() {
 		linkParses.Add(1)
 		if known {
@@ -72,19 +79,16 @@ func (lm *linkMemo) parse(raw json.RawMessage, known bool, live func() int, stor
 	if e, ok := lm.m[k]; ok {
 		return e.r, e.err
 	}
-	if len(lm.m) >= live()+linkMemoSlack {
+	if lm.misses >= linkMemoSlack {
 		lm.trim(stored())
 	}
 	if lm.m == nil {
 		lm.m = map[linkKey]linkParse{}
 	}
-	var r *handshake.Rotation
-	var err error
-	if known {
-		r, err = handshake.ParseKnown(raw)
-	} else {
-		r, err = handshake.ParseRotation(raw)
-	}
+	// ParseKnown: for a full link it is ParseRotation; a compact one only
+	// comes here as known.
+	r, err := handshake.ParseKnown(raw)
+	lm.misses++
 	linkParses.Add(1)
 	lm.m[k] = linkParse{raw: raw, r: r, err: err}
 	return r, err
@@ -99,23 +103,31 @@ func (lm *linkMemo) trim(stored map[*byte]int) {
 			kept[k] = e
 		}
 	}
-	lm.m = kept
+	lm.m, lm.misses = kept, 0
 }
 
 // knownLink is handshake.ParseKnown for a link p stores (its chain, its
 // seen links, a pending answer's links).
 func (p *Peer) knownLink(raw json.RawMessage) (*handshake.Rotation, error) {
-	return p.links.parse(raw, true, p.storedLinks, p.storedKeys)
+	return p.links.parse(raw, true, p.storedKeys)
 }
 
 // storedRotation is handshake.ParseRotation for a link p stores.
 func (p *Peer) storedRotation(raw json.RawMessage) (*handshake.Rotation, error) {
-	return p.links.parse(raw, false, p.storedLinks, p.storedKeys)
+	return p.links.parse(raw, false, p.storedKeys)
 }
 
-// storedLinks is the most live entries p's memo can hold: one a chain
-// link, and two (one of each kind) a seen link or a pending answer's link.
-func (p *Peer) storedLinks() int { return len(p.Chain) + 2*len(p.Seen) + 2*len(p.answers) }
+// storedLinks is how many links p stores (one memo entry each at most).
+func (p *Peer) storedLinks() int { return len(p.Chain) + len(p.Seen) + len(p.answers) }
+
+// letGoOfAnswers refreshes p's pending answers' links after an answer
+// ended, and drops the memo's entries of the links no longer stored.
+func (m *Manager) letGoOfAnswers(p *Peer) {
+	m.answerLinks(p) // sets p.answers
+	if len(p.links.m) > 0 {
+		p.links.trim(p.storedKeys())
+	}
+}
 
 // storedKeys is p's stored links by first byte and length: its chain, its
 // seen links, and its pending answers' links as last seen (answerLinks).

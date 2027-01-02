@@ -38,14 +38,8 @@ func (w *rpWorld) checkLinkMemo(step string) {
 		m.mu.Lock()
 		if m.st != nil {
 			for _, p := range m.allPeers() {
-				for k, e := range p.links.m {
-					var r *handshake.Rotation
-					var err error
-					if k.known {
-						r, err = handshake.ParseKnown(e.raw)
-					} else {
-						r, err = handshake.ParseRotation(e.raw)
-					}
+				for _, e := range p.links.m {
+					r, err := handshake.ParseKnown(e.raw)
 					if (err == nil) != (e.err == nil) || err == nil && !sameRotation(r, e.r) {
 						m.mu.Unlock()
 						w.t.Fatalf("after %s: side %d's memo for %s holds another parse than its bytes give", step, s, p.ID)
@@ -62,9 +56,8 @@ func (w *rpWorld) checkLinkMemo(step string) {
 // is parsed each time, the order of evidence included (the fingerprint
 // covers the audits and the epochs).
 func TestLinkMemoSameVerdicts(t *testing.T) {
-	if raceOn {
-		t.Skip("verdicts, not data races: the plain jobs run it (it takes minutes under -race)")
-	}
+	heavyState(t) // CI runs it in the state-heavy step, without -race
+	t.Log("the memo against parsing each time, side by side")
 	saved := rpRunModes
 	t.Cleanup(func() { rpRunModes = saved; linkMemoOff.Store(false) })
 	type seed struct {
@@ -136,7 +129,7 @@ func TestLinkMemoTrimsDeadEntries(t *testing.T) {
 			}
 		}
 		for _, x := range p.Chain {
-			if _, ok := p.links.m[linkKey{p: &x[0], n: len(x), known: true}]; !ok {
+			if _, ok := p.links.m[linkKey{p: &x[0], n: len(x)}]; !ok {
 				t.Fatalf("round %d: a stored link's entry was dropped", round)
 			}
 		}
@@ -162,5 +155,62 @@ func TestLinkMemoKeepsAParseError(t *testing.T) {
 	}
 	if n := len(p.chainRotations()); n != 0 {
 		t.Fatalf("%d rotations from a chain that doesn't parse", n)
+	}
+}
+
+// The seen links are kept at a trim (card GC #35603): a contact's seen
+// links stay in the memo while dead entries around them go.
+func TestLinkMemoTrimKeepsSeenLinks(t *testing.T) {
+	var p Peer
+	for i := range 8 {
+		p.Seen = append(p.Seen, json.RawMessage(fmt.Sprintf(`{"seen":%d}`, i)))
+	}
+	for _, x := range p.Seen {
+		_, _ = p.storedRotation(x)
+	}
+	for i := range 3 * linkMemoSlack { // dead entries, past a trim
+		_, _ = p.knownLink(json.RawMessage(fmt.Sprintf(`"dead-%d"`, i)))
+	}
+	for _, x := range p.Seen {
+		if _, ok := p.links.m[linkKey{p: &x[0], n: len(x)}]; !ok {
+			t.Fatal("a seen link's entry was dropped at a trim")
+		}
+	}
+	if n := len(p.links.m); n > len(p.Seen)+linkMemoSlack {
+		t.Fatalf("%d entries for %d seen links: dead entries not trimmed", n, len(p.Seen))
+	}
+}
+
+// When a pending answer ends, the memo lets go of its links at once, also
+// for a contact that then goes quiet (card GC #35603).
+func TestLinkMemoLetsGoOfAnEndedAnswer(t *testing.T) {
+	f := newR29Fx(t)
+	f.longTokens()
+	f.rotate(0)
+	f.settle()
+	k := f.d[0].m.keys.ik
+	q, p, unlock := q1(f)
+	defer unlock()
+	var links []json.RawMessage
+	for range 32 {
+		var l json.RawMessage
+		l, k = newLink(t, f, k)
+		links = append(links, l)
+	}
+	q.st.Awaiting["zz-answer"] = &AwaitingHS{ID: "zz-answer", PeerID: p.ID, Links: links}
+	for _, x := range q.answerLinks(p) {
+		_, _ = p.knownLink(x)
+	}
+	if n := len(p.links.m); n < 32 {
+		t.Fatalf("setup: %d entries for an answer of 32 links", n)
+	}
+	q.forgetAwaiting("zz-answer")
+	for _, x := range links {
+		if _, ok := p.links.m[linkKey{p: &x[0], n: len(x)}]; ok {
+			t.Fatal("an ended answer's link is still in the memo")
+		}
+	}
+	if len(p.answers) != 0 {
+		t.Fatalf("%d answer links still recorded after the answer ended", len(p.answers))
 	}
 }

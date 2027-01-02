@@ -572,7 +572,11 @@ func (w *rpWorld) check(s int, mailbox, token string, payload []byte) error {
 				}
 				return &relayclient.Error{Status: 429, Code: CodeQuotaExceeded}
 			}
-			return refuse(429, CodeQuotaExceeded)
+			// The token's own quota, named as the relay names it
+			// (RELAY-PROTOCOL §7.1 `quota`).
+			w.refused[CodeQuotaExceeded]++
+			w.logf("relay: %d's deposit refused %s (token)", s, CodeQuotaExceeded)
+			return &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: relayclient.QuotaToken}
 		}
 		w.quota[c.Jti]++
 	}

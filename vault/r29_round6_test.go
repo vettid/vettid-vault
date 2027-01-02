@@ -373,7 +373,7 @@ func TestR29QuotaExhaustionLastFailure(t *testing.T) {
 	f.lose(0, 1, kAny)
 	f.advance(HandshakeTTL + time.Hour)
 	r.mu.Lock()
-	r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: CodeQuotaExceeded}}
+	r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: relayclient.QuotaToken}}
 	r.mu.Unlock()
 	f.tick(0) // the first expired; the next try's deposit refused quota_exceeded
 	f.do(0, func(*Manager, *Peer) {})
@@ -398,7 +398,7 @@ func TestR29PlainReconnectQuotaExceededStale(t *testing.T) {
 	f.lose(0, 1, kAny) // the hs.fin is lost: nothing confirms the epoch
 	r := f.d[0].relay
 	r.mu.Lock()
-	r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: CodeQuotaExceeded}}
+	r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: relayclient.QuotaToken}}
 	r.mu.Unlock()
 	f.advance(PendingLife + time.Hour)
 	f.tick(0) // B passes: the pending epoch is abandoned and a reconnect starts
@@ -513,5 +513,79 @@ func TestR29CopyEpochSentUnderSuspends(t *testing.T) {
 	}
 	if !feed {
 		t.Fatal("no feed item")
+	}
+}
+
+// Only the reconnect token's own quota makes a reconnect stale (§3.4.1
+// "The reconnect bound", RELAY-PROTOCOL §7.1; a refusal that names no
+// quota is read as the token's, §8.6): a full mailbox, which anyone who may
+// deposit there can fill, keeps the hs.init, which is tried again and
+// completes once the mailbox has room, as side 0's own reconnect.
+func TestReconnectStaleOnlyForTheTokensQuota(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		quota string
+		stale bool
+	}{
+		{"the token's quota", relayclient.QuotaToken, true},
+		{"the mailbox's quota", relayclient.QuotaMailbox, false},
+		{"no quota named (read as the token's, §8.6)", "", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newR29Fx(t)
+			f.longTokens()
+			f.rekey(0)
+			f.deliver(0, 1, kHSInit)
+			f.deliver(1, 0, kHSResp)
+			f.lose(0, 1, kAny) // the hs.fin is lost: nothing confirms the epoch
+			r := f.d[0].relay
+			r.mu.Lock()
+			r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: c.quota}}
+			r.mu.Unlock()
+			f.advance(PendingLife + time.Hour)
+			f.tick(0) // B passes: a reconnect starts, and its hs.init is refused
+			f.tick(0)
+			if stale := f.p(0).State == PeerStale; stale != c.stale {
+				f.dump()
+				t.Fatalf("stale %v after a reconnect refused for %q, want %v", stale, c.quota, c.stale)
+			}
+			if c.stale {
+				return
+			}
+			rc := f.p(0).Reconnect.Token
+			onRC := func() int { // side 0's deposits to side 1 on its reconnect token
+				r.mu.Lock()
+				defer r.mu.Unlock()
+				n := 0
+				for _, d := range r.deposits {
+					if d.mailbox == f.m(1).st.Relay.Mailbox && d.token == rc {
+						n++
+					}
+				}
+				return n
+			}
+			if n := onRC(); n != 0 {
+				t.Fatalf("setup: %d hs.init deposited on the reconnect token while the mailbox was full", n)
+			}
+			r.mu.Lock()
+			r.failMailbox = nil // the mailbox has room again
+			r.mu.Unlock()
+			f.advance(time.Minute) // past the back-off
+			f.tick(0)
+			if n := onRC(); n != 1 {
+				f.dump()
+				t.Fatalf("%d hs.init deposited on the reconnect token once the mailbox had room, want the kept one, once", n)
+			}
+			for range 6 {
+				f.advance(10 * time.Minute)
+				f.tick(0)
+				f.tick(1)
+				f.settle()
+			}
+			if f.p(0).State != PeerActive || f.p(1).State != PeerActive {
+				f.dump()
+				t.Fatalf("after room came back: states %v / %v; want the connection active", f.p(0).State, f.p(1).State)
+			}
+		})
 	}
 }

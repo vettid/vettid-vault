@@ -1182,10 +1182,19 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		e.Done = true
 	case CodeQuotaExceeded:
 		// §3.4.1 "The reconnect bound": a relay refusing a reconnect's
-		// hs.init with quota_exceeded (the reconnect token's quota) makes
-		// the connection stale, whatever started the reconnect. (A
-		// reconnect's hs.init carries its own token and no peer id.)
+		// hs.init for the reconnect token's own quota (`quota` = `token`,
+		// RELAY-PROTOCOL §7.1) makes the connection stale, whatever started
+		// the reconnect. (A reconnect's hs.init carries its own token and no
+		// peer id.) A refusal that names no quota is read as the token's,
+		// as §8.6 reads it the first time (a reconnect token never gets a
+		// fresh one). Another quota (the mailbox's, filled by anyone who may
+		// deposit there) is no proof the token is spent: the hs.init is
+		// tried again with the back-off below, and the reconnect bound's
+		// other rules decide.
 		for _, sortedK := range sortedKeys(m.st.Outgoing) {
+			if q := RelayQuota(err); q != relayclient.QuotaToken && q != "" {
+				break
+			}
 			og, sortedOK := m.st.Outgoing[sortedK]
 			if !sortedOK {
 				continue // removed earlier in this loop

@@ -30,7 +30,7 @@ func (p *Peer) ancestor(ik []byte) bool {
 	if len(ik) == 0 || bytes.Equal(ik, p.IK) {
 		return false
 	}
-	for _, r := range parseRotations(p.Chain) {
+	for _, r := range p.chainRotations() {
 		if bytes.Equal(r.OldIK, ik) {
 			return true
 		}
@@ -48,7 +48,7 @@ func (p *Peer) signedAtOrBefore(signer, oldIK []byte) bool {
 	if bytes.Equal(signer, oldIK) {
 		return true
 	}
-	for _, r := range parseRotations(p.Chain) {
+	for _, r := range p.chainRotations() {
 		if bytes.Equal(r.OldIK, oldIK) {
 			return false
 		}
@@ -140,7 +140,7 @@ func (p *Peer) knownIK(ik []byte, links []*handshake.Rotation) bool {
 	if len(links) == 0 {
 		return false
 	}
-	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), links)
+	final, _, _, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), links)
 	return err == nil && bytes.Equal(final, ik)
 }
 
@@ -243,7 +243,7 @@ func (m *Manager) applyIDLinks(p *Peer, links []*handshake.Rotation, ep []byte, 
 	if p.suspended() {
 		return false
 	}
-	known := parseRotations(p.Chain)
+	known := p.chainRotations()
 	i := handshake.KnownPrefix(known, links)
 	if i == len(links) {
 		m.k9(p, links, ep, now) // every link already followed: ignore, R29-K9 still judged
@@ -1167,7 +1167,7 @@ func (p *Peer) reachedLinks(rots []*handshake.Rotation) []*handshake.Rotation {
 	if len(rots) == 0 {
 		return nil
 	}
-	_, _, n, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), rots)
+	_, _, n, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), rots)
 	if err != nil {
 		return nil
 	}
@@ -1249,7 +1249,7 @@ func (m *Manager) rekeyPrecheck(p *Peer, in *envelope.Inner, ep *handshake.Epoch
 	if len(body.Rotations) == 0 {
 		return nil // knownIK: the stored ik
 	}
-	final, _, _, err := handshake.ResolveChainKnown(p.IK, parseRotations(p.Chain), body.Rotations)
+	final, _, _, err := handshake.ResolveChainKnown(p.IK, p.chainRotations(), body.Rotations)
 	if err != nil || !bytes.Equal(final, body.From.IK) {
 		return handshake.ErrIdentity
 	}

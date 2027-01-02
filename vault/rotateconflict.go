@@ -68,7 +68,7 @@ func (m *Manager) rotationConflictRec(p *Peer, r *handshake.Rotation, record boo
 	prior = append(prior, p.Seen...) // 0ee0078 rotateconflict.go:32: followed links only
 	prior = append(prior, m.answerLinks(p)...)
 	for _, raw := range prior {
-		prev, err := handshake.ParseKnown(raw)
+		prev, err := p.knownLink(raw)
 		if err != nil || !suite.EqualPublic(prev.OldIK, r.OldIK) || rejectedLink(p, prev) {
 			continue // a link dropped at a resolution is no successor
 		}
@@ -116,7 +116,7 @@ func seenRelevant(p *Peer, old []byte, answers ...json.RawMessage) bool {
 		return true
 	}
 	for _, raw := range append(append([]json.RawMessage(nil), p.Seen...), answers...) {
-		if s, err := handshake.ParseRotation(raw); err == nil && suite.EqualPublic(s.NewIK, old) {
+		if s, err := p.storedRotation(raw); err == nil && suite.EqualPublic(s.NewIK, old) {
 			return true
 		}
 	}
@@ -129,10 +129,10 @@ func seenRelevant(p *Peer, old []byte, answers ...json.RawMessage) bool {
 func (m *Manager) pruneSeen(p *Peer) {
 	m.seenPrunes++
 	answers := m.answerLinks(p)
-	known := parseRotations(p.Chain)
+	known := p.chainRotations()
 	kept := p.Seen[:0]
 	for _, raw := range p.Seen {
-		if s, err := handshake.ParseRotation(raw); err == nil && handshake.KnownPrefix(known, []*handshake.Rotation{s}) == 0 &&
+		if s, err := p.storedRotation(raw); err == nil && handshake.KnownPrefix(known, []*handshake.Rotation{s}) == 0 &&
 			seenRelevant(p, s.OldIK, answers...) {
 			kept = append(kept, raw)
 		}
@@ -147,7 +147,7 @@ func (m *Manager) pruneSeen(p *Peer) {
 // prune can wait for the end of the message.
 func dropSeenLink(p *Peer, r *handshake.Rotation) {
 	same := func(raw json.RawMessage) bool {
-		s, err := handshake.ParseRotation(raw)
+		s, err := p.storedRotation(raw)
 		return err == nil && handshake.KnownPrefix([]*handshake.Rotation{r}, []*handshake.Rotation{s}) == 1
 	}
 	kept := p.Seen[:0]
@@ -194,6 +194,7 @@ func (m *Manager) answerLinks(p *Peer) []json.RawMessage {
 			out = append(out, aw.Reconnect.Rotations...)
 		}
 	}
+	p.answers = out // the memo keeps their entries (linkmemo.go)
 	return out
 }
 
@@ -211,7 +212,7 @@ func (m *Manager) keepAnswerLinks(aw *AwaitingHS) {
 	if aw.Reconnect != nil {
 		links = append(append([]json.RawMessage(nil), links...), aw.Reconnect.Rotations...)
 	}
-	known := parseRotations(p.Chain)
+	known := p.chainRotations()
 	for _, raw := range links {
 		r, err := handshake.ParseRotation(raw)
 		if err != nil || r.Verify() != nil || handshake.KnownPrefix(known, []*handshake.Rotation{r}) == 1 ||
@@ -220,7 +221,7 @@ func (m *Manager) keepAnswerLinks(aw *AwaitingHS) {
 		}
 		dup := false
 		for _, s := range p.Seen {
-			if prev, err := handshake.ParseRotation(s); err == nil && bytes.Equal(prev.OldIK, r.OldIK) {
+			if prev, err := p.storedRotation(s); err == nil && bytes.Equal(prev.OldIK, r.OldIK) {
 				dup = true // one per old key (a different one was a conflict)
 			}
 		}
@@ -457,7 +458,7 @@ func edgesOf(p *Peer) []rotEdge {
 	var out []rotEdge
 	for _, l := range [][]json.RawMessage{p.Chain, p.Seen} {
 		for _, raw := range l {
-			if r, err := handshake.ParseKnown(raw); err == nil {
+			if r, err := p.knownLink(raw); err == nil {
 				out = append(out, rotEdge{r.OldIK, r.NewIK})
 			}
 		}

@@ -26,5 +26,5 @@ func compactChain(p *Peer) {
 // A paused contact has no pending answer: the pause abandoned them, their
 // links kept as seen.
 func (m *Manager) keptLinks(p *Peer) []*handshake.Rotation {
-	return append(parseRotations(p.Chain), parseRotations(p.Seen)...)
+	return append(p.chainRotations(), parseRotations(p.Seen)...)
 }

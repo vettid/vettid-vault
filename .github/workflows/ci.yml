@@ -68,8 +68,19 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      - name: go test -race
-        run: go test -race -count=1 -timeout 30m ./...
+      # ./vault, ./features and ./enclave run under -race in the two
+      # race-testcost jobs, with the tag, which only adds tests there (no
+      # file in them is built without it): here they would run a second time,
+      # ./vault alone about 25 of this job's minutes. This job takes every
+      # other package.
+      - name: go test -race, the packages the race-testcost jobs don't run
+        run: |
+          pkgs=$(go list ./... | grep -vE '/(vault|features|enclave)($|/)')
+          if grep -rl --include=*.go 'go:build.*!vettid_testcost' vault features enclave; then
+            echo "a file in the race-testcost jobs' packages is built without the tag: run them here too" >&2
+            exit 1
+          fi
+          go test -race -count=1 -timeout 30m $pkgs
 
   # The tests that cost (vettid_testcost) under -race, in two jobs: ./vault
   # alone took about 24 minutes of the old job's 25, beside features/feed's

@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +36,15 @@ type pieceFaults struct {
 	ops  []string
 	// stateFail fails every state write while set.
 	stateFail bool
+	// puts counts the puts (pieces' and the state's); putAt, if set, is the
+	// put that gets kind's fault instead of the at-th operation.
+	puts, putAt int
+	// lostState: a state write landed with its outcome lost.
+	lostState bool
+	// delFail fails every piece delete while set, counting them in
+	// delCalls; getFail fails every piece read.
+	delFail, getFail bool
+	delCalls         int
 	// late holds a "late" operation: reported failed now, arriving later.
 	late    *lateOp
 	deleted map[string]bool // piece keys the vault deleted
@@ -67,15 +77,29 @@ func (f *pieceFaults) Put(ctx context.Context, key string, data []byte, ifMatch 
 	if sf && strings.HasSuffix(key, "/state") {
 		return "", errors.New("pieceFaults: state write failed")
 	}
-	switch f.next("put", key) {
+	fault := f.next("put", key)
+	if counted(key) {
+		f.mu.Lock()
+		f.puts++
+		if f.putAt != 0 && f.puts == f.putAt {
+			fault, f.hit = f.kind, true
+		}
+		f.mu.Unlock()
+	}
+	switch fault {
 	case "fail":
 		return "", errors.New("pieceFaults: put failed")
 	case "lose":
-		if strings.HasSuffix(key, "/state") {
-			return "", errors.New("pieceFaults: put failed") // a state write's lost outcome is §12.3's, not this card's
-		}
 		if _, err := f.Store.Put(ctx, key, data, ifMatch); err != nil {
 			return "", err
+		}
+		if strings.HasSuffix(key, "/state") {
+			// The state landed, the vault sees a failure: its next write
+			// conflicts and it zeroizes (§12.3); what it was writing may or
+			// may not be stored.
+			f.mu.Lock()
+			f.lostState = true
+			f.mu.Unlock()
 		}
 		return "", errors.New("pieceFaults: outcome lost")
 	case "foreign":
@@ -121,6 +145,15 @@ func (f *pieceFaults) landLate(ctx context.Context) {
 }
 
 func (f *pieceFaults) Delete(ctx context.Context, key string, ifMatch store.Version) error {
+	if strings.Contains(key, "/att/p") {
+		f.mu.Lock()
+		f.delCalls++
+		df := f.delFail
+		f.mu.Unlock()
+		if df {
+			return errors.New("pieceFaults: delete refused")
+		}
+	}
 	switch f.next("delete", key) {
 	case "fail":
 		return errors.New("pieceFaults: delete failed")
@@ -149,13 +182,14 @@ func (f *pieceFaults) Delete(ctx context.Context, key string, ifMatch store.Vers
 
 // pieceRig is a vault with pieces on for pieceTestConn, over a fault store.
 type pieceRig struct {
-	t    *testing.T
-	f    *fixture
-	mem  *store.Memory
-	fs   *pieceFaults
-	m    *Manager
-	sent []string // message ids appended and then stored by a write
-	body []byte
+	t     *testing.T
+	f     *fixture
+	mem   *store.Memory
+	fs    *pieceFaults
+	m     *Manager
+	sent  []string // message ids appended and then stored by a write
+	maybe []string // ids pending at a state write whose outcome was lost
+	body  []byte
 }
 
 func newPieceRig(t *testing.T) *pieceRig {
@@ -184,6 +218,10 @@ func (r *pieceRig) send(i int) (string, error) {
 	body, _ := json.Marshal(map[string]string{"text": string(r.body)})
 	for try := 0; try < 4; try++ {
 		r.m.mu.Lock()
+		if r.m.st == nil {
+			r.m.mu.Unlock()
+			return "", ErrLocked // zeroized (a split brain after a lost state outcome)
+		}
 		err := r.m.pieceAppend(pieceTestConn, id, "in", body, r.m.now())
 		r.m.mu.Unlock()
 		if err == nil {
@@ -227,10 +265,13 @@ func (r *pieceRig) script(crashAtFault bool) {
 		if i%3 == 2 {
 			r.m.mu.Lock()
 			ok := r.write()
-			locked := r.m.locked || r.m.lockPending
+			locked := r.m.locked || r.m.lockPending || r.m.st == nil
 			r.m.mu.Unlock()
 			if ok {
 				r.sent = append(r.sent, pending...)
+				pending = nil
+			} else if r.fs.lostState {
+				r.maybe = append(r.maybe, pending...)
 				pending = nil
 			}
 			if locked {
@@ -284,7 +325,11 @@ func (r *pieceRig) check(label string) {
 	}
 	var got []string
 	named := map[string]string{}
-	for _, p := range ps.Conns[pieceTestConn].Pieces {
+	var pieces []*Piece
+	if cp := ps.Conns[pieceTestConn]; cp != nil {
+		pieces = cp.Pieces
+	}
+	for _, p := range pieces {
 		k := piecewire.ObjectKey(r.m.st.VaultID, p.Obj)
 		named[k] = "piece"
 		obj, _, err := r.mem.Get(context.Background(), k)
@@ -295,11 +340,11 @@ func (r *pieceRig) check(label string) {
 		if err != nil {
 			r.t.Fatalf("%s: piece %x doesn't open: %v", label, p.PID, err)
 		}
-		var msgs []PieceMsg
-		if err := json.Unmarshal(pt, &msgs); err != nil {
-			r.t.Fatal(err)
+		var c pieceContent
+		if err := json.Unmarshal(pt, &c); err != nil || c.V != pieceContentV {
+			r.t.Fatalf("piece content: %v (v %d)", err, c.V)
 		}
-		for _, x := range msgs {
+		for _, x := range c.Msgs {
 			got = append(got, x.ID)
 		}
 	}
@@ -379,8 +424,8 @@ func TestPiecesFaultAtEveryOperation(t *testing.T) {
 				if !r.fs.hit {
 					continue // the run took another path and didn't reach it
 				}
-				locked := r.m.lockPending || r.m.locked
-				if locked && kind != "foreign" {
+				locked := r.m.lockPending || r.m.locked || r.m.st == nil
+				if locked && kind != "foreign" && !r.fs.lostState {
 					t.Fatalf("%s: a passing fault locked the vault (ops %v)", label, r.fs.ops)
 				}
 				if !locked {
@@ -434,7 +479,7 @@ func TestPiecesRetryKeepsNameAndBytes(t *testing.T) {
 	r.write()
 	r.write()
 	r.m.mu.Unlock()
-	r.fs.at, r.fs.kind = r.fs.n+1, "lose" // the next piece put lands, its outcome lost
+	r.fs.putAt, r.fs.kind = r.fs.puts+1, "lose" // the next put, the piece's, lands with its outcome lost
 	if _, err := r.send(1); err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +572,7 @@ func TestPiecesUnlockDropsTheStoredPool(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The piece put lands; the state write after it fails; then a crash.
-	r.fs.at, r.fs.kind = r.fs.n+2, "fail"
+	r.fs.putAt, r.fs.kind = r.fs.puts+2, "fail"
 	r.m.mu.Lock()
 	r.write()
 	r.m.mu.Unlock()
@@ -596,7 +641,7 @@ func TestPiecesProbeAndRefusedForGood(t *testing.T) {
 		}
 		r.write() // the unlock's own write: a new pool
 		r.fs.mu.Lock()
-		r.fs.at, r.fs.kind = r.fs.n+1, "fail" // the probe's put
+		r.fs.putAt, r.fs.kind = r.fs.puts+1, "fail" // the probe's put
 		r.fs.mu.Unlock()
 		start := r.m.now()
 		ok := r.write() // the pool stored: the probe runs, and fails
@@ -635,15 +680,22 @@ func TestPiecesProbeAndRefusedForGood(t *testing.T) {
 			t.Fatal(err)
 		}
 		r.m.mu.Lock()
-		r.m.pc.failing = r.m.now().Add(-11 * time.Minute) // failing for longer than ten minutes
+		// Failing for longer than ten minutes, tries going on.
+		r.m.pc.failing, r.m.pc.lastFail, r.m.pc.fails = r.m.now().Add(-11*time.Minute), r.m.now().Add(-time.Minute), pieceRefusedTries
 		r.fs.mu.Lock()
-		r.fs.at, r.fs.kind = r.fs.n+1, "fail"
+		r.fs.putAt, r.fs.kind = r.fs.puts+1, "fail"
 		r.fs.mu.Unlock()
+		alarms := 0
+		r.m.opt.Lifecycle = func(ev LifecycleEvent) {
+			if ev.Event == "alarm.state_unsaved" {
+				alarms++
+			}
+		}
 		err := r.m.persist(context.Background(), false)
 		pending, behind := r.m.lockPending, r.m.stateBehind
 		r.m.mu.Unlock()
-		if !errors.Is(err, errPiecesRefused) || !pending || !behind {
-			t.Fatalf("err %v, lock %v, behind %v; want the vault to lock, its memory marked ahead", err, pending, behind)
+		if !errors.Is(err, errPiecesRefused) || !pending || !behind || alarms != 1 {
+			t.Fatalf("err %v, lock %v, behind %v, alarms %d; want the vault to lock, its memory marked ahead, the host told", err, pending, behind, alarms)
 		}
 	})
 }
@@ -652,6 +704,12 @@ func TestPiecesProbeAndRefusedForGood(t *testing.T) {
 // finds nothing counts as done, and a put arriving after it is §7.6.10's
 // residual.
 func (f *pieceFaults) Get(ctx context.Context, key string) ([]byte, store.Version, error) {
+	f.mu.Lock()
+	gf := f.getFail
+	f.mu.Unlock()
+	if gf && strings.Contains(key, "/att/p") {
+		return nil, "", errors.New("pieceFaults: read failed")
+	}
 	b, v, err := f.Store.Get(ctx, key)
 	if errors.Is(err, store.ErrNotFound) && strings.Contains(key, "/att/p") {
 		f.mu.Lock()
@@ -696,8 +754,31 @@ func (r *pieceRig) checkStored(label string) {
 			}
 		}
 	}
-	if strings.Join(got, ",") != strings.Join(r.sent, ",") {
-		r.t.Fatalf("%s: stored pieces hold %v, want %v", label, got, r.sent)
+	// Every stored message, once, in order; messages pending at a state
+	// write whose outcome was lost may be there too, after them.
+	idx := map[string]int{}
+	for i, id := range got {
+		if _, dup := idx[id]; dup {
+			r.t.Fatalf("%s: %s stored twice", label, id)
+		}
+		idx[id] = i
+	}
+	maybe := map[string]bool{}
+	for _, id := range r.maybe {
+		maybe[id] = true
+	}
+	last := -1
+	for _, id := range r.sent {
+		i, ok := idx[id]
+		if !ok || i < last {
+			r.t.Fatalf("%s: stored pieces hold %v, want %v in order (and perhaps %v)", label, got, r.sent, r.maybe)
+		}
+		last = i
+	}
+	for _, id := range got {
+		if !slices.Contains(r.sent, id) && !maybe[id] {
+			r.t.Fatalf("%s: %s is stored but no write that stored it was seen", label, id)
+		}
 	}
 }
 

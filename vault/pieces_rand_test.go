@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,8 @@ type randFaults struct {
 	foreign int             // foreign objects met since the last stored write
 	faults  int
 	trace   func(string)
+	// uncertain: a state write's outcome was lost or is on its way.
+	uncertain bool
 }
 
 type lateOp struct {
@@ -59,7 +62,7 @@ func (f *randFaults) pick(key string) (kind string) {
 		kinds = append(kinds, "foreign")
 	}
 	if strings.HasSuffix(key, "/state") {
-		kinds = []string{"fail"} // a state write's lost or late outcome is §12.3's split brain, not this card's
+		kinds = []string{"fail", "lose", "late"} // a lost or late outcome: the next write conflicts, a split brain (§12.3)
 	}
 	return kinds[f.r.IntN(len(kinds))]
 }
@@ -72,11 +75,13 @@ func (f *randFaults) Put(ctx context.Context, key string, data []byte, ifMatch s
 		if _, err := f.Store.Put(ctx, key, data, ifMatch); err != nil {
 			return "", err
 		}
+		f.markUncertain(key)
 		return "", errors.New("randFaults: outcome lost")
 	case "late":
 		f.mu.Lock()
 		f.late = append(f.late, lateOp{key: key, data: append([]byte(nil), data...), ver: ifMatch})
 		f.mu.Unlock()
+		f.markUncertain(key)
 		return "", errors.New("randFaults: put on its way")
 	case "foreign":
 		if ifMatch == "" {
@@ -110,6 +115,15 @@ func (f *randFaults) Delete(ctx context.Context, key string, ifMatch store.Versi
 		f.markDeleted(key)
 	}
 	return err
+}
+
+// markUncertain notes a state write whose outcome the vault can't know.
+func (f *randFaults) markUncertain(key string) {
+	if strings.HasSuffix(key, "/state") {
+		f.mu.Lock()
+		f.uncertain = true
+		f.mu.Unlock()
+	}
 }
 
 func (f *randFaults) markDeleted(key string) {
@@ -159,6 +173,7 @@ type randRun struct {
 	next   int
 	unsent []string // appended since the last stored write
 	acked  []string // stored by a write
+	maybe  []string // pending at a state write whose outcome was lost or late
 }
 
 func (x *randRun) fail(format string, a ...any) {
@@ -215,13 +230,25 @@ func (x *randRun) step() {
 		x.m.dirty = true
 		err := x.m.persist(ctx, false)
 		locked := x.m.lockPending || x.m.locked
+		zeroized := x.m.st == nil
 		x.fs.mu.Lock()
 		foreign := x.fs.foreign
 		x.fs.mu.Unlock()
 		x.m.mu.Unlock()
+		x.fs.mu.Lock()
+		unc := x.fs.uncertain
+		x.fs.uncertain = false
+		x.fs.mu.Unlock()
 		if err == nil {
 			x.acked = append(x.acked, x.unsent...)
 			x.unsent = nil
+		} else if unc {
+			x.maybe = append(x.maybe, x.unsent...)
+			x.unsent = nil
+		}
+		if zeroized {
+			x.crash() // a split brain after a lost or late state write (§12.3)
+			return
 		}
 		if locked {
 			if foreign == 0 && !errors.Is(err, errPiecesRefused) {
@@ -244,6 +271,12 @@ func (x *randRun) step() {
 	x.checkMemory()
 }
 
+// checkMemory holds after every step, against the index in memory. It is
+// lenient where the store itself is uncertain: an object is excused by any
+// operation still on its way to it, and any "not found" the vault met counts
+// as deleted. The strict check is checkStored's, after every unlock and at
+// the end, against exactly what a write stored.
+//
 // checkMemory holds after every step, against the index in memory: every
 // named piece's object is in the store and opens; every piece object in the
 // store is named, dropped, in the pool, on its way (a pending put) or
@@ -307,7 +340,13 @@ func (x *randRun) checkStored() {
 	var got []string
 	if ps != nil && ps.Conns[pieceTestConn] != nil {
 		for _, p := range ps.Conns[pieceTestConn].Pieces {
-			msgs, err := x.m.pieceRead(p)
+			var msgs []PieceMsg
+			var err error
+			for try := 0; try < 50; try++ { // reads fail in passing too
+				if msgs, err = x.m.pieceRead(p); err == nil || errors.Is(err, errPieceUnavailable) {
+					break
+				}
+			}
 			if err != nil {
 				x.m.mu.Unlock()
 				x.fail("piece %x unreadable after the unlock: %v", p.PID, err)
@@ -318,8 +357,27 @@ func (x *randRun) checkStored() {
 		}
 	}
 	x.m.mu.Unlock()
-	if strings.Join(got, ",") != strings.Join(x.acked, ",") {
-		x.fail("after the unlock the pieces hold %v, want the stored %v", got, x.acked)
+	// Every stored message once, in order; those pending at a state write
+	// whose outcome was lost or late may be there too.
+	idx := map[string]int{}
+	for i, id := range got {
+		if _, dup := idx[id]; dup {
+			x.fail("%s stored twice", id)
+		}
+		idx[id] = i
+	}
+	last := -1
+	for _, id := range x.acked {
+		i, ok := idx[id]
+		if !ok || i < last {
+			x.fail("after the unlock the pieces hold %v, want the stored %v in order", got, x.acked)
+		}
+		last = i
+	}
+	for _, id := range got {
+		if !slices.Contains(x.acked, id) && !slices.Contains(x.maybe, id) {
+			x.fail("%s is stored, but no write that stored it was seen", id)
+		}
 	}
 	x.checkMemory()
 }
@@ -377,10 +435,17 @@ func TestPiecesRandomSeries(t *testing.T) {
 	t.Logf("%d series, %d faults", runs, faults)
 }
 
-// Get marks a piece key the vault found missing as gone: a delete that
-// finds nothing counts as done, and a put arriving after it is §7.6.10's
-// residual.
+// Get fails piece reads by chance too (a passing fault), and marks a
+// piece key the vault found missing as gone.
 func (f *randFaults) Get(ctx context.Context, key string) ([]byte, store.Version, error) {
+	if strings.Contains(key, "/att/p") {
+		f.mu.Lock()
+		fail := f.p > 0 && f.r.Float64() < f.p/2
+		f.mu.Unlock()
+		if fail {
+			return nil, "", errors.New("randFaults: read failed")
+		}
+	}
 	b, v, err := f.Store.Get(ctx, key)
 	if errors.Is(err, store.ErrNotFound) && strings.Contains(key, "/att/p") {
 		f.mu.Lock()

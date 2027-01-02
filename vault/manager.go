@@ -756,10 +756,13 @@ type Manager struct {
 	// unsavedFails counts the writes refused in a row (§7.5: the wait
 	// grows with it); size is the state's measure.
 	unsavedFails int
-	nextWriteTry time.Time // §7.5: a batch's write is not tried before
-	size         stateSize
-	stateNoCache bool // §7.5: this request's answer is not kept for copies
-	gateCharge   int  // §7.5: what the gate took for this message
+	// unsavedAlarmed: alarm.state_unsaved was sent since the last stored
+	// write (kept apart from the count: a piece put's waits count too).
+	unsavedAlarmed bool
+	nextWriteTry   time.Time // §7.5: a batch's write is not tried before
+	size           stateSize
+	stateNoCache   bool // §7.5: this request's answer is not kept for copies
+	gateCharge     int  // §7.5: what the gate took for this message
 	// gateChargeGrownOnly: the gate took it in the whole estimate only,
 	// not in the sender's part (a read, a keep past its quarter).
 	gateChargeGrownOnly bool
@@ -1139,6 +1142,12 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		}
 		m.addFeature(f)
 	}
+	if st.Pieces != nil && o.PiecesTestConn == "" {
+		// §7.6 (card GC #39889): a state with conversation pieces in a build
+		// without them is refused, as a part it can't read: such a build
+		// would drop the pool, probe and delete objects it doesn't know.
+		m.requiredUnreadable = true
+	}
 	m.outcomeOpened() // 0.101.4 §8.3: the fact on every waiting text message after an unclean load
 	// Audited once per opening of the state (an unlock, a recovery open),
 	// by the features that record activity. The audit log is Required:
@@ -1447,10 +1456,12 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 		// answers from memory).
 		m.dropVolatile()
 		m.stateBehind = true
-		if m.unsavedFails == 0 && m.st != nil && !errors.Is(err, errPiecesWait) {
+		if !m.unsavedAlarmed && m.st != nil && !errors.Is(err, errPiecesWait) {
 			// §7.5: the host hears of a refused write at once (a piece put
-			// that merely waits is not a refusal).
+			// that merely waits is not a refusal), once until a write is
+			// stored, whatever waited before it.
 			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
+			m.unsavedAlarmed = true
 		}
 		m.unsavedFails++
 		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
@@ -1470,7 +1481,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 			}
 		}
 		m.stateBehind = false
-		m.unsavedFails = 0
+		m.unsavedFails, m.unsavedAlarmed = 0, false
 		m.wipeOldIdentity()
 	}
 	return err
@@ -1898,6 +1909,7 @@ func (st *State) wipe() {
 	for _, o := range st.Relay.Old {
 		suite.Wipe(o.Seed)
 	}
+	st.Pieces.wipe() // the pieces' keys, the filter key, read content, pending puts
 	suite.Wipe(st.IdentitySeed)
 	suite.Wipe(st.KEMSeed)
 	suite.Wipe(st.WakeSeed)

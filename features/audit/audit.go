@@ -65,6 +65,23 @@ type state struct {
 	Seq     uint64   `json:"seq"`
 	Head    []byte   `json:"head,omitempty"`
 	Entries []*Entry `json:"entries"`
+	// Lines are the entries kept in the log that are daily lines of the
+	// drop shares (§10.9, shares.go), by seq: they look like an hourly
+	// drop.suppressed, and the counts at load need to know them.
+	Lines []LineMark `json:"lines,omitempty"`
+	// LineDays and FullDay are the UTC day of each held sender's last daily
+	// line, and of the last full line: kept even when the line itself has
+	// left the front, so a restart writes no second line that day. Only
+	// the current day's are kept.
+	LineDays map[string]string `json:"line_days,omitempty"`
+	FullDay  string            `json:"full_day,omitempty"`
+}
+
+// LineMark marks a daily line: a held sender's, or (Full) the one for all
+// drop rows at their quarter.
+type LineMark struct {
+	Seq  uint64 `json:"s"`
+	Full bool   `json:"f,omitempty"`
 }
 
 // Feature implements vault.Feature and vault.ActivitySink.
@@ -72,6 +89,7 @@ type Feature struct {
 	mu    sync.Mutex
 	st    state
 	drops map[string]*dropWindow // memory only
+	sh    shares                 // the drop rows' shares, memory only, built from the rows
 	items ItemNames
 	cred  Credential
 	// exportMax overrides ExportMax (tests); 0 means ExportMax.
@@ -91,7 +109,7 @@ type dropWindow struct {
 }
 
 // New returns an empty audit log.
-func New() *Feature { return &Feature{drops: map[string]*dropWindow{}} }
+func New() *Feature { return &Feature{drops: map[string]*dropWindow{}, sh: newShares()} }
 
 // SetItems connects the items feature (at construction), whose item
 // names the search reads; without it entries are found by their kind,
@@ -128,6 +146,11 @@ func (f *Feature) Load(data json.RawMessage) error {
 		return err
 	}
 	f.st = st
+	f.sh = replay(st.Entries, st.Lines)
+	f.sh.heldDay, f.sh.fullDay = map[string]string{}, st.FullDay
+	for k, v := range st.LineDays {
+		f.sh.heldDay[k] = v
+	}
 	return nil
 }
 
@@ -179,11 +202,27 @@ func (f *Feature) RecordActivity(s *vault.Session, a vault.Activity) {
 		case w.n > DropsPerHour:
 			return
 		}
+		// §10.9: the sender's share and all drop rows' quarter.
+		var c rowClass
+		var ok bool
+		if a, c, ok = f.sh.admit(a, now); !ok {
+			return
+		}
+		e := f.append(s, now, a)
+		f.sh.add(e, c)
+		if c == rowHeldLine || c == rowFullLine {
+			f.st.Lines = append(f.st.Lines, LineMark{Seq: e.Seq, Full: c == rowFullLine})
+			f.st.LineDays, f.st.FullDay = map[string]string{}, f.sh.fullDay
+			for k, v := range f.sh.heldDay {
+				f.st.LineDays[k] = v
+			}
+		}
+		return
 	}
 	f.append(s, now, a)
 }
 
-func (f *Feature) append(s *vault.Session, now time.Time, a vault.Activity) {
+func (f *Feature) append(s *vault.Session, now time.Time, a vault.Activity) *Entry {
 	prev := f.st.Head
 	if len(prev) != sha256.Size {
 		prev = make([]byte, sha256.Size)
@@ -194,6 +233,7 @@ func (f *Feature) append(s *vault.Session, now time.Time, a vault.Activity) {
 	f.st.Seq, f.st.Head = e.Seq, e.Hash
 	f.st.Entries = append(f.st.Entries, e)
 	f.prune(now, Retention)
+	return e
 }
 
 func clip(s string, n int) string {
@@ -209,7 +249,23 @@ func (f *Feature) prune(now time.Time, keep time.Duration) {
 		i++
 	}
 	if i > 0 {
+		for _, e := range f.st.Entries[:i] {
+			f.sh.cut(e)
+		}
 		f.st.Entries = append([]*Entry(nil), f.st.Entries[i:]...)
+		// Marks of lines that left the front go with them.
+		if len(f.st.Entries) > 0 {
+			first := f.st.Entries[0].Seq
+			k := 0
+			for k < len(f.st.Lines) && f.st.Lines[k].Seq < first {
+				k++
+			}
+			if k > 0 {
+				f.st.Lines = append([]LineMark(nil), f.st.Lines[k:]...)
+			}
+		} else {
+			f.st.Lines = nil
+		}
 	}
 }
 

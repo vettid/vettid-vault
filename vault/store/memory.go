@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -79,4 +80,19 @@ func (m *Memory) Clone() *Memory {
 		c.objs[k] = memObj{data: append([]byte(nil), o.data...), ver: o.ver}
 	}
 	return c
+}
+
+// Keys lists the stored keys that start with prefix, in no order. The
+// enclave's Store has no listing; this is for tests that check what a
+// vault left in its store.
+func (m *Memory) Keys(prefix string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for k := range m.objs {
+		if strings.HasPrefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out
 }

@@ -223,6 +223,13 @@ type Options struct {
 	//   - the rest of the plan (#9441): the harness mode, the model, the
 	//     switch-on itself (relay_follow advertised).
 	RelayKeyRotationUnfinished bool
+
+	// PiecesTestConn (VAULT-MESSAGING 0.102 §7.6, card GC #39889), if set,
+	// is the connection (or comma-separated connections) whose new
+	// messages go into conversation pieces: the store side being proved before anything is moved. No
+	// release build sets it (TestPiecesSwitchOffInReleaseBuilds), and no
+	// release reads what it writes.
+	PiecesTestConn string
 }
 
 // ErrRelayKeyRotationUnfinished refuses Options.RelayKeyRotation without
@@ -774,6 +781,9 @@ type Manager struct {
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool
+	// pc is the conversation pieces' bookkeeping of the current state
+	// write and unlock (§7.6.2, pieces.go).
+	pc pieceCycle
 	// innerMarkKept: the message being handled, from a device or an agent,
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool
@@ -1422,15 +1432,31 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 	m.outcomeSettle(m.now())
 	m.stateWritten = false
 	err := m.persistState(ctx, create)
+	pieceErr := errors.Is(err, errPiecesWait) || errors.Is(err, errPiecesRefused) || errors.Is(err, errPiecesForeign)
+	if errors.Is(err, errPiecesRefused) || errors.Is(err, errPiecesForeign) {
+		// §7.6.2: puts refused for good, or foreign objects that used the
+		// pool up (another instance): the vault locks; nothing stored is
+		// lost, and what wasn't acked comes back from the relay. The
+		// refused write's bookkeeping below applies too.
+		m.lockPending = true // the batch loop locks (its final flush may fail, as here)
+	}
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {
+		// A write not made, whatever stopped it (the store, or a piece put
+		// that waits, §7.6.2): memory is ahead of the store, and everything
+		// that must not act on an unstored state waits (a DEK replacement,
+		// answers from memory).
 		m.dropVolatile()
 		m.stateBehind = true
-		if m.unsavedFails == 0 && m.st != nil {
-			// §7.5: the host hears of a refused write at once.
+		if m.unsavedFails == 0 && m.st != nil && !errors.Is(err, errPiecesWait) {
+			// §7.5: the host hears of a refused write at once (a piece put
+			// that merely waits is not a refusal).
 			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
 		}
 		m.unsavedFails++
 		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
+		if pieceErr {
+			m.nextWriteTry = m.now().Add(jitter(pieceBackoff(m.pc.failing, m.now(), m.pc.probed), 0.25))
+		}
 	}
 	if m.stateWritten {
 		if m.st != nil { // not zeroized during the write
@@ -1514,6 +1540,11 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 	}
 	m.exportLive()
 	m.prune()
+	// §7.6.2: every changed piece written under a reserved name before the
+	// state that names it; an error means the state write is not made.
+	if err := m.piecesBeforeWrite(ctx, m.st.StateSeq+1); err != nil {
+		return err
+	}
 	m.st.StateSeq++
 	pt, err := json.Marshal(m.st)
 	if err != nil {
@@ -1549,7 +1580,8 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 	m.dirty = false
 	m.unstored = nil
 	m.stateWritten = true
-	m.st.loadedClean = false // a write since the load: the store no longer says clean
+	m.piecesStored(ctx, m.st.StateSeq) // §7.6.2: the drops this write listed
+	m.st.loadedClean = false           // a write since the load: the store no longer says clean
 	// §3.4: step 2 follows the write that stored the pending key.
 	m.rk.stored = m.pendingMailbox()
 	// The header is behind until its write below succeeds.

@@ -1191,22 +1191,21 @@ func (m *Manager) depositPayload(ctx context.Context, e *OutboxEntry, payload []
 		// deposit there) is no proof the token is spent: the hs.init is
 		// tried again with the back-off below, and the reconnect bound's
 		// other rules decide.
-		for _, sortedK := range sortedKeys(m.st.Outgoing) {
-			if q := RelayQuota(err); q != relayclient.QuotaToken && q != "" {
-				break
-			}
-			og, sortedOK := m.st.Outgoing[sortedK]
-			if !sortedOK {
-				continue // removed earlier in this loop
-			}
-			if og.InitOutbox == e.ID && og.New == nil && og.Purpose == handshake.PurposeReconnect {
-				if op := m.peer(og.PeerID); op != nil {
-					m.markStale(op, now)
+		if q := RelayQuota(err); q == relayclient.QuotaToken || q == "" {
+			for _, sortedK := range sortedKeys(m.st.Outgoing) {
+				og, sortedOK := m.st.Outgoing[sortedK]
+				if !sortedOK {
+					continue // removed earlier in this loop
 				}
-				e.Done = true
-				return err
+				if og.InitOutbox == e.ID && og.New == nil && og.Purpose == handshake.PurposeReconnect {
+					if op := m.peer(og.PeerID); op != nil {
+						m.markStale(op, now)
+					}
+					e.Done = true
+					return err
+				}
 			}
-		}
+		} // not the token's own quota: retried below
 		if p != nil && e.Token == "" && p.Kind == KindConnection && m.tokenQuota(err, e, p) {
 			tag := tokenTag(p.Standing.Token)
 			if e.QuotaRefresh {

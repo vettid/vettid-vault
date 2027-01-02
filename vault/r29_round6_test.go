@@ -518,9 +518,12 @@ func TestR29CopyEpochSentUnderSuspends(t *testing.T) {
 
 // Only the reconnect token's own quota makes a reconnect stale (§3.4.1
 // "The reconnect bound", RELAY-PROTOCOL §7.1; a refusal that names no
-// quota is read as the token's, §8.6): a full mailbox, which anyone who may
-// deposit there can fill, keeps the hs.init, which is tried again and
-// completes once the mailbox has room, as side 0's own reconnect.
+// quota is read as the token's, §8.6). A full mailbox, which anyone who may
+// deposit there can fill, or any other quota named, keeps the hs.init:
+// refused again and again it stays the same reconnect, counts no failed
+// try and is tried at the back-off's pace; once the mailbox has room the
+// same bytes go out and that handshake completes. Another contact's open
+// reconnect is untouched by the refusal.
 func TestReconnectStaleOnlyForTheTokensQuota(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -528,8 +531,9 @@ func TestReconnectStaleOnlyForTheTokensQuota(t *testing.T) {
 		stale bool
 	}{
 		{"the token's quota", relayclient.QuotaToken, true},
-		{"the mailbox's quota", relayclient.QuotaMailbox, false},
 		{"no quota named (read as the token's, §8.6)", "", true},
+		{"the mailbox's quota", relayclient.QuotaMailbox, false},
+		{"a quota this build doesn't know", "zz_unknown", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newR29Fx(t)
@@ -538,9 +542,36 @@ func TestReconnectStaleOnlyForTheTokensQuota(t *testing.T) {
 			f.deliver(0, 1, kHSInit)
 			f.deliver(1, 0, kHSResp)
 			f.lose(0, 1, kAny) // the hs.fin is lost: nothing confirms the epoch
+			// Another open reconnect of side 0's, for another peer (its device
+			// stands in), sorted first: the refusal must not reach it.
+			var other string
+			f.do(0, func(m *Manager, p *Peer) {
+				for id := range m.st.Devices {
+					other = id
+				}
+			})
+			if other == "" {
+				t.Fatal("setup: side 0 has no device")
+			}
+			m0 := f.m(0)
+			otherState := f.m(0).st.Devices[other].State
 			r := f.d[0].relay
+			mbox := f.m(1).st.Relay.Mailbox
+			full, attempts := true, 0
 			r.mu.Lock()
-			r.failMailbox = map[string]error{f.m(1).st.Relay.Mailbox: &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: c.quota}}
+			r.check = func(mailbox, token string) error {
+				if mailbox != mbox || token != f.p(0).Reconnect.Token {
+					return nil
+				}
+				attempts++
+				// Put in at the deposit (the vault holds its lock here; its
+				// housekeeping would drop it before).
+				m0.st.Outgoing["00-other-reconnect"] = &OutgoingHS{ID: "00-other-reconnect", PeerID: other, Purpose: handshake.PurposeReconnect, InitOutbox: "00-other-entry"}
+				if full {
+					return &relayclient.Error{Status: 429, Code: CodeQuotaExceeded, Quota: c.quota}
+				}
+				return nil
+			}
 			r.mu.Unlock()
 			f.advance(PendingLife + time.Hour)
 			f.tick(0) // B passes: a reconnect starts, and its hs.init is refused
@@ -549,42 +580,88 @@ func TestReconnectStaleOnlyForTheTokensQuota(t *testing.T) {
 				f.dump()
 				t.Fatalf("stale %v after a reconnect refused for %q, want %v", stale, c.quota, c.stale)
 			}
+			if st := f.m(0).st.Devices[other].State; st != otherState {
+				t.Fatalf("another peer's state moved from %v to %v at this refusal", otherState, st)
+			}
 			if c.stale {
 				return
 			}
-			rc := f.p(0).Reconnect.Token
-			onRC := func() int { // side 0's deposits to side 1 on its reconnect token
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				n := 0
-				for _, d := range r.deposits {
-					if d.mailbox == f.m(1).st.Relay.Mailbox && d.token == rc {
-						n++
+			var ogID string
+			var payload []byte
+			f.do(0, func(m *Manager, p *Peer) {
+				for id, og := range m.st.Outgoing {
+					if og.PeerID == p.ID && og.Purpose == handshake.PurposeReconnect {
+						ogID = id
+						for _, e := range m.st.Outbox {
+							if e.ID == og.InitOutbox {
+								payload = append([]byte(nil), e.Payload...)
+							}
+						}
 					}
 				}
-				return n
+			})
+			if ogID == "" || payload == nil {
+				t.Fatal("setup: no open reconnect with a kept hs.init")
 			}
-			if n := onRC(); n != 0 {
-				t.Fatalf("setup: %d hs.init deposited on the reconnect token while the mailbox was full", n)
+			rcTries := func() int { // failed tries so far (none: no record)
+				if rc := f.p(0).RC; rc != nil {
+					return rc.Tries
+				}
+				return 0
 			}
-			r.mu.Lock()
-			r.failMailbox = nil // the mailbox has room again
-			r.mu.Unlock()
-			f.advance(time.Minute) // past the back-off
-			f.tick(0)
-			if n := onRC(); n != 1 {
-				f.dump()
-				t.Fatalf("%d hs.init deposited on the reconnect token once the mailbox had room, want the kept one, once", n)
-			}
-			for range 6 {
-				f.advance(10 * time.Minute)
+			tries := rcTries()
+			// Refused again, past the back-off, three more times.
+			for i := range 3 {
+				f.advance(time.Minute)
 				f.tick(0)
-				f.tick(1)
-				f.settle()
+				f.do(0, func(m *Manager, p *Peer) {
+					if m.st.Outgoing[ogID] == nil {
+						t.Fatalf("refusal %d: the reconnect was replaced", i+2)
+					}
+				})
+				if f.p(0).State != PeerActive || rcTries() != tries {
+					t.Fatalf("refusal %d: state %v, tries %d (was %d); want the same reconnect, no failed try", i+2, f.p(0).State, rcTries(), tries)
+				}
+			}
+			if attempts < 4 || attempts > 12 {
+				t.Fatalf("%d attempts over three minutes of refusals, want the back-off's pace", attempts)
+			}
+			// A minute of ticks a second: the back-off (doubling to 30 s)
+			// lets through a handful, not sixty.
+			a0 := attempts
+			for range 60 {
+				f.advance(time.Second)
+				f.tick(0)
+			}
+			if n := attempts - a0; n < 1 || n > 10 {
+				t.Fatalf("%d attempts in a minute of ticks a second, want the back-off's handful", n)
+			}
+			before0, before1 := f.cur(0), f.cur(1)
+			full = false // the mailbox has room again
+			f.advance(time.Minute)
+			f.tick(0)
+			r.mu.Lock()
+			var sent []byte
+			for _, d := range r.deposits {
+				if d.mailbox == mbox && d.token == f.p(0).Reconnect.Token {
+					sent = d.payload
+				}
+			}
+			r.mu.Unlock()
+			if !bytes.Equal(sent, payload) {
+				t.Fatal("the hs.init deposited once there was room isn't the kept one")
+			}
+			f.deliver(0, 1, kHSInit)
+			f.deliver(1, 0, kHSResp)
+			f.deliver(0, 1, kAny)
+			f.settle()
+			after0, after1 := f.cur(0), f.cur(1)
+			if bytes.Equal(after0, before0) || !bytes.Equal(after0, after1) || bytes.Equal(after1, before1) {
+				f.dump()
+				t.Fatalf("epochs %x / %x after the kept reconnect (before %x / %x): want both in one new epoch", after0, after1, before0, before1)
 			}
 			if f.p(0).State != PeerActive || f.p(1).State != PeerActive {
-				f.dump()
-				t.Fatalf("after room came back: states %v / %v; want the connection active", f.p(0).State, f.p(1).State)
+				t.Fatalf("states %v / %v after the reconnect", f.p(0).State, f.p(1).State)
 			}
 		})
 	}

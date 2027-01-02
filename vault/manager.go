@@ -223,6 +223,13 @@ type Options struct {
 	//   - the rest of the plan (#9441): the harness mode, the model, the
 	//     switch-on itself (relay_follow advertised).
 	RelayKeyRotationUnfinished bool
+
+	// PiecesTestConn (VAULT-MESSAGING 0.102 §7.6, card GC #39889), if set,
+	// is the connection (or comma-separated connections) whose new
+	// messages go into conversation pieces: the store side being proved before anything is moved. No
+	// release build sets it (TestPiecesSwitchOffInReleaseBuilds), and no
+	// release reads what it writes.
+	PiecesTestConn string
 }
 
 // ErrRelayKeyRotationUnfinished refuses Options.RelayKeyRotation without
@@ -412,6 +419,9 @@ type Manager struct {
 	// writtenSeq is the state seq the last successful write stored: an
 	// AfterWrite volatile entry waits for it (0.101.4 §8.3).
 	writtenSeq uint64
+	// headerSeq is the state seq the last header write stored named
+	// (§7.6.2: piece drops are deleted only up to it).
+	headerSeq uint64
 	// seenPrunes counts the full prunes of seen links (pruneSeen), for
 	// the tests that check a message's links cost one, not one each.
 	seenPrunes int
@@ -749,10 +759,13 @@ type Manager struct {
 	// unsavedFails counts the writes refused in a row (§7.5: the wait
 	// grows with it); size is the state's measure.
 	unsavedFails int
-	nextWriteTry time.Time // §7.5: a batch's write is not tried before
-	size         stateSize
-	stateNoCache bool // §7.5: this request's answer is not kept for copies
-	gateCharge   int  // §7.5: what the gate took for this message
+	// unsavedAlarmed: alarm.state_unsaved was sent since the last stored
+	// write (kept apart from the count: a piece put's waits count too).
+	unsavedAlarmed bool
+	nextWriteTry   time.Time // §7.5: a batch's write is not tried before
+	size           stateSize
+	stateNoCache   bool // §7.5: this request's answer is not kept for copies
+	gateCharge     int  // §7.5: what the gate took for this message
 	// gateChargeGrownOnly: the gate took it in the whole estimate only,
 	// not in the sender's part (a read, a keep past its quarter).
 	gateChargeGrownOnly bool
@@ -774,6 +787,9 @@ type Manager struct {
 	// mintStrict: a peer's own token refresh is minting (§7.5: refused
 	// when its records are all still needed).
 	mintStrict bool
+	// pc is the conversation pieces' bookkeeping of the current state
+	// write and unlock (§7.6.2, pieces.go).
+	pc pieceCycle
 	// innerMarkKept: the message being handled, from a device or an agent,
 	// left an inner mark (§7.5: its relay mark stays only then).
 	innerMarkKept bool
@@ -1129,6 +1145,12 @@ func newManager(o Options, st *State, hdr *Header, dek []byte) *Manager {
 		}
 		m.addFeature(f)
 	}
+	if st.Pieces != nil && o.PiecesTestConn == "" {
+		// §7.6 (card GC #39889): a state with conversation pieces in a build
+		// without them is refused, as a part it can't read: such a build
+		// would drop the pool, probe and delete objects it doesn't know.
+		m.requiredUnreadable = true
+	}
 	m.outcomeOpened() // 0.101.4 §8.3: the fact on every waiting text message after an unclean load
 	// Audited once per opening of the state (an unlock, a recovery open),
 	// by the features that record activity. The audit log is Required:
@@ -1422,15 +1444,34 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 	m.outcomeSettle(m.now())
 	m.stateWritten = false
 	err := m.persistState(ctx, create)
+	pieceErr := errors.Is(err, errPiecesWait) || errors.Is(err, errPiecesRefused) || errors.Is(err, errPiecesForeign)
+	if errors.Is(err, errPiecesRefused) || errors.Is(err, errPiecesForeign) {
+		// §7.6.2: puts refused for good, or foreign objects that used the
+		// pool up (another instance): the vault locks; nothing stored is
+		// lost, and what wasn't acked comes back from the relay. The
+		// refused write's bookkeeping below applies too.
+		m.lockPending = true // the batch loop locks (its final flush may fail, as here)
+	}
 	if err != nil && !errors.Is(err, ErrSplitBrain) && !m.stateWritten {
+		// A write not made, whatever stopped it (the store, or a piece put
+		// that waits, §7.6.2): memory is ahead of the store, and everything
+		// that must not act on an unstored state waits (a DEK replacement,
+		// answers from memory).
 		m.dropVolatile()
 		m.stateBehind = true
-		if m.unsavedFails == 0 && m.st != nil {
-			// §7.5: the host hears of a refused write at once.
+		if !m.unsavedAlarmed && m.st != nil && (!errors.Is(err, errPiecesWait) || m.pieceWaitedLong()) {
+			// §7.5: the host hears of a refused write at once (a piece put
+			// that merely waits is not a refusal, until it has waited ten
+			// minutes, whatever the count of tries says, §7.6.2), once
+			// until a write is stored, whatever waited before it.
 			m.report("alarm.state_unsaved", m.st.VaultID, m.opt.Release.PCR0)
+			m.unsavedAlarmed = true
 		}
 		m.unsavedFails++
 		m.nextWriteTry = m.now().Add(jitter(unsavedBackoff(m.unsavedFails), 0.25))
+		if pieceErr {
+			m.nextWriteTry = m.now().Add(jitter(pieceBackoff(m.pc.failing, m.now(), m.pc.probed), 0.25))
+		}
 	}
 	if m.stateWritten {
 		if m.st != nil { // not zeroized during the write
@@ -1444,7 +1485,7 @@ func (m *Manager) persist(ctx context.Context, create bool) error {
 			}
 		}
 		m.stateBehind = false
-		m.unsavedFails = 0
+		m.unsavedFails, m.unsavedAlarmed = 0, false
 		m.wipeOldIdentity()
 	}
 	return err
@@ -1514,6 +1555,11 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 	}
 	m.exportLive()
 	m.prune()
+	// §7.6.2: every changed piece written under a reserved name before the
+	// state that names it; an error means the state write is not made.
+	if err := m.piecesBeforeWrite(ctx, m.st.StateSeq+1); err != nil {
+		return err
+	}
 	m.st.StateSeq++
 	pt, err := json.Marshal(m.st)
 	if err != nil {
@@ -1549,6 +1595,7 @@ func (m *Manager) persistState(ctx context.Context, create bool) error {
 	m.dirty = false
 	m.unstored = nil
 	m.stateWritten = true
+	m.piecesStored()         // §7.6.2: this write's promises settled
 	m.st.loadedClean = false // a write since the load: the store no longer says clean
 	// §3.4: step 2 follows the write that stored the pending key.
 	m.rk.stored = m.pendingMailbox()
@@ -1623,6 +1670,7 @@ func (m *Manager) writeHeaderWith(ctx context.Context, features bool) error {
 		return err
 	}
 	m.headerVer = v
+	m.headerSeq = m.hdr.StateSeq // §7.6.2: drops a write listed are deleted only once a header names it
 	m.storedHeaderSeq = m.hdr.HeaderSeq
 	m.storedView = viewOf(m.hdr)
 	if len(m.hdr.AppKey) > 0 {
@@ -1866,6 +1914,7 @@ func (st *State) wipe() {
 	for _, o := range st.Relay.Old {
 		suite.Wipe(o.Seed)
 	}
+	st.Pieces.wipe() // the pieces' keys, the filter key, read content, pending puts
 	suite.Wipe(st.IdentitySeed)
 	suite.Wipe(st.KEMSeed)
 	suite.Wipe(st.WakeSeed)

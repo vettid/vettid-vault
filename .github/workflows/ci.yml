@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  # A new push to a pull request ends that pull request's older run, so that
+  # runs for replaced heads don't hold the few runners. Never for main, the
+  # schedule or a manual run: each of those gets a group of its own (its
+  # run's id), so none of them is ever cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -68,8 +76,23 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
-      - name: go test -race
-        run: go test -race -count=1 -timeout 30m ./...
+      # ./vault, ./features and ./enclave run under -race in the two
+      # race-testcost jobs, with the tag (no file in them is built without
+      # it): here they would run a second time, ./vault alone about 25 of
+      # this job's minutes. This job takes every other package. The tag is
+      # not only more tests: with it vms/recovery and vms/paircode derive at
+      # test cost (t = 1, 8 MiB) and a few tests skip (enclave/vaultproc's
+      # capacity, enclave/releasecfg's production image), so those jobs
+      # don't run the three trees as a release does. race-vectors does:
+      # ./... under -race at the real cost, the only job that does now.
+      - name: go test -race, the packages the race-testcost jobs don't run
+        run: |
+          pkgs=$(go list ./... | grep -vE '/(vault|features|enclave)($|/)')
+          if grep -rl --include=*.go 'go:build.*!vettid_testcost' vault features enclave; then
+            echo "a file in the race-testcost jobs' packages is built without the tag: run them here too" >&2
+            exit 1
+          fi
+          go test -race -count=1 -timeout 30m $pkgs
 
   # The tests that cost (vettid_testcost) under -race, in two jobs: ./vault
   # alone took about 24 minutes of the old job's 25, beside features/feed's
@@ -108,6 +131,10 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
+      # It must keep ./...: since the plain race job leaves ./vault,
+      # ./features and ./enclave to the race-testcost jobs (which run them at
+      # test cost, see race), this is the only job that runs them under
+      # -race at the real cost, as a release does.
       - name: go test -race, with vector regeneration (vmsvectors)
         run: go test -race -count=1 -timeout 30m -tags vmsvectors ./...
 

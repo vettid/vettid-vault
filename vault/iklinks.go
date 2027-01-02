@@ -729,7 +729,15 @@ func (m *Manager) sealHeld(p *Peer) {
 			m.notDelivered(e, "held_unsealable", now)
 			continue
 		}
-		if in.Type == peerwire.TypeRelayAddressUpdate && !m.remakeUpdate(p, in, now) {
+		var carries []string
+		remade := in.Type == peerwire.TypeRelayAddressUpdate
+		if remade {
+			var ok bool
+			if carries, ok = m.remakeUpdate(p, in, now); !ok {
+				remade = false
+			}
+		}
+		if in.Type == peerwire.TypeRelayAddressUpdate && !remade {
 			// §3.4.2 RK5 "Sealed afresh": one no longer owed is not sent (its
 			// inner id was kept when it was held, reholdOpened).
 			wipeInner(in)
@@ -760,6 +768,7 @@ func (m *Manager) sealHeld(p *Peer) {
 		}
 		suite.Wipe(e.Held) // sealed in its place: the held plaintext goes
 		e.Payload, e.Held, e.HeldExp = raw, nil, time.Time{}
+		m.remadeCarries(e, carries, remade)
 		e.RelayURL, e.Mailbox = p.Relay.URL, p.Relay.Mailbox
 		m.markUnstored(e) // sealed in place: not sent before a write stores it (0.88.7)
 		m.dirty = true

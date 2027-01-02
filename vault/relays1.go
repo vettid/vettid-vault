@@ -174,6 +174,7 @@ func (m *Manager) s2AdvanceTo(p *Peer, sub string, now time.Time) bool {
 	m.endUpdates(p.ID)
 	if cur {
 		rec.UpdateDue = false
+		m.releaseEarlierSent(p)
 	} else {
 		m.resendAtKeyBetween(p, rec, now)
 	}

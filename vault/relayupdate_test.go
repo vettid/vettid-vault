@@ -1052,7 +1052,7 @@ func TestRelayRotRemakeWipesTheOldBody(t *testing.T) {
 	fx.do(func(m *Manager) {
 		old := []byte(`{"token":"v4.public.old"}`)
 		in := &envelope.Inner{Type: peerwire.TypeRelayAddressUpdate, Body: old}
-		if !m.remakeUpdate(m.st.Connections["c1"], in, m.now()) {
+		if !func() bool { _, ok := m.remakeUpdate(m.st.Connections["c1"], in, m.now()); return ok }() {
 			t.Fatal("setup: no update owed")
 		}
 		if !bytes.Equal(old, make([]byte, len(old))) {

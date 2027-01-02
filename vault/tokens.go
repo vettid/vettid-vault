@@ -70,7 +70,8 @@ func (m *Manager) mintReconnect(p *Peer, now time.Time, acc []IssuedToken) (stri
 func (m *Manager) mint(p *Peer, kind string, ttl time.Duration, quota *relayauth.Quota, now time.Time, acc []IssuedToken) (string, []IssuedToken, error) {
 	if !m.issuedRoom(p, kind, acc, now) && m.mintStrict {
 		// §7.5: at most MaxIssuedPerKind records a peer and kind; only a
-		// peer's own refresh is refused for it (too_soon).
+		// peer's own refresh is refused for it (a connection's is answered
+		// too_soon, a device's is not answered).
 		return "", acc, errIssuedFull
 	}
 	jti := m.newID(now)
@@ -240,7 +241,9 @@ func (m *Manager) issueToMarked(p *Peer, kind string, prompt bool, now time.Time
 		issued[i].Prompt = prompt
 	}
 	m.st.Issued = append(m.st.Issued, issued...)
-	m.sendTo(p, tokenIssuedType, peerwire.TokenIssuedBody(kind, tok), now)
+	if id := m.sendTo(p, tokenIssuedType, peerwire.TokenIssuedBody(kind, tok), now); id != "" {
+		m.carry(p, id, tok)
+	}
 }
 
 // refreshHeld asks peers for fresh standing tokens when ours have < 3 days

@@ -234,6 +234,8 @@ func (m *Manager) approveRequest(r *Request, now time.Time) error {
 		return LimitError("storage", m.stateLimit())
 	}
 	m.st.Issued = append(m.st.Issued, issued...)
+	m.noteSentTok(p, tok) // §7.5: connection.approved brings both
+	m.noteSentTok(p, rt)
 	r.Approved = true
 	if r.Dir == ReqIn {
 		r.Expires = r.Created.Add(ApprovedRetention) // §6.4 retention after approval

@@ -802,6 +802,7 @@ func (m *Manager) hTokenRefresh(_ context.Context, s *Session, _ *envelope.Inner
 		m.dirty = true
 	}
 	m.st.Issued = append(m.st.Issued, issued...)
+	m.noteSentTok(s.peer, tok) // §7.5: the answer brings it
 	return peerwire.TokenIssuedBody(TokStanding, tok), nil
 }
 

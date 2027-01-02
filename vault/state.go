@@ -424,6 +424,13 @@ type OldRelayKey struct {
 	Seq     int            `json:"seq,omitempty"`
 }
 
+// SentToken is one of the vault's tokens a message to the peer brought
+// (Peer.Sent): its jti and kind.
+type SentToken struct {
+	JTI  string `json:"jti"`
+	Kind string `json:"kind"`
+}
+
 // RelayRecipient is one recipient's record of the vault's relay-key
 // rotation. KeyFor is the vault's key for it (§3.4.1 S1: the relay key
 // its newest relay.token.issued names, the old key at the second write),
@@ -605,6 +612,16 @@ type Peer struct {
 	// several arrive out of order): the one it holds. The cap on token
 	// records never revokes it (§7.5, issuedRoom).
 	DepositJTI string `json:"deposit_jti,omitempty"`
+	// Sent is the vault's tokens brought to the peer by its messages
+	// (relay.token.issued and a relay.address.update once a deposit may
+	// have reached the relay, a handshake's at its activation, a refresh's
+	// answer, the app's unlock token, connection.approved's pair) that it
+	// may hold, in the order sent. Of each kind the last SentSpared whose
+	// records are live are spared by the cap (§7.5, issuedRoom). A deposit
+	// under a standing token releases the standing tokens older than it;
+	// the peer following the vault's current relay key releases those of
+	// earlier mailboxes.
+	Sent []SentToken `json:"sent,omitempty"`
 	// Fallback is 0.100.4 §6.3.1 "The rekey fallback"'s record: the epoch
 	// a fallback reconnect was started (or counted, or deferred) for. No
 	// second fallback and no rekey under that epoch while it is current.
@@ -1560,6 +1577,11 @@ type OutboxEntry struct {
 	// held_expired, untold, and is never deposited.
 	ResendTS  time.Time `json:"resend_ts,omitzero"`
 	ResendExp time.Time `json:"resend_exp,omitzero"`
+	// Carries (§7.5) is the jtis of the vault's own tokens the message
+	// carries to its peer (relay.token.issued, relay.address.update). Once
+	// a deposit of it may have reached the relay (Tried), they are the
+	// peer's tokens sent (Peer.Sent).
+	Carries []string `json:"carries,omitempty"`
 }
 
 // AuditEntry records a dropped or refused message (§6.3, §6.6, §7.3).
